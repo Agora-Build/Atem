@@ -4,6 +4,7 @@
 // at acceptance, moved by the put engine, accepted by the results back.
 use super::*;
 use crate::runtime::delegated::send_plan::{Me, plan};
+use crate::runtime::host_work::Store;
 use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
 use atem_client::host_mail::mailbox::PutRefusal;
 use atem_client::host_mail::{VerifiedMail, unseal_envelope};
@@ -32,7 +33,6 @@ fn list() -> TestLog {
 fn store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    prepare(&store).unwrap();
     (dir, store)
 }
 

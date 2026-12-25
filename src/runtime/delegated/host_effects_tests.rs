@@ -23,33 +23,12 @@ struct HostSenders {
 
 fn host_senders_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> HostSenders {
     use crate::session_protocol::membership::r9log::secret;
-    use crate::session_protocol::membership::{HostPin, MembershipHost};
     let mut log = TestLog::genesis("acct", &secret("delegated astation"));
     log.add_host("host", 1, &secret("delegated host"));
     log.add_native("dev-phone", &["control", "view"]);
     log.add_host("host-b", 1, &secret("host b"));
     log.set_project("build", &["host", "host-b"], true);
-    let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
-        .paths
-        .pairing;
-    let pin = HostPin {
-        host_id: "host".into(),
-        host_trust_gen: 1,
-    };
-    MembershipHost::pin(
-        &pairing,
-        &rig.bridge.dir,
-        &pin,
-        &log.log,
-        &secret("delegated host"),
-    )
-    .unwrap();
-    rig.bridge.pairing = Some(pairing);
-    rig.bridge.reopen_list_if_changed(&mut Cx {
-        client: &rig.app.astation_client,
-        sessions: &mut rig.sessions,
-    });
-    rig.bridge.pairing = None;
+    rig.pin(&root.join("profile"), &log, "delegated host");
     for (id, principal) in [("rm", PHONE), ("rh", "local")] {
         rig.bridge
             .work
@@ -91,7 +70,7 @@ fn host_task(rig: &mut LocalRig, s: &HostSenders, prompt: &str, expires_at: u64)
     let mut r = store.work(&id).unwrap().unwrap();
     r.principal = HOST_B.into();
     r.route = Some(accepted_route("rh"));
-    r.delegated = Some(admission);
+    r.delegated = admission;
     r.message = Some(crate::runtime::host_work::MessageFrame {
         message_id: uuid::Uuid::new_v4().to_string(),
         mark: None,
@@ -367,7 +346,7 @@ fn a_new_key_changes_nothing() {
         assert_eq!(applied(&rig), s.log.log.head().seq);
         let after = host_task(&mut rig, &s, "HS_NEW_KEY_AFTER", start + HOUR);
         assert_eq!(
-            stored_record(&rig, &after).delegated.unwrap().sender,
+            stored_record(&rig, &after).delegated.sender,
             DelegatedSender::Host {
                 host_id: "host-b".into(),
                 epoch,
@@ -455,25 +434,6 @@ fn the_effects_and_the_applied_seq_commit_together() {
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
         assert_eq!(settled(&rig, &queued), outcome(Event::Removed));
-    });
-}
-
-/// Design I.1.3, II.2.1 (never v1): with no device list open (none pinned
-/// here; a frozen, held or faulted one isn't open either), a host sender is
-/// refused, not v1; every other principal is v1 there.
-#[test]
-fn a_host_sender_is_refused_without_an_open_list() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        assert!(rig.bridge.open_list().is_none());
-        assert_eq!(rig.bridge.sender_class(HOST_B), SenderClass::Refused);
-        assert_eq!(rig.bridge.sender_class("member:dev-phone"), SenderClass::V1);
-        let os = ManualOs::at(host_now().wall_ms);
-        let _s = host_senders_host(&mut rig, root, &os);
-        assert!(matches!(
-            rig.bridge.sender_class(HOST_B),
-            SenderClass::Delegated(DelegatedSender::Host { .. })
-        ));
     });
 }
 
@@ -674,7 +634,7 @@ fn no_start_crosses_an_entry_whose_effects_arent_written() {
         // The view as a scheduling pass leaves it (`runtime.toml`'s routes).
         rig.bridge.refresh_start_view();
         let check = |rig: &LocalRig| {
-            let task = StartTask::of(&stored_record(rig, &queued)).unwrap();
+            let task = StartTask::of(&stored_record(rig, &queued));
             let view = rig.bridge.start_view();
             may_start(&view, &task, view.now_d_ms)
         };
@@ -686,7 +646,7 @@ fn no_start_crosses_an_entry_whose_effects_arent_written() {
         assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
         // Written: a task admitted now starts.
         let next = host_task(&mut rig, &s, "HS_AFTER_CROSSING", start + HOUR);
-        let task = StartTask::of(&stored_record(&rig, &next)).unwrap();
+        let task = StartTask::of(&stored_record(&rig, &next));
         let view = rig.bridge.start_view();
         assert_eq!(may_start(&view, &task, view.now_d_ms), Ok(()));
     });
@@ -1140,7 +1100,7 @@ fn the_start_check_refuses_a_task_its_list_stop_names() {
         sign_and_carry(&mut rig, &mut s, hs_joined());
         rig.bridge.host_senders_pass();
         rig.bridge.refresh_start_view();
-        let task = StartTask::of(&stored_record(&rig, &accepted)).unwrap();
+        let task = StartTask::of(&stored_record(&rig, &accepted));
         {
             let view = rig.bridge.start_view();
             assert_eq!(

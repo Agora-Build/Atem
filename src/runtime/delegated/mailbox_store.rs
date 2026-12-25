@@ -278,9 +278,8 @@ pub(crate) trait Judge {
     ) -> Result<Option<Decision>>;
 }
 
-/// The mailbox's tables, made by [`prepare`]. Additive, as every host-work
-/// table. `mailbox_kept` is the refusals' kept bytes, kept by triggers.
-const TABLES: &str = "
+/// The mailbox's tables. `mailbox_kept` is the refusals' kept bytes, kept by triggers.
+pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mailbox_cursor (
         one INTEGER PRIMARY KEY CHECK (one = 1), identity TEXT NOT NULL,
         mailbox_id TEXT NOT NULL, cursor INTEGER NOT NULL, skip_at INTEGER,
@@ -338,63 +337,6 @@ const TABLES: &str = "
     CREATE TRIGGER IF NOT EXISTS mailbox_results_freed AFTER DELETE ON mailbox_results BEGIN
         UPDATE mailbox_cursor SET freed=freed+1 WHERE one=1;
     END;";
-
-/// The columns the mailbox's tables gained after their first shape
-/// (review P5: a store made by an earlier build of this mailbox gets them
-/// when its tables are made): `(table, column, kind)`. An inbox row's
-/// object's expiry and `signed_at_head.seq` are admission's (an early stop
-/// is kept until its expiry; the sender's standing is checked again at
-/// admission); a row written before them has neither, and admission refuses
-/// it (it can't tell when it was signed).
-const NEW_COLUMNS: [(&str, &str, &str); 13] = [
-    ("mailbox_cursor", "skip_at", "INTEGER"),
-    ("mailbox_cursor", "skip_freed", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_cursor", "freed", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_cursor", "skip_expires", "INTEGER"),
-    ("mailbox_cursor", "skip_inbox", "INTEGER"),
-    ("mailbox_cursor", "read_to", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_cursor", "skip_inbox_now", "INTEGER"),
-    ("mailbox_pending", "no_room", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_inbox", "expires_at", "INTEGER"),
-    ("mailbox_inbox", "signed_seq", "INTEGER"),
-    ("mailbox_inbox", "held", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_cursor", "seen_to", "INTEGER NOT NULL DEFAULT 0"),
-    ("mailbox_results", "waiting", "INTEGER NOT NULL DEFAULT 0"),
-];
-
-/// The mailbox's tables in `store`, made if missing (a table of an earlier
-/// shape gets its new columns first).
-pub fn prepare(store: &Store) -> Result<()> {
-    let tx = store.immediate()?;
-    for (table, column, kind) in NEW_COLUMNS {
-        let (made, present): (bool, bool) = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1),
-                EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
-            [table, column],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if made && !present {
-            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
-        }
-    }
-    tx.execute_batch(TABLES)?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// Whether `store` has any of the mailbox's tables (only a host that ran
-/// `host.senders` does).
-#[cfg(test)]
-pub fn made_in(store: &Store) -> bool {
-    store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'mailbox_*')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false)
-}
 
 /// The identity a row belongs to, as stored.
 fn identity_text(identity: &HostIdentity) -> String {

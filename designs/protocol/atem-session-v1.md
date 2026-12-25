@@ -1288,32 +1288,31 @@ marks a task turn:
  "task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}}}
 ```
 
-- `task_id`: the task's id (a `work_enqueue` task's `task_id`, a
-  message's agent recipient's `recipient_id`, a delegated or host
-  sender's task id, a local collaboration task's). A result delivery (a
-  reply delivered as data to the session that sent its task, local or
-  another host's) is no task turn and carries none (the coordinator's
-  ruling on the task-6 review; outside what was agreed with Astation).
-  `prompt`: the sender's own text as the host stores it, without Atem's
-  framing (the message's text keeps that, with the task's context, mark
-  and screenshots), redacted as chat-v1 text is; absent when blank or no
-  longer kept (a day after the task settled past its deadline, its
-  payloads dropped). snake_case, as r8's additions are.
+- `task_id`: the task's id (a `work_enqueue` task's `task_id`, a message's
+  agent recipient's `recipient_id`, a host sender's task id, a local
+  collaboration task's). A result delivery (a reply delivered as data to the
+  session that sent its task, local or another host's) is no task turn and
+  carries none (the coordinator's ruling on the task-6 review; outside what
+  was agreed with Astation). `prompt`: the sender's own text as the host
+  stores it, without Atem's framing (the message's text keeps that, with the
+  task's context, mark and screenshots), redacted as chat-v1 text is; absent
+  when blank or no longer kept (a day after the task settled past its
+  deadline, its payloads dropped). snake_case, as r8's additions are.
 - Every attachment that may open the chat gets it, view-only ones too:
   the sender's text is in the message they see, and the stored prompt
   carries no framing tag (a tag is drawn after the text is fixed; a tag
   masked for them is masked in `task` too).
-- How the host finds the message: the prompt's receipt (a v1 task's,
-  fixed at its enqueue; a delegated task's current attempt) names the
-  user message the chat pairs with it, a late one too (the chat's
-  acceptance timed out, the receipt `outcome_unknown`, and the agent's
-  record of the prompt arrived after: the chat still pairs it with the
-  prompt); the host then stores the task's `user_message_id`. A history the host replaced from its worker's (an
-  adopted worker after a broker restart, a reload, §C), which never
-  carries marks, is marked again from what it stored, for the session's
-  process. A task turn whose user message the host never saw (a task
-  accepted before this feature, one evicted before it was stored) carries
-  none; an evicted message takes its mark with it.
+- How the host finds the message: the prompt's receipt (the task's current
+  attempt) names the user message the chat pairs with it, a late one too
+  (the chat's acceptance timed out, the receipt `outcome_unknown`, and the
+  agent's record of the prompt arrived after: the chat still pairs it with
+  the prompt); the host then stores the task's `user_message_id`. A history
+  the host replaced from its worker's (an adopted worker after a broker
+  restart, a reload, §C), which never carries marks, is marked again from
+  what it stored, for the session's process. A task turn whose user message
+  the host never saw (a task accepted before this feature, one evicted
+  before it was stored) carries none; an evicted message takes its mark with
+  it.
 - **Bounds**: `content_bytes` counts the mark (its strings plus 64 bytes),
   and the 1 MiB serialized bound holds: a user message is ≤ 128 KiB of
   content, its mark's prompt ≤ 32 KiB.
@@ -2821,7 +2820,7 @@ the host:
   no `host_features`;
 - sends no push hint (R9.9), begins no custody rotation, applies no
   control record, and sends and admits no message or task (host-work-v1
-  §11.6: a queued delegated task waits, `device list update pending`);
+  §11.6: a remote sender's queued task waits, `device list update pending`);
 - lets a turn that runs when the hold begins run on, and leaves local
   use as it is.
 
@@ -3196,10 +3195,8 @@ fetch is R9.3's, run at its Station's `heads` (every (re)connection, every
 30 s, and at once when it stores a control record; host-work-v1 §11.4) in
 place of this schedule, and at once, with no `heads`, when a deferral it
 stopped at ends on this host (one that ends during a refusal's backoff:
-when the backoff ends); a host fetches only with its control feeds on (an
-opted-in host, `[host_senders] enabled = true`, or one in host-work-v1 §11's
-controls-only mode; in a debug build also with the hook, R9.14); otherwise
-pending entries and their decisions reach it with carriers only.
+when the backoff ends); a carrier's
+pending entries and decisions reach it too.
 
 **During the wait the subject has no access** (not even `view`): a
 `hello` by it, or by a device added only by an entry deferred behind it,
@@ -3533,14 +3530,13 @@ substitute chain `SUB1`–`SUB3`) and the kits in `r9-vectors-keys`
 
 | kind | proof | principal | permissions |
 |---|---|---|---|
-| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`: the release opt-ins `[host_senders] enabled = true` or `[delegated] enabled = true`, or the debug hook; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15, and, the same custodian, `key_get` and `key_put`, R9.16, and the four requests of `host.creds`, R9.17) |
+| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15, and, the same custodian, `key_get` and `key_put`, R9.16, and the four requests of `host.creds`, R9.17) |
 | `service` | member of kind `service`, not expired, host in `scope.hosts`; `sig_c` by its `auth_key` | `service:<device_id>` | `view`; `control` if `scope.ops` has any of `prompt`, `interrupt`, `stop`, `terminal`, `approval`, `rule_revoke`; each op checked separately |
 | `browser` | grant (below) whose issuer is a native member with `control` at Atem's head; `sig_c` by the grant's `browser_key` | `browser:<grant_id>` (issuer recorded) | `view`; `control` if the grant's `ops` have a control op; never more than the issuer |
-| `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work (step 3's shared core; a host uses it only with `host.senders`, the release opt-in or the debug hook): `host:<host_id>`, a sender in envelopes and route principals only | — |
+| `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work: `host:<host_id>`, a sender in envelopes and route principals only | — |
 
 **The `host:<host_id>` principal** (delegated host work II.2.1; defined in
-the shared core, used by a host only with `host.senders`, the release
-opt-in or the debug hook). It names a host as the signer of an envelope and in
+the shared core). It names a host as the signer of an envelope and in
 a route's principals, never as a client: it isn't an `atem-ch1` principal
 kind and no admission reads it. `host_id` is the `atem_device_id` of the
 host's `add_host`, with the device list's id grammar (1–128 bytes of
@@ -3978,9 +3974,7 @@ fence), `unknown_channel`, `busy`, `too_large`, `malformed`,
 `expired` (the channel's lifetime ended, R9.7 "Limits"). A service's or
 browser grant's expiry (which also fences the principal) and the records
 and bytes limits are lifetime ends: `expired`; a removal, a demotion, a
-revoked grant, a frozen list and a failed record are `closed`. With
-the control feeds on (an opted-in host, or host-work-v1 §11's controls-only
-mode), so are a service a control record revoked
+revoked grant, a frozen list and a failed record are `closed`. So are a service a control record revoked
 (after `unauthorized`, `revoked`), a service a control record holds (after
 `busy`, `paused`; reversible: its `hello` is admitted again after a
 `release`; **Atem's reading that implements Astation's item 7, #120,
@@ -4160,11 +4154,9 @@ proof, only the first one.
 §11.5, "The mailbox calls", rule 6). After a verdict its route counts for
 the link's latest proof (`host_route_ok`, in either order relative to
 `auth_required`), the host sends once, on that same socket,
-`{"type":"relay","op":"host_features","v":1,"features":["host.senders"]}`,
-or with `host.native_mail` (designs/offline-tasks.md §2.4, §3.1) listing
-it, both names in one message when both run (`["host.senders",
-"host.native_mail"]`), `host.native_mail` alone with `[delegated]` alone:
-on a relay link and a routed relay link. It is
+`{"type":"relay","op":"host_features","v":1,"features":["host.senders",
+"host.native_mail"]}` (`host.native_mail`: designs/offline-tasks.md §2.4,
+§3.1), on a relay link and a routed relay link. It is
 strict (exactly `type`, `op`, `v` and `features`; at most 8 distinct names
 of 1 to 64 bytes of `[a-z0-9._-]`; at most 1,024 bytes; unknown names
 ignored), unsigned and grants nothing: the verified proof is what
@@ -4175,12 +4167,8 @@ one on a socket whose host identity changed. The Station's `mailbox` in
 `heads` follows the announcement of `host.senders`, and its
 `native_mailbox` the announcement of `host.native_mail`, not the
 `welcome`; mailbox calls are still authorized against the current route
-and device list on their own claim, including at reply delivery. Only with
-`host.senders` or `host.native_mail` on (the release opt-ins: `[host_senders]
-enabled = true` brings both, `[delegated] enabled = true` alone
-`host.native_mail`; or the debug hook, whose `-host.native_mail` turns
-`host.native_mail` off): a host that isn't opted in, or runs neither,
-sends none.
+and device list on their own claim, including at reply delivery. Every
+paired host sends it, both features in one message.
 
 **The held link.** The verdict sustains the r9 carrier only. On
 `host_route_ok` (strictly parsed; its `host_id` this host's and its `head`
@@ -4193,9 +4181,7 @@ route) and push relay messages (`push_hint`, `push_seen`, `push_ack`,
 R9.9), nothing else: r8 session-family messages are dropped unanswered, no Astation
 operation (pair, cred unlock/projects)
 runs on it, no encryption message is applied, no mark
-task is taken or reported. **Delegated host work, built on the host
-with the control feeds on (an opted-in host, or one in host-work-v1 §11's
-controls-only mode; changed for host senders; the Station calls
+task is taken or reported. **Delegated host work, built on the host (changed for host senders; the Station calls
 agreed with Astation (2026-11-11, #120 comment 6810116314), the mailbox
 calls (2026-11-16, #120 comment 6903887341)):** a routed link also carries the
 Station calls of host-work-v1 §11.4 (`control_sync`,
@@ -4335,8 +4321,7 @@ retrying)`, as the gate's reason only while no Station link is up or for
 the link the suspension came on (never another socket's reason).
 `Authorization` keeps its rules. The text clears:
 - at the next `host_route_ok` or Astation authentication on a relay link;
-- with the control feeds on (an opted-in host, or host-work-v1 §11's
-  controls-only mode), also once the Station serves the host again: its
+- also once the Station serves the host again: its
   feed gate open.
 
 While Astation's local link is up (pairing only), a relay's text is shown
@@ -4498,10 +4483,10 @@ readers of its own.
 | `membership_head` | H→C | `head`, `pending_recovery` (event when Atem's head moves or a pending entry changes state; reply with `re`) |
 | `revoke_grant` | C→H | `grant_id` → `grant_revoked{re}` (issuer or a member with `control`) |
 | `approval_seen` | C→H | `binding` (read form: target + `attachment_gen`), `approval_id` → `seen{re}` (R9.9) |
-| `host_enc_key_get` | C→H | `id` → `host_enc_key{re}` (feature `host.senders`: the release opt-in, or the debug hook, listed only with hosting on; native members holding `manage`, checked by the host on every request; R9.14) |
+| `host_enc_key_get` | C→H | `id` → `host_enc_key{re}` (feature `host.senders`, listed only with hosting on; native members holding `manage`, checked by the host on every request; R9.14) |
 | `host_enc_key` | H→C | `re`, `host_id`, `host_trust_gen`, `enc_key{alg:"x25519",pub}`, `enc_sig`: the host's encryption key and its binding, what a manager drafts the `host_enc_key` entry from (R9.14) |
 | `host_senders_status` | C→H | `id` → `host_senders_status_result{re}` (feature `host.senders.status`, listed in every r9 welcome, hosting on or off; strict JSON of at most 512 bytes; native members holding `manage` at the head, checked by the host on every request, any other caller `forbidden`; a held list `busy`; host-work-v1 §11.5 "Host sender status") |
-| `host_senders_status_result` | H→C | `re`, `state`: `disabled` (not opted in), `paused` (opted in, but the host can't offer host work now: hosting off) or `enabled` (host-work-v1 §11.5) |
+| `host_senders_status_result` | H→C | `re`, `state`: `paused` (the host can't offer host work now) or `enabled`; no paired host answers `disabled` (host-work-v1 §11.5) |
 | `unlock_get` | C→H | `id`, `unlock_id` → `unlock_pending{re}` (feature `host.unlock`; an unlock custodian at the host's committed head; R9.15) |
 | `unlock_pending` | H→C | `re`, `unlock_id`, `request` (the `atem-unlock-request-v1` statement's bytes, 1 byte to 1 KiB), `signature` (its 64-byte unlock-auth signature), each standard base64, `ask` (who asks for the unlock, and the machine proof) (R9.15) |
 | `unlock_answer` | C→H | `id`, `unlock_id`, and exactly one of `grant` (today's `unlockGrant` shape) and `denied{code, reason, revoked?, held?}` → `unlock_result{re}` (feature `host.unlock`; an unlock custodian; R9.15) |
@@ -4530,15 +4515,14 @@ readers of its own.
   `recovery.wait`, and `host.senders.status` (every r9
   welcome, hosting on or off; host-work-v1 §11.5 "Host sender status");
   with hosting on, host-work-v1's features too, `host.native_mail` beside
-  `host.delegated` on a host that runs it (designs/offline-tasks.md §3.1,
+  `host.delegated` (designs/offline-tasks.md §3.1,
   §7.1; host-work-v1 §11).
 - An r9 session op of a feature the host doesn't advertise is refused
   `unsupported_version` with no effect (as §A refuses an op of a feature
   it doesn't list; **Atem's choice of code, agreed with Astation (2026-11-11,
   #120 comment 6810116314)**):
   `host_enc_key_get` and `host_enc_key_new` on a host that lists neither
-  `host.senders` nor `host.native_mail` (which `[delegated] enabled = true`
-  brings too, designs/offline-tasks.md §3.1)
+  `host.senders` nor `host.native_mail`
   (detail `host.senders is not advertised`), and `unlock_get` and
   `unlock_answer` on one that doesn't list `host.unlock` (detail
   `host.unlock is not advertised`; R9.15), and `key_get` and `key_put` on
@@ -4598,8 +4582,7 @@ Open envelope (signed by `host_channel_key`):
   (Astation r3 review 4); an object from another trust generation,
   session or process never matches.
 
-**`outcome_unknown` hint** (part of feature `host.alerts`, built in step 4
-behind a debug-only hook and advertised by no release build, R9.14;
+**`outcome_unknown` hint** (part of feature `host.alerts`, which no host lists yet, R9.14;
 delegated host-work I.4.6, host-work-v1 §11.3; **new body, agreed with Astation (2026-11-11, #120 comment 6810116314)**). When a task's outcome becomes unknown, the
 host signs one hint per recipient, as for an open approval hint, to tell the
 owner's devices that a person is needed. It is a second body of the same
@@ -4624,26 +4607,22 @@ it has neither `state` nor `session_id`, `process_gen` or `approval_id`:
   "sender":…, "session_id":…, "task_id":…})`:
   - the task, a UUID v4;
   - its session id;
-  - its sender: a delegated sender, `member:<id>`, `service:<id>` or
-    `host:<id>`, as host-work-v1 §11.3's alert names it;
+  - its sender, as host-work-v1 §11.3's alert names it: `member:<id>`,
+    `service:<id>`, `browser:<grant_id>` or `host:<id>`;
   - why the outcome is unknown: 1-256 bytes, not blank (something besides
     White_Space; amended for step 4, **agreed with Astation
     (2026-11-13, #120 comment 6848326392)**), no control or Cf
     character.
 
-  Only a delegated sender's task raises an alert. A task of `local`, a
-  browser grant or a service no feed covers keeps v1 (its unknown outcome
-  expires) and gets no hint. A recipient refuses facts naming `local` or a
-  browser grant, at open (`malformed`): the relay can't see them. A
-  `service:` sender passes, since only the host knows whether a feed covers
-  it. The body names the alert, never the task: nothing the owner reads is
-  in the clear. No new label: it is the push hint's own, and the seal's.
-  **Atem's choices, agreed with Astation (2026-11-11, #120 comment
-  6810116314):** the sealed facts (the
-  design's "the host, session, task and sender, and why": the host is the
-  body's `host_id`), their bounds, the `kind` discriminator, and an
-  `alert_id` (the host's own UUID v4, the `alert_id` of `alert_list`) as
-  the identity.
+  Any task may raise an alert; the host's own is from `host:<its own
+  host_id>`. A recipient refuses facts naming `local`, at open
+  (`malformed`): the relay can't see them. The body names the alert, never
+  the task: nothing the owner reads is in the clear. No new label: it is the
+  push hint's own, and the seal's. **Atem's choices, agreed with Astation
+  (2026-11-11, #120 comment 6810116314):** the sealed facts (the design's
+  "the host, session, task and sender, and why": the host is the body's
+  `host_id`), their bounds, the `kind` discriminator, and an `alert_id` (the
+  host's own UUID v4, the `alert_id` of `alert_list`) as the identity.
 - Identity: `(account_id, genesis_hash, host_id, host_trust_gen, alert_id)`
   plus `recipient.device_id`; every match and deduplication uses all of it. A
   `push_ack` entry is `{"kind":"outcome_unknown", "account_id", "genesis_hash",
@@ -4786,7 +4765,7 @@ and apps take, #120 7899896242; built in the shared core,
 `atem_client::push`, and on the host, listed wherever `host.delegated` is
 in every build, offline-tasks.md §8 row 9; exported by the bindings through
 `verify_push_hint`, `PushHint::task()` and `HintContent::TaskStatus`). A
-delegated native task's sender device learns, while it is offline, that
+native task's sender device learns, while it is offline, that
 its task was taken or settled. A fourth body of the same `type` and label,
 told apart by `kind`, with neither `state` nor an approval's, an alert's or
 an unlock's ids:
@@ -4882,8 +4861,7 @@ an unlock's ids:
 - **The host** (offline-tasks.md §8 row 9; `r9/push.rs`'s
   `HostPush::task_status`, `delegated/task_hints.rs`, `delegated/hints.rs`;
   host-work-v1 §11.5, "The task hint"): signed and first sent only while
-  its welcome lists `host.task_hints` (hosting on and `host.delegated`, in
-  every build: an opted-in host, or a debug build's hook; turned on
+  its welcome lists `host.task_hints` (hosting on; turned on
   2026-12-21 once Astation's Station and apps took the hint, #120
   7899896242), and never while push is suppressed; resent whatever the
   welcome lists then. A task admitted or settled while it isn't listed,
@@ -5041,8 +5019,7 @@ and the relay splits its acknowledgments over several `push_ack`
 messages (about 340 bytes an identity). Atem drops a larger relay
 message unread (counted in its log); what it would have acknowledged is
 resent and acknowledged again. **Delegated host work, stage 3, built on
-the host behind `host.senders`, the release opt-in or the debug hook (owner choice
-13; changed agreed meaning, agreed with Astation (2026-11-16, #120 comment
+the host (owner choice 13; changed agreed meaning, agreed with Astation (2026-11-16, #120 comment
 6903887341) with the mailbox calls' rule 9):**
 mailbox calls (design II.4.3: put, stored, sync, done) carry one object
 each and may be up to 524,288 bytes (512 KiB) as sent, so a host sender's
@@ -5226,18 +5203,17 @@ key, head and fences don't depend on the Mac or the cred agent. Fixtures:
 | `recovery_pending` | session | the principal is the subject of a `recovery_add` pending on this host, or is added only behind one; carries `entry_hash`, `effective_at` (R9.5) |
 | `membership_invalid` | session | a carried entry failed (R9.3); carries `head` (after the valid prefix), `index`, `detail` (e.g. `signer_not_manager`, `recovery_key_retired`, `kit_sig_missing`, `self_approval`, `not_a_recovery_entry`, `blob_version_not_increasing`, `array_not_canonical`; a project entry's and a `host_enc_key`'s: the details of R9.2 "Signers"), and `need_before` when the window starts after a divergence |
 | `membership_incomplete` | session | `more` and the principal isn't in the chain yet; carries `head`; reconnect with the next window |
-| `unauthorized` | session | not a current member, removed, expired, grant revoked or issuer fenced (detail says which; the principal is authenticated); with the control feeds on (an opted-in host, or host-work-v1 §11's controls-only mode), a service a control record revoked on this host (`revoked`: its attachments when it is fenced, and its later `hello`s; host-work-v1 §11.1, **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**) |
+| `unauthorized` | session | not a current member, removed, expired, grant revoked or issuer fenced (detail says which; the principal is authenticated); a service a control record revoked on this host (`revoked`: its attachments when it is fenced, and its later `hello`s; host-work-v1 §11.1, **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**) |
 | `forbidden` | session | also: an op outside a service's or grant's `ops` |
 | `unknown_session` | all | also: a session outside a service's or grant's scope |
-| `busy` | channel/session | also: `init` rate; a device list that exists but can't be opened (clear, at `init`); a failed device-list write ("device list not recorded"), then the journal halt; a held host (a recorded device-list fault, or a carriage record the start can't reconcile): every `hello` but a manager's reconciliation ("device list not reconciled", R9.3); a host held at an entry whose action its build doesn't know (R9.4; designs/projects.md §8): every `hello`, after its carriage, and every channel open when the hold begins ("this host needs an update", with `unknown_action: {seq, action}`, the entry's; the shared core reads a `busy` carrying `unknown_action` as the next step `HostNeedsUpdate`, whatever else it carries); with the control feeds on (an opted-in host, or host-work-v1 §11's controls-only mode), on a host that keeps a control state (a host-work store with the control tables, whichever identity it is bound to and whatever hosting's state; a host that never had one, hosting never enabled included, refuses no service), every service's `hello` the device list would admit while that state is damaged, doesn't load, was never read (a new store's, a first pairing's or a re-verify's, until its first complete read of the host's own Station's feed), is another identity's (hosting paused across a re-verify or a re-pair: until hosting makes this identity's store and it reads in full; a service revoked under the old identity included), or can't be checked because the host's receipt database faulted (until `atem runtime restart`), and its attachments when that state begins ("revocations not yet checked"; it comes after the device-list decision, so a removed or expired service gets its final `unauthorized`; host-work-v1 §11.1, **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**); with it on, a service a control record holds on this host (a `hold` not released since), its `hello`s and its attachments when the hold is applied, and any request of such an attachment that reaches the host before its close ("paused"; reversible: a `release` admits its next `hello`; host-work-v1 §11.1, **Atem's reading that implements Astation's item 7, #120, 2026-11-14; agreed with Astation (2026-11-15, #120 comment 6889906767)**) |
+| `busy` | channel/session | also: `init` rate; a device list that exists but can't be opened (clear, at `init`); a failed device-list write ("device list not recorded"), then the journal halt; a held host (a recorded device-list fault, or a carriage record the start can't reconcile): every `hello` but a manager's reconciliation ("device list not reconciled", R9.3); a host held at an entry whose action its build doesn't know (R9.4; designs/projects.md §8): every `hello`, after its carriage, and every channel open when the hold begins ("this host needs an update", with `unknown_action: {seq, action}`, the entry's; the shared core reads a `busy` carrying `unknown_action` as the next step `HostNeedsUpdate`, whatever else it carries); every service's `hello` the device list would admit while that state is damaged, doesn't load, was never read (a new store's, a first pairing's or a re-verify's, until its first complete read of the host's own Station's feed), is another identity's (hosting paused across a re-verify or a re-pair: until hosting makes this identity's store and it reads in full; a service revoked under the old identity included), or can't be checked because the host's receipt database faulted (until `atem runtime restart`), and its attachments when that state begins ("revocations not yet checked"; it comes after the device-list decision, so a removed or expired service gets its final `unauthorized`; host-work-v1 §11.1, **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**); with it on, a service a control record holds on this host (a `hold` not released since), its `hello`s and its attachments when the hold is applied, and any request of such an attachment that reaches the host before its close ("paused"; reversible: a `release` admits its next `hello`; host-work-v1 §11.1, **Atem's reading that implements Astation's item 7, #120, 2026-11-14; agreed with Astation (2026-11-15, #120 comment 6889906767)**) |
 | `unsupported_version` | session | also: `hello` without `revision: 9` |
-| `request_id_reused` | session | also: a `request_id` recorded under another submitter when either is the `host-work` principal (R9.14 item 7; built, with `host.delegated` on: the `[host_senders]` opt-in, or the debug hook) |
+| `request_id_reused` | session | also: a `request_id` recorded under another submitter when either is the `host-work` principal (R9.14 item 7; built) |
 | relay `push_hint` refusals | relay | `skew`, `invalid_times`, `duplicate`, `bad_signature`, `stale` |
 | relay `host_route` refusals | relay | `malformed`, `frozen`, `wrong_account`, `unknown_host`, `bad_signature`, `stale_log`, `fork`, `nonce_mismatch`, `room_mismatch`, `atem_id_mismatch` (R9.7b; the verifier's codes, sent to the host in `host_route_refused` with no `text`); and the Station's own `service_suspended` with its required `text`, only for a proof that verified (R9.7b "Service suspended"; **Atem's proposal, #120 7207832274, agreed with Astation, #120 7212501350 and 7213560895**) |
 | relay `service_suspended` | relay | the Station's notice on an open host link, `{"type":"relay","op":"service_suspended","v":1,"text"}` (R9.7b "Service suspended"); channels routed to the host close with the router's reason `service_suspended` (R9.7a) |
 
-**The order of a service's `hello` refusals** (with the control feeds on:
-an opted-in host, or host-work-v1 §11's controls-only mode; **Atem's reading that implements Astation's item 7,
+**The order of a service's `hello` refusals** (**Atem's reading that implements Astation's item 7,
 #120, 2026-11-14; agreed with Astation (2026-11-15, #120 comment 6889906767)**): the device list's own first (a removed, expired or
 out-of-scope service gets its final `unauthorized`), then a control
 record's revoke (`unauthorized`, `revoked`: final, it wins over a hold),
@@ -5573,69 +5549,50 @@ sets versus sequences (R9.2). Still open:
    Asked for on 2026-11-20 (#120 comment 7028723996), proposed on
    2026-11-22 (#120 comment 7086542274: a separate op, `host_enc_key_new`)
    and agreed with Astation on 2026-11-23 (#120 comment 7089435308):
-   **built; served by a host that lists `host.senders`, the release
-   opt-in** (R9.14 item 8; host-work-v1 §11.5, "The routine rotation of a
+   **built** (R9.14 item 8; host-work-v1 §11.5, "The routine rotation of a
    host's key").
 
-### R9.14 Delegated host work (items 1-7 and item 8's `host_enc_key_get` and `host_enc_key_new`; a release opt-in, default off)
+### R9.14 Delegated host work (items 1-7 and item 8's `host_enc_key_get` and `host_enc_key_new`)
 
-The delegated host-work design (agreed revision 6b, I.7) revises session-v1 so that Atem runs a delegated
-sender's task itself, under a host-local principal, while the sender is
-offline. Host-work's side (the task lifecycle, its states and details, the
-clocks) is [atem-host-work-v1.md](atem-host-work-v1.md) §11.6. **In this
-version it is a release opt-in, default off:** a host lists
-`host.delegated` and `host.senders` when its private `runtime.toml`
-says `[host_senders] enabled = true` (read at the runtime's start;
-host-work-v1 §11 names the three modes a start decides), and `host.alerts`
-only in a debug build with the hook below. Items 1 to 7 are built (step 4
-of the design's order of work, complete on 2026-11-14 with the lifecycle
-of host-work-v1 §11.6 that uses them) and run by an opted-in runtime; in
-debug builds also by one started with the hook
-`ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]`,
-which a debug build's runtime reads once, from its own environment, when
-it starts (no client passes `ATEM_TEST_*` to a runtime it starts). Only
-such a runtime lists `host.delegated` and, with it, `host.task_hints`
-(and, with the hook, `host.alerts`) in its `welcome`. Release builds compile the hook out; a runtime that isn't opted
-in has no `host-work` principal and admits nothing delegated (one in
-§11's controls-only mode keeps only the control feeds' enforcement for
-services and lets delegated tasks admitted earlier finish or expire).
-Item 8 is refused by a host that doesn't list `host.senders` (below),
-its two key ops by one that lists neither it nor `host.native_mail`.
-`host.senders` comes with the opt-in (or the same hook, only with
-`host.delegated`): such a host lists it with hosting on and answers
-`host_enc_key_get` and `host_enc_key_new`. `host.native_mail` comes with `host.delegated` in the on mode,
-`[delegated]` alone included (designs/offline-tasks.md §3.1; the debug
-hook's `-host.native_mail` turns it off): such a host lists it with
-hosting on and answers `host_enc_key_get` and `host_enc_key_new`. The shared core has the
-wire: the principal's name, the receipt fields and their reader, and the op
-and its answer. Each choice that fills in the design is marked. Astation
-agreed R9.14 (2026-11-11, #120
-comment 6810116314), except the two questions still marked open (item 1's
-UI question, item 8's request for a new key) and what step 4 added since,
-each marked where it is: item 1's leases (no prompt that doesn't acquire,
-none after a restart) and item 3's fail-closed rules (Atem's choices, for
-Astation to confirm); item 1's lease kept while a request is open, item
-4's refusal-list rules (with §I.2's), item 5's delivery after a restart
-and item 6's reconciliation of `executing` prompts (changed agreed
-meaning, needs Astation's agreement). Astation then agreed items 1 to 7
-with those step-4 amendments, and answered item 1's UI question (a generic
-controller label until receipt provenance names the task; no holder
-field), on 2026-11-13 (#120 comment 6848326392): each is marked agreed
-below. Item 8's request stays open.
+The delegated host-work design (agreed revision 6b, I.7) revises session-v1
+so that Atem runs every task itself, under a host-local principal, while its
+sender is offline. Host-work's side (the task lifecycle, its states and
+details, the clocks) is [atem-host-work-v1.md](atem-host-work-v1.md) §11.6.
+Every paired host runs it, in every build, and no setting turns it on or off
+(host-work-v1 §11): it lists `host.delegated`, `host.interrupt_rollback`,
+`host.native_mail`, `host.task_hints` and `host.senders` with hosting on. No
+host lists `host.alerts` yet. Items 1 to 7 are built (step 4 of the design's
+order of work, complete on 2026-11-14 with the lifecycle of host-work-v1
+§11.6 that uses them). Item 8's two key ops are answered by a host that
+lists `host.senders` or `host.native_mail`. The shared core has the wire: the principal's name,
+the receipt fields and their reader, and the op and its answer. Each choice
+that fills in the design is marked. Astation agreed R9.14 (2026-11-11, #120
+comment 6810116314), except the two questions still marked open (item 1's UI
+question, item 8's request for a new key) and what step 4 added since, each
+marked where it is: item 1's leases (no prompt that doesn't acquire, none
+after a restart) and item 3's fail-closed rules (Atem's choices, for
+Astation to confirm); item 1's lease kept while a request is open, item 4's
+refusal-list rules (with §I.2's), item 5's delivery after a restart and item
+6's reconciliation of `executing` prompts (changed agreed meaning, needs
+Astation's agreement). Astation then agreed items 1 to 7 with those step-4
+amendments, and answered item 1's UI question (a generic controller label
+until receipt provenance names the task; no holder field), on 2026-11-13
+(#120 comment 6848326392): each is marked agreed below. Item 8's request
+stays open.
 
 **Offline phone tasks** (designs/offline-tasks.md; built, its §8 rows 1
 to 9; host-work-v1 §11.5, "Native envelopes" to "The task hint"). A
 native member's task put into the host's native mailbox while the host
-was offline is a delegated task like a channel-sent one
+was offline is a task like a channel-sent one
 (`Admission::for_native`, with its mailbox provenance): items 1 to 7 run it
 the same way, under the same `host-work` principal, and its stops by mail
 take their channel ops' paths (`work_cancel`, `work_interrupt` with or
 without `rollback`). Item 3's start check gains natives'
 gate's part, the native mailbox read to its head (host-work-v1 §11.5,
 "Natives' gate"; §11.6's `waiting for the Station's mailbox`).
-`host.native_mail` comes with `host.delegated` in the on mode (above). The
+The
 task's `task_status` push hint to its sender (R9.9) comes with
-`host.task_hints`, listed wherever `host.delegated` is.
+`host.task_hints`.
 
 1. **The `host-work` principal.** Its name is `host-work`
    (`atem_client::session::wire::HOST_WORK_PRINCIPAL`), a bare word like
@@ -5651,7 +5608,7 @@ task's `task_status` push hint to its sender (R9.9) comes with
    - **It never loses `control`.** Its §H `control_gen` stays 1, and no
      fence reaches it: not a device-list commit, freeze or fault (R9.3,
      R9.4), and not §H's revocation. A frozen, faulted or held device list
-     or a halted journal stops delegated tasks through the start check
+     or a halted journal stops its tasks through the start check
      (item 3) instead. The exemption from fences doesn't exempt it from
      that check.
    - **Leases.** Each prompt it submits acquires the lease with the prompt
@@ -5680,7 +5637,7 @@ task's `task_status` push hint to its sender (R9.9) comes with
      not only for one turn, and releases it at the first pass after the
      last one settled.
    - **Approvals.** The runtime answers no approval through this
-     attachment. A delegated turn's approval cards go, as today, to the
+     attachment. A task's turn's approval cards go, as today, to the
      attachments with `control` (§G; design I.4.2).
 
 2. **Provenance on receipts.** A `receipt`, and each receipt in
@@ -5689,17 +5646,17 @@ task's `task_status` push hint to its sender (R9.9) comes with
 
    | Field | Value |
    |---|---|
-   | `task_id` | the delegated task this attempt runs (host-work-v1 §11.6): a UUID v4, or for a `host:` sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, agreed with Astation (2026-11-20, #120 comment 7028723996, "Admission" item 1) for `host:` senders only: this row named a UUID v4 before host senders' `select` existed, and every other sender's task id stays one) |
-   | `sender` | the principal that enqueued the task: `member:<device_id>`, `service:<device_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]` |
+   | `task_id` | the task this attempt runs (host-work-v1 §11.6): a UUID v4, or for a `host:` sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, agreed with Astation (2026-11-20, #120 comment 7028723996, "Admission" item 1) for `host:` senders only: this row named a UUID v4 before host senders' `select` existed, and every other sender's task id stays one) |
+   | `sender` | the principal that sent the task: `member:<device_id>`, `service:<device_id>`, `browser:<grant_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]`. A task of the host's own (its agents, its terminal) is from `host:<its own host_id>` |
 
    - **Both or neither, and only on a `prompt` receipt**, the one kind the
-     host-work principal submits. They are omitted otherwise, never
-     `null`. `sender` is never `local`, a `browser:` principal or
-     `host-work` itself: none of them is a delegated sender (design I.1.3).
-     A reader refuses a receipt that breaks these rules, as it refuses any
-     malformed receipt. These rules are **Atem's choice, agreed with Astation (2026-11-11, #120
-     comment 6810116314)**: the design says only that the receipt gains `task_id` and
-     `sender`, "present only on the host-work principal's receipts".
+     host-work principal submits. They are omitted otherwise, never `null`.
+     `sender` is never `local` or `host-work` itself. A reader refuses a
+     receipt that breaks these rules, as it refuses any malformed receipt.
+     These rules are **Atem's choice, agreed with Astation (2026-11-11, #120
+     comment 6810116314)**: the design says only that the receipt gains
+     `task_id` and `sender`, "present only on the host-work principal's
+     receipts".
    - **Admission metadata, like §H's principal.** They are recorded with
      `accepted`, never change after it, and are in neither the payload
      digest nor the immutable request (§6).
@@ -5933,7 +5890,7 @@ task's `task_status` push hint to its sender (R9.9) comes with
      again). It also can't read a refusal list whose entries carry a
      `detail` or a `provenance`, so its start disables remote sessions
      until a newer build's start clears the list. Before running an older
-     build on a profile where the hook ran, move `runtime/journal/` aside.
+     build on such a profile, move `runtime/journal/` aside.
      There is no shim.
 
 7. **`request_id_reused` across submitters.** A `submit` whose
@@ -6038,7 +5995,7 @@ task's `task_status` push hint to its sender (R9.9) comes with
          in this generation.
      - **`host_enc_key_new`** (agreed with Astation on 2026-11-23, #120
        comment 7089435308, on Atem's proposal in #120 comment
-       7086542274; **built behind the hook**): how a manager asks a host
+       7086542274; **built**): how a manager asks a host
        for a *new* key, for a routine rotation (II.4.1), after
        `enc_key_reused`, and after a suspected compromise
        (`retire_previous`, VI "Plain host keys"; VII.B test 32).
@@ -6145,7 +6102,7 @@ ops, one that lists neither it nor `host.native_mail`).
   refused).
 - **The host's refusal** (no `host.senders` listed, and a native without
   `manage` while it is): `src/session_protocol/r9/tests.rs`
-  (`host_enc_key_get`). **The host's answer** behind the hook:
+  (`host_enc_key_get`). **The host's answer**:
   `src/session_protocol/r9/host_enc_tests.rs` (the key made in the
   verification ceremony and kept with the pin, made at a start, kept,
   replaced at a new generation, removed by `atem unpair` and replaced by a
@@ -6154,7 +6111,8 @@ ops, one that lists neither it nor `host.native_mail`).
   when lost; and over channels: a manager's answer, its `enc_sig`
   verified and its drafted entry accepted, `manage` per request, the
   others `forbidden`, `busy` without a key or when the record's write or
-  sync fails, main's refusal with the hook off), and
+  sync fails, the refusal of a host that lists neither
+  feature), and
   `tests/delegated_binary.rs`
   (`host_senders_hand_a_manager_the_host_encryption_key`: the real
   runtime makes the key at start, a manager gets it, a restart keeps
@@ -6165,7 +6123,8 @@ ops, one that lists neither it nor `host.native_mail`).
   key, unbound answers refused) and `membership_host_enc_key.rs`
   (`previous_key_window`); the host's `host_enc_tests.rs` (`op`: a manager
   and a retry and a second manager one pending key, others `forbidden`,
-  `busy` on a failed write, main's refusal with the hook off) and
+  `busy` on a failed write, the refusal of a host that lists neither
+  feature) and
   `host_enc_rotation_tests.rs` (each crash point: after the record and
   before `pending`, after `pending` and before the answer, after the
   list's commit and before the promotion with and without its stamp,

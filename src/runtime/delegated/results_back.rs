@@ -1,6 +1,6 @@
 //! Results back between hosts, their store (the delegated host-work design
 //! II.4.4; host-work-v1 §11.5, "On the receiving host" and "On the sending
-//! host"): its tables are made ([`prepare`]) with the mailbox's.
+//! host"): its tables ([`TABLES`]).
 //!
 //! - **On the receiving host: a result owed** (`mail_result_owed`). A
 //!   trigger on `results` marks a host sender's task's reply owed in the
@@ -30,7 +30,6 @@
 //!   [`candidates`]: the rows a result from that host may answer.
 use super::remote_send;
 use crate::runtime::collab::{RemoteReplyView, RemoteStopView, RemoteTaskView, RemoteView};
-use crate::runtime::host_work::Store;
 use anyhow::Result;
 use atem_client::host_mail::{ExpectedResult, HostRef, MailBody, Recipient, accept_result_among};
 use atem_client::membership::Membership;
@@ -51,9 +50,8 @@ pub const GRANT_EXPIRED: &str = "reply kept, not delivered: its return grant exp
 /// A reply kept: its task ended at the host that ran it.
 pub const TASK_ENDED: &str = "reply kept, not delivered: its task ended";
 
-/// The tables and the trigger (made by [`prepare`], only with
-/// `host.senders`). Additive, as every host-work table.
-const TABLES: &str = "
+/// The tables and the triggers.
+pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mail_result_owed (task_id TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS mail_result_sent (
         task_id TEXT PRIMARY KEY, outbox_n INTEGER NOT NULL) WITHOUT ROWID;
@@ -71,7 +69,6 @@ const TABLES: &str = "
         reply TEXT, reply_at INTEGER, delivery TEXT, delivery_detail TEXT, work_id TEXT,
         sender_gen INTEGER, sender_epoch INTEGER,
         PRIMARY KEY(message_id, host_id, recipient_id, task_id));
-    DROP INDEX IF EXISTS remote_tasks_task;
     CREATE INDEX IF NOT EXISTS remote_tasks_host ON remote_tasks(host_id, task_id);
     CREATE INDEX IF NOT EXISTS remote_tasks_delivery ON remote_tasks(delivery)
         WHERE delivery IN ('due', 'queued');
@@ -89,12 +86,6 @@ const TABLES: &str = "
             THEN json_extract(record, '$.principal') GLOB 'host:*' ELSE 0 END
             AND NOT EXISTS(SELECT 1 FROM mail_result_sent WHERE task_id=NEW.task_id);
     END;";
-
-/// The tables in `store`, made if missing.
-pub fn prepare(store: &Store) -> Result<()> {
-    store.db.execute_batch(TABLES)?;
-    Ok(())
-}
 
 /// The tasks whose result is owed, at most `limit`.
 pub fn owed_results(db: &Connection, limit: usize) -> Result<Vec<String>> {
@@ -212,7 +203,7 @@ pub fn kept(db: &Connection, limit: usize) -> Result<Vec<(String, Vec<u8>)>> {
 /// Whether `object`, a result from a host of this host's sends kept now,
 /// would wait for its status (ruling R49): it verifies and opens, names a
 /// task no recorded resolution holds, and one of this host's rows to its
-/// sender has no status yet. False in a store without these tables.
+/// sender has no status yet.
 pub fn would_wait(
     db: &Connection,
     list: &Membership,
@@ -221,9 +212,6 @@ pub fn would_wait(
     object: &SignedObject,
     now_ms: u64,
 ) -> Result<bool> {
-    if !made(db)? {
-        return Ok(false);
-    }
     let (_, body) = MailBody::from_object(object)?;
     let since = now_ms.saturating_sub(CANDIDATES_SINCE_MS);
     let candidates = candidates(db, &body.sender, since)?;
@@ -387,10 +375,9 @@ pub struct RemoteTask {
 }
 
 /// The tasks on other hosts named `task_id` (a status recorded them): one,
-/// unless two hosts named a task alike. None in a store without these
-/// tables.
+/// unless two hosts named a task alike.
 pub fn remote_task(db: &Connection, task_id: &str) -> Result<Vec<RemoteTask>> {
-    if task_id.is_empty() || !made(db)? {
+    if task_id.is_empty() {
         return Ok(Vec::new());
     }
     let mut q = db.prepare(
@@ -670,20 +657,11 @@ pub fn keep(tx: &Transaction, d: &Delivering, why: &str) -> Result<()> {
 }
 
 /// The remote reply the local task `work_id` delivers, if it delivers one:
-/// its task's id at the host, the host, and the reply. None in a store
-/// without these tables (`host.senders` never on).
+/// its task's id at the host, the host, and the reply.
 pub fn delivery_of(
     db: &Connection,
     work_id: &str,
 ) -> Result<Option<(String, String, ResultReply)>> {
-    let made: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_tasks')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !made {
-        return Ok(None);
-    }
     db.query_row(
         "SELECT task_id, host_id, reply FROM remote_tasks WHERE work_id=?1",
         [work_id],
@@ -736,24 +714,11 @@ pub fn prune_replies(db: &Connection, now_ms: u64) -> Result<usize> {
 /// 1).
 pub const WAITING_FOR_MAILBOX: &str = "waiting for the Station to announce this host's mailbox";
 
-/// Whether `db` has the sending host's tables (`host.senders` was on).
-fn made(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT count(*)=2 FROM sqlite_master WHERE type='table'
-            AND name IN ('remote_tasks', 'remote_deliveries')",
-        [],
-        |r| r.get(0),
-    )?)
-}
-
 /// The delivery rows of `message_id` to other hosts and what came back
-/// (`atem message status`); none in a store without these tables.
+/// (`atem message status`).
 /// `announced`: puts may go now (else a `ready` row waits for the
 /// Station's announcement).
 pub fn views(db: &Connection, message_id: &str, announced: bool) -> Result<Vec<RemoteView>> {
-    if !made(db)? {
-        return Ok(Vec::new());
-    }
     let mut tasks = db.prepare(
         "SELECT t.recipient_id, t.task_id, t.state, t.detail, t.reply, t.delivery,
             t.delivery_detail, w.state,

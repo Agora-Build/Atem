@@ -1,8 +1,8 @@
-//! Dispatch of delegated tasks (design I.4.2, I.4.3, I.6.4; host-work-v1
-//! §11.6; session-v1 R9.14): a delegated sender's task runs under the
-//! session host's `host-work` principal, never on the sender's channel.
+//! Dispatch (design I.4.2, I.4.3, I.6.4; host-work-v1 §11.6; session-v1
+//! R9.14): every task's prompt goes in under the session host's `host-work`
+//! principal, never on the sender's channel.
 //!
-//! In each scheduling pass, a delegated task:
+//! In each scheduling pass, a task:
 //!
 //! - **with a live attempt** is settled from the session host's receipt of
 //!   it (`attempt_receipt`: only host-work's request for that task): still
@@ -23,32 +23,32 @@
 //!   checked after the commit), with its provenance, in the same
 //!   synchronous step, after the session host's clock moved. It goes
 //!   through the normal dispatch, so its turn is journaled.
-//! - **blocked for a hold, a closed gate or a deferred entry** doesn't hold
-//!   its session (§11.6), so later tasks of other senders, local ones
-//!   included, may pass it; the sender's own later tasks there wait behind
-//!   it, so one sender's tasks keep their order.
+//! - **blocked for a hold, a closed gate or a deferred entry** doesn't hold its
+//!   session (§11.6), so later tasks of other senders may pass it; the sender's
+//!   own later tasks there wait behind it, so one sender's tasks keep their
+//!   order.
 //!
-//! Never v1's rules: no sender channel, no `work_lost`. So the events of
-//! design I.3.3 reach a delegated task only through the start check's
+//! The events of design I.3.3 reach a task through the start check's
 //! conditions (`may_start`, `Event::outcome`): its sender's grant expiring
 //! and its control generation moving fail nothing; a narrowing fails only
 //! an unstarted task the grant no longer covers, a route change only an
 //! unstarted one; a removal or a revocation cancels an unstarted one
-//! (`sender revoked`). Tasks awaiting their result or of unknown outcome
-//! are kept (`Store::settle_lost` reads v1 rows only).
+//! (`sender revoked`). What a device-list entry or a control record does to
+//! a running turn is `effects`'. Tasks awaiting their result or of unknown
+//! outcome are kept.
 use super::*;
 use crate::runtime::delegated::attempts::{Attempt, AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::start::{Event, StartTask, may_start};
+use crate::runtime::delegated::wire_sender;
 use crate::session_protocol::host::{
     DETAIL_SESSION_CLOSED, DETAIL_TRUST_CHANGED, Immutable, Provenance, Withdrawal,
 };
 
-/// A task that waits for its first attempt (host-work v1's text).
 pub(super) use crate::runtime::delegated::start::WAITING_FOR_A_READY_AGENT;
-/// The dispatch intent is durable (host-work v1's text).
+/// The dispatch intent is durable (host-work-v1 §4).
 const DISPATCH_INTENT: &str = "dispatch intent persisted";
 
-/// What a scheduling pass's delegated tasks share with each other.
+/// What a scheduling pass's tasks share with each other.
 #[derive(Default)]
 pub(super) struct Waits {
     /// (sender, session) → the detail of the sender's earliest task there
@@ -58,10 +58,10 @@ pub(super) struct Waits {
 }
 
 impl HostBridge {
-    /// One delegated task `r` in a scheduling pass (see the module doc):
+    /// One task `r` in a scheduling pass (see the module doc):
     /// sessions it holds go into `occupied`; `now_d` is the delegated
     /// clock's reading of the pass (none: no clock, or a damaged record:
-    /// delegated work waits).
+    /// work waits).
     pub(super) fn schedule_delegated(
         &mut self,
         r: &mut WorkRecord,
@@ -130,7 +130,7 @@ impl HostBridge {
         self.save_turn_end(r, ended, &before)
     }
 
-    /// A waiting delegated task: an attempt when conditions 1 to 6 hold.
+    /// A waiting task: an attempt when conditions 1 to 6 hold.
     fn dispatch_delegated(
         &mut self,
         r: &mut WorkRecord,
@@ -146,9 +146,7 @@ impl HostBridge {
         let Some(now_d) = now_d else {
             return Ok(());
         };
-        let Some(task) = StartTask::of(r) else {
-            return Ok(());
-        };
+        let task = StartTask::of(r);
         // Conditions 1 (the deadline) and 2 to 5. The view's lock is let go
         // before anything calls into the session host.
         let checked = may_start(&self.start_view(), &task, Some(now_d));
@@ -279,11 +277,7 @@ impl HostBridge {
         let data = json!({"v": 1, "op": "submit", "id": id, "binding": binding,
             "request_id": attempt.attempt_id, "kind": "prompt", "payload": {"text": prompt},
             "acquire": true});
-        let provenance = Provenance {
-            task_id: r.task.task_id.clone(),
-            sender: r.principal.clone(),
-        };
-        let effects = self.host.submit_host_work(&att, data, provenance);
+        let effects = self.host.submit_host_work(&att, data, self.provenance(r));
         // Its user message carries the task's mark (designs/task-results.md
         // §3.2): only once admitted.
         self.note_task_prompt(&attempt.attempt_id, r);
@@ -432,10 +426,7 @@ impl HostBridge {
         if self.host.journal_halted() {
             return Ok(false);
         }
-        let Some(task) = StartTask::of(r) else {
-            return Ok(false);
-        };
-        let checked = may_start(&self.start_view(), &task, now_d);
+        let checked = may_start(&self.start_view(), &StartTask::of(r), now_d);
         let Err(event) = checked else {
             return Ok(false);
         };
@@ -447,10 +438,7 @@ impl HostBridge {
         let immutable = Immutable {
             target: r.task.target.clone(),
             payload_digest: String::new(),
-            provenance: Provenance {
-                task_id: r.task.task_id.clone(),
-                sender: r.principal.clone(),
-            },
+            provenance: self.provenance(r),
         };
         let withdrawal = self.host.withdraw(&a.attempt_id, &immutable);
         let effects = self.host.take_effects();
@@ -464,14 +452,22 @@ impl HostBridge {
         Ok(true)
     }
 
+    /// What the receipts of `r`'s attempts say of it: its id and its sender
+    /// ([`wire_sender`]).
+    pub(super) fn provenance(&self, r: &WorkRecord) -> Provenance {
+        Provenance {
+            task_id: r.task.task_id.clone(),
+            sender: wire_sender(&r.principal, &self.host.context().atem_device_id),
+        }
+    }
+
     /// Where a task that may get another attempt goes: the event that stops
     /// it now if one does (a revocation while it waited cancels it, I.6.3),
     /// else back to `queued`.
     fn waiting_state(&self, r: &WorkRecord, now_d: Option<u64>) -> (WorkState, &'static str) {
-        let checked = StartTask::of(r).map(|task| may_start(&self.start_view(), &task, now_d));
-        match checked {
-            Some(Err(event)) => event.outcome(),
-            _ => (WorkState::Queued, WAITING_FOR_A_READY_AGENT),
+        match may_start(&self.start_view(), &StartTask::of(r), now_d) {
+            Err(event) => event.outcome(),
+            Ok(()) => (WorkState::Queued, WAITING_FOR_A_READY_AGENT),
         }
     }
 
@@ -533,13 +529,13 @@ impl HostBridge {
         self.work.store.as_ref().unwrap().save_work(r)
     }
 
-    /// Condition 6 (design I.4.3): the session is live, with chat, `ready`,
-    /// no draft, no lease held, no approval open, and is the one the
-    /// task was admitted to (its process and its launch project: `""` matches a session recorded with none, ruling R10, only for a
-    /// task admitted under no `projects` scope; a scoped sender's task
-    /// never reaches such a session). A message's task also needs its
-    /// route to reach it (its profile's provider, a workspace the route
-    /// covers). What it waits for, if it waits (host-work v1's texts).
+    /// Condition 6 (design I.4.3): the session is live, with chat, `ready`, no
+    /// draft, no lease held, no approval open, and is the one the task was
+    /// admitted to (its process and its launch project: `""` matches a session
+    /// recorded with none, ruling R10, only for a task admitted under no
+    /// `projects` scope; a scoped sender's task never reaches such a session).
+    /// A message's task also needs its route to reach it (its profile's
+    /// provider, a workspace the route covers). What it waits for, if it waits.
     pub(super) fn delegated_session_blocker(
         &self,
         r: &WorkRecord,

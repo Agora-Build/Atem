@@ -593,7 +593,7 @@ fn a_withdrawal_for_the_stations_mailbox_is_counted() {
         let record = stored_record(&rig, &task);
         rig.bridge
             .start_view()
-            .register(&a.attempt_id, StartTask::of(&record).unwrap());
+            .register(&a.attempt_id, StartTask::of(&record));
         let (binding, _) = rig
             .bridge
             .host
@@ -1054,7 +1054,7 @@ fn withdrawals_at_the_start_settle_from_the_event() {
                 let record = stored_record(rig, task);
                 rig.bridge
                     .start_view()
-                    .register(&a.attempt_id, StartTask::of(&record).unwrap());
+                    .register(&a.attempt_id, StartTask::of(&record));
                 let (binding, _) = rig
                     .bridge
                     .host
@@ -1233,38 +1233,9 @@ fn a_journal_halted_in_the_pass_makes_no_attempt() {
     });
 }
 
-/// Task 19 review M7 (spec section 17, "Scaling", with `D` ahead): with the
-/// delegated clock an hour and more ahead of the wall clock, a pass where
-/// nothing changed reads no v1 task due between the wall clock and `D`:
-/// beside 3,000 of them it runs exactly the VM steps it runs beside 500.
-#[test]
-fn a_pass_where_nothing_changed_reads_nothing_with_d_ahead() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms + 2 * 3_600_000);
-        delegated(&mut rig, root, &os, true);
-        // No clock record written within the measured passes.
-        rig.bridge.work.clock_due = Instant::now() + Duration::from_secs(3600);
-        rig.bridge.work.cleanup = Instant::now() + Duration::from_secs(3600);
-        count_store_steps(&rig);
-        add_awaiting(&rig, 500, 64);
-        drain(&mut rig);
-        let fewer: Vec<u64> = (0..3).map(|_| one_pass(&mut rig).0).collect();
-        add_awaiting(&rig, 2500, 64);
-        drain(&mut rig);
-        let more: Vec<u64> = (0..3).map(|_| one_pass(&mut rig).0).collect();
-        assert_eq!(fewer, more);
-        assert_eq!(
-            awaiting(&rig),
-            3000,
-            "none settled: v1 waits for its wall-clock deadline"
-        );
-    });
-}
-
 /// Condition 6's draft: a `model` switch whose Enter isn't written yet
-/// counts as typed for a delegated task too (`draft_count`), as for a
-/// prompt, a v1 task and another switch (designs/agent-auth.md §5).
+/// counts as typed for a task (`draft_count`), as for a prompt and another
+/// switch (designs/agent-auth.md §5).
 #[test]
 fn a_model_switch_going_holds_a_delegated_task() {
     local_test(async |root| {
@@ -1320,7 +1291,6 @@ fn a_delegated_task_runs_in_any_session() {
         let task = enqueued(&req);
         as_phone(&mut rig, &phone, &req).unwrap();
         let record = stored_record(&rig, &task);
-        assert!(record.delegated.is_some(), "a delegated task");
         assert_eq!(record.route, None);
         // Condition 6: its process and its recorded project still count.
         let blocker = |rig: &mut LocalRig, record: &WorkRecord| {

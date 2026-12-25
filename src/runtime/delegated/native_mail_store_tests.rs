@@ -11,6 +11,7 @@ use crate::runtime::delegated::mailbox_store::{
     pending_expiry_in, prune_in, read_in, rejudge_in, rewind_if_room_in,
 };
 use crate::runtime::delegated::sync::HostIdentity;
+use crate::runtime::host_work::Store;
 use crate::session_protocol::membership::r9log::{TestLog, auth, secret};
 use atem_client::host_mail::mailbox::MailboxSyncResult;
 use atem_client::host_mail::native::reason;
@@ -199,8 +200,6 @@ impl Box {
     fn new() -> Box {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        prepare(&store).unwrap();
-        mailbox_store::prepare(&store).unwrap();
         Box {
             _dir: dir,
             store,
@@ -261,20 +260,14 @@ fn decided(commit: Commit) -> Decision {
     }
 }
 
-/// §3.2: the native mailbox's tables are its own: made only by its
-/// `prepare` (`native_mailbox_*`, never host senders' `mailbox_*`), its
+/// §3.2: the native mailbox's tables are its own (`native_mailbox_*`,
+/// never host senders' `mailbox_*`), its
 /// cursor bound to the host's identity and moved only from its own cursor
 /// (rule 4), apart from host senders' cursor in the same store.
 #[test]
 fn the_native_mailbox_has_tables_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    assert!(!made_in(&store));
-    prepare(&store).unwrap();
-    assert!(made_in(&store));
-    assert!(!mailbox_store::made_in(&store), "no host senders' table");
-    prepare(&store).unwrap();
-    mailbox_store::prepare(&store).unwrap();
     let phone = Phone::new();
     let identity = phone.identity();
     let page = |after, through| MailboxSyncResult {
@@ -947,7 +940,6 @@ fn admissions_rows_and_early_stops() {
     use rusqlite::params;
     let b = Box::new();
     let db = &b.store.db;
-    assert!(stops_made(db).unwrap());
     let insert = |kind: &str, plain: &[u8]| {
         db.execute(
             "INSERT INTO native_mailbox_inbox(device_id, object_id, kind, plain, object_hash,

@@ -336,7 +336,8 @@ fn read_private(path: &Path) -> std::io::Result<Option<String>> {
 /// a day from the dispatch, on the host's wall clock and on its monotonic
 /// clock both (the pause holds until both have passed, so a wall clock set
 /// forward doesn't end it). The host's own bound: the sender's task
-/// deadline never ends a pause, since a v1 turn isn't interrupted at it.
+/// deadline never ends a pause, since its turn may outlast the interrupt it
+/// gets there.
 pub const PAUSE_BOUND_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// One framed prompt whose turn holds the session's terminal frames from

@@ -132,13 +132,13 @@ pub enum ClientMsg {
     MessageDirectory {
         selector: Option<String>,
     },
-    /// The owner's view of the delegated tasks whose outcome is unknown and
+    /// The owner's view of the tasks whose outcome is unknown and
     /// unresolved (`atem task list --unknown`; host-work-v1 §11.6 "On the
     /// host"). From the owner's terminal only. → `task_list`
     TaskList {
         unknown: bool,
     },
-    /// The owner resolves a delegated task of unknown outcome on this host
+    /// The owner resolves a task of unknown outcome on this host
     /// (`atem task resolve`; its `resolved.by` is `local`). From the owner's
     /// terminal only. → `task_resolved`
     TaskResolve {
@@ -475,8 +475,8 @@ pub struct RuntimeStatus {
     /// doesn't read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feeds: Option<String>,
-    /// The delegated tasks' line (host-work-v1 §11.6 "On the host"): only
-    /// on a host with a pinned device list, or while a delegated task is
+    /// The tasks' line (host-work-v1 §11.6 "On the host"): only
+    /// on a host with a pinned device list, or while a task is
     /// open or an outcome unresolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated: Option<DelegatedStatus>,
@@ -552,7 +552,7 @@ impl CustodyProgress {
 /// What `atem status`'s `Delegated:` line shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegatedStatus {
-    /// Delegated tasks of unknown outcome nobody resolved yet.
+    /// Tasks of unknown outcome nobody resolved yet.
     pub unresolved: u32,
 }
 

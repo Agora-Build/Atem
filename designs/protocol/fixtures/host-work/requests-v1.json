@@ -11096,8 +11096,8 @@
       }
     },
     {
-      "name": "alert_sender_not_a_browser_grant",
-      "valid": false,
+      "name": "alert_sender_browser_grant",
+      "valid": true,
       "result": {
         "v": 1,
         "op": "host_work_result",

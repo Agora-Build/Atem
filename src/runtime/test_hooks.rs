@@ -13,6 +13,8 @@
 //!     check, until it is removed;
 //!   - `<dir>/hold_approvals` exists: the worker's approvals pass (reading
 //!     requests, hooks that ended) is skipped until it is removed;
+//!   - `<dir>/hold_record` exists: the worker, its agent started, writes no
+//!     record and says no `hello` until it is removed;
 //!   - `<dir>/fail_next_enqueue`: the next paste (a dispatched prompt) is
 //!     refused before anything is queued;
 //!   - `<dir>/fail_next_partial`: the next paste writes the first half of
@@ -163,7 +165,7 @@
 //!   `RuntimeClient` never passes it on (as every `ATEM_TEST_*`); release
 //!   builds compile it out.
 //! - `<ATEM_TEST_PTY_FAULTS dir>/crash_after_attempt_commit`: the runtime
-//!   kills itself (`SIGKILL`) right after the next delegated attempt's row
+//!   kills itself (`SIGKILL`) right after the next attempt's row
 //!   committed, before its submit (VII.A test 7).
 //! - VII.A test 7's other crash points (Task 37), each a marker in the same
 //!   directory, used once: the runtime kills itself (`SIGKILL`) at the
@@ -504,6 +506,10 @@ mod imp {
 
     pub fn approvals_held() -> bool {
         faults_dir().is_some_and(|dir| dir.join("hold_approvals").exists())
+    }
+
+    pub fn record_held() -> bool {
+        faults_dir().is_some_and(|dir| dir.join("hold_record").exists())
     }
 
     pub fn hold_writes() {
@@ -861,6 +867,14 @@ pub fn approvals_held() -> bool {
     false
 }
 
+/// The worker's record waits (`<pty faults>/hold_record`).
+pub fn record_held() -> bool {
+    #[cfg(debug_assertions)]
+    return imp::record_held();
+    #[cfg(not(debug_assertions))]
+    false
+}
+
 /// Waits while fenced PTY writes are held.
 pub fn hold_writes() {
     #[cfg(debug_assertions)]
@@ -883,7 +897,7 @@ pub fn fail_next_partial() -> bool {
     false
 }
 
-/// The runtime kills itself right after the next delegated attempt's
+/// The runtime kills itself right after the next attempt's
 /// commit, before its submit (`<ATEM_TEST_PTY_FAULTS dir>/
 /// crash_after_attempt_commit`, once).
 #[cfg_attr(test, allow(dead_code))]

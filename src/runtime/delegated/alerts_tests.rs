@@ -34,7 +34,7 @@ fn make_unknown(rig: &LocalRig, task: &str, detail: &str) {
         .unwrap();
 }
 
-/// `n` delegated tasks of `sender` like `template` (a task the bridge
+/// `n` tasks of `sender` like `template` (a task the bridge
 /// admitted), each stored and then written `outcome_unknown` (`agent
 /// exited`), as tasks accepted earlier whose outcomes became unknown: their
 /// ids, in order.
@@ -48,7 +48,7 @@ fn unknown_outcomes(rig: &LocalRig, template: &WorkRecord, sender: &str, n: usiz
             r.status.task_id = id.clone();
             r.status.state = WorkState::Queued;
             r.principal = sender.into();
-            r.delegated.as_mut().unwrap().principal = sender.into();
+            r.delegated.principal = sender.into();
             assert!(store.enqueue(&r).unwrap());
             r.status.state = WorkState::OutcomeUnknown;
             r.status.detail = details::AGENT_EXITED.into();
@@ -81,9 +81,9 @@ fn alert_rows(rig: &LocalRig) -> Vec<(String, u64, String, Option<u64>)> {
 /// becomes `outcome_unknown` (`agent exited`, its receipt's reason) and the
 /// host has exactly one alert for it, naming the host, the session, the
 /// task, the phone and why, listed to the phone. Later passes, and the task
-/// written again, raise no other. A v1 task of unknown outcome raises none.
+/// written again, raise no other.
 #[test]
-fn an_alert_per_unresolved_delegated_outcome() {
+fn an_alert_per_unresolved_outcome() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -129,18 +129,6 @@ fn an_alert_per_unresolved_delegated_outcome() {
         );
         // Written again (a pass rewriting it): still its one alert.
         store.save_work(&stored_record(&rig, &task)).unwrap();
-        assert_eq!(alert_rows(&rig).len(), 1);
-        // A v1 task (no admission record) of unknown outcome: none.
-        let mut v1 = stored_record(&rig, &task);
-        v1.delegated = None;
-        let id = uuid::Uuid::new_v4().to_string();
-        v1.task.task_id = id.clone();
-        v1.status.task_id = id;
-        v1.status.state = WorkState::Queued;
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        assert!(store.enqueue(&v1).unwrap());
-        v1.status.state = WorkState::OutcomeUnknown;
-        store.save_work(&v1).unwrap();
         assert_eq!(alert_rows(&rig).len(), 1);
         assert_eq!(listed(&rig), alerts);
     });
@@ -264,10 +252,9 @@ fn sixty_four_from_one_sender_refuse_its_new_tasks() {
 /// Design I.4.6 ("Capacity"), host-work-v1 §11.6: at 256 unresolved
 /// outcomes on the host (64 each from four other senders), every remote
 /// sender's new tasks are refused `busy`, `too many unresolved outcomes`:
-/// the phone and the bot (delegated, none of their own unresolved), and the
-/// bot again once no feed covers it (a v1 sender). Local tasks never are:
-/// a local `message send` is accepted and its task queued. One resolved,
-/// the phone's next task is accepted.
+/// the phone and the bot (none of their own unresolved). Local tasks never
+/// are: a local `message send` is accepted and its task queued. One
+/// resolved, the phone's next task is accepted.
 #[test]
 fn two_fifty_six_refuse_every_remote_sender_not_local() {
     local_test(async |root| {
@@ -296,10 +283,8 @@ fn two_fifty_six_refuse_every_remote_sender_not_local() {
         assert_eq!(ask_req(&mut rig, &s.phone, &task), too_many());
         let (publish, _) = phone_message(&rig, "HOST_MESSAGE", None);
         assert_eq!(ask_req(&mut rig, &s.phone, &publish), too_many());
-        // The bot, covered (delegated), then uncovered (v1).
+        // The bot.
         let bot = phone_enqueue(&rig, "HOST_BOT");
-        assert_eq!(ask_req(&mut rig, &s.bot, &bot), too_many());
-        rig.bridge.work.controls = Some(Box::new(NoFeeds));
         assert_eq!(ask_req(&mut rig, &s.bot, &bot), too_many());
         let store = rig.bridge.work.store.as_ref().unwrap();
         assert!(store.work(&enqueued(&bot)).unwrap().is_none());
@@ -307,7 +292,7 @@ fn two_fifty_six_refuse_every_remote_sender_not_local() {
         let local = rig.message();
         rig.publish(&local);
         let task = rig.work(&local);
-        assert_eq!((task.delegated, task.principal.as_str()), (None, "local"));
+        assert_eq!(task.principal, "local");
         assert!(matches!(
             task.status.state,
             WorkState::Queued | WorkState::Blocked | WorkState::Submitting | WorkState::Submitted
@@ -457,11 +442,10 @@ fn an_agent_that_exits_after_its_reply_was_refused_alerts_agent_exited() {
     local_test(async |root| exits_with_a_reply(root, true).await);
 }
 
-/// PR 7 review I1 (b): a delegated task in its turn whose attempt receipt
-/// the session host no longer has (evicted or lost) becomes
-/// `outcome_unknown` with §11.6's reason for "no turn state proves its turn
-/// ran", `outcome could not be established`, and its alert says so (v1
-/// keeps `receipt no longer available`).
+/// PR 7 review I1 (b): a task in its turn whose attempt receipt the session
+/// host no longer has (evicted or lost) becomes `outcome_unknown` with
+/// §11.6's reason for "no turn state proves its turn ran", `outcome could
+/// not be established`, and its alert says so.
 #[test]
 fn a_delegated_task_whose_receipt_is_gone_alerts_outcome_could_not_be_established() {
     local_test(async |root| {
@@ -496,15 +480,14 @@ fn a_delegated_task_whose_receipt_is_gone_alerts_outcome_could_not_be_establishe
     });
 }
 
-/// PR 7 review I1 (a) and (c): a reply never becomes a delegated unknown
-/// outcome's detail (its reason stays, as its alert names it; the reply is
-/// `reply_query`'s), while a v1 task of unknown outcome still shows how its
-/// reply stands, as before. A submitted reply before the deadline still
-/// completes either, a message's task as a `work_enqueue` task
-/// (designs/messages-and-tasks.md §8). An alert raised on a detail that is
-/// no §11.6 reason names `outcome could not be established`.
+/// PR 7 review I1 (a) and (c): a reply never becomes an unknown outcome's
+/// detail (its reason stays, as its alert names it; the reply is
+/// `reply_query`'s). A submitted reply before the deadline still completes
+/// the task, a message's as a `work_enqueue`'s (designs/messages-and-tasks.md
+/// §8). An alert raised on a detail that is no §11.6 reason names `outcome
+/// could not be established`.
 #[test]
-fn a_reply_never_becomes_a_delegated_unknown_outcomes_detail() {
+fn a_reply_never_becomes_an_unknown_outcomes_detail() {
     use crate::runtime::collab::results::{Binding, Reply, ReplyState, ResultRow};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -512,15 +495,13 @@ fn a_reply_never_becomes_a_delegated_unknown_outcomes_detail() {
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let task = phone_unknowns(&mut rig, &s, 1, start + HOUR).remove(0);
-        let delegated_record = stored_record(&rig, &task);
-        let mut v1_record = delegated_record.clone();
-        v1_record.delegated = None;
+        let unknown = stored_record(&rig, &task);
         let mut row = ResultRow::new(
             Reply {
                 binding: Binding {
                     task_id: task.clone(),
                     session_id: rig.sid.to_string(),
-                    process_gen: delegated_record.task.target.process_gen.clone(),
+                    process_gen: unknown.task.target.process_gen.clone(),
                     turn_id: "turn-1".into(),
                 },
                 text: "a reply".into(),
@@ -533,36 +514,22 @@ fn a_reply_never_becomes_a_delegated_unknown_outcomes_detail() {
         );
         for state in [ReplyState::Publishing, ReplyState::Refused] {
             row.state = state;
-            let mut delegated = delegated_record.clone();
-            collab_bridge::apply_reply(&mut delegated, &row);
+            let mut record = unknown.clone();
+            collab_bridge::apply_reply(&mut record, &row);
             assert_eq!(
-                (delegated.status.state, delegated.status.detail.as_str()),
+                (record.status.state, record.status.detail.as_str()),
                 (WorkState::OutcomeUnknown, details::AGENT_EXITED),
-                "{state:?}"
-            );
-            let mut v1 = v1_record.clone();
-            collab_bridge::apply_reply(&mut v1, &row);
-            assert_eq!(
-                (v1.status.state, v1.status.detail),
-                (WorkState::OutcomeUnknown, row.task_detail()),
                 "{state:?}"
             );
         }
         row.state = ReplyState::Submitted;
-        for mut record in [delegated_record.clone(), v1_record] {
-            let mut message = record.clone();
-            message.message = Some(crate::runtime::host_work::MessageFrame {
-                message_id: uuid::Uuid::new_v4().to_string(),
-                mark: None,
-            });
-            collab_bridge::apply_reply(&mut message, &row);
-            assert_eq!(
-                (message.status.state, message.status.detail.as_str()),
-                (
-                    WorkState::Completed,
-                    crate::runtime::turn_results::REPLY_IS_THE_RESULT
-                )
-            );
+        let frame = crate::runtime::host_work::MessageFrame {
+            message_id: uuid::Uuid::new_v4().to_string(),
+            mark: None,
+        };
+        for message in [None, Some(frame)] {
+            let mut record = unknown.clone();
+            record.message = message;
             collab_bridge::apply_reply(&mut record, &row);
             assert_eq!(
                 (record.status.state, record.status.detail.as_str()),
@@ -576,10 +543,10 @@ fn a_reply_never_becomes_a_delegated_unknown_outcomes_detail() {
                 Some(hw::ContextSnapshot::naming_reply(&task, Some(&row.digest)))
             );
         }
-        // (c): another delegated task written `outcome_unknown` with a
+        // (c): another task written `outcome_unknown` with a
         // detail that is no §11.6 reason.
         let store = rig.bridge.work.store.as_ref().unwrap();
-        let mut odd = delegated_record.clone();
+        let mut odd = unknown.clone();
         let fresh = uuid::Uuid::new_v4().to_string();
         odd.task.task_id = fresh.clone();
         odd.status.task_id = fresh.clone();

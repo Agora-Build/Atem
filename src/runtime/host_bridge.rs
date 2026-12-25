@@ -857,18 +857,6 @@ impl HostBridge {
             &identity.atem_device_id,
         )));
         host.set_start_check(Box::new(DelegatedStart(start_view.clone())));
-        // The principals host-work tasks name keep their control states from
-        // the first control write on (the device list's start fences below
-        // may be one): a task compares its sender's control generation with
-        // the one it was accepted under. Each scheduling pass renews the set.
-        match crate::runtime::host_work::Store::named_principals_at(dir.parent().unwrap_or(dir)) {
-            Ok(named) => host.keep_principals(named),
-            // The store won't open for hosting either: nothing of it
-            // dispatches until it does.
-            Err(error) => eprintln!(
-                "atem runtime: agent hosting records can't be read ({error:#}); the principals their tasks name are kept once hosting runs"
-            ),
-        }
         // r9 §R9.3: the device list is opened before any remote admission
         // and before recovered work is resolved; its start fences go
         // through the host's §H fence now (only durable generations: no
@@ -1114,6 +1102,10 @@ impl HostBridge {
         if let Some(profile) = profile {
             bridge.set_display_name(&profile.config);
         }
+        // A request handled before the first pass is judged by the kept
+        // documents too: a launch that names a project, or an agent's
+        // `atem cred` that started this runtime.
+        bridge.documents_pass();
         Ok(bridge)
     }
 
@@ -1443,9 +1435,11 @@ impl HostBridge {
         out
     }
 
-    /// The start view's caught-up natives (design I.5.8, "Native
-    /// senders"): those holding an open channel whose `hello` carriage
-    /// brought the host up to their own head (`R9Host::native_caught_up`).
+    /// What the start view reads of the r9 engine: the caught-up natives
+    /// (design I.5.8, "Native senders"), those holding an open channel whose
+    /// `hello` carriage brought the host up to their own head
+    /// (`R9Host::native_caught_up`), and the revoked browser grants
+    /// (`R9Host::revoked_grants`).
     fn refresh_gates(&mut self) {
         let natives = self
             .r9
@@ -1453,7 +1447,10 @@ impl HostBridge {
             .into_iter()
             .map(|(principal, _)| principal)
             .collect();
-        self.start_view().gates.set_caught_up(natives);
+        let revoked = self.r9.revoked_grants();
+        let mut view = self.start_view();
+        view.gates.set_caught_up(natives);
+        view.revoked_grants = revoked;
     }
 
     /// The start view, locked (a poisoned lock is taken as it is: the view
@@ -1467,7 +1464,7 @@ impl HostBridge {
     /// The start view's device list follows `self.membership`: a list that
     /// opened tells it its state at every change (a new one is given the
     /// publisher here), and none (unpaired, failed, being reopened) leaves
-    /// it without one, so no delegated task starts.
+    /// it without one, so no task starts.
     fn sync_list_view(&mut self) {
         match self.membership.as_mut() {
             Some(m) if m.has_publisher() => {}
@@ -2140,7 +2137,7 @@ impl HostBridge {
         self.restart_channels(cx);
         let pinned = pinned.map(|(account, pin, _)| (account, pin));
         self.membership = None;
-        // No delegated task starts while the list is reopened.
+        // No task starts while the list is reopened.
         self.sync_list_view();
         self.membership_error = None;
         self.host_key = None;
@@ -2910,13 +2907,12 @@ impl HostBridge {
 
     /// `local` still has the authority of a verified host: paired, a pinned
     /// device list (read from the list itself, `list_pinned`) that is neither
-    /// frozen nor faulted, a usable session journal.
-    /// Without it `sync_local` fences `local`. A new host identity, an
-    /// unpairing or a device list that went unusable is a real change of
-    /// authority; a plain session-journal halt fences `local` in memory
-    /// only, a pause for its tasks (`local_halted`: they wait, and the
-    /// restart that ends the halt brings back its durable control state).
-    /// A failed receipt database is not part of it (`collab_paused`).
+    /// frozen nor faulted, a usable session journal. Without it `sync_local`
+    /// fences `local`. A new host identity, an unpairing or a device list that
+    /// went unusable is a real change of authority; a plain session-journal
+    /// halt fences `local` in memory only (the restart that ends the halt
+    /// brings back its durable control state). A failed receipt database is not
+    /// part of it (`collab_paused`).
     pub(super) fn local_authorized(&self) -> bool {
         self.host.context().account_id != UNPAIRED
             && self.list_pinned()
@@ -2938,8 +2934,7 @@ impl HostBridge {
     /// control generation) alone, so queued local work and return grants
     /// resume as they were; a lost authority or a new host identity fences
     /// `local` and ends the attachment. A plain session-journal halt does
-    /// too, in memory only: `local`'s tasks take it as a pause
-    /// (`local_halted`) and wait for the restart.
+    /// too, in memory only, until the restart.
     fn sync_local(&mut self, cx: &mut Cx) {
         let context = self.host.context();
         let identity = Identity {
@@ -2985,16 +2980,15 @@ impl HostBridge {
         }
     }
 
-    /// Keeps the `host-work` principal's internal attachment (session-v1
-    /// R9.14 item 1): made through the
-    /// session host's connect and welcome path as `local`'s is, with `view`
-    /// and `control`, never over a link. It is new at every start (a new
-    /// bridge) and after the session host dropped it (a new identity
-    /// restarts the host). Unlike `local`'s it is never fenced: a frozen,
-    /// faulted or held device list, or a halted journal, stops delegated
+    /// Keeps the `host-work` principal's internal attachment (session-v1 R9.14
+    /// item 1): made through the session host's connect and welcome path as
+    /// `local`'s is, with `view` and `control`, never over a link. It is new at
+    /// every start (a new bridge) and after the session host dropped it (a new
+    /// identity restarts the host). Unlike `local`'s it is never fenced: a
+    /// frozen, faulted or held device list, or a halted journal, stops the
     /// tasks through the start check. A halted journal welcomes nobody, so a
-    /// missing one waits for the restart. None is made on a host with no
-    /// pinned device list: nothing is delegated there.
+    /// missing one waits for the restart. None is made on a host with no pinned
+    /// device list: no task runs there.
     fn sync_host_work(&mut self, cx: &mut Cx) {
         if self.host_work_attachment().is_some() || !self.list_pinned() {
             return;

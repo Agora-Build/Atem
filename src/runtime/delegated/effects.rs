@@ -1,4 +1,4 @@
-//! What a control record does to the delegated tasks the host holds (the
+//! What a control record does to the tasks the host holds (the
 //! delegated host-work design I.5.5 to I.5.7, I.5.9; host-work-v1 §11.1
 //! "Application and per-effect results", §11.6): the actions a record's
 //! application gives (`Applied::actions`, a re-verified pending record's
@@ -46,13 +46,12 @@
 //! - **Release** (step 4). Tasks `blocked`, `paused` are `queued` again,
 //!   and get an attempt through the start check before their deadline (one
 //!   past it expires there).
-//! - **Cover** (step 5) starts delegated execution for the principal's
-//!   future tasks (`classify` reads the feed store's coverage); tasks it
-//!   already has keep the rules they were admitted under, so nothing here.
+//! - **Cover** (step 5) opens the principal's gate: the start check reads
+//!   its coverage from the standings, so nothing here.
 //!
-//! No control record names a host principal: a host sender's stops are the
-//! device list's own effects (`host_senders::list_effects`), which use
-//! [`stop`] and [`interrupt`] here.
+//! No control record names a host principal or a browser grant: their stops
+//! are the device list's own effects (`host_senders::list_effects`), which
+//! use [`stop`] and [`interrupt`] here.
 use crate::runtime::delegated::attempts::Attempt;
 use crate::runtime::delegated::details;
 use crate::runtime::delegated::intents::IntentReason;
@@ -96,8 +95,8 @@ pub enum Followup {
     },
 }
 
-/// Carries out `actions` (one record's, in its order) on the delegated
-/// tasks `store` holds, in `tx`, the record's own transaction (the feed
+/// Carries out `actions` (one record's, in its order) on the tasks
+/// `store` holds, in `tx`, the record's own transaction (the feed
 /// store's `FeedTx`): the tasks' states and the intents are written there;
 /// what must wait for its commit is returned ([`Followup`]). An error fails
 /// the transaction: nothing of the record applies, and it is applied again
@@ -148,15 +147,15 @@ pub fn act(store: &Store, tx: &Transaction, actions: &[HostAction]) -> Result<Ve
     Ok(out)
 }
 
-/// A delegated task a record acts on, with its live attempt.
+/// A task a record acts on, with its live attempt.
 pub(super) type Task = (WorkRecord, Option<Attempt>);
 
-/// `principal`'s delegated tasks that wait or run (`queued`, `blocked`,
-/// `submitting`, `submitted`), oldest first, each with its live attempt:
-/// one read, the principal filtered in SQL (`Store::delegated_active_of`).
+/// `principal`'s tasks that wait or run (`queued`, `blocked`, `submitting`,
+/// `submitted`), oldest first, each with its live attempt: one read, the
+/// principal filtered in SQL (`Store::active_of`).
 pub(super) fn tasks_of(store: &Store, principal: &str) -> Result<Vec<Task>> {
     let mut out = Vec::new();
-    for r in store.delegated_active_of(principal)? {
+    for r in store.active_of(principal)? {
         let live = store.live_attempt(&r.task.task_id)?;
         out.push((r, live));
     }
@@ -277,14 +276,13 @@ mod tests {
         uuid::Uuid::new_v4().to_string()
     }
 
-    /// `principal`'s delegated task, `queued`: its id.
+    /// `principal`'s task, `queued`: its id.
     fn task_of(store: &Store, principal: &str) -> String {
         let task_id = uuid();
         let device_id = principal.split_once(':').unwrap().1.to_string();
         let r = WorkRecord {
             principal: principal.into(),
             attachment_owner: String::new(),
-            control_gen: 1,
             route: None,
             project: "local:project".into(),
             named: None,
@@ -314,35 +312,27 @@ mod tests {
             },
             turn_id: None,
             user_message_id: None,
-            authorization_expires_at: None,
             message: None,
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
-            delegated: Some(Admission {
+            delegated: Admission {
                 principal: principal.into(),
                 principal_key: "ab".repeat(32),
-                sender: DelegatedSender::Service {
-                    device_id,
-                    feed: crate::runtime::delegated::FeedRef {
-                        origin: "https://station-dev.agora.build".into(),
-                        feed_id: "feed-1".into(),
-                    },
-                },
-                feed: None,
+                sender: DelegatedSender::Service { device_id },
                 ops_at_admission: vec!["notify".into(), "prompt".into()],
                 scope_at_admission: serde_json::Value::Null,
                 grant_expires_at: None,
                 device_list_seq: 3,
                 mailbox: None,
-            }),
+            },
         };
         store.enqueue(&r).unwrap();
         task_id
     }
 
-    /// Review m4: a record's actions read the delegated tasks they act on
+    /// Review m4: a record's actions read the tasks they act on
     /// once, and only its principal's (filtered in SQL, not parsed and
     /// dropped): one read of the work table for a revoke with its
     /// interrupt, naming the principal; another principal's task is left

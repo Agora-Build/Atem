@@ -95,7 +95,7 @@ fn rv_covered(
     start: u64,
 ) -> (Senders, ControlRecord) {
     let s = with_bot(rig, root, os, start + 3 * HOUR);
-    rig.bridge.work.controls = None;
+    rig.bridge.work.controls_stood_in = false;
     rig.bridge.start_view().standings.clear();
     let cover = bot_record(&s.log, ControlAction::Cover, 1);
     feed(rig, &s.log, &[&cover]);
@@ -412,6 +412,7 @@ fn a_relay_route_retired_by_another_identity_reconnects_its_socket() {
     use crate::session_protocol::r9::route::{self, RouteIdentity, RouteState};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
+        rig.unpin();
         assert!(rig.bridge.station.is_none(), "no Station link");
         rig.app.astation_connected = true;
         rig.app.astation_client.socket_id_for_test(41);

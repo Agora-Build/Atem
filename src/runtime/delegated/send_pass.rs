@@ -57,8 +57,7 @@ impl HostBridge {
 
     /// The other hosts `to` reaches (`atem_id`: this host's): the local
     /// part's budget and the part for them; none when no selector plans
-    /// another host. The store
-    /// must be this identity's, its outbox tables made.
+    /// another host. The store must be this identity's.
     pub(super) fn remote_plan(
         &mut self,
         atem_id: &str,
@@ -88,8 +87,7 @@ impl HostBridge {
         if plan.remote.is_empty() && plan.skipped.is_empty() {
             return Ok(None);
         }
-        self.mail_observe();
-        if self.mail_store().is_none() || self.work.mail.prepared.as_ref() != Some(&host) {
+        if self.mail_store().is_none() {
             bail!(
                 "host senders' outbox unavailable (the control feeds aren't loaded); see `atem status`"
             );
@@ -183,11 +181,9 @@ impl HostBridge {
         remote_send::commit_request(tx, &sealer, message, part)
     }
 
-    /// The store the outbox writes (its tables made): none
-    /// while it isn't this identity's.
+    /// The store the outbox writes: none while it isn't this identity's.
     pub(super) fn outbox_store(&self) -> Option<&Store> {
-        let (store, identity) = self.mail_store()?;
-        (self.work.mail.prepared.as_ref() == Some(&identity.host)).then_some(store)
+        self.mail_store().map(|(store, _)| store)
     }
 
     /// The pass's tick: a put unanswered for 35 s retired; rows past their

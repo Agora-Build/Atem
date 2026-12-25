@@ -84,8 +84,8 @@ lists: below).
 | `chat.task_turns` (session-v1 r8 §B "Task turns"; every host lists it; agreed with Astation, #120 7689758065) | nothing to send: the chat-v1 user message of a task's prompt carries `task: {task_id, prompt}` (the task's id, the sender's own text), and the core hands chat-v1 host messages to the app as they came (`ClientEvent::Family`), so the app reads it by key; no reader change, no new export. Render a message carrying it as a task bubble from `task.prompt` (the framed text when it is absent) and link it to the task by `task_id` | [session-v1 §B](atem-session-v1.md#b-history-pages-in-the-ordered-conversation-stream) |
 | `session.model` (session-v1 §6; every host lists it) | `submit_model(session_id, request_id, model, now)` → `Outgoing{id, frame}` (WASM `submitModel`): a `model` submission under the held lease; a name that isn't a model name is refused before sealing. `send_json` refuses a hand-built one without the feature. The descriptor's `model` is the one Atem typed: the CLI may have turned it down, or a switch at the terminal, Codex's `-c model=…` or a settings file may have chosen another | [agent-auth §5](../agent-auth.md#5-session-v1-feature-sessionmodel) |
 | `host.interrupt_rollback` (listed wherever `host.delegated` is; **owner decision 2026-12-15, agreed with Astation, #120 7808168877**) | `work_interrupt`'s optional `rollback: {task_id}` (a fresh lowercase UUID v4, never the interrupted task's): a task that started gets a rollback task of that id, from the app's principal, which runs next on its session, right after the stopped turn and ahead of the tasks queued there, a done task's too (no Esc then); one that never started gets nothing (`not running`; use `work_cancel`). The answer is what the request without `rollback` answers, and doesn't say whether the rollback task was queued: follow it with `work_query` on its id (missing after an error: send the request again). The same request again is a plain `work_interrupt` (the task's current status), nothing queued twice; another request naming the id is `request_id_reused`; a rollback task can't be rolled back (`forbidden`, `rollback task refused: a rollback task can't be rolled back`), and a task gets one rollback task (another rollback id for it: `forbidden`, `rollback task refused: the task already has a rollback task`); while hosting is paused it is `busy`, `rollback task refused: hosting is paused`. Any refusal of the rollback part refuses the whole request, no Esc, `detail` `rollback task refused: <why>`: send the stop alone then. These texts are contract (**agreed with Astation, #120 7808168877**): `host_work_rollback_refused(detail)` is true exactly for them (a refusal of the stop itself never starts with the prefix), and `host_work_rollback_refusal_texts()` gives the prefix and the host's three reasons; vectors `requests-v1.json`'s `rollback_refusals`. Sent only with both features listed (`host_work_interrupt_rollback_allowed`); an older host refuses it `invalid_request`, nothing done | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve), [task-delete](../task-delete.md) |
-| `host.delegated` (listed by a host that opted in, `[host_senders] enabled = true`, or a debug build's runtime started with its debug-only hook; step 4) | `work_interrupt`, `work_resolve` (the owner's ops also name a host sender's selector task, its UUID v5: `work_query` under `host.work`, `reply_query` under `host.reply`, these two here; such tasks exist only on a host running host senders) | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
-| `host.alerts` (advertised by no release build: only a debug build's runtime started with its debug-only hook lists it) | `alert_list` | [Host work §11.3](atem-host-work-v1.md#113-alert_list-hostalerts) |
+| `host.delegated` (every paired host lists it, with hosting on) | `work_interrupt`, `work_resolve` (the owner's ops also name a host sender's selector task, its UUID v5: `work_query` under `host.work`, `reply_query` under `host.reply`, these two here; such tasks come from host senders only) | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
+| `host.alerts` (no host lists it yet) | `alert_list` | [Host work §11.3](atem-host-work-v1.md#113-alert_list-hostalerts) |
 | `host.unlock` (unlock custody, e2e-encryption.md "Unlock custody (#234)"; built in the core; a host lists it on a pinned list, every build since the cutover; the wire agreed with Astation, #234 7777373284) | `unlock_get` → `unlock_pending`, `unlock_answer` → `unlock_result` (session-v1 R9.15), sent only to a host listing the feature, by an unlock custodian (a native manager in effect with a P-256 `auth_key`; the host refuses anyone else `forbidden`). The core's `Attached::send_unlock_get` (with what the custodian opened from its hint: an `unlock_pending` whose request isn't the hinted one is refused, so no app has to check it; a hand-built `unlock_get` through `send_json` is refused) and `send_unlock_answer` track each request until its answer; the bindings export both (`ClientConnection::send_unlock_get` with the hint's `UnlockPlain`, `send_unlock_answer`), the messages' readers and builders, and the `unlock_requested` hint's verifier and opener (§2 "Unlock custody (#234)") | [session-v1 R9.15](atem-session-v1.md#r915-unlock-custodys-carrier-hostunlock-built), [R9.9](atem-session-v1.md#r99-push-hints-seen-and-the-relays-schedule) |
 
 These two features' results are host-work results too:
@@ -94,13 +94,11 @@ These two features' results are host-work results too:
 - Released readers reject both, so Atem and Astation enable these features
   together (host-work-v1 §11.2, "Compatibility").
 
-Listed by a host that opted in (`[host_senders] enabled = true`; or a debug
-host with its debug-only hook): `host.senders`'s session op
+Listed by every paired host, with hosting on: `host.senders`'s session op
 `host_enc_key_get` goes through `send_json` the same way
 (session-v1 R9.8, R9.14). It (and `host_enc_key_new`,
 below) also goes to a host listing `host.native_mail`, which brings the
-host encryption key (designs/offline-tasks.md §3.1: `[delegated] enabled =
-true` alone lists it). The core refuses it without either feature
+host encryption key (designs/offline-tasks.md §3.1). The core refuses it without either feature
 (`session::r9::host_enc_key_allowed`), reads it
 as the host does and tracks each request, and its answer arrives as
 `ClientEvent::Family` with `op` `host_enc_key`. A
@@ -767,22 +765,21 @@ A phone receiving a hint (APNs/FCM payload):
 2. `book.offer(hint)` on its `PushHintBook` (`accepted` → show,
    `idempotent` → already shown, `ignored_after_resolved`, or refused
    `duplicate`/`bad_sealed`); a resolved hint replaces the notification;
-3. `hint.open(provider, enc_key_id, device_id)` → `HintContent`: an
-   approval hint's `Approval{tool, summary}`, an `outcome_unknown` hint's
-   `OutcomeUnknown{task_id, session_id, sender, reason}`, or a
-   `task_status` hint's `TaskStatus{task_id, state, detail}` (HPKE open by the
-   provider; refused for another device or `enc_key` before anything is
-   opened). Facts that aren't a delegated sender's UUID v4 task are refused
-   `malformed` at open (`r9-vectors-push-hint`'s
-   `outcome_unknown_invalid_facts`). A `reason` that is blank (nothing but
-   White_Space) or carries a control or Cf character is refused `malformed`
-   at open too, and one over 256 bytes is refused (amended for step 4,
-   **agreed with Astation (2026-11-13, #120 comment 6848326392)**: a blank one is new; `outcome_unknown_invalid_facts`
-   carries one, a delegated task's reason of a space, a no-break space
-   and an ideographic space, with no control or format character, so
-   only the blank rule refuses it: the deferred vector Astation asked
-   for). A
-   locked device shows a generic hint instead.
+3. `hint.open(provider, enc_key_id, device_id)` → `HintContent`: an approval
+   hint's `Approval{tool, summary}`, an `outcome_unknown` hint's
+   `OutcomeUnknown{task_id, session_id, sender, reason}`, or a `task_status`
+   hint's `TaskStatus{task_id, state, detail}` (HPKE open by the provider;
+   refused for another device or `enc_key` before anything is opened). Facts
+   that name no sender's task (§11.3) are refused `malformed` at open
+   (`r9-vectors-push-hint`'s `outcome_unknown_invalid_facts`). A `reason`
+   that is blank (nothing but White_Space) or carries a control or Cf
+   character is refused `malformed` at open too, and one over 256 bytes is
+   refused (amended for step 4, **agreed with Astation (2026-11-13, #120
+   comment 6848326392)**: a blank one is new;
+   `outcome_unknown_invalid_facts` carries one, a delegated task's reason of
+   a space, a no-break space and an ideographic space, with no control or
+   format character, so only the blank rule refuses it: the deferred vector
+   Astation asked for). A locked device shows a generic hint instead.
 
 `verify_push_hint` takes both kinds of hint (the body's `kind`, which only
 the planned `outcome_unknown` hint of `host.alerts` has, tells them apart;
@@ -1265,8 +1262,8 @@ and is taken as a number or a `bigint`; the enums are strings (`"row"`,
 `"value"`, `"connection"`, `"names"`; `"routine"`, `"fresh"`), and an enum
 with data is an object with its `type` (`CredContent`: `"value"`,
 `"connection"`, `"names"`; `CredChange`: `"put"`, `"delete"`,
-`"add_scope"`, `"delete_scope"`, `"new_key"`, `"names"`,
-`"remove_sessions"`). Every refusal is `Credential{code, detail}`: `code`
+`"add_scope"`, `"delete_scope"`, `"new_key"`, `"new_index_key"`,
+`"names"`, `"remove_sessions"`). Every refusal is `Credential{code, detail}`: `code`
 the class, `detail` the reason in the vectors' words.
 
 What an app passes:
@@ -1328,9 +1325,10 @@ it is shown or used, and hold it no longer.
 | `cred_check_read(log, input)` | every check of "Reading" over one read's statements (`CredReadInput{device, floor, grants, directory, refetch?, scope_hmac, name_hmac, manifest, row, value_c1, name_c1}`): `CredReadOutcome{exit, code?, reason?, row?, floor}`, the floor after the read whatever its outcome |
 | `cred_key_valid(value)` / `cred_base_url_valid(value)` / `cred_default_upstream()` / `cred_default_openai_base_url()` | the `credentials` launch mode's rules (`OPENAI_API_KEY` and `OPENAI_BASE_URL` under the same ones, Codex's; `OPENAI_BASE_URL` with its `/v1`, as OpenAI's SDKs take it, `https://api.openai.com/v1` without one): a key of 1 to 4,096 bytes of visible ASCII; `ANTHROPIC_BASE_URL` an `https://` DNS name (WHATWG's "ends in a number" on the last label, so never an IP literal in any WHATWG form; the host also run through the WHATWG host parser, so an `xn--` label must be what UTS 46 `domain_to_ascii` takes: `xn--a.com` is refused), an optional port of 1 to 65535 with no leading zero and an optional path of RFC 3986 `pchar` and `/` (no `\`; `%` only before two hex digits), visible ASCII, no `?` or `#`, at most 2,048 bytes; `https://api.anthropic.com` without one. A single-label name, `localhost` included, is a DNS name: TLS to that name is the guard |
 | `cred_check_counter(highest_verified, counter)` / `cred_takeover_counter(highest_read)` | the counter rules a writer keeps: above the highest it can verify, at most 2^33 above, at most 2^62 (`counter_refused`); a takeover's first counter exactly 2^32 above the highest it read |
-| `CredCommit(log, input, changes, key_id)` | **one write, whole**: an immutable handle (UniFFI Object, a WASM class) holding the commit the core built. `input: CredCommitInput{signer, index, floor, directory?, scopes}`: the signer (this app's `device_id`), the index key, the app's floor, the current directory as received (none for an account with none yet) and each scope the commit touches, once, as `CredScopeState{scope, key, manifest, rows}`: its key at its manifest's kid, its manifest as received, and the stored rows the commit needs, each `CredStoredRow{row, value_c1, name_c1}`: every row of a scope that gets a new key; `global`'s `atem.names` row for a commit that puts or deletes a row, deletes a scope or changes the list; a row whose sessions it changes; a connection's committed row for its new version to be routine (without it the commit is `Fresh`). `changes` is a list of `CredChange`: `Put{scope, reference, content}` (a new row, or its next version), `Delete{scope, reference}`, `AddScope{scope, key}` (a scope the directory doesn't hold, with its first key), `DeleteScope{scope}`, `NewKey{scope, key}` (at a new kid: every row sealed again at its version), `Names{list}` (the list of names, put or changed) and `RemoveSessions{scope, reference, sessions}` (ids taken from a `sessions` row, the row deleted when none is left). The directory is verified again inside against `log` and `floor`, and each manifest against `log` and exactly the directory's pin, so nothing is taken from unverified bytes; with no directory, the floor must show none existed (`counter_refused`). The core then keeps the rules a writer must: the list of names after the commit names every row it puts that carries no `sessions`, in the entry's own spelling, and none it deletes; a connection's rows are written together, one in each scope of its entries, with the same content (none for a connection whose entry has no scope); a row is changed once; a version is the row's next (1 for a new one); the directory's counter the next, each touched manifest's the next, an added scope's kid and a new key's kid never one the directory pins. Refused, in this order: the binding's own checks of the state (`malformed`, `bad_signature`, `mismatch`, `counter_refused`); a signer that may not sign (`list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`); a state that isn't the directory's (`mismatch`); a change that breaks a rule (`malformed`; `not_listed` for a row to delete or take sessions from that its manifest doesn't list); a counter out of its rule (`counter_refused`). `CredCommit.with_nonces(…, nonces)` (feature `test-vectors` only; two nonces per sealed row) reproduces the vectors |
+| `CredCommit(log, input, changes, key_id)` | **one write, whole**: an immutable handle (UniFFI Object, a WASM class) holding the commit the core built. `input: CredCommitInput{signer, index, floor, directory?, scopes}`: the signer (this app's `device_id`), the index key, the app's floor, the current directory as received (none for an account with none yet) and each scope the commit touches, once, as `CredScopeState{scope, key, manifest, rows}`: its key at its manifest's kid, its manifest as received, and the stored rows the commit needs, each `CredStoredRow{row, value_c1, name_c1}`: every row of a scope that gets a new key; every scope with every row for a new index key; `global`'s `atem.names` row for a commit that puts or deletes a row, deletes a scope or changes the list; a row whose sessions it changes; a connection's committed row for its new version to be routine (without it the commit is `Fresh`). `changes` is a list of `CredChange`: `Put{scope, reference, content}` (a new row, or its next version), `Delete{scope, reference}`, `AddScope{scope, key}` (a scope the directory doesn't hold, with its first key), `DeleteScope{scope}`, `NewKey{scope, key}` (at a new kid: every row sealed again at its version), `NewIndexKey{key}` (the account's new index key, at a new kid: every scope and row written again under its new name, a row at its version, every manifest at the new directory's counter, every old `scope_hmac` deleted and every key to grant again; beside it only `DeleteScope` and `NewKey`), `Names{list}` (the list of names, put or changed) and `RemoveSessions{scope, reference, sessions}` (ids taken from a `sessions` row, the row deleted when none is left). The directory is verified again inside against `log` and `floor`, and each manifest against `log` and exactly the directory's pin, so nothing is taken from unverified bytes; with no directory, the floor must show none existed (`counter_refused`). The core then keeps the rules a writer must: the list of names after the commit names every row it puts that carries no `sessions`, in the entry's own spelling, and none it deletes; a connection's rows are written together, one in each scope of its entries, with the same content (none for a connection whose entry has no scope); a row is changed once; a version is the row's next (1 for a new one); the directory's counter the next, each touched manifest's the next, an added scope's kid and a new key's kid never one the directory pins. Refused, in this order: the binding's own checks of the state (`malformed`, `bad_signature`, `mismatch`, `counter_refused`); a signer that may not sign (`list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`); a state that isn't the directory's (`mismatch`); a new index key beside another change (`malformed`), for an account with no directory, at the kid of the index key or a scope key the directory names, without a scope the directory holds, or without a row of a scope (`mismatch` each, the last two naming what is missing); a change that breaks a rule (`malformed`; `not_listed` for a row to delete or take sessions from that its manifest doesn't list); a counter out of its rule (`counter_refused`); for a new index key, a stored row whose display name isn't its name (`mismatch`); a commit over its size (`too_large`, below). `CredCommit.with_nonces(…, nonces)` (feature `test-vectors` only; two nonces per sealed row) reproduces the vectors |
 | `commit.confirmation()` | `Routine` or `Fresh`, **decided by the core from the changes, never by the app** (credentials.md "The two kinds"): `Routine` only when every change is a `RemoveSessions`, or a `Put` of a connection whose row its manifest already lists (a new version in the same scopes, the list of names untouched) and whose committed row was given in `rows` and has the same public fields and the same `sessions` as the new content (none in both included), so that only the secret changes: a changed `base_url` or `app_id`, a row made for every session or for other sessions, and a committed row the commit wasn't given are `Fresh`; or when the one change is `Names` and the new list is the committed one with entries added, each a connection's with no scope (a connection ticked as a whole: the entries it held, in their order, and the defaults as they were); every other commit is `Fresh` |
-| `commit.rows()` / `deleted_rows()` / `manifests()` / `deleted_scopes()` / `directory()` / `grants()` / `statements()` | what the commit writes: the rows (`CredCommitRow{scope, scope_hmac, name_hmac, value_c1, name_c1, statement}`, by `scope_hmac` then `name_hmac`), the rows deleted (`CredDeletedRow{scope_hmac, name_hmac}`), each touched scope's next manifest, the `scope_hmac`s of the scopes deleted with their rows, the next directory, the keys the commit made (`CredKeyToGrant{grant_type, scope?, scope_hmac?, kid, dir_counter}`: the index key with the account's first directory, an added scope's key, a scope's new key), each to grant to the hosts its scope covers; and every statement to sign, in the commit's order: the rows, the manifests, the directory |
+| `commit.rows()` / `deleted_rows()` / `manifests()` / `deleted_scopes()` / `directory()` / `grants()` / `statements()` | what the commit writes: the rows (`CredCommitRow{scope, scope_hmac, name_hmac, value_c1, name_c1, statement}`, by `scope_hmac` then `name_hmac`), the rows deleted (`CredDeletedRow{scope_hmac, name_hmac}`), each touched scope's next manifest, the `scope_hmac`s the new directory no longer holds, their rows gone with them (the scopes deleted, and with a new index key every one of the directory before: the scopes that stay are written under their new `scope_hmac`), the next directory, the keys the commit made (`CredKeyToGrant{grant_type, scope?, scope_hmac?, kid, dir_counter}`: the index key with the account's first directory, an added scope's key, a scope's new key; every key with a new index key), each to grant to the hosts its scope covers; and every statement to sign, in the commit's order: the rows, the manifests, the directory |
+| `commit.size()` | what the commit puts into the Station's request, in bytes (JS a number), counted as credentials.md "Scopes and keys" says: at most 15 MiB, else the commit is refused `too_large`. The keys to grant are in the count, each at the size of its sealed grant for every host it may go to: a `host` scope's one, a project's own by the device list, every current host for the others (a repo's too, whose projects the list doesn't name) |
 | `commit.sign_requests()` / `commit.finish(signatures)` | the `SignRequest`s for `key_id`, one per statement of `statements()`: purpose **`CredentialsRoutine`** (`fresh_confirmation: false`: no confirmation) for a `Routine` commit, else `Credentials` (`fresh_confirmation: true`; one confirmation may cover this one commit's statements); `label` the statement's, `input` the statement itself, no `body_json`. `finish` gives the signed statements (`CredSigned`, in that order) once each signature verifies under the signer's key over its statement (`bad_signature` otherwise; `malformed` for another number of signatures) |
 | `sign_cred_commit(provider, commit)` (Swift, Kotlin; JS `signCredCommit(store, commit)` with a `SoftwareKeyStore`, tests and tools only) | the provider asked each of `sign_requests()` in order, then `finish`: `signing_failed` when it declines (the owner cancelled) or fails, nothing asked after it |
 | `cred_key_to_grant_index(log, floor, directory)` / `cred_key_to_grant_scope(log, floor, directory, index, scope)` | a key a committed directory already pins, as a `CredKeyToGrant` (a host that joined a project, a new host): the directory verified against `log` and `floor`; `mismatch` when it doesn't hold the scope |
@@ -1339,6 +1337,25 @@ it is shown or used, and hold it no longer.
 | `CredStatementRequest(log, kind, statement, signer, key_id)` | one statement to sign, as an immutable handle (UniFFI Object, a WASM class) holding it once the core checked it against `log` as `signer` (this app's `device_id`): a grant's (`cred_grant_request`), or a statement an app built itself. Refused, in this order: `malformed`; `signer_mismatch` (the statement names another signer); `list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`; `mismatch` (another account) |
 | `request.sign_request()` / `request.statement()` / `request.statement_bytes()` / `request.finish(signature)` | the `SignRequest` for `key_id` (purpose `Credentials`, `fresh_confirmation: true`, `label` the statement's, `input` the statement itself, no `body_json`); the held statement's fields, for the confirmation; its bytes; the signature normalized to low S once it verifies under the signer's key over the held statement (`bad_signature` otherwise) |
 | `sign_cred_statement(provider, log, kind, statement, signer, key_id)` (Swift, Kotlin; JS `signCredStatement(store, …)` with a `SoftwareKeyStore`, tests and tools only) | the request's checks, then the provider signs at once after the owner's fresh confirmation (no log lock held meanwhile): the signature, or `signing_failed`, `bad_signature` |
+
+**When a host is removed**, its `remove_host` is taken first. Then
+`cred_change_calls_for`, over the list before and after that entry, names the
+scopes to delete and those that get a new key, and says `index_key`. If the
+list of names still names a scope to delete, a first commit writes the list
+without it (`Names`) and deletes it (`DeleteScope`), since a commit with
+`NewIndexKey` changes no list. The rotation is then one commit: `NewIndexKey`,
+a `NewKey` for each scope named, and a `DeleteScope` for each scope to delete
+that the directory still holds. Before it is sent, each key of `grants()` is
+sealed to each host that `cred_keys_called_for` names and each grant's
+statement signed (`cred_grant_request` needs only the built commit). The
+grants go in the same request as the commit, and the Station takes both or
+neither: a host that read the new directory without its grant could read no
+credential. An app that stopped on the way asks again with the same two views
+and the scopes the directory holds now: `index_key` and the new keys are the
+entry's, so the answer still names them after the first commit, and the app
+keeps the entry as open until the Station holds its rotation. A host the app
+couldn't seal to at that time gets its grants later, made from the committed
+directory (`cred_key_to_grant_index`, `cred_key_to_grant_scope`).
 
 The purpose `Credentials` asks a **fresh confirmation every time**, never a
 cached approval. One confirmation may cover the statements of one commit
@@ -1368,9 +1385,10 @@ switches over them exhaustively.
 Tests: `credentials/credentials-v1.json` (every derived value, `c1.` text,
 statement and RFC 6979 signature byte for byte; the four scopes, the
 references, the sealed values of each kind and the list of names with
-their refusals; the 19 commits with their confirmation and the 38 a rule
-refuses; a commit's grants and the 4 refused; who holds which key; the 44 refusals with their
-class and reason, the 3 statements at the cap, the 13 whole reads, the floor
+their refusals; the 21 commits with their confirmation and size and the 42
+a rule refuses; the commit at its size and the one over it; a commit's
+grants and the 4 refused; who holds which key; the 44 refusals with their
+class and reason, the 3 statements at the cap, the 15 whole reads, the floor
 sequence, and the base-URL and key rules of the `resolve_anthropic` and
 `resolve_openai` cases), with `credentials/device-list-v1.json` as the
 committed device list (its `inputs.device_list` signed, with the reading
@@ -2241,8 +2259,8 @@ request, a cancel or a complete) and the `atem-result` the host that ran the
 work sends back (a status, a refusal or a result): host-work-v1 §11.5, the
 objects, seals, plaintexts, the receiver's checks and their verdicts. **Host
 role only** (feature `host`, never in an app build, like `sign_seen`):
-only an Atem host sends them, with host senders on (its opt-in, or its
-debug-only hook; through the Rust core, not the bindings), and an app never
+only an Atem host sends them, through the Rust core, not
+the bindings, and an app never
 holds a host's keys.
 The bindings carry them so the Swift, Kotlin and WASM suites run
 `r9-vectors-host-envelope` through the host's own code.
@@ -2481,7 +2499,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 | `Push{code, detail}` | `malformed`, `binding`, `bad_signature`, `invalid_times`, `skew`, `stale`, `bad_sealed`, `duplicate` |
 | `Stored{code, detail}` | a stored snapshot didn't load. `MembershipLog::from_stored`: `too_large` (over 16 MiB), `malformed` (not strict JSON, not an object, no `v`, no `account_id`/`genesis_hash`), `unsupported_version` (a `v` other than 1), `account_mismatch`, `genesis_mismatch` (the snapshot's are not the caller's anchors), `stored_invalid` (the shared verifier refused it, or it isn't exactly `stored_json()`'s form); a malformed anchor argument is `Invalid`. `ControlStateHandle::from_json` (§9): `too_large` (over 64 MiB), `malformed` (not strict JSON, not an object, no `v`, an `account_id` or `genesis_hash` missing or not readable: such a header names no list; amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**), `unsupported_version` (a `v` other than 2: amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**), `account_mismatch`, `genesis_mismatch` (a well-formed header naming another device list: delete the state and start with `new`), `stored_invalid` (the state's own rules refuse it, or it isn't exactly `to_json()`'s form). `control_state_from_parts` (§9; amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**: new): `too_large` (over 64 MiB in all), `malformed` (a part that isn't strict JSON), `stored_invalid` (a principal given twice; a part of this list its rules refuse, that isn't exactly `part()`'s form, or whose principal is no principal; a part whose device list can't be read); never `account_mismatch` or `genesis_mismatch` (another list's parts are reported in `foreign`) |
 | `Report{code, detail}` | a member's verifier report, its challenge or its build refused: `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `signer_expired`, `bad_signature`, `stale_log`, `fork`, `signer_mismatch`, `slot_mismatch`, `challenge_mismatch`, `expired` (the verifier's order); the reporter's `origin_mismatch` and `signing_failed` (JS `kind: "report"`; a new variant: a source change for an exhaustive switch). A manager's signer report (§2 "A manager's signed signer report") adds `not_a_manager`, `recovery_mismatch`, `records_mismatch` and `processes_mismatch` (v2, its roster), in its own order. A manager's Station binding proof (§2 "A manager's Station binding proof") uses `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `not_a_manager`, `bad_signature`, `stale_log`, `fork`, `challenge_mismatch`, `expired` in its verifier's order, and its builder adds `origin_mismatch`, `signer_mismatch` and `binding_mismatch` |
-| `Credential{code, detail}` | an account Credentials statement, value, grant, floor or read refused (§2 "Account Credentials"): the reader's classes in its order, `malformed`, `list_frozen` (exit 5), `signer_unknown`, `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`; a read's `no_grant` and `not_listed`; a manager's `signer_mismatch`, `counter_refused`, `signing_failed`; `detail` the reason in the vectors' words; `cred_refusal_exit(code)` its `atem cred get` exit code (JS `kind: "credential"`; a new variant: a source change for an exhaustive switch) |
+| `Credential{code, detail}` | an account Credentials statement, value, grant, floor or read refused (§2 "Account Credentials"): the reader's classes in its order, `malformed`, `list_frozen` (exit 5), `signer_unknown`, `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`; a read's `no_grant` and `not_listed`; a manager's `signer_mismatch`, `counter_refused`, `too_large`, `signing_failed`; `detail` the reason in the vectors' words; `cred_refusal_exit(code)` its `atem cred get` exit code (JS `kind: "credential"`; a new variant: a source change for an exhaustive switch) |
 | `Custody{code, detail, denied}` | unlock custody refused (§2 "Unlock custody (#234)"): a custodian's read and the bridge (`malformed`, `binding`, `list_behind`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_for_this_device`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`, `conflict`, `open_failed`, `key_check_mismatch`, and `unavailable`: the key store failed, nothing decided); a custodian's checks of an unlock request and its grant's builder (`not_a_custodian`, `bad_request`, `no_custody`, `storage_kid_not_current`, `time`, `copy_too_old`), each with `denied`, the `UnlockDenied` to answer with as it is; the host's check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`); a grant's signing (`cancelled`: the owner declined, answer nothing; `signing_failed`: the provider failed; `confirmations`, `bad_signature`); `denied` none but for a custodian's refusal (JS `kind: "custody"` with `denied`; a new variant: a source change for an exhaustive switch) |
 | `Keys{code, detail}` | K rotation v2 refused (§2 "K rotation v2 (#234)"): a statement, grant, report or `host.keys` message read or judged (a reader given JSON that isn't strict answers `Invalid{not_strict_json}` first, as every reader of the bindings does; `Keys{malformed}` is a shape it refuses), in the host's order (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_manager`, `bad_signature`, `mismatch`, `kid_not_listed`, `not_current_kid`, `locked`, `open_failed`, `key_conflict`; `signer_unknown`, `kid_not_listed` and `locked` are what a host keeps pending), a manager's builder refusing before any signature as a host would at the signer's head, and the signer's `signing_failed` (the provider declined or failed); `detail` the reason (JS `kind: "keys"`; a new variant: a source change for an exhaustive switch) |
 | `Field{code, detail}` | a field sealed under the account key (§2 "The field seal and a project's repos document"): an open's, in its order, `malformed`, `unavailable_kid` (the text is under another kid), `invalid` (not base64), `too_short`, `auth_failed`; a seal's `bad_kid`, `seal_failed`; `bad_key` (not 32 bytes); `project_repos_open`'s `too_long`; `bad_row`, a memory, skill or vault row that is malformed (§2 "Memory, skill and vault rows") (JS `kind: "field"`; a new variant: a source change for an exhaustive switch) |
@@ -2645,7 +2663,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (245 checks in JS, 247 in Kotlin and in Swift: the same 245
+- **Conformance** (246 checks in JS, 248 in Kotlin and in Swift: the same 246
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the three device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2669,7 +2687,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 245 and 247 above): `custody/custody-v1.json`'s
+  language, of the 246 and 248 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2684,7 +2702,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 245 and 247 above):
+  conformance checks per language, of the 246 and 248 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2697,33 +2715,34 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/project_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 245 and 247
+  core and the FFI; five conformance checks per language, of the 246 and 248
   above): `projects/project-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Memory, skill and vault rows** (`tests/rows.rs` in the core and the FFI;
-  four conformance checks per language, of the 245 and 247 above):
+  four conformance checks per language, of the 246 and 248 above):
   `rows/rows-v1.json`'s scopes built, read and refused; a fact, a skill
   version (one file empty), a vault and the directory of repo names, each
   listed text opened, and each freshly sealed one opened as the listed record
   and field; the keyed hashes; and every refusal with its code.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  fourteen conformance checks per language, of the 245 and 247 above):
+  fifteen conformance checks per language, of the 246 and 248 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
-  (the 20 a scope refuses, 18 of them in Kotlin and Swift, whose scope kind
+  (the 21 a scope refuses, 19 of them in Kotlin and Swift, whose scope kind
   is typed), the lookup's order and the references; a sealed value of each
   kind, written and read strictly, with its bound; the list of names (its
   44 refusals, the counts' bounds, what a service alone means); the rows'
   `c1.` texts, associated data and statements; the manifests, the
   directory and the grants' seals; the 44 refusals with their class and
-  reason and the 3 statements at the cap; the 13 whole reads and the floor;
+  reason and the 3 statements at the cap; the 15 whole reads and the floor;
   the base-URL and key rules over the `resolve_anthropic` cases; a
-  manager's `CredStatementRequest` and synchronous signer; the 19 commits
-  byte for byte through `CredCommit`, each with the confirmation it asks
-  and the purpose its signer is asked; the 38 commits a rule refuses and
-  what the binding checks of the state itself; a commit's keys granted to
+  manager's `CredStatementRequest` and synchronous signer; the 21 commits
+  byte for byte through `CredCommit`, two of them a new index key, each with
+  the confirmation it asks, its size and the purpose its signer is asked;
+  the 42 commits a rule refuses and what the binding checks of the state
+  itself; a commit at its size and one over it; a commit's keys granted to
   current hosts, a host scope's only to that host; and who holds which key
   (§2 "Account Credentials").
   The refusals check also freezes the list with the fixture's `fork`
@@ -2732,7 +2751,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grant without its device (`mismatch`) and through
   `verify_cred_grant_any_device`.
 - **The host lock statement** (`tests/host_lock.rs` in the core and the
-  FFI; five conformance checks per language, of the 245 and 247 above):
+  FFI; five conformance checks per language, of the 246 and 248 above):
   `credentials/host-lock-v1.json` over `credentials/device-list-v1.json`:
   the 10 statements read strictly and the 28 the reader refuses, by
   `host_lock_parse`, the three verifiers and the builder; a manager's
@@ -2752,7 +2771,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Credential requests, lock states and automatic unlock**
   (`tests/cred_requests.rs` in the core and the FFI, `tests/session_creds.rs`,
   `tests/auto_unlock.rs` and `tests/cred_request_hint.rs` in the core; seven
-  conformance checks per language, of the 245 and 247 above):
+  conformance checks per language, of the 246 and 248 above):
   `credentials/cred-requests-v1.json` over `credentials/device-list-v1.json`:
   the 48 access requests read, written again or refused; the 42 messages of
   `host.creds` and `unlock_pending`, each read or refused by its reader and
@@ -2778,7 +2797,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   platform providers (`JdkKeys`, `CryptoKitKeys`), whose failed open is
   `ProviderError.OpenFailed` (§3): the same verdicts.
 - **Device-list actions** (`tests/host_actions.rs`, Rust; eight conformance
-  checks in JS, nine in Kotlin and Swift, of the 245 and 247 above): every
+  checks in JS, nine in Kotlin and Swift, of the 246 and 248 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
   (`expect`: the live projects, the removed ones, who may message whom, a
@@ -2859,7 +2878,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   (`host_features_vectors_through_the_bindings`), and its `removed`
   section through `verify_removed_host_route`
   (`removed_host_route_vectors_through_the_bindings`; one conformance
-  check per language, of the 245 and 247 above).
+  check per language, of the 246 and 248 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
   in the FFI; two conformance checks per language, of the 196 and 198
   above): `r9-vectors-push-hint`'s `task_status` hints through

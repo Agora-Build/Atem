@@ -100,9 +100,9 @@ pub struct StatusReport {
     /// Station's gate and
     /// why it is closed, a refusal included.
     pub feeds: Option<Line>,
-    /// The runtime's delegated tasks (`Delegated:`, host-work-v1 §11.6 "On
+    /// The runtime's tasks (`Delegated:`, host-work-v1 §11.6 "On
     /// the host"): on a host with a pinned device list, or while its store
-    /// holds a delegated task or an unresolved outcome.
+    /// holds a task or an unresolved outcome.
     pub delegated: Option<Line>,
     /// The runtime's created workspaces (`Workspaces:`,
     /// designs/agent-workspaces.md §3, "Lifecycle"): how many, how many

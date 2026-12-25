@@ -7,8 +7,8 @@
 //! delivery's prompt (`collab::Frame::Result`, `Frame::HostResult`) is a
 //! reply as data, never a task turn: it carries none.
 //!
-//! - **Live.** The receipt id of each task prompt this runtime submits (a
-//!   v1 task's, a delegated task's attempt) is kept with its task's mark
+//! - **Live.** The receipt id of each task prompt this runtime submits (the
+//!   task's attempt) is kept with its task's mark
 //!   (`note_task_prompt`) until the chat pairs the prompt with its user
 //!   message: that message is marked in the retained history and in what
 //!   goes out, and the task's `user_message_id` is stored with it

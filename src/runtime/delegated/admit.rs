@@ -1,7 +1,6 @@
 //! Admission of host senders' mail on the receiving host, its store (the
 //! delegated host-work design II.4.2 step 7, II.4.4, II.7; host-work-v1
-//! §11.5, "On the receiving host"): its tables are made ([`prepare`]) with the
-//! mailbox's. The decisions themselves are the bridge's (`admit_pass.rs`);
+//! §11.5, "On the receiving host"): its tables ([`TABLES`]). The decisions themselves are the bridge's (`admit_pass.rs`);
 //! here is what they keep.
 //!
 //! - **Early stops** (`mail_stops`, ruling R38): a `cancel`
@@ -45,9 +44,8 @@ pub const MAX_REFUSALS_PER_SENDER: u64 = 1024;
 /// Early stops kept per sender host, at most (ruling R38).
 pub const MAX_EARLY_STOPS: u64 = 32;
 
-/// Admission's tables and the trigger that marks a status owed (made by
-/// [`prepare`]). Additive, as every host-work table.
-const TABLES: &str = "
+/// Admission's tables and the trigger that marks a status owed.
+pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mail_stops (
         sender_host TEXT NOT NULL, object_id TEXT NOT NULL, task_id TEXT NOT NULL,
         kind TEXT NOT NULL, expires_at INTEGER NOT NULL, epoch INTEGER NOT NULL,
@@ -74,12 +72,6 @@ const TABLES: &str = "
         INSERT OR IGNORE INTO mail_status_owed(message_id)
             VALUES(json_extract(NEW.record, '$.message.message_id'));
     END;";
-
-/// Admission's tables in `store`, made if missing.
-pub fn prepare(store: &Store) -> Result<()> {
-    store.db.execute_batch(TABLES)?;
-    Ok(())
-}
 
 /// One inbox row as admission reads it (`mailbox_store`'s seam).
 #[derive(Debug, Clone)]
@@ -349,32 +341,24 @@ pub fn sent(tx: &Transaction, message_id: &str, n: i64) -> Result<()> {
 /// recorded for it is owed again on every such resend
 /// ([`owed_refusals`]): each goes as an object of its own, none superseding
 /// another, and a repeat changes nothing at the sender. Nothing for a
-/// message neither admitted nor refused from that sender, or in a store
-/// without admission's tables.
+/// message neither admitted nor refused from that sender.
 pub fn resend_status(tx: &Transaction, sender_host: &str, message_id: &str) -> Result<()> {
-    let made: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='mail_status_owed')",
-        [],
-        |r| r.get(0),
+    tx.execute(
+        "INSERT OR IGNORE INTO mail_status_owed(message_id)
+        SELECT id FROM messages WHERE id=?1
+            AND json_extract(record, '$.message.sender')=?2
+            AND NOT EXISTS(SELECT 1 FROM mail_status_sent s
+                JOIN mail_outbox o ON o.n=s.outbox_n
+                WHERE s.message_id=?1 AND o.state='queued')",
+        params![
+            message_id,
+            atem_client::host_principal::host_principal(sender_host)
+        ],
     )?;
-    if made {
-        tx.execute(
-            "INSERT OR IGNORE INTO mail_status_owed(message_id)
-            SELECT id FROM messages WHERE id=?1
-                AND json_extract(record, '$.message.sender')=?2
-                AND NOT EXISTS(SELECT 1 FROM mail_status_sent s
-                    JOIN mail_outbox o ON o.n=s.outbox_n
-                    WHERE s.message_id=?1 AND o.state='queued')",
-            params![
-                message_id,
-                atem_client::host_principal::host_principal(sender_host)
-            ],
-        )?;
-        tx.execute(
-            "UPDATE mail_refusals SET owed=1 WHERE sender_host=?1 AND message_id=?2",
-            [sender_host, message_id],
-        )?;
-    }
+    tx.execute(
+        "UPDATE mail_refusals SET owed=1 WHERE sender_host=?1 AND message_id=?2",
+        [sender_host, message_id],
+    )?;
     Ok(())
 }
 

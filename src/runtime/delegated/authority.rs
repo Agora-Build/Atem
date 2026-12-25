@@ -1,6 +1,6 @@
 //! Interaction authority (design I.3.1, I.4.5; host-work-v1 §11.2
-//! "Authority"; step 4's Decision 15): who may query or cancel a
-//! delegated sender's task once it was admitted, and read its reply.
+//! "Authority"; step 4's Decision 15): who may query or cancel a task over
+//! a channel once it was admitted, and read its reply.
 //!
 //! - **The sender** ([`Caller::Sender`]): the principal and key that
 //!   enqueued it (the admission record's), with its current authority on
@@ -11,9 +11,13 @@
 //!   scope by the project the task's session belongs to,
 //!   designs/projects.md §4). A changed `control_gen` doesn't forbid
 //!   anything (a renewal, any `set_roles`), and neither does a route
-//!   change (I.4.5).
+//!   change (I.4.5). A browser grant is the sender of its own tasks: its
+//!   channel's authority is its grant's, resolved for each request (R9.6),
+//!   and the grant never changes. `local` has no channel: the sending
+//!   session and the owner's terminal ask on the host's own socket
+//!   (`collab_bridge.rs`).
 //! - **The owner** ([`Caller::Owner`]): a native member holding `control`
-//!   at the host's current head, under its own key. It reads any delegated
+//!   at the host's current head, under its own key. It reads any
 //!   task, a revoked or removed sender's included (Decision 15); what it may
 //!   do beyond reading is the bridge's (`work_query`, `reply_query`,
 //!   `work_resolve` and `work_interrupt` here).
@@ -21,7 +25,6 @@
 //!   rule, and the sender's current grant also holds `interrupt`; the
 //!   owner needs nothing more (`control` holds it).
 //!
-//! v1 tasks never come here: they keep host-work v1's caller rule.
 //! Anything refused is `forbidden`, with no detail (host-work-v1 §7: §11.6
 //! names none for it); [`Refused`] says why, for tests and logs only.
 use super::{Admission, DelegatedSender, SenderStanding};
@@ -32,7 +35,7 @@ use atem_client::membership::{MemberStatus, Membership};
 use atem_client::principal::{Authority, Need, Op, Refusal};
 use atem_client::session::host_work::digest;
 
-/// Who asks about a delegated task (design I.4.5).
+/// Who asks about a task (design I.4.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
     /// The task's sender, with its current authority.
@@ -106,7 +109,7 @@ pub struct Grounds<'a> {
 pub type Rule = fn(&str, &[u8], &Admission, &str, &Grounds<'_>) -> Result<Caller, Refused>;
 
 /// Who `caller_principal`, under the raw auth key `caller_key`, is to the
-/// delegated task admitted as `task` on session `session_id` (see the
+/// task admitted as `task` on session `session_id` (see the
 /// module doc): the sender when its current authority holds, else the owner
 /// when it is one, else refused, with the sender's own reason when it is the
 /// sender.
@@ -179,16 +182,29 @@ fn sender_authority(
                 device_id: device_id.clone(),
             },
         ),
-        DelegatedSender::Service { device_id, .. } => (
+        DelegatedSender::Service { device_id } => (
             device_id,
             Principal::Service {
                 device_id: device_id.clone(),
             },
         ),
+        // Its channel resolved the grant for this request: unexpired, not
+        // revoked, its issuer still holding `control` (R9.6), its session
+        // and ops those the task was admitted under.
+        DelegatedSender::Browser { .. } => {
+            let interrupts = task.ops_at_admission.iter().any(|op| op == "interrupt");
+            return if interrupt && !interrupts {
+                Err(Refused::NoInterrupt)
+            } else {
+                Ok(())
+            };
+        }
         // A host sender has no channel (design II.2.1): its interactions are
-        // signed envelopes (II.7), never a channel's request, so no caller
-        // here is it. The owner still reads its tasks.
-        DelegatedSender::Host { .. } => return Err(Refused::NotTheSender),
+        // signed envelopes (II.7), never a channel's request. `local` has
+        // none either. The owner still reads their tasks.
+        DelegatedSender::Host { .. } | DelegatedSender::Local => {
+            return Err(Refused::NotTheSender);
+        }
     };
     let member = at
         .list
@@ -217,7 +233,7 @@ fn sender_authority(
     Ok(())
 }
 
-/// Who a caller is to a message's delegated tasks together (`message_query`
+/// Who a caller is to a message's tasks together (`message_query`
 /// and a `message_publish` retry), from what [`interaction`] said of each:
 /// every task must let it through; a refusal that stands (`forbidden`) is
 /// answered whatever the recipients' order, before one that can't be
@@ -262,27 +278,12 @@ pub fn owner(caller_principal: &str, caller_key: &[u8], list: &Membership) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::delegated::{FeedRef, SenderClass, classify};
     use crate::session_protocol::membership::r9log::{TestLog, auth, host_now, secret};
     use atem_client::KeyProvider;
 
     const HOST: &str = "host-i";
     const S1: &str = "ses-aaaaaaaaaaaa";
     const S2: &str = "ses-bbbbbbbbbbbb";
-
-    struct Covers;
-
-    impl crate::runtime::delegated::ControlView for Covers {
-        fn standing(&self, _: &str) -> SenderStanding {
-            SenderStanding {
-                coverage: Some(FeedRef {
-                    origin: "https://station-dev.agora.build".into(),
-                    feed_id: "feed-1".into(),
-                }),
-                ..SenderStanding::default()
-            }
-        }
-    }
 
     /// Task 32 re-review N3: a message's tasks answer as one: a definitive
     /// refusal (`forbidden`) wins over one that can't be decided yet
@@ -349,28 +350,19 @@ mod tests {
 
     /// `principal`'s task as admitted on `log`'s head.
     fn admitted(log: &TestLog, principal: &str) -> Admission {
-        let (who, sender) = match principal.strip_prefix("member:") {
-            Some(id) => (
-                Principal::Native {
-                    device_id: id.into(),
-                },
-                classify(principal, &log.log, &Covers),
-            ),
-            None => (
-                Principal::Service {
-                    device_id: principal.strip_prefix("service:").unwrap().into(),
-                },
-                classify(principal, &log.log, &Covers),
-            ),
+        let who = match principal.strip_prefix("member:") {
+            Some(id) => Principal::Native {
+                device_id: id.into(),
+            },
+            None => Principal::Service {
+                device_id: principal.strip_prefix("service:").unwrap().into(),
+            },
         };
         let mut now = host_now();
         now.wall_ms = 0;
         let authority =
             Authority::resolve(&log.log, &who, None, HOST, 1, &now, &|_| false).unwrap();
-        let SenderClass::Delegated(sender) = sender else {
-            panic!("{principal} is delegated");
-        };
-        Admission::freeze(&authority, sender, log.log.head().seq)
+        Admission::freeze(&authority, &log.log).unwrap()
     }
 
     fn ask(

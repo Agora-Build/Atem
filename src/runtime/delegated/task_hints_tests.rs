@@ -171,12 +171,10 @@ fn a_cancelled_task_is_hinted_cancelled() {
     });
 }
 
-/// The store's part (designs/offline-tasks.md §4.4): an older `work` table
-/// gets the `hint_id` column when the store opens, its rows none; a hint is
-/// owed only from committed rows (an admission that rolled back tells
+/// The store's part (designs/offline-tasks.md §4.4): a hint is owed only from committed rows (an admission that rolled back tells
 /// nothing); a task of unknown outcome tells nothing (its alert hint is its
 /// own); a settling read after the task's admission was owed is one fact,
-/// settled; a v1 task never owes one.
+/// settled.
 #[test]
 fn the_store_owes_a_hint_from_committed_rows_only() {
     use crate::runtime::host_work::Store;
@@ -187,29 +185,8 @@ fn the_store_owes_a_hint_from_committed_rows_only() {
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let task = phone_task(&mut rig, &s.phone, "STORE_HINT", start + HOUR);
         let template = stored_record(&rig, &task);
-        // An older table: no column, then the store adds it.
-        let dir = root.join("older");
-        std::fs::create_dir_all(&dir).unwrap();
-        crate::runtime::worker::private_dir(&dir).unwrap();
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(dir.join("host-work.sqlite"))
-                .unwrap();
-            let db = rusqlite::Connection::open(dir.join("host-work.sqlite")).unwrap();
-            db.execute_batch(
-                "CREATE TABLE work (id TEXT PRIMARY KEY, record TEXT NOT NULL, state TEXT NOT NULL);
-                INSERT INTO work(id,record,state) VALUES('old','{}','queued');",
-            )
-            .unwrap();
-        }
+        let dir = root.join("another");
         let store = Store::open(&dir).unwrap();
-        assert_eq!(store.task_hint_id("old").unwrap(), None);
-        assert!(store.task_hint_changes().unwrap().is_empty());
         // An admission that rolled back: nothing.
         let mut record = template.clone();
         let id = uuid::Uuid::new_v4().to_string();
@@ -309,11 +286,10 @@ fn the_store_owes_a_hint_from_committed_rows_only() {
         mailed.task.task_id = mailed_id.clone();
         mailed.status.task_id = mailed_id.clone();
         mailed.status.state = WorkState::Queued;
-        mailed.delegated.as_mut().unwrap().mailbox =
-            Some(crate::runtime::delegated::MailboxProvenance {
-                object_id: uuid::Uuid::new_v4().to_string(),
-                signed_seq: 3,
-            });
+        mailed.delegated.mailbox = Some(crate::runtime::delegated::MailboxProvenance {
+            object_id: uuid::Uuid::new_v4().to_string(),
+            signed_seq: 3,
+        });
         assert!(store.enqueue(&mailed).unwrap());
         let mut rollback = template.clone();
         let rollback_id = uuid::Uuid::new_v4().to_string();
@@ -337,15 +313,16 @@ fn the_store_owes_a_hint_from_committed_rows_only() {
         ];
         want.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(facts, want);
-        // A v1 task: no hint_id, nothing owed.
-        let mut v1 = template.clone();
-        v1.delegated = None;
-        let v1_id = uuid::Uuid::new_v4().to_string();
-        v1.task.task_id = v1_id.clone();
-        v1.status.task_id = v1_id.clone();
-        v1.status.state = WorkState::Queued;
-        assert!(store.enqueue(&v1).unwrap());
-        assert_eq!(store.task_hint_id(&v1_id).unwrap(), None);
+        // This host's own task: no hint_id, nothing owed.
+        let mut own = template.clone();
+        own.principal = "local".into();
+        own.delegated = Admission::for_local(0);
+        let own_id = uuid::Uuid::new_v4().to_string();
+        own.task.task_id = own_id.clone();
+        own.status.task_id = own_id.clone();
+        own.status.state = WorkState::Queued;
+        assert!(store.enqueue(&own).unwrap());
+        assert_eq!(store.task_hint_id(&own_id).unwrap(), None);
         assert!(store.task_hint_changes().unwrap().is_empty());
     });
 }

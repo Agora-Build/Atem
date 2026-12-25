@@ -64,16 +64,16 @@ const CREATE_HOSTING_OFF: &str =
     "the device list was no longer pinned before its workspace was ready";
 /// A launch waiting for its workspace at a receipt-database fault.
 const CREATE_FAULT: &str = "the host's records failed before its workspace was ready";
-/// A launch whose workspace got ready while its sender (not a delegated
-/// one) had no channel, and none came back before its expiry.
+/// A launch whose workspace got ready while its sender (a service no feed
+/// covers) had no channel, and none came back before its expiry.
 const SENDER_AWAY: &str = "its sender wasn't connected when its workspace was ready";
-/// A launch whose sender (not a delegated one) was fenced (§H: its control
-/// generation raised) while its workspace was prepared.
+/// A launch whose sender (a service no feed covers) was fenced (§H: its
+/// control generation raised) while its workspace was prepared.
 const CONTROL_CHANGED: &str = "its sender's control changed while its workspace was prepared";
 /// A launch past its expiry, its workspace not ready.
 const EXPIRED_UNREADY: &str = "it expired before its workspace was ready";
-/// A launch past its expiry, its workspace ready, while it waited for its
-/// class or a removal's hold.
+/// A launch past its expiry, its workspace ready, while it waited for
+/// the control state to read or for a removal's hold.
 const EXPIRED_WAITING: &str = "it expired before it could start";
 /// `[workspaces] max` created workspaces exist (or are being prepared).
 const CREATED_FULL: &str = crate::runtime::workspaces::prepare::FULL;
@@ -150,16 +150,16 @@ impl From<&WorkspaceRow> for Spot {
 
 /// A launch whose workspace is being created ([`HostBridge::launch_create`]):
 /// its order, its workspace's id, and, once that is ready, the directory and
-/// its facts, while what can clear holds the launch (its sender connected,
-/// its class decided: [`HostBridge::hand_create`]).
+/// its facts, while what can clear holds the launch
+/// ([`HostBridge::hand_create`]).
 pub(in crate::runtime) struct CreateLaunch {
     order: LaunchOrder,
     id: String,
     /// Where its workspace goes (its directory once made).
     spot: PathBuf,
     ready: Option<(Resolved, DirFacts)>,
-    /// Its workspace ready, its sender (not a delegated one) had no channel
-    /// at the last hand-off: it waits for one.
+    /// Its workspace ready, its sender (a service no feed covers) had no
+    /// channel at the last hand-off: it waits for one.
     away: bool,
 }
 
@@ -822,24 +822,23 @@ impl HostBridge {
     }
 
     /// Launch `request`, its workspace ready, handed to the launcher as any
-    /// launch is ([`HostBridge::hand_launch`]), its record naming the
-    /// project read from the workspace, once its class is decided (waits
-    /// while it can't be: never a v1 launch in its place), its sender is
-    /// connected, and its caller's scope holds that project (one the scope
-    /// doesn't hold, or a project that couldn't be read for a caller scoped
-    /// to `projects`, fails it; one that can't be told until a repos
-    /// document is read waits). A delegated
-    /// sender's launch goes as accepted (no channel of its sender needed:
-    /// design I.4.3); any other is bound to its principal's current
-    /// authority on a live channel ([`HostBridge::create_sender`]: the one
-    /// it came on, or another, as after a reconnect), checked as at a new
-    /// launch, and with none it waits for one (Atem's reading, for
-    /// Astation); its principal's control generation must still be the one
-    /// it was accepted under ([`CONTROL_CHANGED`] else: a §H fence during
-    /// the preparation rejects it, whatever channel it would go on). Past
-    /// its expiry, still waiting, it fails ([`EXPIRED_UNREADY`], or with its
-    /// workspace ready [`SENDER_AWAY`] when it waited for its sender, else
-    /// [`EXPIRED_WAITING`]); its workspace stays, as any created one.
+    /// launch is ([`HostBridge::hand_launch`]), its record naming the project
+    /// read from the workspace, once its admission is decided (waits while it
+    /// can't be), its sender is connected, and its caller's scope holds that
+    /// project (one the scope doesn't hold, or a project that couldn't be read
+    /// for a caller scoped to `projects`, fails it; one that can't be told until
+    /// a repos document is read waits). A delegated sender's
+    /// launch goes as accepted (no channel of its sender needed: design I.4.3);
+    /// any other is bound to its principal's current authority on a live
+    /// channel ([`HostBridge::create_sender`]: the one it came on, or another,
+    /// as after a reconnect), checked as at a new launch, and with none it
+    /// waits for one (Atem's reading, for Astation); its principal's control
+    /// generation must still be the one it was accepted under
+    /// ([`CONTROL_CHANGED`] else: a §H fence during the preparation rejects it,
+    /// whatever channel it would go on). Past its expiry, still waiting, it
+    /// fails ([`EXPIRED_UNREADY`], or with its workspace ready [`SENDER_AWAY`]
+    /// when it waited for its sender, else [`EXPIRED_WAITING`]); its workspace
+    /// stays, as any created one.
     fn hand_create(&mut self, request: &str, now: u64) {
         let Some(create) = self.work.creates.get(request) else {
             return;
@@ -1002,7 +1001,7 @@ impl HostBridge {
 
     /// Whether a workspace's preparation job runs: a restart waits for it,
     /// as for a session starting (never for a ready workspace whose launch
-    /// waits for its sender's class, nor for one waiting for its turn).
+    /// waits, nor for one waiting for its turn).
     pub(in crate::runtime) fn creating_workspaces(&self) -> bool {
         self.work.preparing.busy()
     }

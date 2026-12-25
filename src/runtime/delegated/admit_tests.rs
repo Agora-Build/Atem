@@ -311,10 +311,13 @@ fn ad_resolved(receipt: &RecipientReceipt) -> &[WorkProgress] {
 fn ad_gate_for(rig: &LocalRig, host_id: &str) -> bool {
     use crate::runtime::delegated::gate::GateView;
     rig.bridge.start_view().gates.open_for(
-        &DelegatedSender::Host {
-            host_id: host_id.into(),
-            epoch: 1,
-        },
+        &(
+            DelegatedSender::Host {
+                host_id: host_id.into(),
+                epoch: 1,
+            },
+            None,
+        ),
         Some(ORIGIN),
     )
 }
@@ -422,7 +425,7 @@ fn a_request_is_admitted_with_its_status_in_one_commit() {
         assert_eq!(task.route, Some(accepted_route("r")));
         assert_eq!(task.status.state, WorkState::Queued);
         assert_eq!(task.task.target.session_id, rig.sid.as_str());
-        let admission = task.delegated.as_ref().expect("delegated");
+        let admission = &task.delegated;
         assert_eq!(admission.principal, "host:host-b");
         let epoch = host.s.log.log.host_membership_epoch("host-b").unwrap();
         assert_eq!(admission.host_admitted(), Some(("host-b", epoch)));
@@ -1250,7 +1253,7 @@ fn ad_task_of(
     let mut r = store.work(&id).unwrap().unwrap();
     r.principal = format!("host:{host_id}");
     r.route = Some(accepted_route("rh"));
-    r.delegated = Some(admission);
+    r.delegated = admission;
     store.save_work(&r).unwrap();
     id
 }
@@ -1622,9 +1625,7 @@ fn a_status_is_owed_at_each_change_and_supersedes_the_unstored_one() {
         ad_set_state(&rig, &ad_tasks(&rig, &late)[0], WorkState::AwaitingResult);
         rig.bridge.mail_statuses();
         let store = rig.bridge.work.store.as_ref().unwrap();
-        store
-            .settle_due(late.expires_at, Some(late.expires_at))
-            .unwrap();
+        store.settle_due(late.expires_at).unwrap();
         assert_eq!(owed(&rig), 1);
         rig.bridge.mail_statuses();
         assert_eq!(ad_one_state(&rig, &late).0, WorkState::Expired);
@@ -1806,7 +1807,7 @@ fn a_row_that_cant_be_decided_is_settled_after_bounded_tries() {
         ad_inbox_request(&rig, &message);
         ad_admit(&mut rig);
         let task = ad_tasks(&rig, &message).remove(0);
-        // Its task's record no longer reads (another build's shape).
+        // Its task can't be written.
         let db = |rig: &LocalRig, sql: &str| {
             rig.bridge
                 .work
@@ -1820,7 +1821,8 @@ fn a_row_that_cant_be_decided_is_settled_after_bounded_tries() {
         db(
             &rig,
             &format!(
-                "UPDATE work SET record='{{\"shape\":2}}' WHERE id='{}'",
+                "CREATE TRIGGER ad_task BEFORE UPDATE ON work WHEN NEW.id='{}'
+                BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
                 task.task.task_id
             ),
         );

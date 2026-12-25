@@ -1,7 +1,7 @@
-//! Delegated launches at the spawn boundary (design I.4.3, "Launches";
-//! host-work-v1 §11.6, "Launches"): a delegated sender's `host_launch` is
-//! checked against conditions 2, 2a, 3 (with `launch`), 4 and 5, and its
-//! expiry on the delegated clock, before its worker is spawned
+//! Launches at the spawn boundary (design I.4.3, "Launches"; host-work-v1
+//! §11.6, "Launches"): the `host_launch` of a native member, or of a service a
+//! feed covers, is checked against conditions 2, 2a, 3 (with `launch`), 4 and
+//! 5, and its expiry on the delegated clock, before its worker is spawned
 //! ([`launch_check`]), so a refusal there proves that nothing ran.
 //!
 //! - **A reason that can clear** (the sender held, the gate closed, a
@@ -36,14 +36,14 @@
 //!   `outcome_unknown` (§3), the restart can't tell it never reached the
 //!   launcher.
 //!
-//! Only a delegated sender's (the sender classified delegated, Decision 13):
-//! every other launch, local ones included, keeps its guard and hosting §5's
-//! rules, unchanged.
+//! Every other launch (this host's own, a service's that no feed covers)
+//! keeps its guard and hosting §5's rules.
 use super::*;
 use crate::runtime::adopt::{NotSpawned, PreSpawn, PreSpawnCheck, SpawnGuard};
+use crate::runtime::delegated::DelegatedSender;
 use crate::runtime::delegated::start::{LaunchVerdict, StartLaunch, StartView, launch_check};
 
-/// A delegated sender's launch while it hasn't started.
+/// A launch checked at the spawn boundary, while it hasn't started.
 pub(in crate::runtime) struct DelegatedLaunch {
     /// What the check reads of it.
     pub(in crate::runtime) launch: StartLaunch,
@@ -102,13 +102,11 @@ fn list_usable(view: &StartView) -> bool {
 
 impl HostBridge {
     /// The launch of `profile` by `a`, expiring at `expires_at`, with its
-    /// permit `permit`: none unless `a` is a delegated sender (its
-    /// admission record, [`HostBridge::admission`], against the profile's
-    /// scope key); else its record, the guard that fences it after the
-    /// spawn and its check at the spawn boundary. `busy` for a service
-    /// whose class can't be decided now (the control state doesn't read,
-    /// ruling T32b): never a v1 launch in its place, and the caller stores
-    /// nothing.
+    /// permit `permit`: none for a service no feed covers, or with no open
+    /// device list; else its record (with `a`'s, [`HostBridge::admission`]),
+    /// the guard that fences it after the spawn and its check at the spawn
+    /// boundary. `busy` for a service whose control state doesn't read (ruling
+    /// T32b), and the caller stores nothing.
     pub(super) fn delegated_launch(
         &self,
         a: &Sender,
@@ -118,9 +116,21 @@ impl HostBridge {
         expires_at: u64,
         permit: &Arc<AtomicBool>,
     ) -> Result<Option<(StartLaunch, SpawnGuard, PreSpawnCheck)>, &'static str> {
-        let Some(admission) = self.admission(a)? else {
+        if self.open_list().is_none() {
             return Ok(None);
+        }
+        let admission = self.admission(a)?;
+        let covered = match &admission.sender {
+            DelegatedSender::Service { .. } => self
+                .start_view()
+                .standings
+                .get(&admission.principal)
+                .is_some_and(|standing| standing.coverage.is_some()),
+            _ => true,
         };
+        if !covered {
+            return Ok(None);
+        }
         let launch = StartLaunch {
             admission,
             profile: profile.clone(),
@@ -149,7 +159,7 @@ impl HostBridge {
             profile.clone(),
             launch.workspace.clone(),
         );
-        // After the spawn, up to `start`: the fences, as a v1 launch's
+        // After the spawn, up to `start`: the fences, as every launch's
         // guard, its expiry on the delegated clock.
         let guard: SpawnGuard = Arc::new(move || {
             flag.load(Ordering::SeqCst)

@@ -53,8 +53,7 @@ fn unlock_hints(
 fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        // The rig's stand-in for a pinned list runs no custody.
-        assert!(rig.bridge.list_pinned());
+        rig.unpin();
         let mut sent = rig.app.astation_client.capture_sent_for_test();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;

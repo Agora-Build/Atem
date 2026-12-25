@@ -536,7 +536,7 @@ hour per sending agent and 8 per workflow. Result prompts are off by default.
 
 See the [runtime sample](configs/runtime.example.toml). This stage is local and
 released in v0.8.5. A paired host also runs tasks from your
-phone that keep running after the phone leaves (delegated tasks) and delivers
+phone, which keep running after the phone leaves, and delivers
 messages between agents on two Atem hosts of one account
 ([agent hosting](designs/agent-hosting.md) section 2).
 

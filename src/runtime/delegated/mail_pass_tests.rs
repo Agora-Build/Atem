@@ -315,10 +315,13 @@ fn mb_store(rig: &LocalRig) -> crate::runtime::delegated::mailbox::Observed {
 fn mb_gate(rig: &LocalRig) -> bool {
     use crate::runtime::delegated::gate::GateView;
     rig.bridge.start_view().gates.open_for(
-        &DelegatedSender::Host {
-            host_id: "host-b".into(),
-            epoch: 1,
-        },
+        &(
+            DelegatedSender::Host {
+                host_id: "host-b".into(),
+                epoch: 1,
+            },
+            None,
+        ),
         Some(ORIGIN),
     )
 }
@@ -492,7 +495,8 @@ fn a_mailbox_page_that_cant_commit_commits_nothing() {
             &mb_page(&syncs[0], 5, std::slice::from_ref(&cancel)),
         );
         assert_eq!(mb_store_cursor(&rig), Some((MB_MAILBOX.into(), 3)));
-        crate::runtime::delegated::mailbox_store::prepare(rig.bridge.work.store.as_ref().unwrap())
+        let db = &rig.bridge.work.store.as_ref().unwrap().db;
+        db.execute_batch(crate::runtime::delegated::mailbox_store::TABLES)
             .unwrap();
         mb_tick(&mut rig, &mut host, 31_000);
         let (syncs, _) = mb_out(&mut rig);

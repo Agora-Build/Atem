@@ -479,7 +479,7 @@ fn a_retired_family_gets_a_decodable_unsupported_version() {
     rig.connect("phone", phone());
     rig.attached("phone");
     let attachments = rig.engine.status().attachments;
-    let gens = rig.rt.host.control_gens();
+    let phone_gen = rig.rt.host.control_gen("member:dev-phone");
     for family in atem_client::session::wire::REMOVED_FAMILIES {
         let id = uuid::Uuid::new_v4().to_string();
         rig.send(
@@ -503,7 +503,7 @@ fn a_retired_family_gets_a_decodable_unsupported_version() {
         assert_eq!(err.re.as_deref(), Some(id.as_str()), "{family}");
     }
     assert_eq!(rig.engine.status().attachments, attachments);
-    assert_eq!(rig.rt.host.control_gens(), gens);
+    assert_eq!(rig.rt.host.control_gen("member:dev-phone"), phone_gen);
     for counter in ["dispatches", "pty_writes_remote"] {
         assert_eq!(rig.rt.counter(counter).unwrap(), json!(0), "{counter}");
     }

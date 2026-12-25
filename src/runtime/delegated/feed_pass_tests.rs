@@ -36,14 +36,13 @@ fn tells_no_native(station: &mut crate::runtime::delegated::station::Station, s:
     }
 }
 
-/// [`with_bot`] with the feeds alone deciding (no control view standing in,
-/// every gate closed, the standings the feeds'), and the host's Station
-/// link to [`ORIGIN`], up.
+/// [`with_bot`] with the feeds alone deciding (every gate closed, the standings
+/// the feeds'), and the host's Station link to [`ORIGIN`], up.
 fn fed_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> Senders {
     use crate::runtime::delegated::feeds::Feeds;
     use crate::runtime::delegated::station::{LinkKind, Station};
     let s = with_bot(rig, root, os, host_now().wall_ms + 3 * HOUR);
-    rig.bridge.work.controls = None;
+    rig.bridge.work.controls_stood_in = false;
     rig.bridge.start_view().gates = Gates::default();
     if let Feeds::Loaded(feeds) = &mut rig.bridge.work.feeds {
         feeds.publish();
@@ -232,8 +231,8 @@ fn a_page_through_the_bridge_reaches_the_start_view_at_its_commit() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let s = fed_host(&mut rig, root, &os);
-        // Never read in full yet (ruling T35d, B): unchecked, never v1.
-        assert_eq!(rig.bridge.sender_class(BOT), SenderClass::Unchecked);
+        // Never read in full yet (ruling T35d, B): unchecked.
+        assert!(rig.bridge.controls_unchecked());
         let head = s.log.log.head();
         let calls = bridge_heads(&mut rig, 1, head);
         assert_eq!(
@@ -245,9 +244,12 @@ fn a_page_through_the_bridge_reaches_the_start_view_at_its_commit() {
                 after: 0
             })]
         );
-        let native = DelegatedSender::Native {
-            device_id: "dev-phone".into(),
-        };
+        let native = (
+            DelegatedSender::Native {
+                device_id: "dev-phone".into(),
+            },
+            None,
+        );
         let fetched = |rig: &LocalRig| {
             let view = rig.bridge.start_view();
             let list = view.list.clone().unwrap();
@@ -264,22 +266,14 @@ fn a_page_through_the_bridge_reaches_the_start_view_at_its_commit() {
         let cover = own_record(&s.log, "svc-bot", ControlAction::Cover, 1);
         assert_eq!(bridge_page(&mut rig, 1, &[(1, &cover)]), []);
         let coverage = rig.bridge.start_view().standings[BOT].coverage.clone();
-        assert_eq!(coverage.map(|c| c.feed_id).as_deref(), Some(OWN_FEED));
-        let SenderClass::Delegated(DelegatedSender::Service { feed, .. }) =
-            rig.bridge.sender_class(BOT)
-        else {
-            panic!("a covered bot is delegated");
-        };
-        assert_eq!(feed.origin, ORIGIN);
+        let covering = coverage.as_ref().map(|c| (&*c.origin, &*c.feed_id));
+        assert_eq!(covering, Some((ORIGIN, OWN_FEED)));
         let view = rig.bridge.start_view();
         assert!(view.gates.open_for(&native, Some(ORIGIN)));
-        assert!(view.gates.open_for(
-            &DelegatedSender::Service {
-                device_id: "svc-bot".into(),
-                feed
-            },
-            Some(ORIGIN)
-        ));
+        let bot = DelegatedSender::Service {
+            device_id: "svc-bot".into(),
+        };
+        assert!(view.gates.open_for(&(bot, coverage), Some(ORIGIN)));
         drop(view);
         // A revoke is in the start view at its commit (ledger carry: a
         // revoked sender keeps no standing from then on).
@@ -397,6 +391,7 @@ fn the_control_feeds_status_line() {
     use atem_client::encoding::Hash32;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
+        rig.unpin();
         assert_eq!(rig.bridge.feeds_status(), None, "no list pinned");
         let os = ManualOs::at(host_now().wall_ms);
         let mut s = fed_host(&mut rig, root, &os);
@@ -516,7 +511,7 @@ fn the_control_feeds_status_line() {
         // A control state that doesn't read: the way out.
         rig.bridge.work.feeds = Feeds::Damaged;
         let line = rig.bridge.feeds_status().unwrap();
-        assert!(line.contains("no delegated task starts"), "{line}");
+        assert!(line.contains("no remote sender's task starts"), "{line}");
         assert!(line.contains("pair this host again"), "{line}");
         assert!(line.contains("host-work.sqlite"), "{line}");
     });
@@ -543,9 +538,12 @@ fn a_reset_read_once_the_link_is_back_lowers_the_cursor_before_the_gate_opens() 
         let cover = own_record(&s.log, "svc-bot", ControlAction::Cover, 1);
         let hold = own_record(&s.log, "svc-bot", ControlAction::Hold, 2);
         bridge_page(&mut rig, 2, &[(1, &cover), (2, &hold)]);
-        let native = DelegatedSender::Native {
-            device_id: "dev-phone".into(),
-        };
+        let native = (
+            DelegatedSender::Native {
+                device_id: "dev-phone".into(),
+            },
+            None,
+        );
         let open = |rig: &LocalRig| {
             rig.bridge
                 .start_view()
@@ -610,9 +608,12 @@ fn feeds_of_another_list_than_the_committed_one_take_no_page() {
                 .get(BOT)
                 .is_none_or(|s| s.coverage.is_none())
         );
-        let native = DelegatedSender::Native {
-            device_id: "dev-phone".into(),
-        };
+        let native = (
+            DelegatedSender::Native {
+                device_id: "dev-phone".into(),
+            },
+            None,
+        );
         assert!(
             !rig.bridge
                 .start_view()

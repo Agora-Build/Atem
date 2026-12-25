@@ -63,7 +63,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: MessageCommands,
     },
-    /// The owner's view of delegated tasks on this host (from your own terminal, not inside an agent session)
+    /// The owner's view of the tasks on this host (from your own terminal, not inside an agent session)
     Task {
         #[command(subcommand)]
         command: TaskCommands,
@@ -301,13 +301,13 @@ pub enum MessageCommands {
 
 #[derive(Subcommand)]
 pub enum TaskCommands {
-    /// List the delegated tasks whose outcome is unknown and unresolved: task, session, sender, reason, when
+    /// List the tasks whose outcome is unknown and unresolved: task, session, sender, reason, when
     List {
         /// Unknown outcomes nobody resolved yet
         #[arg(long, required = true)]
         unknown: bool,
     },
-    /// Resolve a delegated task of unknown outcome as the owner, on this host
+    /// Resolve a task of unknown outcome as the owner, on this host
     Resolve {
         task_id: String,
         #[command(subcommand)]

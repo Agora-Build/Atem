@@ -745,12 +745,15 @@ pub(super) fn views(
                 "SELECT task_id FROM resolutions WHERE message_id=?1
                 AND (?2 IS NULL OR session_id=?2) ORDER BY rowid",
             )?;
-            let tasks = q
+            // One whose record can't be read isn't shown.
+            let records = q
                 .query_map(params![&message_id, only], |r| r.get::<_, String>(0))?
-                .map(|id| {
-                    let r = store
-                        .work(&id?)?
-                        .ok_or_else(|| anyhow::anyhow!("missing resolved task"))?;
+                .map(|id| store.work(&id?))
+                .collect::<Result<Vec<_>>>()?;
+            let tasks = records
+                .into_iter()
+                .flatten()
+                .map(|r| {
                     let result = results::load(&store.db, &r.task.task_id)?.map(|row| ResultView {
                         context: row
                             .reply
@@ -1122,14 +1125,13 @@ mod tests {
 
     fn record(task: WorkTask, principal: &str, message: Option<MessageFrame>) -> WorkRecord {
         WorkRecord {
-            delegated: None,
+            delegated: crate::runtime::delegated::Admission::for_local(0),
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
             principal: principal.into(),
             attachment_owner: String::new(),
-            control_gen: 1,
             route: Some(crate::runtime::host_work::AcceptedRoute {
                 route_id: "backend".into(),
                 route_revision: 1,
@@ -1150,7 +1152,6 @@ mod tests {
             task,
             turn_id: None,
             user_message_id: None,
-            authorization_expires_at: None,
             message,
         }
     }

@@ -53,8 +53,8 @@ otherwise (`host feature not available`) before anything is sealed.
 
 ## 3. What the host does
 
-The checks of today's `work_interrupt` come first (`host.delegated`, a
-delegated task, the caller's authority). Then, with `rollback`:
+The checks of today's `work_interrupt` come first (`host.delegated`, the
+caller's authority). Then, with `rollback`:
 
 - **A task that started and is still running:** the Esc, as today. The
   rollback task is queued to the **same session** and runs **next**: right
@@ -83,10 +83,10 @@ says "if any".
 
 | Field | Value |
 |---|---|
-| Sender | The requester, under the checks a `work_enqueue` from it to that session would face (that it may send to the session, [messages-and-tasks.md](messages-and-tasks.md) §2, the live session at its process generation, the unresolved-outcomes limit, the admission record of a delegated sender) |
+| Sender | The requester, under the checks a `work_enqueue` from it to that session would face (that it may send to the session, [messages-and-tasks.md](messages-and-tasks.md) §2, the live session at its process generation, the unresolved-outcomes limit, its admission record) |
 | Target | The interrupted task's session and process generation |
 | Workflow | The interrupted task's |
-| Deadline | The longest a `work_enqueue` may ask for, 24 hours after acceptance on the host's wall clock, so its own deadline never cuts a rollback off half done (**Atem's choice, agreed with Astation, #120 7808168877**: the request names none) |
+| Deadline | The longest a `work_enqueue` may ask for, 24 hours after acceptance on the host's wall clock, so its own deadline never cuts a rollback off half done (**Atem's choice, agreed with Astation, #120 7808168877**: the request names none). A browser grant's ends with the grant when that is sooner |
 | Context, attachments | None |
 | Its record | `rollback_of`: the interrupted task's id. Its stored prompt is only Atem's instruction, untagged (for the chat's task mark, and for a build that doesn't know `rollback_of`), never a copy rendered with a tag |
 | Order | Next on its session: after the turn it follows, ahead of the tasks queued there. Behind an interrupted task of unknown outcome it waits, as any task does, until that task's deadline or its `work_resolve` |
@@ -170,10 +170,8 @@ before an older build runs on it.
   the task is queued and fails as any task to an ended session does. The
   client may send a rollback task of its own (`work_enqueue`) to another
   session in the same workspace.
-- **Interrupt and delegated tasks.** Phone tasks are delegated, and
-  `work_interrupt` follows the delegated rules (the sender holding
-  `interrupt`, or the owner). For a v1 task, `work_interrupt` is `forbidden`
-  as today, with or without `rollback`.
+- **Who may interrupt.** `work_interrupt`'s rule, whoever sent the task:
+  its sender holding `interrupt`, or the owner.
 - **Offline.** While the host is offline, the same request travels as an
   `interrupt` envelope with the same optional `rollback: {task_id}`
   (offline-tasks.md §1.5, on its own branch).

@@ -10,7 +10,7 @@
 //!   receipt database healthy: a record's standing is published at its
 //!   commit whatever host-work's pass does (Decision 16). A runtime started
 //!   without a pinned device list loads the feeds once one is pinned; until
-//!   then nothing syncs, services are `busy` and no delegated task starts
+//!   then nothing syncs, services are `busy` and no remote sender's task starts
 //!   (fail closed).
 //! - **Re-verification** (Task 32 review). The pending records are applied
 //!   again once at start after the load, and whenever the device list the
@@ -692,7 +692,6 @@ impl HostBridge {
     /// `revoked`, then `busy`, `revocations not yet checked`, then `busy`,
     /// `paused`.
     pub(in crate::runtime::host_bridge) fn sync_services(&mut self, cx: &mut Cx) {
-        self.read_kept();
         let unchecked = self.controls_unchecked();
         if unchecked != self.r9.services_unchecked() {
             let effects = self.r9_call(|r9, parts| r9.set_services_unchecked(unchecked, parts));
@@ -731,9 +730,7 @@ impl HostBridge {
     /// followup lost, written at the first read of the loaded state, before
     /// admission. One fenced already is known no more: nothing twice. A
     /// release lifts the refusal; nothing of before comes back. A hold
-    /// changes no delegated task here (the record's own effects did); a v1
-    /// task the service had from before its cover ends as any §H fence ends
-    /// it (`sender's authority changed`).
+    /// changes no task here (the record's own effects did).
     fn sync_held(&mut self, cx: &mut Cx) {
         if !matches!(self.work.feeds, Feeds::Loaded(_)) || self.controls_stood_in() {
             return;
@@ -771,11 +768,9 @@ impl HostBridge {
     /// (one admitted before) is fenced then, once; so is one the session
     /// host still grants `control` (Task 37 review I1, ruling T37a): its
     /// revoke's fence, a followup in memory, was lost with a run that ended
-    /// between the record's commit and its followups. Written now, durably,
-    /// it ends the service's v1 tasks as the fence would have (§11.1:
-    /// `sender's authority changed`), rather than leave them holding their
-    /// sessions until their deadlines; a service fenced already holds no
-    /// `control`, so nothing is written twice.
+    /// between the record's commit and its followups. It is written now,
+    /// durably; a service fenced already holds no `control`, so nothing is
+    /// written twice.
     fn sync_revoked(&mut self, cx: &mut Cx) {
         if !matches!(self.work.feeds, Feeds::Loaded(_)) || self.controls_stood_in() {
             return;
@@ -831,7 +826,7 @@ impl HostBridge {
     ) -> anyhow::Result<()> {
         use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
         use crate::runtime::delegated::start::Event;
-        use crate::session_protocol::host::{Immutable, Provenance, Withdrawal};
+        use crate::session_protocol::host::{Immutable, Withdrawal};
         let store = self.work.store.as_ref().unwrap();
         let Some(mut r) = store.work(task_id)? else {
             return Ok(());
@@ -873,10 +868,7 @@ impl HostBridge {
                         let immutable = Immutable {
                             target: r.task.target.clone(),
                             payload_digest: String::new(),
-                            provenance: Provenance {
-                                task_id: task_id.to_string(),
-                                sender: r.principal.clone(),
-                            },
+                            provenance: self.provenance(&r),
                         };
                         let withdrawal = self.host.withdraw(attempt_id, &immutable);
                         let effects = self.host.take_effects();
@@ -938,11 +930,11 @@ impl HostBridge {
             .join("host-work.sqlite");
         if matches!(self.work.feeds, Feeds::Damaged) {
             return Some(format!(
-                "the stored control state doesn't read; no delegated task starts. Restore {} from a backup, or pair this host again (a new identity starts a fresh store), then run `atem runtime restart`; services are refused (busy) until it reads",
+                "the stored control state doesn't read; no remote sender's task starts. Restore {} from a backup, or pair this host again (a new identity starts a fresh store), then run `atem runtime restart`; services are refused (busy) until it reads",
                 store.display()
             ));
         }
-        let station = self.station.as_ref().filter(|_| self.keeps_controls())?;
+        let station = self.station.as_ref().filter(|_| self.work.kept.is_some())?;
         let view = self.start_view();
         let list = view.list.as_ref();
         let deferred = list.is_some_and(|l| l.deferred.is_some());
