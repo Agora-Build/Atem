@@ -322,7 +322,9 @@ fn the_builder_sets_the_counter_and_says_the_confirmation() {
                     Err(refusal) => {
                         unchecked += 1;
                         assert_eq!(refusal.code(), "signer_not_manager", "{name}");
-                        !(lock.locked && !lock.auto)
+                        // Its flags aren't trusted: only `locked` set with
+                        // `auto` clear is routine.
+                        !lock.locked || lock.auto
                     }
                 };
                 assert_eq!(
