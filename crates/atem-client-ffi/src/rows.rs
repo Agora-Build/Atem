@@ -5,16 +5,15 @@
 //! - `row_scope_*` make a [`RowScopeData`], the four members of a row as
 //!   they travel; `row_scope_check` reads a row's strictly. Every call that
 //!   takes one reads it so.
-//! - `fact_seal`, `fact_open`, `fact_hash_matches`, `same_fact`: a memory
-//!   fact.
+//! - `fact_seal`, `fact_open`: a memory fact.
 //! - `skill_seal`, `skill_open`: a skill version's files, in the `e1-text`
 //!   form (`files_encoding`), and its hash. The scope and the version are
 //!   part of what a file is sealed for: seal the files again for another.
 //! - `vault_summary_seal`, `vault_summary_open`, `vault_entry_seal`,
 //!   `vault_entry_open`: a vault's texts, sealed for the vault's id.
-//! - `repo_directory_summary`, `is_repo_directory`,
-//!   `repo_directory_entry_seal`, `repo_directory_read`: the reserved
-//!   global vault that names the hashes `repo` scopes carry.
+//! - `repo_directory_summary`, `repo_directory_entry_seal`,
+//!   `repo_directory_read`: the reserved global vault that names the hashes
+//!   `repo` scopes carry.
 //!
 //! The `Vec` a key arrives in and every plain argument are wiped before the
 //! call returns; an opened text is the app's to wipe. Every refusal is
@@ -111,10 +110,9 @@ record! {
 record! {
     /// The directory of repo names as read.
     pub struct RepoDirectoryData {
-        /// Each repo key (or a `local:` folder's) by its hash, the `repo`
-        /// of a scope.
+        /// Each repo key by its hash, the `repo` of a scope.
         pub names: HashMap<String, String>,
-        /// The entries skipped: they don't open or hold no name.
+        /// The entries skipped: they don't open or hold no repo key.
         pub skipped: u32,
     }
 }
@@ -144,13 +142,6 @@ pub fn row_scope_project(project_id: String) -> Result<RowScopeData> {
 pub fn row_scope_repo(kid: String, account_key: Vec<u8>, repo_key: String) -> Result<RowScopeData> {
     let key = self::account_key(account_key)?;
     Ok(RowScope::for_repo(&kid, &key, &repo_key)?.into())
-}
-
-/// One repo's scope, by the hash another row or the directory of repo names
-/// gives.
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn row_scope_repo_hash(repo: String) -> Result<RowScopeData> {
-    Ok(RowScope::for_repo_hash(&repo)?.into())
 }
 
 /// Reads a row's four scope fields strictly.
@@ -186,35 +177,6 @@ pub fn fact_open(kid: String, account_key: Vec<u8>, id: String, content: String)
     let key = self::account_key(account_key)?;
     let mut plain = fact::open(|k| (k == kid).then_some(&*key), &id, &content)?;
     Ok(std::mem::take(&mut *plain))
-}
-
-/// Whether a row's `content_hash` is its own plain `content`'s.
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn fact_hash_matches(
-    kid: String,
-    account_key: Vec<u8>,
-    content: String,
-    content_hash: String,
-) -> Result<bool> {
-    let content = Zeroizing::new(content);
-    let key = self::account_key(account_key)?;
-    Ok(fact::hash_matches(&kid, &key, &content, &content_hash)?)
-}
-
-/// Whether two facts' rows are the same fact: equal scope fields and
-/// `content_hash`.
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn same_fact(
-    scope: RowScopeData,
-    content_hash: String,
-    other_scope: RowScopeData,
-    other_content_hash: String,
-) -> Result<bool> {
-    let (scope, other_scope) = (scope.read()?, other_scope.read()?);
-    Ok(fact::same(
-        (&scope, &content_hash),
-        (&other_scope, &other_content_hash),
-    ))
 }
 
 /// Seals the files of the skill `name` at `version`, each path and each
@@ -330,14 +292,7 @@ pub fn repo_directory_summary() -> String {
     directory::SUMMARY.into()
 }
 
-/// Whether an opened `summary` is the directory's.
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn is_repo_directory(summary: String) -> bool {
-    directory::is_directory(&summary)
-}
-
-/// Seals the directory's entry for one repo key (a remote's `host/path`, or
-/// a `local:` folder's), `id` the directory vault's.
+/// Seals the directory's entry for one repo key, `id` the directory vault's.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn repo_directory_entry_seal(
     kid: String,
@@ -350,9 +305,9 @@ pub fn repo_directory_entry_seal(
     Ok(directory::seal_name(&kid, &key, &id, &repo_key)?)
 }
 
-/// Reads the directory vault `id`'s sealed `entries`: each name by its hash
-/// under the account key `kid` names. An entry that doesn't open or holds no
-/// name is skipped and counted.
+/// Reads the directory vault `id`'s sealed `entries`: each repo key by its
+/// hash under the account key `kid` names. An entry that doesn't open or
+/// holds no repo key is skipped and counted.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn repo_directory_read(
     kid: String,

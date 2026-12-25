@@ -90,11 +90,7 @@ fn scopes_are_built_and_read() {
             "global" => row_scope_global(),
             "host" => row_scope_host(want.host.clone()).unwrap(),
             "project" => row_scope_project(want.project.clone()).unwrap(),
-            _ => {
-                let by_hash = row_scope_repo_hash(want.repo.clone()).unwrap();
-                assert_eq!(by_hash, want);
-                row_scope_repo(kid.clone(), key.clone(), s(&c["repo_key"])).unwrap()
-            }
+            _ => row_scope_repo(kid.clone(), key.clone(), s(&c["repo_key"])).unwrap(),
         };
         assert_eq!(built, want, "{}", c["name"]);
         row_scope_check(want).unwrap();
@@ -106,7 +102,7 @@ fn scopes_are_built_and_read() {
         let sealed = fact_seal(kid, key, "mem-1".into(), scope, "text".into());
         assert_refused(sealed, "bad_row", &c["name"]);
     }
-    for repo_key in list(&file["repo_scopes_refused"]) {
+    for repo_key in list(&file["repo_keys_refused"]) {
         let got = row_scope_repo(kid.clone(), key.clone(), s(repo_key));
         assert_refused(got, "bad_row", repo_key);
     }
@@ -120,7 +116,7 @@ fn facts_are_sealed_hashed_and_opened() {
     let current = Key::of(&file);
     let (kid, key) = current.get();
     let c = &file["fact"];
-    let (id, content, hash) = (s(&c["id"]), s(&c["content"]), s(&c["content_hash"]));
+    let (id, content) = (s(&c["id"]), s(&c["content"]));
     let text = s(&c["sealed"]["text"]);
     let opened = fact_open(kid.clone(), key.clone(), id.clone(), text);
     assert_eq!(opened.unwrap(), content);
@@ -129,25 +125,12 @@ fn facts_are_sealed_hashed_and_opened() {
         key.clone(),
         id.clone(),
         scope(&c["scope"]),
-        content.clone(),
+        content,
     )
     .unwrap();
-    assert_eq!(sealed.content_hash, hash);
+    assert_eq!(sealed.content_hash, s(&c["content_hash"]));
     assert_eq!(sealed.scope, scope(&c["scope"]));
     current.assert_bound(sealed.content, &c["sealed"]);
-    for (content, own) in [(content, true), ("another".into(), false)] {
-        let got = fact_hash_matches(kid.clone(), key.clone(), content, hash.clone());
-        assert_eq!(got.unwrap(), own);
-    }
-    for other in list(&file["same_fact"]) {
-        let same = same_fact(
-            scope(&c["scope"]),
-            hash.clone(),
-            scope(&other["scope"]),
-            s(&other["content_hash"]),
-        );
-        assert_eq!(Some(same.unwrap()), other["same"].as_bool());
-    }
     let empty = fact_seal(kid, key, id, scope(&c["scope"]), String::new());
     assert_refused(empty, "bad_row", &"empty".into());
 }
@@ -217,7 +200,6 @@ fn vaults_and_the_directory_are_sealed_and_opened() {
         let c = &file[name];
         let (id, summary) = (s(&c["id"]), &c["summary"]);
         let plain = s(&summary["plain"]);
-        assert_eq!(is_repo_directory(plain.clone()), directory);
         assert_eq!(plain == repo_directory_summary(), directory);
         let text = s(&summary["sealed"]["text"]);
         let opened = vault_summary_open(kid.clone(), key.clone(), id.clone(), text);
@@ -245,9 +227,9 @@ fn vaults_and_the_directory_are_sealed_and_opened() {
     let names = list(&c["read"]["names"]).iter();
     let names: HashMap<_, _> = names.map(|n| (s(&n["repo"]), s(&n["name"]))).collect();
     assert_eq!(read.names, names);
-    for name in list(&file["directory_names_refused"]) {
-        let got = repo_directory_entry_seal(kid.clone(), key.clone(), id.clone(), s(name));
-        assert_refused(got, "bad_row", name);
+    for text in list(&file["repo_keys_refused"]) {
+        let got = repo_directory_entry_seal(kid.clone(), key.clone(), id.clone(), s(text));
+        assert_refused(got, "bad_row", text);
     }
     for c in list(&file["texts_refused"]) {
         let open = match &*s(&c["row"]) {

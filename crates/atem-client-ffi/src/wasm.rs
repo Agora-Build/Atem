@@ -6923,12 +6923,6 @@ pub fn row_scope_repo(kid: String, account_key: Vec<u8>, repo_key: String) -> Js
     ok(crate::rows::row_scope_repo(kid, account_key, repo_key))
 }
 
-/// One repo's scope, by its hash.
-#[wasm_bindgen(js_name = rowScopeRepoHash)]
-pub fn row_scope_repo_hash(repo: String) -> JsResult<JsValue> {
-    ok(crate::rows::row_scope_repo_hash(repo))
-}
-
 /// Reads a row's four scope fields strictly.
 #[wasm_bindgen(js_name = rowScopeCheck)]
 pub fn row_scope_check(scope: JsValue) -> JsResult<()> {
@@ -6962,38 +6956,6 @@ pub fn fact_open(
     content: String,
 ) -> JsResult<String> {
     err(crate::rows::fact_open(kid, account_key, id, content))
-}
-
-/// Whether a row's `contentHash` is its own plain `content`'s.
-#[wasm_bindgen(js_name = factHashMatches)]
-pub fn fact_hash_matches(
-    kid: String,
-    account_key: Vec<u8>,
-    content: String,
-    content_hash: String,
-) -> JsResult<bool> {
-    err(crate::rows::fact_hash_matches(
-        kid,
-        account_key,
-        content,
-        content_hash,
-    ))
-}
-
-/// Whether two facts' rows are the same fact.
-#[wasm_bindgen(js_name = sameFact)]
-pub fn same_fact(
-    scope: JsValue,
-    content_hash: String,
-    other_scope: JsValue,
-    other_content_hash: String,
-) -> JsResult<bool> {
-    err(crate::rows::same_fact(
-        row_scope(scope)?,
-        content_hash,
-        row_scope(other_scope)?,
-        other_content_hash,
-    ))
 }
 
 /// Seals and hashes a skill version's `files` (`[{path, bytes}]`):
@@ -7094,12 +7056,6 @@ pub fn vault_entry_open(
 #[wasm_bindgen(js_name = repoDirectorySummary)]
 pub fn repo_directory_summary() -> String {
     crate::rows::repo_directory_summary()
-}
-
-/// Whether an opened `summary` is the directory's.
-#[wasm_bindgen(js_name = isRepoDirectory)]
-pub fn is_repo_directory(summary: String) -> bool {
-    crate::rows::is_repo_directory(summary)
 }
 
 /// Seals the directory's entry for one repo key.

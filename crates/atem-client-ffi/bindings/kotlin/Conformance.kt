@@ -5634,7 +5634,6 @@ fun main(args: Array<String>) {
                 else -> rowScopeRepo(rwKid, rwK(), c["repo_key"].s())
             }
             eq(built, want, c["name"].s())
-            if (want.scope == "repo") eq(rowScopeRepoHash(want.repo), want)
             rowScopeCheck(want)
         }
         for (c in rw["scopes_refused"].arr()) {
@@ -5642,23 +5641,18 @@ fun main(args: Array<String>) {
             eq(fieldCode { rowScopeCheck(scope) }, "bad_row", c["name"].s())
             eq(fieldCode { factSeal(rwKid, rwK(), "mem-1", scope, "text") }, "bad_row", c["name"].s())
         }
-        for (key in rw["repo_scopes_refused"].arr()) eq(fieldCode { rowScopeRepo(rwKid, rwK(), key.s()) }, "bad_row", key.s())
+        for (key in rw["repo_keys_refused"].arr()) eq(fieldCode { rowScopeRepo(rwKid, rwK(), key.s()) }, "bad_row", key.s())
         eq(fieldCode { rowScopeRepo(rwKid, ByteArray(31), "github.com/a/b") }, "bad_key")
     }
     check("rows: a fact, sealed, hashed and opened") {
         val c = rw["fact"]
-        val (id, content, hash) = listOf(c["id"].s(), c["content"].s(), c["content_hash"].s())
+        val (id, content) = c["id"].s() to c["content"].s()
         val scope = rowScope(c["scope"])
         eq(factOpen(rwKid, rwK(), id, c["sealed"]["text"].s()), content)
         val sealed = factSeal(rwKid, rwK(), id, scope, content)
         eq(sealed.scope, scope)
-        eq(sealed.contentHash, hash)
+        eq(sealed.contentHash, c["content_hash"])
         boundAs(sealed.content, c["sealed"])
-        eq(factHashMatches(rwKid, rwK(), content, hash), true)
-        eq(factHashMatches(rwKid, rwK(), "another", hash), false)
-        for (other in rw["same_fact"].arr()) {
-            eq(sameFact(scope, hash, rowScope(other["scope"]), other["content_hash"].s()), other["same"], other["name"].s())
-        }
         eq(fieldCode { factSeal(rwKid, rwK(), id, scope, "") }, "bad_row")
     }
     check("rows: a skill version, sealed, hashed and opened") {
@@ -5691,7 +5685,7 @@ fun main(args: Array<String>) {
             val c = rw[name]
             val directory = name == "directory"
             val (id, summary) = c["id"].s() to c["summary"]["plain"].s()
-            eq(isRepoDirectory(summary) to (summary == repoDirectorySummary()), directory to directory)
+            eq(summary == repoDirectorySummary(), directory)
             eq(vaultSummaryOpen(rwKid, rwK(), id, c["summary"]["sealed"]["text"].s()), summary)
             boundAs(vaultSummarySeal(rwKid, rwK(), id, summary), c["summary"]["sealed"])
             for (entry in c["entries"].arr()) {
@@ -5706,8 +5700,8 @@ fun main(args: Array<String>) {
         val got = repoDirectoryRead(rwKid, rwK(), id, read["entries"].arr().map { it.s() })
         eq(got.names, read["names"].arr().associate { it["repo"].s() to it["name"].s() })
         eq(got.skipped, read["skipped"].l().toUInt())
-        for (name in rw["directory_names_refused"].arr()) {
-            eq(fieldCode { repoDirectoryEntrySeal(rwKid, rwK(), id, name.s()) }, "bad_row", name.s())
+        for (key in rw["repo_keys_refused"].arr()) {
+            eq(fieldCode { repoDirectoryEntrySeal(rwKid, rwK(), id, key.s()) }, "bad_row", key.s())
         }
         for (c in rw["texts_refused"].arr()) {
             val (kid, record, text) = listOf(c["kid"].s(), c["id"].s(), c["text"].s())

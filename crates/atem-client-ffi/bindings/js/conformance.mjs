@@ -4875,7 +4875,7 @@ const rowRefused = (f, code, what) => eq(refusal("field", f)[0], code, what);
 const boundAs = (text, listed) => eq(hex(m.fieldOpen(rwKid, rwK(), listed.record, listed.field, text)), listed.plain_hex);
 check("rows: the four scope fields, built, read and refused", () => {
   for (const c of rw.scopes) {
-    const { scope, host, project, repo } = c.scope;
+    const { scope, host, project } = c.scope;
     const built = {
       global: () => m.rowScopeGlobal(),
       host: () => m.rowScopeHost(host),
@@ -4883,14 +4883,13 @@ check("rows: the four scope fields, built, read and refused", () => {
       repo: () => m.rowScopeRepo(rwKid, rwK(), c.repo_key),
     }[scope]();
     same(built, c.scope, c.name);
-    if (scope === "repo") same(m.rowScopeRepoHash(repo), c.scope);
     m.rowScopeCheck(c.scope);
   }
   for (const c of rw.scopes_refused) {
     rowRefused(() => m.rowScopeCheck(c.scope), "bad_row", c.name);
     rowRefused(() => m.factSeal(rwKid, rwK(), "mem-1", c.scope, "text"), "bad_row", c.name);
   }
-  for (const key of rw.repo_scopes_refused) rowRefused(() => m.rowScopeRepo(rwKid, rwK(), key), "bad_row", key);
+  for (const key of rw.repo_keys_refused) rowRefused(() => m.rowScopeRepo(rwKid, rwK(), key), "bad_row", key);
   rowRefused(() => m.rowScopeRepo(rwKid, new Uint8Array(31), "github.com/a/b"), "bad_key");
 });
 check("rows: a fact, sealed, hashed and opened", () => {
@@ -4900,9 +4899,6 @@ check("rows: a fact, sealed, hashed and opened", () => {
   same(sealed.scope, c.scope);
   eq(sealed.contentHash, c.content_hash);
   boundAs(sealed.content, c.sealed);
-  eq(m.factHashMatches(rwKid, rwK(), c.content, c.content_hash), true);
-  eq(m.factHashMatches(rwKid, rwK(), "another", c.content_hash), false);
-  for (const o of rw.same_fact) eq(m.sameFact(c.scope, c.content_hash, o.scope, o.content_hash), o.same, o.name);
   rowRefused(() => m.factSeal(rwKid, rwK(), c.id, c.scope, ""), "bad_row");
 });
 check("rows: a skill version, sealed, hashed and opened", () => {
@@ -4928,7 +4924,7 @@ check("rows: a vault and the directory of repo names", () => {
   for (const c of [rw.vault, rw.directory]) {
     const directory = c === rw.directory;
     const summary = c.summary.plain;
-    eq([m.isRepoDirectory(summary), summary === m.repoDirectorySummary()], [directory, directory]);
+    eq(summary === m.repoDirectorySummary(), directory);
     eq(m.vaultSummaryOpen(rwKid, rwK(), c.id, c.summary.sealed.text), summary);
     boundAs(m.vaultSummarySeal(rwKid, rwK(), c.id, summary), c.summary.sealed);
     const seal = directory ? m.repoDirectoryEntrySeal : m.vaultEntrySeal;
@@ -4941,9 +4937,7 @@ check("rows: a vault and the directory of repo names", () => {
   const got = m.repoDirectoryRead(rwKid, rwK(), id, read.entries);
   same(got.names, Object.fromEntries(read.names.map((n) => [n.repo, n.name])));
   eq(got.skipped, read.skipped);
-  for (const name of rw.directory_names_refused) {
-    rowRefused(() => m.repoDirectoryEntrySeal(rwKid, rwK(), id, name), "bad_row", name);
-  }
+  for (const key of rw.repo_keys_refused) rowRefused(() => m.repoDirectoryEntrySeal(rwKid, rwK(), id, key), "bad_row", key);
   const open = { fact: m.factOpen, summary: m.vaultSummaryOpen, entry: m.vaultEntryOpen };
   for (const c of rw.texts_refused) rowRefused(() => open[c.row](c.kid, rwK(c.kid), c.id, c.text), c.code, c.name);
 });

@@ -46,20 +46,3 @@ pub fn open<'a>(
 ) -> Result<Zeroizing<String>, RowRefusal> {
     utf8(open_field(key_of, id, FIELD, content)?)
 }
-
-/// Whether a row's `content_hash` is its own plain `content`'s, under `key`,
-/// the `K` generation `kid`.
-pub fn hash_matches(
-    kid: &str,
-    key: &[u8; 32],
-    content: &str,
-    content_hash: &str,
-) -> Result<bool, RowRefusal> {
-    Ok(keyed_hash(kid, key, content.as_bytes())? == content_hash)
-}
-
-/// Whether two facts, each its scope and its `content_hash`, are the same
-/// fact.
-pub fn same(a: (&RowScope, &str), b: (&RowScope, &str)) -> bool {
-    a == b
-}

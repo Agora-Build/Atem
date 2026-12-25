@@ -6651,9 +6651,7 @@ final class ConformanceTests: XCTestCase {
                 case "global": built = rowScopeGlobal()
                 case "host": built = try rowScopeHost(atemId: want.host)
                 case "project": built = try rowScopeProject(projectId: want.project)
-                default:
-                    built = try rowScopeRepo(kid: rwKid, accountKey: rwKey, repoKey: s(c["repo_key"]))
-                    try eq(try rowScopeRepoHash(repo: want.repo), want)
+                default: built = try rowScopeRepo(kid: rwKid, accountKey: rwKey, repoKey: s(c["repo_key"]))
                 }
                 try eq(built, want, s(c["name"]))
                 try rowScopeCheck(scope: want)
@@ -6664,26 +6662,20 @@ final class ConformanceTests: XCTestCase {
                 let sealed = try fieldCode { _ = try factSeal(kid: rwKid, accountKey: rwKey, id: "mem-1", scope: scope, content: "text") }
                 try eq(sealed, "bad_row", s(c["name"]))
             }
-            for key in a(rw["repo_scopes_refused"]).map({ s($0) }) {
+            for key in a(rw["repo_keys_refused"]).map({ s($0) }) {
                 try eq(try fieldCode { _ = try rowScopeRepo(kid: rwKid, accountKey: rwKey, repoKey: key) }, "bad_row", key)
             }
             try eq(try fieldCode { _ = try rowScopeRepo(kid: rwKid, accountKey: Data(count: 31), repoKey: "github.com/a/b") }, "bad_key")
         }
         check("rows: a fact, sealed, hashed and opened") {
             let c = o(rw["fact"])
-            let (id, content, hash) = (s(c["id"]), s(c["content"]), s(c["content_hash"]))
+            let (id, content) = (s(c["id"]), s(c["content"]))
             let scope = rowScope(c["scope"])
             try eq(try factOpen(kid: rwKid, accountKey: rwKey, id: id, content: sealedText(c["sealed"])), content)
             let sealed = try factSeal(kid: rwKid, accountKey: rwKey, id: id, scope: scope, content: content)
             try eq(sealed.scope, scope)
-            try eq(sealed.contentHash, hash)
+            try eq(sealed.contentHash, s(c["content_hash"]))
             try boundAs(sealed.content, c["sealed"])
-            try eq(try factHashMatches(kid: rwKid, accountKey: rwKey, content: content, contentHash: hash), true)
-            try eq(try factHashMatches(kid: rwKid, accountKey: rwKey, content: "another", contentHash: hash), false)
-            for other in a(rw["same_fact"]).map(o) {
-                let same = try sameFact(scope: scope, contentHash: hash, otherScope: rowScope(other["scope"]), otherContentHash: s(other["content_hash"]))
-                try eq(same, other["same"] as! Bool, s(other["name"]))
-            }
             try eq(try fieldCode { _ = try factSeal(kid: rwKid, accountKey: rwKey, id: id, scope: scope, content: "") }, "bad_row")
         }
         check("rows: a skill version, sealed, hashed and opened") {
@@ -6723,7 +6715,6 @@ final class ConformanceTests: XCTestCase {
                 let id = s(c["id"])
                 let listed = o(c["summary"])
                 let summary = s(listed["plain"])
-                try eq(isRepoDirectory(summary: summary), directory)
                 try eq(summary == repoDirectorySummary(), directory)
                 try eq(try vaultSummaryOpen(kid: rwKid, accountKey: rwKey, id: id, text: sealedText(listed["sealed"])), summary)
                 try boundAs(try vaultSummarySeal(kid: rwKid, accountKey: rwKey, id: id, summary: summary), listed["sealed"])
@@ -6743,8 +6734,8 @@ final class ConformanceTests: XCTestCase {
             for n in a(read["names"]).map(o) { names[s(n["repo"])] = s(n["name"]) }
             try eq(got.names, names)
             try eq(UInt64(got.skipped), u(read["skipped"]))
-            for name in a(rw["directory_names_refused"]).map({ s($0) }) {
-                try eq(try fieldCode { _ = try repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, repoKey: name) }, "bad_row", name)
+            for key in a(rw["repo_keys_refused"]).map({ s($0) }) {
+                try eq(try fieldCode { _ = try repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, repoKey: key) }, "bad_row", key)
             }
             for c in a(rw["texts_refused"]).map(o) {
                 let (kid, record, text) = (s(c["kid"]), s(c["id"]), s(c["text"]))

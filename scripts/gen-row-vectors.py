@@ -247,23 +247,6 @@ def open_skill(kid, key, record, files):
     return opened
 
 
-def plain_text(text):
-    """1 to 256 bytes, not blank, no Cc, Cf, Zl or Zp character."""
-    hidden = ("Cc", "Cf", "Zl", "Zp")
-    return 1 <= len(text.encode()) <= 256 and text.strip(WHITE_SPACE) != "" and not any(unicodedata.category(c) in hidden for c in text)
-
-
-def directory_name_ok(name):
-    """The two forms of key a directory entry holds."""
-    if len(name.encode()) > 1024 or name.startswith("h1."):
-        return False
-    if name.startswith("local:"):
-        folder = name[6:]
-        return folder.strip(WHITE_SPACE) == folder and "/" not in folder and plain_text(folder)
-    lower = not re.search(r"[A-Z]", name) and not any(c in WHITE_SPACE for c in name)
-    return "/" in name and lower and all(map(plain_text, name.split("/")))
-
-
 def read_directory(kid, key, record, texts):
     names, skipped = {}, 0
     for text in texts:
@@ -271,7 +254,7 @@ def read_directory(kid, key, record, texts):
             name = open_text(kid, key, record, "content", text)
         except Refused:
             name = ""
-        if directory_name_ok(name):
+        if repo_key_ok(name):
             names[keyed_hash(kid, key, name.encode())] = name
         else:
             skipped += 1
@@ -374,19 +357,27 @@ def make(out):
         fields = {**scope_of("global"), "scope": kind, **fields}
         refused_as("bad_row", name, read_scope, fields)
         scopes_refused.append({"name": name, "scope": fields})
-    repo_scopes_refused = ["", "local:atem", "atem", "github.com/Agora-Build/atem", "git@github.com:agora-build/atem.git", a_hash]
-    for repo_key in repo_scopes_refused:
+    # What is no repo key names no repo scope and no entry of the directory.
+    repo_keys_refused = [
+        "",
+        "atem",
+        "a sentence",
+        "local:atem",
+        "github.com/Agora-Build/atem",
+        "github.com//agora-build/atem",
+        "github.com/agora-build/atem.git",
+        "github.com:22/agora-build/atem",
+        "user:token@github.com/agora-build/atem",
+        "git@github.com:agora-build/atem.git",
+        "github.com/a b",
+        "github.com/a\u200bb",
+        a_hash,
+    ]
+    for repo_key in repo_keys_refused:
         refused_as("bad_row", repo_key, repo_scope, KID, KEY, repo_key)
 
     content = "The Station listens on port 3000 \u2014 d\u00e9ploy\u00e9."
     fact = {"id": FACT, "scope": scopes[3]["scope"], "content": content, "sealed": sealed("fact", FACT, "content", content), "content_hash": keyed_hash(KID, KEY, content.encode())}
-    other_hash = keyed_hash(KID, KEY, b"another fact")
-    same_fact = [
-        {"name": "the_same", "scope": fact["scope"], "content_hash": fact["content_hash"], "same": True},
-        {"name": "another_text", "scope": fact["scope"], "content_hash": other_hash, "same": False},
-        {"name": "another_scope", "scope": scope_of("global"), "content_hash": fact["content_hash"], "same": False},
-        {"name": "another_repo", "scope": repo_scope(KID, KEY, "github.com/agora-build/astation"), "content_hash": fact["content_hash"], "same": False},
-    ]
 
     scope, skill_name, version = scopes[2]["scope"], "deploy", 3
     record = skill_record(scope, skill_name, version)
@@ -441,13 +432,13 @@ def make(out):
 
     notes = vault(VAULT, "Release notes, v0.20.0", ["First: update the Station.", "Then the apps \u2192 the hosts."])
     summary, first = notes["summary"]["sealed"]["text"], notes["entries"][0]["sealed"]["text"]
-    keys = [ATEM, "local:My Project"]
+    keys = [ATEM, "gitlab.example/tools/build"]
     directory = vault(REPOS_VAULT, DIRECTORY, keys)
-    assert all(map(directory_name_ok, keys))
+    assert all(map(repo_key_ok, keys))
     texts = [e["sealed"]["text"] for e in directory["entries"]] + [
-        # The same key again (each seal has its own nonce) is no other name.
+        # The same key again (each seal has its own nonce) is no second one.
         sealed("directory/again", REPOS_VAULT, "content", ATEM)["text"],
-        sealed("directory/not_a_key", REPOS_VAULT, "content", "plain sentence")["text"],
+        sealed("directory/not_a_key", REPOS_VAULT, "content", "local:atem")["text"],
         sealed("directory/another_kid", REPOS_VAULT, "content", ATEM, OTHER_KID)["text"],
         directory["summary"]["sealed"]["text"],
         "",
@@ -455,8 +446,6 @@ def make(out):
     names, skipped = read_directory(KID, KEY, REPOS_VAULT, texts)
     assert sorted(names.values()) == sorted(keys) and skipped == 4
     directory["read"] = {"entries": texts, "names": [{"repo": h, "name": names[h]} for h in sorted(names)], "skipped": skipped}
-    directory_names_refused = ["", "atem", "a sentence", "github.com/Agora-Build/atem", "github.com//atem", "github.com/a b", "local:", "local:a/b", "local: atem", "github.com/a\u200bb", a_hash, f"h/{'a' * 257}"]
-    assert not any(map(directory_name_ok, directory_names_refused))
 
     texts_refused = []
     for name, row_kind, code, kid, record, text in [
@@ -484,15 +473,13 @@ def make(out):
         },
         "scopes": scopes,
         "scopes_refused": scopes_refused,
-        "repo_scopes_refused": repo_scopes_refused,
+        "repo_keys_refused": repo_keys_refused,
         "fact": fact,
-        "same_fact": same_fact,
         "skill": skill,
         "skills_refused": skills_refused,
         "skill_seals_refused": skill_seals_refused,
         "vault": notes,
         "directory": directory,
-        "directory_names_refused": directory_names_refused,
         "texts_refused": texts_refused,
     }
 

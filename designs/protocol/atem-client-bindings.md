@@ -1801,20 +1801,17 @@ carries them.
 |---|---|
 | `row_scope_global()` | the `global` scope |
 | `row_scope_host(atem_id)`, `row_scope_project(project_id)` | a host's, a project's |
-| `row_scope_repo(kid, account_key, repo_key)` | a repo's, by its repo key (`repo_key_of_remote`), hashed under the account key; a `local:` key is refused, since such a folder has no repo |
-| `row_scope_repo_hash(repo)` | a repo's, by the hash another row or the directory gives |
+| `row_scope_repo(kid, account_key, repo_key)` | a repo's, by its repo key (`repo_key_of_remote`), hashed under the account key; anything else is refused, a `local:` key too, since such a folder has no repo |
 | `row_scope_check(scope)` | nothing, or the refusal of a row whose four fields don't fit the contract's table. Every call below that takes a scope checks it the same way |
 | `fact_seal(kid, account_key, id, scope, content)` | `SealedFactData{scope, content, content_hash}`, what the fact's row carries: `content` sealed for the fact's id, `content_hash` the keyed hash of the exact text. Empty `content` is refused |
 | `fact_open(kid, account_key, id, content)` | the plain text; a deleted fact's blank `content` is `""` |
-| `fact_hash_matches(kid, account_key, content, content_hash)` | whether a row's `content_hash` is its own plain `content`'s |
-| `same_fact(scope, content_hash, other_scope, other_content_hash)` | whether two rows are the same fact: equal scope fields and `content_hash`, under one account key |
 | `skill_seal(kid, account_key, scope, name, version, files)` | `SealedSkillData{files, content_hash}` for `files`, a list of `SkillFileData{path, bytes}`. The result's `files` is the row's own object, each sealed path with its sealed file (`""` for an empty one), sent with `files_encoding: "e1-text"`. A path given twice and an empty path are refused |
 | `skill_open(kid, account_key, scope, name, version, files)` | the plain files by path, from an `e1-text` row's `files`. Refused: a path or a file that isn't sealed, two paths that open to one |
 | `vault_summary_seal(kid, account_key, id, summary)`, `vault_summary_open(kid, account_key, id, text)` | a vault's summary, sealed for the vault's id |
 | `vault_entry_seal(kid, account_key, id, content)`, `vault_entry_open(kid, account_key, id, text)` | an entry's content, sealed for the vault's id |
-| `repo_directory_summary()`, `is_repo_directory(summary)` | the summary of the reserved vault that names repo hashes (`atem.repos`), and whether an opened summary is it |
-| `repo_directory_entry_seal(kid, account_key, id, repo_key)` | the directory's entry for one repo key: a remote's, lowercase `<host>/<path>`, or `local:<folder>`; any other text is refused |
-| `repo_directory_read(kid, account_key, id, entries)` | `RepoDirectoryData{names, skipped}`: `names` each repo key by its hash under `kid`, the `repo` a scope carries; `skipped` how many of the sealed `entries` don't open or hold no name |
+| `repo_directory_summary()` | the summary of the reserved vault that names repo hashes (`atem.repos`): the vault whose opened summary equals it is the directory |
+| `repo_directory_entry_seal(kid, account_key, id, repo_key)` | the directory's entry for one repo key; what `row_scope_repo` refuses is refused |
+| `repo_directory_read(kid, account_key, id, entries)` | `RepoDirectoryData{names, skipped}`: `names` each repo key by its hash under `kid`, the `repo` a scope carries; `skipped` how many of the sealed `entries` don't open or hold no repo key |
 
 - A skill's files are sealed for the scope's name (`global`, `host`,
   `project`, `repo`), the skill's name and its version: open the files and

@@ -71,18 +71,8 @@ impl RowScope {
         if !is_repo_key(repo_key) {
             return Err(RowRefusal::BadRow("a repo scope needs a repo key"));
         }
-        Self::for_repo_hash(&keyed_hash(kid, key, repo_key.as_bytes())?)
-    }
-
-    /// A repo's, by the hash another row or the directory
-    /// ([`super::directory`]) names it by.
-    pub fn for_repo_hash(hash: &str) -> Result<Self, RowRefusal> {
-        if !is_repo_key_hash(hash) {
-            return Err(RowRefusal::BadRow(
-                "a repo scope's repo isn't h1.<kid>.<64 hex>",
-            ));
-        }
-        Ok(Self::with("repo", "", "", hash))
+        let hash = keyed_hash(kid, key, repo_key.as_bytes())?;
+        Ok(Self::with("repo", "", "", &hash))
     }
 
     /// The four members of a row, read strictly by the contract's table.
@@ -91,7 +81,12 @@ impl RowScope {
             ("global", "", "", "") => Ok(Self::global()),
             ("host", id, "", "") => Self::for_host(id),
             ("project", "", id, "") => Self::for_project(id),
-            ("repo", "", "", hash) => Self::for_repo_hash(hash),
+            ("repo", "", "", hash) if is_repo_key_hash(hash) => {
+                Ok(Self::with("repo", "", "", hash))
+            }
+            ("repo", "", "", _) => Err(RowRefusal::BadRow(
+                "a repo scope's repo isn't h1.<kid>.<64 hex>",
+            )),
             ("global" | "host" | "project" | "repo", ..) => Err(RowRefusal::BadRow(
                 "a row sets a field its scope doesn't name",
             )),

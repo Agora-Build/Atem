@@ -89,11 +89,7 @@ fn a_scope_is_built_and_read_as_its_four_members() {
             "global" => RowScope::global(),
             "host" => RowScope::for_host(field("host")).unwrap(),
             "project" => RowScope::for_project(field("project")).unwrap(),
-            _ => {
-                let by_key = RowScope::for_repo(&kid, &key, s(&c["repo_key"])).unwrap();
-                assert_eq!(RowScope::for_repo_hash(field("repo")), Ok(by_key.clone()));
-                by_key
-            }
+            _ => RowScope::for_repo(&kid, &key, s(&c["repo_key"])).unwrap(),
         };
         assert_eq!(serde_json::to_value(&built).unwrap(), *members);
         assert_eq!(scope(members), built, "{}", c["name"]);
@@ -119,7 +115,7 @@ fn a_scope_is_built_and_read_as_its_four_members() {
         assert_refused(read, BAD_ROW, &c["name"]);
         assert!(serde_json::from_value::<RowScope>(c["scope"].clone()).is_err());
     }
-    for repo_key in list(&file["repo_scopes_refused"]) {
+    for repo_key in list(&file["repo_keys_refused"]) {
         assert_refused(
             RowScope::for_repo(&kid, &key, s(repo_key)),
             BAD_ROW,
@@ -143,24 +139,9 @@ fn a_fact_is_sealed_hashed_and_opened() {
     assert_eq!(sealed.content_hash, s(&c["content_hash"]));
     assert_eq!(sealed.scope, row_scope);
 
-    let hash = s(&c["content_hash"]);
-    assert_eq!(fact::hash_matches(&kid, &key, content, hash), Ok(true));
-    assert_eq!(fact::hash_matches(&kid, &key, "another", hash), Ok(false));
-    for other in list(&file["same_fact"]) {
-        let (other_scope, other_hash) = (scope(&other["scope"]), s(&other["content_hash"]));
-        assert_eq!(
-            fact::same((&row_scope, hash), (&other_scope, other_hash)),
-            other["same"].as_bool().unwrap(),
-            "{}",
-            other["name"]
-        );
-    }
-
     let empty = fact::seal(&kid, &key, id, &row_scope, "");
     assert_refused(empty, BAD_ROW, &"empty".into());
     let bad_kid = fact::seal("K1", &key, id, &row_scope, content);
-    assert_refused(bad_kid, "bad_kid", &"bad_kid".into());
-    let bad_kid = fact::hash_matches("K1", &key, content, hash);
     assert_refused(bad_kid, "bad_kid", &"bad_kid".into());
     // A deleted fact's row is blank.
     assert_eq!(*fact::open(key_of, id, "").unwrap(), "");
@@ -246,7 +227,7 @@ fn a_vault_and_the_directory_are_sealed_and_opened() {
         let c = &file[name];
         let (id, summary) = (s(&c["id"]), &c["summary"]);
         let plain = s(&summary["plain"]);
-        assert_eq!(directory::is_directory(plain), is_directory);
+        assert_eq!(plain == directory::SUMMARY, is_directory);
         let text = listed(&kid, &key, &summary["sealed"]);
         assert_eq!(*vault::open_summary(key_of, id, text).unwrap(), plain);
         let fresh = vault::seal_summary(&kid, &key, id, plain).unwrap();
@@ -276,8 +257,8 @@ fn a_vault_and_the_directory_are_sealed_and_opened() {
         .map(|n| (s(&n["repo"]), s(&n["name"])))
         .collect();
     assert_eq!(names, listed);
-    for name in list(&file["directory_names_refused"]) {
-        assert_refused(directory::seal_name(&kid, &key, id, s(name)), BAD_ROW, name);
+    for text in list(&file["repo_keys_refused"]) {
+        assert_refused(directory::seal_name(&kid, &key, id, s(text)), BAD_ROW, text);
     }
 }
 

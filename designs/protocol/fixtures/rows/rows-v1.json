@@ -244,12 +244,19 @@
       }
     }
   ],
-  "repo_scopes_refused": [
+  "repo_keys_refused": [
     "",
-    "local:atem",
     "atem",
+    "a sentence",
+    "local:atem",
     "github.com/Agora-Build/atem",
+    "github.com//agora-build/atem",
+    "github.com/agora-build/atem.git",
+    "github.com:22/agora-build/atem",
+    "user:token@github.com/agora-build/atem",
     "git@github.com:agora-build/atem.git",
+    "github.com/a b",
+    "github.com/a​b",
     "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
   ],
   "fact": {
@@ -270,52 +277,6 @@
     },
     "content_hash": "h1.7a3c9e10.137cc14f860adb977f4b6e5432a7eb312dbc0c9bba32e1247a92ff9fe4782d9b"
   },
-  "same_fact": [
-    {
-      "name": "the_same",
-      "scope": {
-        "scope": "repo",
-        "host": "",
-        "project": "",
-        "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
-      },
-      "content_hash": "h1.7a3c9e10.137cc14f860adb977f4b6e5432a7eb312dbc0c9bba32e1247a92ff9fe4782d9b",
-      "same": true
-    },
-    {
-      "name": "another_text",
-      "scope": {
-        "scope": "repo",
-        "host": "",
-        "project": "",
-        "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
-      },
-      "content_hash": "h1.7a3c9e10.7e1ab2bf151f7df97e5666918e8d486075e64b6b2df7c82cdde1265f88bfc844",
-      "same": false
-    },
-    {
-      "name": "another_scope",
-      "scope": {
-        "scope": "global",
-        "host": "",
-        "project": "",
-        "repo": ""
-      },
-      "content_hash": "h1.7a3c9e10.137cc14f860adb977f4b6e5432a7eb312dbc0c9bba32e1247a92ff9fe4782d9b",
-      "same": false
-    },
-    {
-      "name": "another_repo",
-      "scope": {
-        "scope": "repo",
-        "host": "",
-        "project": "",
-        "repo": "h1.7a3c9e10.84cc763bc30fcf020d9e1c2cd7b1d7a058ad3cfc8713f277264b56e6b13354a4"
-      },
-      "content_hash": "h1.7a3c9e10.137cc14f860adb977f4b6e5432a7eb312dbc0c9bba32e1247a92ff9fe4782d9b",
-      "same": false
-    }
-  ],
   "skill": {
     "scope": {
       "scope": "project",
@@ -660,53 +621,39 @@
         }
       },
       {
-        "plain": "local:My Project",
+        "plain": "gitlab.example/tools/build",
         "sealed": {
           "record": "v-r3p0sDir",
           "field": "content",
-          "plain_hex": "6c6f63616c3a4d792050726f6a656374",
+          "plain_hex": "6769746c61622e6578616d706c652f746f6f6c732f6275696c64",
           "nonce": "a02fab38df0132a30c0c33555d426385bec919aeac4a65e2",
-          "text": "e1.7a3c9e10.oC+rON8BMqMMDDNVXUJjhb7JGa6sSmXi0EEdzCZD7uQGg9xGtmGaxeetrw7N/D6VgjfrAUUU6u4="
+          "text": "e1.7a3c9e10.oC+rON8BMqMMDDNVXUJjhb7JGa6sSmXi20cKwSsbjfhessNZsGHWxQINwmpLe1R43zuUCv6inhIDpZT7gGHPQxih"
         }
       }
     ],
     "read": {
       "entries": [
         "e1.7a3c9e10.egZqme2uzg9z1qlJkZkSTprVEFLro4Po3rmyN1O2g7QbuINH8udkx86YURUERRQCVEQq0VNAhWfUkAx2cAQFl7eEPQ==",
-        "e1.7a3c9e10.oC+rON8BMqMMDDNVXUJjhb7JGa6sSmXi0EEdzCZD7uQGg9xGtmGaxeetrw7N/D6VgjfrAUUU6u4=",
+        "e1.7a3c9e10.oC+rON8BMqMMDDNVXUJjhb7JGa6sSmXi20cKwSsbjfhessNZsGHWxQINwmpLe1R43zuUCv6inhIDpZT7gGHPQxih",
         "e1.7a3c9e10.PQ9UIFlEzwn2FZfJ7P71pZ88rSOeFZE8MjpG15z1TwCDnP/458k8awySVT6IGnCLKLwITm1LeiftKhnQIDOo2DQH+w==",
-        "e1.7a3c9e10.OS6zUsx9AHJPCxGDb9uY8AgJRpwaVltpS5UHGphhL4DinGLVpMBUoofBqMpNZMvRBuIx3E84",
+        "e1.7a3c9e10.OS6zUsx9AHJPCxGDb9uY8AgJRpwaVltpV5YFEpp7PZHphcBgzOt+H40dC3lWhMvPFDg=",
         "e1.b982533d.VLden9cnfiluUHfLEPK1wbfb5cRD53Lld8s85U/w/Yi1yjVMIh5AZqk+aSESJL09PKXj9V1thE9XHu9GXj79Qz5NpQ==",
         "e1.7a3c9e10.P0G55MChvb/rwwR/361Z0mEMBuqDiSY8Nux14aggREAA0ymLad0X2PHO8w860DloGUY=",
         ""
       ],
       "names": [
         {
-          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
-          "name": "github.com/agora-build/atem"
+          "repo": "h1.7a3c9e10.1dbb5e114ae262df4e29ed768259c9d1eea0dc6369dbf2a69ea30c9b597a8f56",
+          "name": "gitlab.example/tools/build"
         },
         {
-          "repo": "h1.7a3c9e10.b12d9f04293b811ae7e3057b4cfed964afb8b574c6d9f5861c1ee708c8f98358",
-          "name": "local:My Project"
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "name": "github.com/agora-build/atem"
         }
       ],
       "skipped": 4
     }
   },
-  "directory_names_refused": [
-    "",
-    "atem",
-    "a sentence",
-    "github.com/Agora-Build/atem",
-    "github.com//atem",
-    "github.com/a b",
-    "local:",
-    "local:a/b",
-    "local: atem",
-    "github.com/a​b",
-    "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
-    "h/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-  ],
   "texts_refused": [
     {
       "name": "a_fact_of_another_id",
