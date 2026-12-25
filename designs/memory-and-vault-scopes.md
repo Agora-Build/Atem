@@ -47,7 +47,8 @@ The scope fields are on:
 
 - Two facts are the same fact when their scope fields and `content_hash` are equal.
 - A skill is named by its scope fields and `name`. Each such skill has its own versions.
-- A skill file's record id stays `<scope>:<name>:<version>`, with the four scope names above.
+- A skill file's record id stays `<scope>:<name>:<version>`, with the four scope names above. Its path is sealed as that record's field `path`, and the file as its field `file:<the path's sealed text>`. An empty file is `""`.
+- A fact's `content_hash` is the keyed hash of its exact text. A skill version's is the keyed hash of the lowercase hex SHA-256 over its files in path order, each its path, a zero byte, its length (8 bytes, little-endian) and its bytes.
 - A vault's scope covers all its entries. The scope isn't part of what its text is sealed to.
 - Fields that don't fit the table are refused as malformed rows are: `invalid memory`, `invalid skill`, or 400 for a vault.
 
