@@ -174,7 +174,7 @@ pub enum Request {
     },
     /// This host's migration report under the counting `enabling` state of
     /// `kid` (it replaces `atem-migration-complete-v1`), saying the pass
-    /// left `remaining` rows (under projects the host can't name): its
+    /// left `remaining` rows (of repos the host can't name): its
     /// proof of `K`, kept in the key book and served in
     /// `key_info.migration`.
     MigrationReport {

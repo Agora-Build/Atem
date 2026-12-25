@@ -1663,7 +1663,7 @@ time) before it signs `on`, against the `enabling` it expects (`kid` and
 signed or read; a report of another kid or state is `false` whatever its
 proof). `remaining` (Swift `UInt64`, Kotlin `ULong`, JS a non-negative
 safe integer; at most 2^53−1, else `Keys{malformed}`) is the rows the
-host's pass left under projects it can't name: the proof binds it, and the
+host's pass left under repos it can't name: the proof binds it, and the
 custodian takes it as given (the Station refuses `on` while a field under
 an older kid remains). `key_migration_report(key, account, device_id, kid,
 state_hash, remaining)` computes one: host role and vectors only (features

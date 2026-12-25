@@ -154,7 +154,7 @@ fn a_migration_runs_once_due_and_again_only_after_a_failure_waits() {
     assert_eq!(*scripted.runs.lock().unwrap(), 2);
 }
 
-/// A report that left rows (under projects this host couldn't name) is
+/// A report that left rows (of repos this host couldn't name) is
 /// served, and a later pass runs only when it could name more: every
 /// [`MIGRATION_RETRY_MS`] one asked to skip unless the names it names rows
 /// with changed (the migrator reads only the directory then), a whole one

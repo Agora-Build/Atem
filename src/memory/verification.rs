@@ -348,7 +348,7 @@ pub fn complete_verification(
         // rotation is still to come by this state.
         crate::memory::custody::start_state(&mut current);
         if first {
-            // Project names stored for this account before it was verified
+            // Repo names stored for this account before it was verified
             // are dropped, not trusted, unless another verified Astation
             // names that account. Lock order: cred/state.json's lock (held)
             // before repo_names.lock.
@@ -2308,7 +2308,7 @@ mod ceremony_tests {
         );
     }
 
-    /// The project names remembered for the account `acct` (`h1.` hashes
+    /// The repo names remembered for the account `acct` (`h1.` hashes
     /// stay valid under the regranted `K`).
     fn names_of_acct(paths: &CredPaths) -> usize {
         crate::memory::repo_names::RepoNames::load_from(&paths.repo_names)
@@ -2317,7 +2317,7 @@ mod ceremony_tests {
     }
 
     /// The re-review's M6: a gated re-pair of the same account keeps the
-    /// project names remembered while its earlier pairing verified it,
+    /// repo names remembered while its earlier pairing verified it,
     /// though every verification goes before the pin (the forgotten
     /// accounts are kept until the new verification is saved, across a
     /// crash too); a re-pair under another account still drops a name

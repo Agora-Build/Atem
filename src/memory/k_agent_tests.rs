@@ -562,7 +562,7 @@ fn hash_under(device: &UnlockedDevice, kid: &str) -> anyhow::Result<String> {
 /// book. A key book rolled back to before the `on` (cred/state.json restored
 /// from an older copy: B only `enabling`, nothing retired) never opens A
 /// again: there is no `K` to open with, and the floor still retires it; a
-/// project scope's hash under A is refused (`no retained key`: its cached
+/// repo's hash under A is refused (`no retained key`: its cached
 /// hashes go).
 #[test]
 fn a_book_rolled_back_to_before_an_on_never_reopens_the_retired_kid() {

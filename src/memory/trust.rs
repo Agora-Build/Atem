@@ -51,7 +51,7 @@ pub struct TrustStore {
     /// The accounts the verifications `forget_retired_keys` forgot named
     /// (unlock custody's fresh keys, plan row 12): until the new
     /// verification is saved, a re-pair of one of them keeps its remembered
-    /// project names (row 12's re-review, M6), across a crash too.
+    /// repo names (row 12's re-review, M6), across a crash too.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     retired_accounts: BTreeSet<String>,
     #[serde(default)]
