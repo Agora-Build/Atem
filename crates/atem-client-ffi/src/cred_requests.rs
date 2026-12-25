@@ -36,7 +36,7 @@ use std::sync::Arc;
 use atem_client::account_key::SignedStatement;
 use atem_client::credentials as core;
 use atem_client::provider::{KeyId, KeyProvider};
-use atem_client::push::{self, CredRequestHintState as CoreState, CredRequestKey, Verifier};
+use atem_client::push::{self, CredRequestHintState as CoreState, EpisodeKey, Verifier};
 use atem_client::session::creds as ops;
 
 use crate::credentials::CredSigned;
@@ -157,26 +157,26 @@ data_enum! {
     }
 }
 
-impl From<&CredRequestKey> for CredRequestRef {
-    fn from(k: &CredRequestKey) -> Self {
+impl From<&EpisodeKey> for CredRequestRef {
+    fn from(k: &EpisodeKey) -> Self {
         CredRequestRef {
             account_id: k.account_id.clone(),
             genesis_hash: k.genesis_hash.clone(),
             host_id: k.host_id.clone(),
             host_trust_gen: k.host_trust_gen,
-            request_id: k.request_id.clone(),
+            request_id: k.id.clone(),
         }
     }
 }
 
 impl CredRequestRef {
-    pub(crate) fn to_key(&self) -> Result<CredRequestKey> {
-        Ok(CredRequestKey {
+    pub(crate) fn to_key(&self) -> Result<EpisodeKey> {
+        Ok(EpisodeKey {
             account_id: self.account_id.clone(),
             genesis_hash: hash_of(&self.genesis_hash)?.to_hex(),
             host_id: self.host_id.clone(),
             host_trust_gen: self.host_trust_gen,
-            request_id: self.request_id.clone(),
+            id: self.request_id.clone(),
         })
     }
 }
@@ -323,11 +323,12 @@ pub fn sign_cred_request_hint(
     enc_key: PublicKeyData,
     request: CredRequest,
 ) -> Result<String> {
-    let object = push::cred_request_hint(
+    let object = push::CredRequestHint::sign_open(
         &crate::provider::Platform(provider),
         &KeyId::new(&host_key_id),
         &about.to_key()?,
         created_at,
+        created_at.saturating_add(push::MAX_HINT_LIFETIME_MS),
         &device_id,
         &enc_key.to_key()?,
         &request_of(&request),
@@ -354,11 +355,12 @@ pub fn sign_cred_request_hint_with_ikm(
         .as_slice()
         .try_into()
         .map_err(|_| AtemError::malformed("ikm_e is 32 bytes"))?;
-    let object = push::cred_request_hint_with_ikm(
+    let object = push::CredRequestHint::sign_open_with_ikm(
         &crate::provider::Platform(provider),
         &KeyId::new(&host_key_id),
         &about.to_key()?,
         created_at,
+        created_at.saturating_add(push::MAX_HINT_LIFETIME_MS),
         &device_id,
         &enc_key.to_key()?,
         &request_of(&request),
@@ -378,10 +380,12 @@ pub fn sign_cred_request_resolved_hint(
     reason: CredRequestReason,
     resolved_at: u64,
 ) -> Result<String> {
-    let object = push::cred_request_resolved_hint(
+    let object = push::CredRequestHint::sign_resolved(
         &crate::provider::Platform(provider),
         &KeyId::new(&host_key_id),
         &about.to_key()?,
+        resolved_at,
+        resolved_at.saturating_add(push::MAX_HINT_LIFETIME_MS),
         match reason {
             CredRequestReason::Approved => push::CredRequestReason::Approved,
             CredRequestReason::Denied => push::CredRequestReason::Denied,

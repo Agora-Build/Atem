@@ -4712,7 +4712,7 @@ with a `state`:
   of its unlocks not yet resolved (**agreed with Astation, #234
   7777373284** item 3: "sign a resolved hint for both `unlock_id`s when
   either ends"); an unlock that expired on its own was resolved
-  `expired` then (`HostUnlock`, `close_unlocks`).
+  `expired` then (`HostUnlock::close`).
 - The window: `expires_at` after `created_at` by at most 300 000 ms (an
   unlock lasts 300 s; else `invalid_times`, for opens and resolved hints
   alike). The host's first hints of an unlock carry exactly 300 000. A hint
@@ -4955,7 +4955,7 @@ with a `state`:
 - Delivery is an unlock hint's: resent every 10 s and at each reconnect
   until acknowledged, the episode's resolved hint is acknowledged, or
   `expires_at + 300 000`; the relay forgets an episode once its hints are
-  stale (`RelayLedger`). No seen.
+  stale. No seen.
 - **Silent** (Astation, #234 7927553143): the Mac answers it at once in
   the background, a phone while Astation is in the foreground, with no
   notification and no provider push, so the relay schedules no push of any

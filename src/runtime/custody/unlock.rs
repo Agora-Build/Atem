@@ -446,8 +446,8 @@ struct State {
 }
 
 impl State {
-    /// Resolves every unlock of the runs that ended not resolved yet
-    /// (`close_unlocks`); the ones whose operation left are forgotten.
+    /// Resolves every unlock of the runs that ended not resolved yet; the
+    /// ones whose operation left are forgotten.
     fn close_ended(&mut self) {
         for run in &mut self.runs {
             let Some(outcome) = &run.outcome else {

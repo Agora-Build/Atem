@@ -47,8 +47,8 @@
 //! (#234 7777373284 item 3, agreed): the retry is a new unlock and no field
 //! links the two (a custodian holds one kid per host, so on any one device
 //! only one of the two reaches a prompt); when the run ends the host signs a
-//! resolved hint for both `unlock_id`s ([`crate::push::close_unlocks`], with
-//! [`crate::push::UnlockReason::of_end`]).
+//! resolved hint for both `unlock_id`s ([`crate::push::HostEpisode::close`],
+//! with [`crate::push::UnlockReason::of_end`]).
 //!
 //! **`revoked`** (plan ruling O16): the owner's "Deny and revoke" is
 //! `owner_denied` with `revoked`; [`Ended::OwnerDenied`] keeps it with the
