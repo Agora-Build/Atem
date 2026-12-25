@@ -567,11 +567,12 @@ fn aa_a_launch_takes_only_what_its_profile_approves() {
     });
 }
 
-/// `auth` and `model` enter the launch's digest: the same request id with
-/// either changed is `request_id_reused`, the same content answers the
-/// recorded launch; a launch naming neither digests exactly as before them.
+/// `auth`, `model` and `project_id` enter the launch's digest, the shared
+/// core's (`Request::launch_digest`): the same request id with any of them
+/// changed is `request_id_reused`, the same content answers the recorded
+/// launch.
 #[test]
-fn aa_auth_and_model_enter_the_digest() {
+fn aa_auth_model_and_project_enter_the_digest() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
@@ -610,27 +611,21 @@ fn aa_auth_and_model_enter_the_digest() {
             aa_ask(&mut rig, &phone, &req),
             Ok(ResultBody::Launch { launch })
         );
-        // Neither: the digest from before them.
-        let plain = aa_id();
-        let req = aa_launch_req(&rig, &plain, "plain", None, None);
-        aa_ask(&mut rig, &phone, &req).unwrap();
-        let hw::Request::Launch {
-            host,
-            profile_id,
-            profile_revision,
-            expires_at,
-            workspace,
-            ..
-        } = &req
-        else {
-            unreachable!()
-        };
-        let before = hw::digest(
-            &serde_json::to_vec(&(host, profile_id, profile_revision, expires_at, workspace))
-                .unwrap(),
+        // The project it names, too.
+        let mut req = again(&rig, Some(AuthMode::Oauth), Some("opus"));
+        if let hw::Request::Launch { project_id, .. } = &mut req {
+            *project_id = Some(aa_id());
+        }
+        assert_eq!(
+            aa_ask(&mut rig, &phone, &req),
+            Err(aa_refused("request_id_reused", None))
         );
+        // The digest kept is the shared core's.
         let store = rig.bridge.work.store.as_ref().unwrap();
-        assert_eq!(store.launch(&plain).unwrap().unwrap().digest, before);
+        assert_eq!(
+            store.launch(&id).unwrap().unwrap().digest,
+            first.launch_digest().unwrap()
+        );
     });
 }
 
