@@ -51,12 +51,12 @@ fn plain(need: KeyNeed) -> KeyPlain {
 fn open(rig: &mut Rig, need_id: &str, need: KeyNeed) -> Result<Vec<String>, String> {
     let created_at = rig.now.host.wall_ms;
     let need_id = need_id.to_owned();
-    rig.with_parts(|e, p| e.key_need_opened(&need_id, created_at, plain(need), p))
+    rig.with_parts(|e, p| e.episode_opened(&need_id, created_at, plain(need), p))
 }
 
 fn close(rig: &mut Rig, need_ids: &[&str], reason: KeyReason) {
     let ids: Vec<String> = need_ids.iter().map(|s| s.to_string()).collect();
-    rig.with_parts(|e, p| e.key_need_closed(&ids, reason, p));
+    rig.with_parts(|e, p| e.episodes_closed::<KeyPlain, _>(&ids, reason, p));
 }
 
 /// The key hints of a `push_hint`, verified as a custodian's app does.

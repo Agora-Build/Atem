@@ -4747,8 +4747,8 @@ with a `state`:
   (`RelayLedger`). Under the owner's desktop-first rule the Station may
   hold a phone's push up to 60 s while a desktop custodian is active, the
   mobile stage's own 60 s. No seen.
-- **The host** (built, row 11 of the custody build; `r9/push.rs`'s
-  `HostPush::unlock_opened`, `unlock_custodians`, `unlock_closed`): an
+- **The host** (built, row 11 of the custody build; `r9/push/episodes.rs`,
+  one form for every hint sent to the custodians): an
   unlock's first hints are signed only while Atem's link carries relay
   messages, within 120 s of the request's `created_at` (later, the relay
   would refuse them `skew`: that unlock gets none, and `atem cred unlock`
