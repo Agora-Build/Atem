@@ -13,6 +13,8 @@
 //!     check, until it is removed;
 //!   - `<dir>/hold_approvals` exists: the worker's approvals pass (reading
 //!     requests, hooks that ended) is skipped until it is removed;
+//!   - `<dir>/hold_record` exists: the worker, its agent started, writes no
+//!     record and says no `hello` until it is removed;
 //!   - `<dir>/fail_next_enqueue`: the next paste (a dispatched prompt) is
 //!     refused before anything is queued;
 //!   - `<dir>/fail_next_partial`: the next paste writes the first half of
@@ -506,6 +508,10 @@ mod imp {
         faults_dir().is_some_and(|dir| dir.join("hold_approvals").exists())
     }
 
+    pub fn record_held() -> bool {
+        faults_dir().is_some_and(|dir| dir.join("hold_record").exists())
+    }
+
     pub fn hold_writes() {
         let Some(dir) = faults_dir() else { return };
         let hold = dir.join("hold");
@@ -857,6 +863,14 @@ pub fn build() -> Option<String> {
 pub fn approvals_held() -> bool {
     #[cfg(debug_assertions)]
     return imp::approvals_held();
+    #[cfg(not(debug_assertions))]
+    false
+}
+
+/// The worker's record waits (`<pty faults>/hold_record`).
+pub fn record_held() -> bool {
+    #[cfg(debug_assertions)]
+    return imp::record_held();
     #[cfg(not(debug_assertions))]
     false
 }

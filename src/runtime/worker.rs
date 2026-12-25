@@ -855,6 +855,9 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         credentials: spec.credentials,
         profile_id: spec.profile_id.clone(),
     };
+    while super::test_hooks::record_held() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     if let Err(error) = write_record(&options.state, &record) {
         let _ = pty.resize_handle.stop();
         drop(adapter);

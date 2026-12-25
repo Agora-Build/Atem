@@ -299,7 +299,7 @@ JSON lines, `{"v":1,"op":…,"request_id"?:…}`. Terminal bytes are base64.
 | `reclaim` | client | `session_id`: take control back from a remote lease holder (prefix `g`) |
 | `reload` | client | sent by `atem unpair` and `atem logout`: re-read the login and pairing; a link whose pairing is gone is dropped with its channels |
 | `status` | client / runtime | read-only → `status {status}`: the link (`astation`, `transport` local/relay, `relay` label `<host> as <atem_id>`, `retrying`, `reauthenticating`), `list_pinned` (a device list is pinned and opened), `journal_halted`, `host_error`, `adopting`, `sessions` (each with its worker's `worker_build`); never a secret |
-| `caller` | client / runtime | which session the client runs in, by its verified process ancestry → `caller {place?: {session, repo?, project?}, untold?}`: where its credentials are looked up from, or `untold`, why its repo and project can't be told yet; nothing in no session |
+| `caller` | client / runtime | which session the client runs in, by its verified process ancestry (every request judged by that waits while the client's agent is still being launched or adopted) → `caller {place?: {session, repo?, project?}, untold?}`: where its credentials are looked up from, or `untold`, why its repo and project can't be told yet; nothing in no session |
 | `restart` / `restarting` | client / runtime | the runtime exits after this pass so the client can start its own build, which adopts the workers; refused (`error`, "An Astation operation is running…") while an operation runs |
 | `astation_op` | client | `request_id`, `kind` (`pair`, `cred_unlock`, `cred_projects`), `options` (`cwd` for `cred_projects`; `owner_only`) |
 | `print` | runtime | `request_id`, `level` (info/warn/error), `text` |

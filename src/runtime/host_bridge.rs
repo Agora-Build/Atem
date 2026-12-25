@@ -1102,6 +1102,10 @@ impl HostBridge {
         if let Some(profile) = profile {
             bridge.set_display_name(&profile.config);
         }
+        // A request handled before the first pass is judged by the kept
+        // documents too: a launch that names a project, or an agent's
+        // `atem cred` that started this runtime.
+        bridge.documents_pass();
         Ok(bridge)
     }
 
