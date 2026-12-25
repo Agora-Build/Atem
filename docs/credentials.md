@@ -199,8 +199,9 @@ it, and the agent gets the answer as one line in its session. After a denial
 `atem cred get` says `Denied` in that session, and it can't ask for that
 credential again. A request ends after 24 hours, or with its session.
 
-`NAME` can be a credential, a service or an Agora App ID. The command prints
-the request's id.
+`NAME` can be a credential, a service or an Agora App ID: it asks for the
+credential `atem cred get NAME` would look for. The command prints the
+request's id.
 
 ### Run a command with credentials
 

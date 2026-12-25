@@ -363,6 +363,7 @@ fn a_lookup_waits_for_the_denials() {
         let sid = rig.sid.clone();
         rig.joins(&sid).await;
         kept::deny(db(&rig), sid.as_str(), FISH).unwrap();
+        rig.bridge.work.available = true;
         rig.bridge.work.store = None;
         let told = rig.bridge.caller_in(sid.as_str());
         assert_eq!(

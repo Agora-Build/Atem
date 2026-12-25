@@ -6511,16 +6511,28 @@ requests, lock states and automatic unlock").
   kept in the runtime's store while it is open, so it outlives a restart of
   Atem's runtime, with the custodians whose hint the relay acknowledged: none
   of them gets a second one. The oldest 64 are hinted and listed. The log has
-  a request's id, and neither what it names nor why.
+  a request's id, and neither what it names nor why. A kept request that
+  doesn't read is dropped.
+- Requests and denials go with the pairing: once the device list says the host
+  was removed, or none is pinned. While the store can't be read, no command in
+  a session is told where it looks from (exit 1), as what the owner denied it
+  isn't known.
+- `atem cred request` asks for the credential its word means there, as `atem
+  cred get` reads it: always a reference, never a service alone (one with
+  several credentials and no default is exit 1 with the choices). An App ID is
+  asked for as its connection's reference when this host can read which has
+  it, in any scope it has the key of. When it can't, it is asked for as the App
+  ID, and only then can a session ask for one credential under two names, and
+  again after the other was denied.
 - A `cred_answer` is `recorded` once the store holds the denial and Atem's
   line for the session, queued as a task's answer is and dropped after 24
   hours undelivered. While the store or the session's queue can't take them
   the answer is `busy` and nothing is recorded, so the app sends it again. The
   read after an approval is made once, and its failure is only logged: the
   agent's next command reads again.
-- A denial is kept as long as its session. It is for the word that was asked
-  for, and refuses a lookup of that word or of the reference another word
-  means there. A request from a terminal has no session: nobody is told its
+- A denial is kept as long as its session, and refuses a lookup of that
+  reference by any word that means it there. When the word itself was denied,
+  nothing is read and no unlock is asked for. A request from a terminal has no session: nobody is told its
   answer, and it can be made again.
 
 Vectors: `credentials/cred-requests-v1.json` (written by

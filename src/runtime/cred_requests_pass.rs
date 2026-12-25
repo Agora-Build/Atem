@@ -184,18 +184,19 @@ impl HostBridge {
         let (mut opens, mut ended) = (Vec::new(), Vec::new());
         for Open { request, hinted } in kept::open(&store.db)? {
             let id = &request.request_id;
-            let over = now >= request.expires_at
-                || request.session_id.as_deref().is_some_and(|sid| !runs(sid));
-            if over {
+            if now >= request.expires_at
+                || request.session_id.as_deref().is_some_and(|sid| !runs(sid))
+            {
                 kept::remove(&store.db, id)?;
                 ended.push(id.clone());
+                continue;
             }
             match tracked.get(id) {
-                Some(delivered) if !over && *delivered != hinted => {
+                Some(delivered) if *delivered != hinted => {
                     kept::set_hinted(&store.db, id, delivered)?;
                 }
                 Some(_) => {}
-                None if room > 0 && !over => {
+                None if room > 0 => {
                     room -= 1;
                     opens.push((request, hinted));
                 }
