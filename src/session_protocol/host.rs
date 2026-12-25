@@ -881,9 +881,6 @@ struct Entry {
     /// behind the executing prompt. Kept in memory only: recovered after a
     /// restart, an accepted one runs as a plain prompt.
     force_send: bool,
-    /// A task's prompt (host work's dispatch said so, `mark_task`): while
-    /// it executes its turn is the task's.
-    task: bool,
 }
 
 pub type IdSource = Box<dyn FnMut() -> String + Send>;
@@ -931,9 +928,10 @@ pub struct SessionHost<J: Journal> {
     next_order: u64,
     /// principal → its control state (r8 §H).
     principals: BTreeMap<String, PrincipalState>,
-    /// Principals the runtime's own records outside this journal still
-    /// name (unfinished host-work tasks): their control states are never
-    /// forgotten (`prune_principals`), so a fence stays visible to them.
+    /// Principals the runtime still names outside this journal (launches
+    /// waiting for their workspace or sign-in): their control states are
+    /// never forgotten (`prune_principals`), so a fence stays visible to
+    /// them.
     kept: HashSet<String>,
     /// A journal write failed in this run (r8 §I): no more writes, no
     /// welcome, no dispatch, no remote byte, until the restart.
@@ -1124,8 +1122,8 @@ impl<J: Journal> SessionHost<J> {
     /// grant connects again it starts a new control state, which no earlier
     /// work can use. Members and Astation principals are bounded by the
     /// device list and the pairing and are kept, and so is every principal
-    /// the runtime keeps (`keep_principals`): a task it holds compares its
-    /// control generation with the one it was accepted under.
+    /// the runtime keeps (`keep_principals`): a launch that waits compares
+    /// its sender's control generation with the one it was accepted under.
     fn prune_principals(&mut self, writing: &str) {
         if !self
             .principals
@@ -1535,9 +1533,8 @@ impl<J: Journal> SessionHost<J> {
 
     /// A digest of every principal's `control_gen` (a principal the host
     /// doesn't keep has generation 1): it changes whenever one is raised (a
-    /// fence) or forgotten, so the runtime re-checks what was accepted
-    /// under them only then; a welcome or a disconnect changes nothing.
-    /// Independent of order; the count is part of it.
+    /// fence) or forgotten; a welcome or a disconnect changes nothing.
+    #[cfg(test)]
     pub fn control_gens(&self) -> (usize, u64) {
         use std::hash::{Hash, Hasher};
         let digest = self.principals.iter().fold(0u64, |acc, (name, st)| {
@@ -1548,13 +1545,13 @@ impl<J: Journal> SessionHost<J> {
         (self.principals.len(), digest)
     }
 
-    /// The principals the runtime's records outside this journal name, in
+    /// The principals the runtime names outside this journal, in
     /// place of the previous set: their control states are kept.
     pub fn keep_principals(&mut self, principals: HashSet<String>) {
         self.kept = principals;
     }
 
-    /// One more principal the runtime's records name (`keep_principals`).
+    /// One more principal the runtime names (`keep_principals`).
     pub fn keep_principal(&mut self, principal: &str) {
         self.kept.insert(principal.to_string());
     }
@@ -2459,7 +2456,6 @@ impl<J: Journal> SessionHost<J> {
                     chat: None,
                     turn_id: None,
                     force_send: false,
-                    task: false,
                 };
                 (rid, entry)
             })
@@ -2736,7 +2732,6 @@ impl<J: Journal> SessionHost<J> {
                 chat: None,
                 turn_id: None,
                 force_send: false,
-                task: false,
             },
         );
         Ok(())
@@ -4162,7 +4157,6 @@ impl<J: Journal> SessionHost<J> {
                 chat,
                 turn_id: None,
                 force_send,
-                task: false,
             },
         );
         // §F step 11: only now the lease moves, then the reply carries it.
@@ -4251,7 +4245,6 @@ impl<J: Journal> SessionHost<J> {
                     chat: None,
                     turn_id: None,
                     force_send: false,
-                    task: false,
                 });
                 self.out.push(Effect::Chat {
                     attachment: att.to_string(),
@@ -4305,14 +4298,13 @@ impl<J: Journal> SessionHost<J> {
     }
 
     /// Why a force send to `sid` is refused now: a task's turn runs there
-    /// (an executing prompt of host work's, `mark_task`, or of the
-    /// `host-work` principal), else what the runtime last said is on the
+    /// (an executing prompt of the `host-work` principal), else what the runtime last said is on the
     /// agent's screen (`set_force_send_block`).
     fn force_send_refusal(&self, sid: &str) -> Option<&'static str> {
         let task = self.receipts_of(sid).any(|e| {
             e.stored.kind == ReceiptKind::Prompt
                 && e.stored.state == ReceiptState::Executing
-                && (e.task || e.stored.provenance.is_some())
+                && e.stored.provenance.is_some()
         });
         if task {
             return Some(DETAIL_TASK_RUNNING);
@@ -4344,16 +4336,6 @@ impl<J: Journal> SessionHost<J> {
     /// (`set_prompt_block`); host work waits while it is.
     pub fn prompt_block(&self, sid: &str) -> Option<&'static str> {
         self.sessions.get(sid).and_then(|s| s.prompt_block)
-    }
-
-    /// Host work's dispatch: the prompt `rid` is a task's (a local, remote
-    /// or delivery task's): while it executes, its turn refuses force
-    /// sends. In memory only (after a restart an executing v1 task prompt
-    /// is `outcome_unknown`; a `host-work` one has its provenance).
-    pub fn mark_task(&mut self, rid: &str) {
-        if let Some(e) = self.receipts.get_mut(rid) {
-            e.task = true;
-        }
     }
 
     /// The request `rid` is a force send (`deliver: "force_send"`) of this

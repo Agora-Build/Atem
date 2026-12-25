@@ -3,10 +3,10 @@ use super::*;
 use crate::runtime::delegated::authority::Caller;
 use crate::runtime::delegated::feeds::{FeedStore, Feeds, StandingsPublisher};
 use crate::runtime::delegated::start::StartView;
-use crate::runtime::delegated::{Admission, NoFeeds, SenderClass, classify, details};
+use crate::runtime::delegated::{Admission, details};
 use crate::runtime::host_clock::HostClock;
 use crate::runtime::host_work::{
-    AUTHORIZATION_EXPIRED, Accepted, AcceptedRoute, Config, KEPT_REPLY_BUDGET, LaunchAuth,
+    AcceptedRoute, Config, KEPT_REPLY_BUDGET, LaunchAuth,
     LaunchRecord, MessageFrame, Profile, Store, WorkRecord, may_send_task,
 };
 use crate::runtime::session_project::recorded_project;
@@ -37,18 +37,6 @@ pub(super) const STORE_RETRY: Duration = Duration::from_secs(60);
 /// deadline are dropped, and collaboration counters whose windows passed
 /// are pruned (counters also at each counted send).
 const CLEANUP_EVERY: Duration = Duration::from_secs(60);
-
-// A task whose sender's authority changed since it was accepted: its
-// principal's control generation moved on (a fence: a removal, any change
-// of a service's grant, a renewal too, a revoked grant, a device-list
-// freeze or fault, `local` losing the host's authority). Nothing of it
-// goes on under the new authority, and no later grant revives it.
-// (host-work-v1's text; §11.6 names it too, so it has one definition.)
-use crate::runtime::delegated::details::AUTHORITY_CHANGED;
-
-/// A submitted task whose session receipt the session host no longer has
-/// (evicted or lost): its outcome can't be known any more.
-const RECEIPT_GONE: &str = "receipt no longer available";
 
 // A task's exact details as its turn ends; a turn that ended interrupted
 // (its prompt receipt completed with the outcome `interrupted`) fails its
@@ -252,8 +240,7 @@ struct PendingLaunch {
     workspace: ResolvedWorkspace,
     expires_at: u64,
     permit: Arc<AtomicBool>,
-    /// A delegated sender's launch: checked at the spawn boundary, never
-    /// fenced by its sender's authority (`delegated_launches`).
+    /// A launch checked at the spawn boundary, never fenced by its sender's authority (`delegated_launches`).
     delegated: Option<delegated_launches::DelegatedLaunch>,
     /// Waiting on a sign-in, or let through by one (designs/agent-auth.md
     /// §4): fenced on its principal, never the channel it came on, which
@@ -261,14 +248,13 @@ struct PendingLaunch {
     signing_in: bool,
 }
 
-/// What the authority, route and grant checks of tasks awaiting their
-/// result (or of unknown outcome) and of return grants depend on, besides
-/// time (`work_inputs`): they are re-run only when one of these changed;
-/// deadlines and authorization expiries are found by their due times.
+/// What the checks of return grants depend on, besides time
+/// (`work_inputs`): they are re-run only when one of these changed;
+/// deadlines are found by their due times.
 #[derive(Clone, PartialEq)]
 struct WorkInputs {
-    control: (usize, u64),
-    local: (bool, bool, bool, String),
+    /// `local`'s control generation.
+    control_gen: u64,
     config: Config,
     host: HostTarget,
     sessions: Vec<SessionInput>,
@@ -382,16 +368,11 @@ pub(super) struct State {
         HashMap<String, tokio::sync::oneshot::Receiver<anyhow::Result<Vec<hw::ContextSnapshot>>>>,
     /// When the next cleanup (`work_cleanup`) runs.
     cleanup: Instant,
-    /// What the checks of waiting tasks and grants last ran under.
+    /// What the checks of return grants last ran under.
     inputs: Option<WorkInputs>,
-    /// Those inputs changed: every waiting task (`settle_lost`) and every
-    /// return grant (`collab_result_pass`) is to be checked again.
-    recheck_tasks: bool,
+    /// Those inputs changed: every return grant (`collab_result_pass`) is
+    /// to be checked again.
     recheck_grants: bool,
-    /// The principals of tasks not settled (awaiting ones as of the last
-    /// full check, and every task active since): their control states are
-    /// kept (`SessionHost::keep_principals`).
-    named: HashSet<String>,
     /// The sign-ins launches wait on (designs/agent-auth.md §4).
     sign_ins: agent_auth_bridge::SignIns,
     /// What resolves a `credentials` launch's credential and its
@@ -403,7 +384,7 @@ pub(super) struct State {
     clock: Option<HostClock>,
     /// When the clock next takes a reading (`clock_pass`).
     clock_due: Instant,
-    /// The store was asked whether it holds an open delegated task
+    /// The store was asked whether it holds an open task
     /// (`ensure_clock`, no device list pinned).
     clock_checked: bool,
     /// When the next reading of `D` is due outside the scheduling pass
@@ -506,11 +487,11 @@ pub(super) struct State {
     /// far, for the state dump (a test waits for passes, not ticks).
     #[cfg(debug_assertions)]
     pub(super) passes: u64,
-    /// Tests: the control view senders are classified on in place of the
-    /// feeds (a feed covering a service, standings the test sets).
+    /// Tests: the test sets the start view's standings itself, in place of
+    /// the control feeds.
     #[cfg(test)]
-    controls: Option<Box<dyn crate::runtime::delegated::ControlView + Send + Sync>>,
-    /// Tests: the steps the start's recovery of delegated tasks took
+    controls_stood_in: bool,
+    /// Tests: the steps the start's recovery of the tasks took
     /// (`recover_delegated`), in their order.
     #[cfg(test)]
     recovery: Vec<delegated_recovery::RecoveryStep>,
@@ -597,9 +578,7 @@ impl State {
             context_jobs: HashMap::new(),
             cleanup: Instant::now(),
             inputs: None,
-            recheck_tasks: true,
             recheck_grants: true,
-            named: HashSet::new(),
             sign_ins: Default::default(),
             creds: crate::runtime::cred_launch::host_resolver(),
             // Constructed once the store is open (`ensure_clock`).
@@ -637,7 +616,7 @@ impl State {
             #[cfg(debug_assertions)]
             passes: 0,
             #[cfg(test)]
-            controls: None,
+            controls_stood_in: false,
             #[cfg(test)]
             recovery: Vec::new(),
             #[cfg(test)]
@@ -713,8 +692,8 @@ impl HostBridge {
             return Vec::new();
         }
         self.work_fence_launches();
-        // A delegated sender's launch that isn't fenced: the check at the
-        // spawn boundary (design I.4.3, "Launches").
+        // A launch that isn't fenced: the check at the spawn boundary
+        // (design I.4.3, "Launches").
         let delegated = self.delegated_handouts();
         let (mut ready, mut waiting, mut failed) = (Vec::new(), VecDeque::new(), Vec::new());
         for launch in self.work.launches.drain(..) {
@@ -735,8 +714,8 @@ impl HostBridge {
     }
 
     /// Launch `order`, its record reserved, handed to the launcher in its
-    /// workspace `ws` (its permit `permit`; `delegated`, a delegated
-    /// sender's record, guard and check: [`HostBridge::delegated_launch`]):
+    /// workspace `ws` (its permit `permit`; `delegated`, its record, guard
+    /// and check at the spawn boundary: [`HostBridge::delegated_launch`]):
     /// a scoped caller's keeps its workspace's project hashed (its check at
     /// the spawn boundary compares it); every other launch gets the guard
     /// that checks, at the spawn, the profile as approved and its workspace
@@ -938,9 +917,9 @@ impl HostBridge {
                     self.read_kept();
                 }
                 Err(error) => {
-                    if exists {
-                        self.work.kept = Some(KeptControls::Unreadable);
-                    }
+                    // No revocation can be read here, whether the store was
+                    // there or couldn't be made: a service is refused.
+                    self.work.kept = Some(KeptControls::Unreadable);
                     // Nothing was written, so it is tried again after a
                     // minute, and said once per reason. With a pinned list,
                     // hosting and the delegated clock (which unlock custody
@@ -984,7 +963,7 @@ impl HostBridge {
 
     /// The host's device list while it is open and serving (pinned, opened,
     /// with its channel key; not held, frozen or faulted): the only list a
-    /// sender is classified on (design I.1.3).
+    /// task is admitted on (design I.1.3).
     fn open_list(&self) -> Option<&atem_client::membership::Membership> {
         match (&self.membership, &self.membership_error, &self.host_key) {
             (Some(m), None, Some(_))
@@ -997,38 +976,6 @@ impl HostBridge {
             }
             _ => None,
         }
-    }
-
-    /// Who `principal` is to this host's tasks (Decision 13): delegated
-    /// only on an open list ([`HostBridge::open_list`]);
-    /// a service only while the control feeds cover
-    /// it (their committed state). While the feeds aren't loaded or don't
-    /// read, a service in effect on the list is `Unchecked` (its requests
-    /// `busy`, never v1: ruling T32b); natives, browser grants and `local`
-    /// don't depend on control records.
-    pub(super) fn sender_class(&self, principal: &str) -> SenderClass {
-        let Some(list) = self.open_list() else {
-            // A host sender is never v1 (design II.2.1): with no list to
-            // classify it on, it is refused (fail closed).
-            if principal.starts_with("host:") {
-                return SenderClass::Refused;
-            }
-            return SenderClass::V1;
-        };
-        // Tests: a control view covering a service, in place of the feeds.
-        #[cfg(test)]
-        if let Some(controls) = &self.work.controls {
-            return classify(principal, list, controls.as_ref());
-        }
-        if self.controls_unchecked()
-            && crate::runtime::delegated::active_service(principal, list).is_some()
-        {
-            return SenderClass::Unchecked;
-        }
-        if let Feeds::Loaded(feeds) = &self.work.feeds {
-            return classify(principal, list, feeds.as_ref());
-        }
-        classify(principal, list, &NoFeeds)
     }
 
     /// The host's control state can't be checked for services (ruling
@@ -1112,15 +1059,14 @@ impl HostBridge {
         self.work.kept = Some(kept);
     }
 
-    /// Tests: a control view drives the start view's standings in place of
-    /// the control feeds (`State::controls`). The feeds still load then,
-    /// but don't publish their load or tell the view they don't read.
-    /// Never in a build: the debug stand-in for the feeds is gone (Task 33).
+    /// Tests: the test sets the start view's standings in place of the
+    /// control feeds (`State::controls_stood_in`). The feeds still load
+    /// then, but don't publish their load or tell the view they don't read.
+    /// Never in a build.
     fn controls_stood_in(&self) -> bool {
         #[cfg(test)]
-        if self.work.controls.is_some() {
-            return true;
-        }
+        return self.work.controls_stood_in;
+        #[cfg(not(test))]
         false
     }
 
@@ -1130,7 +1076,7 @@ impl HostBridge {
     /// the start view then and at each commit (Decision 16); their own
     /// Station's origin kept current (the link's: positions name it only).
     /// A stored control state that doesn't read leaves them damaged: no
-    /// delegated task starts (fail closed) until a start reads it. A new
+    /// remote sender's task starts (fail closed) until a start reads it. A new
     /// host identity moves the store aside, and the next store loads empty.
     fn ensure_feeds(&mut self) {
         let own = self
@@ -1174,7 +1120,7 @@ impl HostBridge {
             }
             Err(error) => {
                 eprintln!(
-                    "atem runtime: the stored control state doesn't read ({error:#}); no delegated task starts until it is repaired"
+                    "atem runtime: the stored control state doesn't read ({error:#}); no remote sender's task starts until it is repaired"
                 );
                 if !stood_in {
                     // Never an earlier state's standings in their place
@@ -1209,46 +1155,43 @@ impl HostBridge {
         }
     }
 
-    /// The admission record of a task `a` sends (design I.4.1): only a delegated
-    /// sender's ([`HostBridge::sender_class`]); none for `local` and every
-    /// v1 sender; `busy` for a service while the control state can't be
-    /// checked (ruling T32b), before anything is stored.
-    fn admission(&self, a: &Sender) -> Result<Option<Admission>, &'static str> {
+    /// The admission record of a task `a` sends now (design I.4.1): `busy`
+    /// with no open device list, and for a service while the control state
+    /// can't be checked (ruling T32b); `forbidden` for a browser grant whose
+    /// issuer the list doesn't name. Nothing is stored.
+    fn admission(&self, a: &Sender) -> Result<Admission, &'static str> {
+        let list = self.open_list().ok_or("busy")?;
         let Some(authority) = a.remote() else {
-            return Ok(None);
+            return Ok(Admission::for_local(list.head().seq));
         };
-        let sender = match self.sender_class(&authority.name()) {
-            SenderClass::Delegated(sender) => sender,
-            SenderClass::V1 => return Ok(None),
-            // Its class can't be decided now (ruling T32b): nothing stored.
-            SenderClass::Unchecked => return Err("busy"),
-            // A host sender that may not send (none reaches a channel: no
-            // channel principal is a `host:` one).
-            SenderClass::Refused => return Err("forbidden"),
-        };
-        let Some(list) = self.open_list() else {
-            return Ok(None);
-        };
-        let seq = list.head().seq;
-        Ok(Some(Admission::freeze(authority, sender, seq)))
+        if self.controls_unchecked()
+            && crate::runtime::delegated::active_service(&authority.name(), list).is_some()
+        {
+            return Err("busy");
+        }
+        Admission::freeze(authority, list).ok_or("forbidden")
     }
 
-    /// A new task of `a`, before its checks: queued, a fresh `receipt_id`, the
-    /// sender's control generation and grant expiry now, its project its
-    /// session's workspace's (fixed at launch; `""`: none, or not
-    /// read yet, and then the task isn't admitted). `work_enqueue`'s, and a rollback
-    /// task's (`work_interrupt` with `rollback`).
-    fn new_work_record(&self, a: &Sender, digest: String, task: &hw::WorkTask) -> WorkRecord {
+    /// A new task of `a`, admitted as `admission`, before its checks:
+    /// queued, a fresh `receipt_id`, its project its session's workspace's
+    /// (fixed at launch; `""`: none, or not read yet, and then the task
+    /// isn't admitted). `work_enqueue`'s, a native's mailbox task's, and a
+    /// rollback task's (`work_interrupt` with `rollback`).
+    fn new_work_record(
+        &self,
+        a: &Sender,
+        admission: Admission,
+        digest: String,
+        task: &hw::WorkTask,
+    ) -> WorkRecord {
         WorkRecord {
-            delegated: None,
+            delegated: admission,
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
             attachment_owner: attachment_owner(a),
             principal: a.name(),
-            control_gen: self.host.control_gen(&a.name()),
-            authorization_expires_at: a.remote().and_then(|a| a.expires_at),
             message: None,
             route: None,
             project: self.session_task_project(&task.target.session_id),
@@ -1272,13 +1215,12 @@ impl HostBridge {
     /// session at its process generation and the sender's right to send it
     /// a task (`work_allowed`, `forbidden`); the deadline within the task
     /// lifetime from `wall` and, for a browser grant, within the grant's
-    /// (`invalid_request`); too many unresolved outcomes (design I.4.6,
-    /// `busy`); and, for a delegated sender, its admission record frozen
-    /// into `record` (design I.4.1; `busy` for a service whose class can't
-    /// be decided now). Nothing is stored.
+    /// (`invalid_request`: so its task's deadline ends it by the grant's
+    /// expiry); and too many unresolved outcomes (design I.4.6, `busy`).
+    /// Nothing is stored.
     fn admit_new_task(
         &self,
-        record: &mut WorkRecord,
+        record: &WorkRecord,
         a: &Sender,
         sessions: &BTreeMap<SessionId, BrokerSession>,
         wall: u64,
@@ -1289,7 +1231,8 @@ impl HostBridge {
         let expires_at = record.task.expires_at;
         let outlives_grant = a.is_browser()
             && record
-                .authorization_expires_at
+                .delegated
+                .grant_expires_at
                 .is_none_or(|grant| expires_at > grant);
         if expires_at <= wall
             || expires_at > wall.saturating_add(hw::MAX_LIFETIME_MS)
@@ -1297,29 +1240,19 @@ impl HostBridge {
         {
             return Err("invalid_request".into());
         }
-        self.unresolved_capacity(a)?;
-        record.delegated = self.admission(a)?;
-        Ok(())
+        self.unresolved_capacity(a)
     }
 
     /// Stores `record`, a new task that passed [`HostBridge::admit_new_task`],
-    /// durable before the reply, with its admission record
-    /// ([`HostBridge::new_task_kept`] then).
-    fn store_new_task(&mut self, record: &WorkRecord) -> Result<(), HostWorkError> {
+    /// durable before the reply, with its admission record.
+    fn store_new_task(&self, record: &WorkRecord) -> Result<(), HostWorkError> {
         self.work
             .store
             .as_ref()
             .ok_or("busy")?
             .enqueue(record)
             .map_err(crate::runtime::store_busy::store_busy("enqueue"))?;
-        self.new_task_kept(record);
         Ok(())
-    }
-
-    /// A new task was stored (`record`): its sender's control generation
-    /// kept from now on.
-    fn new_task_kept(&mut self, record: &WorkRecord) {
-        self.host.keep_principal(&record.principal);
     }
 
     fn work_host(&self) -> HostTarget {
@@ -1378,82 +1311,39 @@ impl HostBridge {
                 })
     }
 
-    /// Whether `a` may send `record`'s task to its session now: the
-    /// session on this host at the task's process generation, its launch
-    /// record read (so the task records its project), and `a`'s authority
-    /// ([`HostBridge::work_permitted`]). A message's or a local task's
-    /// session also matches its route.
+    /// Whether `a` may send `record`'s new task to its session: the session
+    /// on this host at the task's process generation, its launch record read
+    /// (so the task records its project), and `a`'s right to send it a task
+    /// ([`may_send_task`]). A message's or a local task's needs its route's
+    /// consent in place of the last, the session one the route targets, in
+    /// `a`'s scope.
     fn work_allowed(
         &self,
         record: &WorkRecord,
         a: &Sender,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> bool {
-        let Some(session) =
-            SessionId::parse(&record.task.target.session_id).and_then(|id| sessions.get(&id))
+        let target = &record.task.target;
+        let (host, sid) = (target.atem_device_id.as_str(), target.session_id.as_str());
+        let Some(session) = SessionId::parse(sid)
+            .and_then(|id| sessions.get(&id))
+            .filter(|s| s.process_gen == target.process_gen && self.work_host().contains(target))
         else {
             return false;
         };
+        let Some(accepted) = &record.route else {
+            let project = self.repos.project_of(sid);
+            return self.repos.repo_of(sid).is_some()
+                && a.remote()
+                    .is_some_and(|a| may_send_task(a, host, sid, project.as_deref()));
+        };
         let config = &self.work.config;
-        let matches = match &record.route {
-            None => self.repos.repo_of(session.id.as_str()).is_some(),
-            Some(accepted) => config.route(&accepted.route_id).is_some_and(|route| {
-                config
+        config.route(&accepted.route_id).is_some_and(|route| {
+            route_admits(route, a)
+                && config
                     .profile(&route.profile_id)
                     .is_some_and(|profile| self.session_matches(session, route, profile))
-            }),
-        };
-        matches
-            && self.work_permitted(record, a)
-            && session.process_gen == record.task.target.process_gen
-            && self.authority_session(
-                a,
-                &record.task.target.atem_device_id,
-                &record.task.target.session_id,
-            )
-            && self.collab_result_delivery(record).is_ok_and(|result| {
-                result.is_none_or(|(grant, _)| {
-                    grant.origin.route.as_ref().is_some_and(|r| r.results)
-                        && self.collab_origin_live(&grant.origin, sessions)
-                })
-            })
-    }
-
-    /// Whether `a` has the authority `record`'s task needs, whatever became
-    /// of its session: `a` may send that session a task ([`may_send_task`]),
-    /// under the control generation, on the host and to the project the task
-    /// was accepted with. A message's or a local task's needs its route's
-    /// consent, unchanged, in place of the first.
-    fn work_permitted(&self, record: &WorkRecord, a: &Sender) -> bool {
-        let target = &record.task.target;
-        let session = target.session_id.as_str();
-        let host = target.atem_device_id.as_str();
-        let permitted = match &record.route {
-            None => a.remote().is_some_and(|a| {
-                let project = recorded_project(&record.project);
-                may_send_task(a, host, session, project.as_deref())
-            }),
-            Some(accepted) => {
-                let config = &self.work.config;
-                !config.route_changed(&record.accepted())
-                    && config
-                        .route(&accepted.route_id)
-                        .is_some_and(|route| route_admits(route, a))
-                    && self.route_target_in_scope(a, host, session, &record.project)
-            }
-        };
-        permitted
-            && (record.attachment_owner.is_empty()
-                || record.attachment_owner == attachment_owner(a))
-            // The task's repo key is its session's workspace's, fixed at
-            // launch (`""` for one recorded with none; unknown once the
-            // session is gone: nothing to compare).
-            && self
-                .repos
-                .repo_of(session)
-                .is_none_or(|repo| repo.unwrap_or_default() == record.project)
-            && self.host.control_gen(&a.name()) == record.control_gen
-            && self.work_host().contains(target)
+        }) && self.authority_session(a, host, sid)
     }
 
     /// Whether `session` is one `route` (of `profile`) targets
@@ -1464,11 +1354,10 @@ impl HostBridge {
     /// when its workspace's couldn't be read (ruling R10). A session with
     /// none matches as any other (Atem's reading, for Astation): it is in
     /// no `projects` scope, so a scoped caller's own scope check never
-    /// takes it (`route_target_in_scope`). The matching
+    /// takes it (`authority_session`). The matching
     /// shared by a message's agent recipients and their later checks, local
     /// collaboration's candidates, directory and origins, and host senders'
-    /// admission (`host_target_ok`). The delegated start check keeps its
-    /// own (`delegated_session_blocker`: the task's recorded project, a
+    /// admission (`host_target_ok`). The dispatch keeps its own (`delegated_session_blocker`: the task's recorded project, a
     /// profile that may be gone).
     fn session_matches(
         &self,
@@ -1495,22 +1384,6 @@ impl HostBridge {
         self.repos
             .repo_of(sid)
             .is_some_and(|key| key.unwrap_or_default() == project)
-    }
-
-    /// Whether `a`'s scope covers `session_id` on `host_id` as the target
-    /// of a task whose recorded repo key is `repo_key` (its session's
-    /// workspace's, `""` for none): the host, the session, and the project
-    /// that session belongs to (host-work-v1 §2, "Work";
-    /// designs/projects.md §4), which outlives the session with the
-    /// record.
-    fn route_target_in_scope(
-        &self,
-        a: &Sender,
-        host_id: &str,
-        session_id: &str,
-        repo_key: &str,
-    ) -> bool {
-        a.in_scope(host_id, session_id, recorded_project(repo_key).as_deref())
     }
 
     /// Whether `a`'s scope covers the live session `session_id` on
@@ -1540,7 +1413,6 @@ impl HostBridge {
                 s.is_live()
                     && self.authority_session(a, host_id, sid)
                     && self.session_matches(s, route, profile)
-                    && self.route_target_in_scope(a, host_id, sid, &self.session_task_project(sid))
             })
     }
 
@@ -1561,12 +1433,12 @@ impl HostBridge {
     }
 
     /// The delegated clock, built once the store is open (host-work-v1
-    /// §11.6): the delegated tasks' deadlines, the control feeds'
+    /// §11.6): the tasks' deadlines, the control feeds'
     /// acknowledgments and the Station's time run on it, and unlock
     /// custody's copies (#234: `created_at` and the 24 h keep-alive are
     /// readings of `D`). Only on a host with a pinned device list, or whose
-    /// store holds an open delegated task (which still expires on it; a
-    /// store that can't say gets one). Once built, it stays for the run.
+    /// store holds an open task (which still expires on it; a store that
+    /// can't say gets one). Once built, it stays for the run.
     fn ensure_clock(&mut self) {
         if self.work.clock.is_some() || self.work.error {
             return;
@@ -1574,10 +1446,10 @@ impl HostBridge {
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
-        // Asked once: only a host with a list admits a delegated task.
+        // Asked once: only a host with a list admits a task.
         if !self.list_pinned()
             && (std::mem::replace(&mut self.work.clock_checked, true)
-                || !store.has_delegated().unwrap_or(true))
+                || !store.has_open_tasks().unwrap_or(true))
         {
             return;
         }
@@ -1708,7 +1580,6 @@ impl HostBridge {
                 // dispatches nothing.
                 if identity.account_id != UNPAIRED {
                     self.stops_without_a_list(cx);
-                    self.fail_lost_without_a_list();
                 }
                 // Host senders' statuses owed (the device list's effects
                 // change their tasks here too).
@@ -1736,7 +1607,7 @@ impl HostBridge {
         // (ruling T35c).
         self.sync_services(cx);
         if !self.work.recovered {
-            // Delegated tasks are recovered after the session journal (design
+            // The tasks are recovered after the session journal (design
             // I.6.2 step 2: `SessionHost::recover`, run in this pass before
             // this one), which withdrew host-work's `accepted` attempts.
             if !self.recovered {
@@ -1771,24 +1642,7 @@ impl HostBridge {
                 self.work_fail();
                 return;
             }
-            let reconciled = (|| -> anyhow::Result<()> {
-                let store = self.work.store.as_ref().unwrap();
-                for mut record in store.tasks_in(WorkState::OutcomeUnknown)? {
-                    // Kept unresolved (design I.6.3); `recover_delegated`
-                    // reconciles the rest of the delegated tasks.
-                    if record.delegated.is_some() {
-                        continue;
-                    }
-                    self.reconcile_work(&mut record)?;
-                    store.save_work(&record)?;
-                }
-                Ok(())
-            })();
-            if reconciled.is_err() {
-                self.work_fail();
-                return;
-            }
-            // Delegated tasks, in design I.6.2's order.
+            // The tasks, in design I.6.2's order.
             match self.recover_delegated(cx) {
                 #[cfg(test)]
                 Ok(steps) => self.work.recovery = steps,
@@ -1833,7 +1687,6 @@ impl HostBridge {
             let inputs = self.work_inputs(cx.sessions);
             if self.work.inputs.as_ref() != Some(&inputs) {
                 self.work.inputs = Some(inputs);
-                self.work.recheck_tasks = true;
                 self.work.recheck_grants = true;
             }
             // The sending host's results back: what came back judged, the
@@ -1863,21 +1716,14 @@ impl HostBridge {
         }
     }
 
-    /// The inputs of the checks of waiting tasks and return grants
-    /// (`WorkInputs`): the session host's control generations, `local`'s
-    /// standing, the configuration that loaded, the host identity and the
-    /// sessions (process generation, liveness, directory, workspace,
-    /// provider, launch project). Its cost doesn't depend on how many tasks
-    /// wait.
+    /// The inputs of the checks of return grants (`WorkInputs`): `local`'s
+    /// control generation, the configuration that loaded, the host identity
+    /// and the sessions (process generation, liveness, directory, workspace,
+    /// provider, launch project). Its cost doesn't depend on how many grants
+    /// there are.
     fn work_inputs(&self, sessions: &BTreeMap<SessionId, BrokerSession>) -> WorkInputs {
         WorkInputs {
-            control: self.host.control_gens(),
-            local: (
-                self.local_authorized(),
-                self.local_halted(),
-                self.hosting_enabled(),
-                self.local_attachment().to_string(),
-            ),
+            control_gen: self.host.control_gen("local"),
             config: self.work.config.clone(),
             host: self.work_host(),
             sessions: sessions
@@ -1993,7 +1839,7 @@ impl HostBridge {
     fn work_fence_launches(&mut self) {
         let ids: Vec<String> = self.work.pending.keys().cloned().collect();
         for id in ids {
-            // A delegated sender's launch: hosting §5's fences only; what
+            // Checked at the spawn boundary: hosting §5's fences only; what
             // its sender's authority, its profile and its expiry say is the
             // check's at the spawn boundary, which waits or fails it, never
             // a fence (design I.4.3, "Launches"; `delegated_launches`).
@@ -2088,9 +1934,6 @@ impl HostBridge {
             return Ok(ResultBody::Attachment { upload });
         }
         if matches!(req, Request::Publish { .. } | Request::MessageQuery { .. }) {
-            // Its tasks compare their sender's control generation with this
-            // one: it is kept from now on (`schedule_work` renews the set).
-            self.host.keep_principal(&principal);
             return self.message_request(req, &a, cx);
         }
         let store = self.work.store.as_ref().ok_or("busy")?;
@@ -2212,10 +2055,9 @@ impl HostBridge {
                 }
                 let store = self.work.store.as_ref().ok_or("busy")?;
                 let permit = Arc::new(AtomicBool::new(true));
-                // A delegated sender's: checked at the spawn boundary
-                // (design I.4.3, "Launches"); `busy` for a service whose
-                // class can't be decided now (ruling T32b), before the
-                // launch is stored.
+                // Checked at the spawn boundary (design I.4.3, "Launches");
+                // `busy` for a service whose control state can't be checked
+                // (ruling T32b), before the launch is stored.
                 let delegated = self.delegated_launch(&a, &p, &ws, *expires_at, &permit)?;
                 store
                     .reserve_launch(&order.record(Some(ws.launched())))
@@ -2231,32 +2073,22 @@ impl HostBridge {
                 let digest = hw::digest(
                     &serde_json::to_vec(&(req.host(), task)).map_err(|_| "invalid_request")?,
                 );
-                let mut record = self.new_work_record(&a, digest, task);
                 if let Some(old) = store
                     .work(&task.task_id)
                     .map_err(crate::runtime::store_busy::store_busy("work"))?
                 {
-                    if old.principal != record.principal || old.digest != record.digest {
+                    if old.principal != principal || old.digest != digest {
                         return Err("request_id_reused".into());
                     }
-                    // A delegated task's sender with current authority
-                    // (design I.4.5), else v1's rule.
-                    let allowed = match &old.delegated {
-                        Some(adm) => match self.delegated_caller(&a, &old, adm) {
-                            Ok(caller) => caller == Caller::Sender,
-                            Err(refused) if refused.code() == "busy" => {
-                                return Err("busy".into());
-                            }
-                            Err(_) => false,
-                        },
-                        None => self.work_permitted(&old, &a),
+                    // Its sender, with current authority (design I.4.5).
+                    return match self.delegated_caller(&a, &old) {
+                        Ok(Caller::Sender) => Ok(ResultBody::Work { work: old.status }),
+                        Ok(Caller::Owner) => Err("forbidden".into()),
+                        Err(refused) => Err(refused.code().into()),
                     };
-                    if !allowed {
-                        return Err("forbidden".into());
-                    }
-                    return Ok(ResultBody::Work { work: old.status });
                 }
-                self.admit_new_task(&mut record, &a, cx.sessions, wall)?;
+                let mut record = self.new_work_record(&a, self.admission(&a)?, digest, task);
+                self.admit_new_task(&record, &a, cx.sessions, wall)?;
                 // A native's early stops its native mailbox kept for this
                 // task taken with it (designs/offline-tasks.md §3.5).
                 self.store_enqueued_task(&mut record)?;
@@ -2275,25 +2107,13 @@ impl HostBridge {
                     .work(task_id)
                     .map_err(crate::runtime::store_busy::store_busy("work"))?
                     .ok_or("forbidden")?;
-                match &r.delegated {
-                    // A delegated task (design I.4.5): its sender with
-                    // current authority, no control generation compared and
-                    // no route hiding it; the owner (Decision 15) only reads
-                    // it.
-                    Some(adm) => {
-                        let caller = self
-                            .delegated_caller(&a, &r, adm)
-                            .map_err(|refused| refused.code())?;
-                        if caller == Caller::Owner && matches!(req, Request::Cancel { .. }) {
-                            return Err("forbidden".into());
-                        }
-                    }
-                    // v1's rule.
-                    None => {
-                        if r.principal != principal || !self.work_permitted(&r, &a) {
-                            return Err("forbidden".into());
-                        }
-                    }
+                // Its sender with current authority, no route hiding it
+                // (design I.4.5); the owner (Decision 15) only reads it.
+                let caller = self
+                    .delegated_caller(&a, &r)
+                    .map_err(|refused| refused.code())?;
+                if caller == Caller::Owner && matches!(req, Request::Cancel { .. }) {
+                    return Err("forbidden".into());
                 }
                 // Reconciled from its receipt first, and written only when
                 // that changed it: a query (`work_query`, `reply_query`, a
@@ -2311,38 +2131,22 @@ impl HostBridge {
                             .map_err(crate::runtime::store_busy::store_busy("save work"))?;
                     }
                 }
-                // A delegated task's cancel withdraws a live attempt first.
-                if r.delegated.is_some() && matches!(req, Request::Cancel { .. }) {
-                    return Ok(ResultBody::Work {
-                        work: self.delegated_cancel(r, cx)?,
-                    });
-                }
                 match req {
                     // The reply its agent submitted, to the sender that asked
                     // for the task: the check above is `work_query`'s.
                     Request::ReplyQuery { .. } => {
                         let reply = crate::runtime::collab::results::load(&store.db, task_id)
                             .map_err(crate::runtime::store_busy::store_busy("query"))?;
-                        return Ok(ResultBody::Reply {
+                        Ok(ResultBody::Reply {
                             reply: reply.map(|row| row.wire()),
-                        });
+                        })
                     }
-                    Request::Cancel { .. } => {
-                        if !matches!(
-                            r.status.state,
-                            WorkState::Queued | WorkState::Blocked | WorkState::Cancelled
-                        ) {
-                            return Err("busy".into());
-                        }
-                        r.status.state = WorkState::Cancelled;
-                        r.status.detail = "cancelled before submission".into();
-                    }
-                    _ => return Ok(ResultBody::Work { work: r.status }),
+                    // A live attempt is withdrawn first.
+                    Request::Cancel { .. } => Ok(ResultBody::Work {
+                        work: self.delegated_cancel(r, cx)?,
+                    }),
+                    _ => Ok(ResultBody::Work { work: r.status }),
                 }
-                store
-                    .save_work(&r)
-                    .map_err(crate::runtime::store_busy::store_busy("save work"))?;
-                Ok(ResultBody::Work { work: r.status })
             }
             // Nobody completes a task from the sender's side
             // (designs/messages-and-tasks.md §8). The channel answers
@@ -2420,16 +2224,12 @@ impl HostBridge {
     ///   Astation);
     /// - an agent: the route at that revision, and the target session in
     ///   scope by the project it belongs to (as `work_enqueue` compares
-    ///   it); for a recipient accepted earlier (`kept`: its task's recorded
-    ///   repo key), by the task's record, which outlives the session
-    ///   (`route_target_in_scope`, as `work_query` reads a scoped sender's
-    ///   task).
+    ///   it).
     fn message_scope(
         &self,
         recipient: &atem_client::session::messages::Recipient,
         a: &Sender,
         sessions: &BTreeMap<SessionId, BrokerSession>,
-        kept: Option<&str>,
     ) -> bool {
         use atem_client::session::messages::Destination;
         let host_id = recipient.host.atem_device_id.as_str();
@@ -2471,11 +2271,7 @@ impl HostBridge {
                 };
                 match &recipient.destination {
                     Destination::Agent { target, .. } => {
-                        let sid = target.session_id.as_str();
-                        match kept {
-                            Some(repo_key) => self.route_target_in_scope(a, host_id, sid, repo_key),
-                            None => self.authority_session(a, host_id, sid),
-                        }
+                        self.authority_session(a, host_id, &target.session_id)
                     }
                     _ if a
                         .remote()
@@ -2531,10 +2327,11 @@ impl HostBridge {
             .message(message_id)
             .map_err(crate::runtime::store_busy::store_busy("message"))?
         {
-            // Its delegated tasks (a delegated sender's agent recipients):
-            // their caller rule decides (design I.4.5, Decision 15), and the
-            // owner reads it but never publishes it again.
-            let delegated: Vec<WorkRecord> = old
+            // The tasks its agent recipients became: their caller rule
+            // decides (design I.4.5, Decision 15), a route change hiding
+            // nothing, and the owner reads it but never publishes it again.
+            // A message of notices only is its sender's.
+            let tasks: Vec<WorkRecord> = old
                 .receipt
                 .recipients
                 .iter()
@@ -2547,14 +2344,13 @@ impl HostBridge {
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .flatten()
-                .filter(|t| t.delegated.is_some())
                 .collect();
-            if delegated.is_empty() {
+            if tasks.is_empty() {
                 if old.message.sender != a.name() || old.sender_key != a.key_json() {
                     return Err("forbidden".into());
                 }
             } else {
-                match self.delegated_message_caller(a, &delegated) {
+                match self.delegated_message_caller(a, &tasks) {
                     Ok(Caller::Owner) if matches!(req, hw::Request::Publish { .. }) => {
                         return Err("forbidden".into());
                     }
@@ -2569,42 +2365,21 @@ impl HostBridge {
             {
                 return Err("request_id_reused".into());
             }
-            // A delegated sender's message is judged wholly by its tasks'
-            // rule (above), its notices too: a route change hides nothing
-            // from its sender (design I.4.5). A v1 message: v1's scope rule,
-            // each accepted agent recipient by its task's record (its
-            // session may be gone), as `work_query` reads a scoped sender's
-            // task.
-            let mut accepted = Vec::new();
-            for r in old
-                .message
-                .recipients
-                .iter()
-                .filter(|r| delegated.is_empty() && &r.host == req.host())
+            // With no task, the notices it stored are still in its sender's
+            // scope.
+            let stored = |id: &str| {
+                old.receipt.recipients.iter().any(|p| {
+                    p.recipient_id == id && !matches!(p.delivery, Delivery::Refused { .. })
+                })
+            };
+            if tasks.is_empty()
+                && old.message.recipients.iter().any(|r| {
+                    &r.host == req.host()
+                        && stored(&r.recipient_id)
+                        && !self.message_scope(r, a, cx.sessions)
+                })
             {
-                let Some(delivery) = old
-                    .receipt
-                    .recipients
-                    .iter()
-                    .find(|p| p.recipient_id == r.recipient_id)
-                    .map(|p| &p.delivery)
-                    .filter(|d| !matches!(d, Delivery::Refused { .. }))
-                else {
-                    continue;
-                };
-                let kept = match delivery {
-                    Delivery::Work { .. } => store
-                        .work(&r.recipient_id)
-                        .map_err(crate::runtime::store_busy::store_busy("work"))?
-                        .map(|task| task.project),
-                    _ => None,
-                };
-                accepted.push((r, kept));
-            }
-            for (r, kept) in &accepted {
-                if !self.message_scope(r, a, cx.sessions, kept.as_deref()) {
-                    return Err("forbidden".into());
-                }
+                return Err("forbidden".into());
             }
             let store = self.work.store.as_ref().ok_or("busy")?;
             return Ok(ResultBody::Message {
@@ -2624,7 +2399,7 @@ impl HostBridge {
         let mut tasks = Vec::new();
         let mut recipients = Vec::new();
         for r in message.recipients.iter().filter(|r| &r.host == req.host()) {
-            let delivery = if !self.message_scope(r, a, cx.sessions, None) {
+            let delivery = if !self.message_scope(r, a, cx.sessions) {
                 Delivery::Refused {
                     code: "forbidden".into(),
                 }
@@ -2641,16 +2416,14 @@ impl HostBridge {
                     .profile(&route.profile_id)
                     .ok_or("forbidden")?;
                 let task = message.task(r).ok_or("invalid_request")?;
-                let mut record = WorkRecord {
-                    delegated: None,
+                let record = WorkRecord {
+                    delegated: self.admission(a)?,
                     deadline_passed: false,
                     cancel_id: None,
                     list_stop: None,
                     rollback_of: None,
                     attachment_owner: attachment_owner(a),
                     principal: a.name(),
-                    control_gen: self.host.control_gen(&a.name()),
-                    authorization_expires_at: a.remote().and_then(|a| a.expires_at),
                     message: Some(MessageFrame {
                         message_id: message.message_id.clone(),
                         mark: message.mark.clone(),
@@ -2684,11 +2457,6 @@ impl HostBridge {
                     let delivery = Delivery::Work {
                         work: (&record.status).into(),
                     };
-                    // A delegated sender's task (Decision 13), mark tasks
-                    // included: its admission record, stored with it in the
-                    // message's transaction (`accept_message`), so it joins
-                    // its sender's order.
-                    record.delegated = self.admission(a)?;
                     tasks.push(record);
                     delivery
                 } else {
@@ -2733,8 +2501,8 @@ impl HostBridge {
     /// About once a minute, after a scheduling pass: the payloads of
     /// host-work records settled a day past their deadline go, remote and
     /// local alike (`Store::drop_payloads`; every record stays, one
-    /// runtime.log line says how many), a delegated task's reply, kept 30
-    /// days after its task settled, then goes (`Store::drop_kept_replies`;
+    /// runtime.log line says how many), a task's reply, kept 30 days after
+    /// its task settled, then goes (`Store::drop_kept_replies`;
     /// over the kept replies' budget the oldest go early, and one
     /// runtime.log line says how many), and collaboration counters whose
     /// windows passed.
@@ -2769,7 +2537,6 @@ impl HostBridge {
 
     /// One scheduling pass. It runs only while hosting runs.
     fn schedule_work(&mut self, cx: &mut Cx) -> anyhow::Result<()> {
-        let now = host_now().wall_ms;
         #[cfg(debug_assertions)]
         {
             self.work.passes += 1;
@@ -2780,29 +2547,13 @@ impl HostBridge {
         // What became of the interrupt intents' writes, before any receipt
         // is reconciled below (design I.4.4's detail; Task 26 review M1).
         self.take_interrupt_reports()?;
-        // Awaiting a result, or of unknown outcome: past the deadline,
-        // expired (a delegated sender's of unknown outcome stays so,
-        // unresolved, and only stops holding its session: design I.4.6),
-        // and past the sender's authorization, failed (their due times,
-        // through an index); under a sender's authority, a route or a
-        // profile approval that is gone, failed (every one of them read, but
-        // only when what that depends on changed: `work_inputs`). Either
-        // frees an unknown outcome's session queue.
+        // Past the deadline (their due times, through an index), one
+        // awaiting its result expires and one of unknown outcome stays so,
+        // unresolved, and only stops holding its session (design I.4.6).
+        // Without a reading of `D`, the wall clock, which it never trails.
         let store = self.work.store.as_ref().unwrap();
-        store.settle_due(now, now_d)?;
-        if self.work.recheck_tasks {
-            let mut named = HashSet::new();
-            store.settle_lost(now, |accepted| {
-                let lost = self.work_lost(accepted, now);
-                if lost.is_none() {
-                    named.insert(accepted.principal.clone());
-                }
-                lost
-            })?;
-            self.work.named = named;
-            self.work.recheck_tasks = false;
-        }
-        let mut tasks = self.work.store.as_ref().unwrap().active_tasks()?;
+        store.settle_due(now_d.unwrap_or_else(|| host_now().wall_ms))?;
+        let mut tasks = store.active_tasks()?;
         // FIFO per session, with one exception (owner decision 2026-12-15,
         // for Astation's agreement): a rollback task runs next on its
         // session, after the turn it follows and ahead of the tasks
@@ -2810,19 +2561,15 @@ impl HostBridge {
         // sessions held before anything waiting is looked at), then the
         // waiting rollback tasks, then the rest, each in rowid order.
         tasks.sort_by_key(dispatch_rank);
-        self.work
-            .named
-            .extend(tasks.iter().map(|r| r.principal.clone()));
-        // And while a launch waits for the workspace it creates (its
-        // generation is compared at its hand-off).
-        let creating = self.create_principals();
-        self.work.named.extend(creating);
-        // And while a launch is bound to its sign-in (its generation is
-        // compared until it is handed on).
-        let signing_in = self.sign_in_principals();
-        self.work.named.extend(signing_in);
-        // Their control states stay known while a task names them.
-        self.host.keep_principals(self.work.named.clone());
+        // The principals of launches that wait for the workspace they create
+        // or for their sign-in (their generation is compared until they are
+        // handed on): their control states stay known.
+        let kept = self
+            .create_principals()
+            .into_iter()
+            .chain(self.sign_in_principals())
+            .collect();
+        self.host.keep_principals(kept);
         // A task of unknown outcome holds its session's queue.
         let mut occupied = HashSet::new();
         for session in tasks
@@ -2842,230 +2589,7 @@ impl HostBridge {
         }
         let mut waits = delegated_dispatch::Waits::default();
         for mut r in tasks {
-            if r.status.state.terminal() && r.status.state != WorkState::OutcomeUnknown {
-                continue;
-            }
-            // A delegated sender's task (design I.4) runs under the
-            // `host-work` principal after the start check, on the delegated
-            // clock, never on the sender's channel and never under v1's
-            // rules: nothing below this applies to it.
-            if r.delegated.is_some() {
-                self.schedule_delegated(&mut r, &mut occupied, &mut waits, now_d, cx)?;
-                continue;
-            }
-            if matches!(
-                r.status.state,
-                WorkState::Submitting | WorkState::Submitted | WorkState::OutcomeUnknown
-            ) {
-                let before = (
-                    r.status.clone(),
-                    r.turn_id.clone(),
-                    r.user_message_id.clone(),
-                );
-                // The turn its prompt became, stored once known: a reply is
-                // bound to it, after a restart too (spec section 10); a
-                // task's answer is read from it (designs/task-results.md
-                // §1.3), and its user message is where its turn is marked
-                // again (§3.2).
-                if r.turn_id.is_none() {
-                    r.turn_id = self.collab_task_turn(&r, cx.sessions);
-                }
-                if r.user_message_id.is_none() {
-                    r.user_message_id = self.collab_task_user_message(&r, cx.sessions);
-                }
-                let receipt = self.task_receipt(&r);
-                // A turn that ended (or an outcome no longer known) under a
-                // sender's authority, a route or a profile approval that is
-                // gone: the task fails, whatever its turn's answer or its
-                // explicit reply (a task completes at its turn's end, or by
-                // its reply after an unknown outcome). A turn that runs is
-                // left to its end, never interrupted. A result delivery is
-                // no task: its turn's end settles it.
-                let turn_ended = receipt
-                    .as_ref()
-                    .is_some_and(|rc| rc.state == wire::ReceiptState::Completed);
-                let ended = self.reconcile_receipt(&mut r, receipt, Some(&*cx.sessions))?;
-                let task_ended = (turn_ended || r.status.state == WorkState::Completed)
-                    && self.delivered_result(&r)?.is_none();
-                if (task_ended
-                    || matches!(
-                        r.status.state,
-                        WorkState::AwaitingResult | WorkState::OutcomeUnknown
-                    ))
-                    && let Some(lost) = self.work_lost(&r.accepted(), now)
-                {
-                    // Nothing of it goes on: its answer isn't kept.
-                    drop(ended);
-                    self.work_fail_lost(&mut r, lost)?;
-                    continue;
-                }
-                self.save_turn_end(&r, ended, &before)?;
-                self.note_task_turn(&r, cx);
-                if matches!(
-                    r.status.state,
-                    WorkState::Submitting | WorkState::Submitted | WorkState::OutcomeUnknown
-                ) {
-                    occupied.insert(r.task.target.session_id.clone());
-                }
-                continue;
-            }
-            if r.status.state == WorkState::AwaitingResult {
-                continue;
-            }
-            if now >= r.task.expires_at {
-                r.status.state = WorkState::Expired;
-                r.status.detail = "expired before submission".into();
-                self.work.store.as_ref().unwrap().save_work(&r)?;
-                continue;
-            }
-            // A task can never be dispatched under a sender's authority that
-            // is gone, nor under a route or profile approval that changed:
-            // it fails at once, before it takes its session's place, rather
-            // than hold the session's queue until it expires.
-            if let Some(lost) = self.work_lost(&r.accepted(), now) {
-                self.work_fail_lost(&mut r, lost)?;
-                continue;
-            }
-            let local = (r.principal == "local" && !self.local_attachment().is_empty())
-                .then(|| self.local_attachment().to_string());
-            let attachment = local
-                .into_iter()
-                .chain(
-                    self.r9
-                        .attachments()
-                        .into_iter()
-                        .map(|(attachment, _)| attachment),
-                )
-                .find(|att| {
-                    self.work_authority(att).is_some_and(|a| {
-                        a.name() == r.principal && self.work_allowed(&r, &a, cx.sessions)
-                    })
-                });
-            let first = occupied.insert(r.task.target.session_id.clone());
-            let reason = if !first {
-                Some("waiting for an earlier task on this session")
-            } else {
-                match attachment.as_ref() {
-                    None => Some("waiting for the sender's authorized channel and current route"),
-                    Some(_) => {
-                        let session = SessionId::parse(&r.task.target.session_id)
-                            .and_then(|sid| cx.sessions.get(&sid));
-                        match session {
-                            None => Some("target session unavailable"),
-                            Some(s)
-                                if !s.is_live()
-                                    || !s.chat_v1
-                                    || s.chat.status().state != ChatState::Ready =>
-                            {
-                                Some("agent is busy, unavailable or readiness is unknown")
-                            }
-                            Some(s) if s.chat.has_unsent_input(s.draft_count()) => {
-                                Some("terminal has unsent input")
-                            }
-                            Some(s)
-                                if super::prompt_block(s).is_some()
-                                    || self
-                                        .host
-                                        .prompt_block(&r.task.target.session_id)
-                                        .is_some() =>
-                            {
-                                Some(QUESTION_WAIT)
-                            }
-                            Some(_)
-                                if self.host.lease_holder(&r.task.target.session_id).is_some() =>
-                            {
-                                Some("waiting for controller to release the lease")
-                            }
-                            Some(_)
-                                if self
-                                    .approvals
-                                    .values()
-                                    .any(|p| p.sid == r.task.target.session_id) =>
-                            {
-                                Some("waiting for approval resolution")
-                            }
-                            _ => None,
-                        }
-                    }
-                }
-            };
-            if let Some(reason) = reason {
-                if r.status.state != WorkState::Blocked || r.status.detail != reason {
-                    r.status.state = WorkState::Blocked;
-                    r.status.detail = reason.into();
-                    self.work.store.as_ref().unwrap().save_work(&r)?;
-                }
-                continue;
-            }
-            let attachment = attachment.unwrap();
-            let paths = self
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .attachment_paths(&r.attachment_owner, &r.task.attachments);
-            let Ok(paths) = paths else {
-                let detail = "waiting for verified screenshot attachments";
-                if r.status.state != WorkState::Blocked || r.status.detail != detail {
-                    r.status.state = WorkState::Blocked;
-                    r.status.detail = detail.into();
-                    self.work.store.as_ref().unwrap().save_work(&r)?;
-                }
-                continue;
-            };
-            let (prompt, tag) = match self.render_task_prompt(&r, &paths)? {
-                Ok(rendered) => rendered,
-                Err(detail) => {
-                    r.status.state = WorkState::Failed;
-                    r.status.detail = detail;
-                    self.work.store.as_ref().unwrap().save_work(&r)?;
-                    continue;
-                }
-            };
-            let Some((binding, _)) = self.host.binding_for_work(&attachment, &r.task.target) else {
-                continue;
-            };
-            let sid = r.task.target.session_id.clone();
-            if let Err((detail, error)) = self.record_prompt_pause(&sid, &r.status.receipt_id, &tag)
-            {
-                if r.status.state != WorkState::Blocked || r.status.detail != detail {
-                    eprintln!("atem runtime: {sid}: {detail}: {error}");
-                    r.status.state = WorkState::Blocked;
-                    r.status.detail = detail.into();
-                    self.work.store.as_ref().unwrap().save_work(&r)?;
-                }
-                continue;
-            }
-            // The v1 submit, on the sender's own channel: never a delegated
-            // task's (they `continue` above, `schedule_delegated`).
-            debug_assert!(r.delegated.is_none(), "a delegated task on the v1 path");
-            if r.delegated.is_some() {
-                continue;
-            }
-            let message = json!({"type":"session", "data": {"v":1,"op":"submit", "id":uuid::Uuid::new_v4().to_string(),
-                "binding":binding, "request_id":r.status.receipt_id, "kind":"prompt", "payload":{"text":prompt}, "acquire":true}});
-            r.status.state = WorkState::Submitting;
-            r.status.detail = "dispatch intent persisted".into();
-            self.work.store.as_ref().unwrap().save_work(&r)?;
-            let effects = self.host.receive(
-                &attachment,
-                message.to_string().as_bytes(),
-                self.clock.now(),
-            );
-            self.exec(effects, cx);
-            // Its turn is a task's: no force send goes into it, and its user
-            // message carries the task's mark (designs/task-results.md §3.2).
-            self.host.mark_task(&r.status.receipt_id);
-            self.note_task_prompt(&r.status.receipt_id, &r);
-            // No receipt after a persisted intent remains uncertain, never replayed.
-            r.status.state = if self.host.receipt(&r.status.receipt_id).is_some() {
-                WorkState::Submitted
-            } else {
-                // Not admitted, so never pasted: nothing to hold.
-                self.drop_prompt_pause(&sid, &r.status.receipt_id);
-                WorkState::OutcomeUnknown
-            };
-            self.work.store.as_ref().unwrap().save_work(&r)?;
+            self.schedule_delegated(&mut r, &mut occupied, &mut waits, now_d, cx)?;
         }
         // The interrupt intents (design I.5.7), after every task's record
         // was settled above: what they change, they read fresh.
@@ -3180,8 +2704,8 @@ impl HostBridge {
         let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         self.load_pauses(&state, sid);
         // The pause is bounded by the host (a day from now on both clocks),
-        // never by the task's deadline: a v1 turn isn't interrupted at it,
-        // and the sender chooses it.
+        // never by the task's deadline: the sender chooses it, and a turn
+        // may outlive it (its interrupt pending).
         let held = self.view_pauses.get(sid).cloned().unwrap_or_default();
         let mut pauses = held.clone();
         pauses.push(crate::runtime::prompt_tags::Pause::new(
@@ -3224,16 +2748,11 @@ impl HostBridge {
         }
     }
 
-    /// The receipt of `r`'s prompt: for a delegated task its current
-    /// attempt's, as host-work's request for that task only
-    /// (`attempt_receipt`); else the one under its `receipt_id`.
+    /// The receipt of `r`'s prompt: its current attempt's, as host-work's
+    /// request for that task only (`attempt_receipt`).
     pub(super) fn task_receipt(&self, r: &WorkRecord) -> Option<wire::Receipt> {
-        if r.delegated.is_some() {
-            self.host
-                .attempt_receipt(&r.status.receipt_id, &r.task.task_id)
-        } else {
-            self.host.receipt(&r.status.receipt_id)
-        }
+        self.host
+            .attempt_receipt(&r.status.receipt_id, &r.task.task_id)
     }
 
     /// `r` follows its prompt's receipt. A task whose turn ended done is
@@ -3254,32 +2773,14 @@ impl HostBridge {
         r: &mut WorkRecord,
         sessions: Option<&BTreeMap<SessionId, BrokerSession>>,
     ) -> anyhow::Result<Option<TurnEnd>> {
-        let receipt = self.task_receipt(r);
-        self.reconcile_receipt(r, receipt, sessions)
-    }
-
-    /// [`Self::reconcile_at`] with `r`'s prompt's receipt as the caller
-    /// read it ([`Self::task_receipt`]).
-    fn reconcile_receipt(
-        &self,
-        r: &mut WorkRecord,
-        receipt: Option<wire::Receipt>,
-        sessions: Option<&BTreeMap<SessionId, BrokerSession>>,
-    ) -> anyhow::Result<Option<TurnEnd>> {
         use crate::session_protocol::wire::ReceiptState;
-        let Some(receipt) = receipt else {
+        let Some(receipt) = self.task_receipt(r) else {
             // Submitted, and its receipt gone (evicted or lost): what became
-            // of it can't be known any more. A delegated task says so with
-            // §11.6's reason, the one its alert names (no turn state proves
-            // its turn ran); a v1 task with v1's text.
+            // of it can't be known any more. §11.6's reason, the one its
+            // alert names (no turn state proves its turn ran).
             if r.status.state == WorkState::Submitted {
                 r.status.state = WorkState::OutcomeUnknown;
-                r.status.detail = if r.delegated.is_some() {
-                    details::OUTCOME_NOT_ESTABLISHED
-                } else {
-                    RECEIPT_GONE
-                }
-                .into();
+                r.status.detail = details::OUTCOME_NOT_ESTABLISHED.into();
             }
             return Ok(None);
         };
@@ -3309,13 +2810,12 @@ impl HostBridge {
             r.status.detail = detail.clone();
             return Ok(None);
         }
-        // A delegated task of unknown outcome says why, as its receipt does
+        // A task of unknown outcome says why, as its receipt does
         // (§11.6's `agent exited`, `outcome could not be established`,
         // `write interrupted`; session-v1 R9.14 item 6): the reason the
         // owner's alert names (`host.alerts`). Past its deadline it says
         // that instead (design I.4.6).
-        if let (true, ReceiptState::OutcomeUnknown, Some(reason)) = (
-            r.delegated.is_some(),
+        if let (ReceiptState::OutcomeUnknown, Some(reason)) = (
             receipt.state,
             details::UNKNOWN_OUTCOME_REASONS
                 .into_iter()
@@ -3420,8 +2920,7 @@ impl HostBridge {
                 .and_then(|sid| sessions.get(&sid))
                 .filter(|s| s.process_gen == r.task.target.process_gen)
         });
-        // Its deadline bounds the wait (on `D` for a delegated task): past
-        // it, a history still settling isn't read, and the answer couldn't
+        // Its deadline bounds the wait (on `D`): past it, a history still settling isn't read, and the answer couldn't
         // be (a worker that never answers holds neither the task nor its
         // session's queue).
         let settled = |s: &BrokerSession| {
@@ -3512,19 +3011,16 @@ impl HostBridge {
         }
     }
 
-    /// A delegated task's turn, ended interrupted (`receipt`), was the
-    /// deadline's (design I.4.4): its attempt's deadline intent delivered
-    /// the interrupt to that turn (`delivered_turn`, the receipt's own turn
-    /// when it names one). A turn interrupted otherwise (at the terminal,
-    /// by a controller) is v1's `turn interrupted` (Task 26 review M1).
+    /// A task's turn, ended interrupted (`receipt`), was the deadline's
+    /// (design I.4.4): its attempt's deadline intent delivered the interrupt
+    /// to that turn (`delivered_turn`, the receipt's own turn when it names
+    /// one). A turn interrupted otherwise (at the terminal, by a controller)
+    /// is `turn interrupted` (Task 26 review M1).
     fn interrupted_at_deadline(
         &self,
         r: &WorkRecord,
         receipt: &wire::Receipt,
     ) -> anyhow::Result<bool> {
-        if r.delegated.is_none() {
-            return Ok(false);
-        }
         let delivered = self.work.store.as_ref().unwrap().delivered_turn(
             &r.task.task_id,
             &r.status.receipt_id,
@@ -3538,104 +3034,6 @@ impl HostBridge {
         }))
     }
 
-    /// Why a task accepted under `a` can no longer go on at wall time
-    /// `now`, if it can't: its sender's authorization expired, its
-    /// principal's control generation moved on (a fence), or its route or
-    /// profile approval changed (`work_route_changed`). The host keeps the
-    /// control state of every principal a task names
-    /// (`SessionHost::keep_principals`), so forgetting one is no change. A
-    /// halted session journal is a pause of `local`, no change of its
-    /// authority (`local_halted`): its tasks wait for the restart. Never a
-    /// delegated task's: design I.3.3's events reach those through the
-    /// start check's conditions (`delegated_dispatch`), and their awaiting
-    /// and unknown tasks are kept (`Store::settle_lost` reads v1 rows only).
-    pub(super) fn work_lost(&self, a: &Accepted, now: u64) -> Option<&'static str> {
-        if a.authorization_expires_at.is_some_and(|at| now >= at) {
-            return Some(AUTHORIZATION_EXPIRED);
-        }
-        if (a.principal != "local" || !self.local_halted())
-            && self.host.control_gen(&a.principal) != a.control_gen
-        {
-            return Some(AUTHORITY_CHANGED);
-        }
-        self.work_route_changed(a)
-            .then_some(collab_bridge::ROUTE_CHANGED)
-    }
-
-    /// The session journal halted while the device list stays usable (not
-    /// faulted, frozen or held): `local` is fenced in memory only, until the
-    /// restart brings back its durable control state. Nothing local
-    /// dispatches meanwhile (`local_healthy`).
-    fn local_halted(&self) -> bool {
-        self.host.journal_halted()
-            && self.membership_error.is_none()
-            && self
-                .membership
-                .as_ref()
-                .is_none_or(|m| !m.is_frozen() && m.faulted().is_none() && m.held().is_none())
-    }
-
-    /// `r` fails for the reason `work_lost` named, and its return grant ends
-    /// with it: no delivery, no completion, no reply.
-    fn work_fail_lost(&self, r: &mut WorkRecord, lost: &'static str) -> anyhow::Result<()> {
-        let store = self.work.store.as_ref().unwrap();
-        r.status.state = WorkState::Failed;
-        r.status.detail = lost.into();
-        r.status.result = None;
-        let tx = store.db.unchecked_transaction()?;
-        store.save_work(r)?;
-        tx.execute(
-            "UPDATE return_grants SET state='ended' WHERE task_id=?1 AND state IN ('open','consumed')",
-            [&r.task.task_id],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// The host's device list stopped being pinned while it ran: nothing
-    /// is dispatched, but a v1 task that hasn't started and never can
-    /// fails at once, as it does with hosting on, rather than wait with no
-    /// reason until the list opens again: its sender's authority gone
-    /// (`sync_local` fenced `local`), its authorization expired or its
-    /// route changed (`work_lost`). A started one is left to its turn's
-    /// end, read once hosting runs again; a delegated one has its own stops
-    /// (`stops_without_a_list`). Only once the store was recovered, with
-    /// no receipt-database fault, on the scheduling pass's cadence.
-    fn fail_lost_without_a_list(&mut self) {
-        if self.work.error
-            || !self.work.recovered
-            // Debug builds: held by the test (`hold_host_work`).
-            || crate::runtime::test_hooks::host_work_held()
-        {
-            return;
-        }
-        let now = host_now().wall_ms;
-        let failed = (|| -> anyhow::Result<()> {
-            let Some(store) = self.work.store.as_ref() else {
-                return Ok(());
-            };
-            for mut r in store.active_tasks()? {
-                if r.delegated.is_none()
-                    && matches!(r.status.state, WorkState::Queued | WorkState::Blocked)
-                    && let Some(lost) = self.work_lost(&r.accepted(), now)
-                {
-                    self.work_fail_lost(&mut r, lost)?;
-                }
-            }
-            Ok(())
-        })();
-        if failed.is_err() {
-            self.work_fail();
-        }
-    }
-
-    /// The route or profile approval a task was accepted under is no
-    /// longer the one in `runtime.toml`: the route is gone or has another
-    /// revision or profile, no longer names the task's principal, or its
-    /// profile has another revision or project.
-    fn work_route_changed(&self, a: &Accepted) -> bool {
-        self.work.config.route_changed(a)
-    }
 }
 
 /// The control feeds' publisher into the start view (Decision 16): the
@@ -3653,7 +3051,7 @@ fn standings_publisher(view: &std::sync::Arc<std::sync::Mutex<StartView>>) -> St
 /// kept replies' budget full (design I.4.7, step 4's open question 3).
 fn kept_early_line(n: usize) -> String {
     format!(
-        "the replies kept for delegated tasks are over their {} MiB budget: dropped the text and context of {n} {} before {} 30 days, oldest first (records kept)",
+        "the replies kept for tasks are over their {} MiB budget: dropped the text and context of {n} {} before {} 30 days, oldest first (records kept)",
         KEPT_REPLY_BUDGET >> 20,
         if n == 1 { "reply" } else { "replies" },
         if n == 1 { "its" } else { "their" }

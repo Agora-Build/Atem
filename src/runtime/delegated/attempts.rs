@@ -103,8 +103,6 @@ impl AttemptEnd {
 /// Why [`Store::new_attempt`] made none (the error it returns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptRefused {
-    /// A v1 task: it has no admission record, so no attempts.
-    NotDelegated,
     /// The task doesn't wait to run (not `queued` or `blocked`).
     NotWaiting,
     /// Its current attempt has no end yet.
@@ -118,7 +116,6 @@ pub enum AttemptRefused {
 impl std::fmt::Display for AttemptRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            AttemptRefused::NotDelegated => "not a delegated task",
             AttemptRefused::NotWaiting => "the task doesn't wait to run",
             AttemptRefused::Live => "the task's current attempt hasn't ended",
             AttemptRefused::Started => "an attempt of the task started",
@@ -203,19 +200,15 @@ impl Store {
         )?)
     }
 
-    /// A new attempt of the delegated task `task_id`, in `tx` (the store's
+    /// A new attempt of the task `task_id`, in `tx` (the store's
     /// own `BEGIN IMMEDIATE` transaction: [`Store::immediate`]); the task's
     /// `receipt_id` becomes its id. It is durable once `tx` commits, before
-    /// its submit. Refused ([`AttemptRefused`]): a v1 task, an attempt
-    /// that started, one still live, [`MAX_ATTEMPTS`] counted, or a task
+    /// its submit. Refused ([`AttemptRefused`]): an attempt that started, one still live, [`MAX_ATTEMPTS`] counted, or a task
     /// that doesn't wait to run.
     pub fn new_attempt(&self, tx: &Transaction, task_id: &str) -> Result<Attempt> {
         let mut record = self
             .work(task_id)?
             .ok_or_else(|| anyhow!("no task {task_id}"))?;
-        if record.delegated.is_none() {
-            return Err(AttemptRefused::NotDelegated.into());
-        }
         let (started, live, counted, all): (u32, u32, u32, u32) = tx.query_row(
             r#"SELECT coalesce(sum("end"='started'),0), coalesce(sum("end" IS NULL),0),
             coalesce(sum(counted),0), count(*) FROM attempts WHERE task_id=?1"#,

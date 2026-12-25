@@ -440,17 +440,19 @@ impl HostBridge {
         if !store.has_room()? {
             return Ok(());
         }
+        let Ok(admission) = self.admission(&Sender::Local) else {
+            return Ok(());
+        };
         let tx = store.immediate()?;
         let work_id = task.task_id.clone();
         let queued = store.enqueue(&WorkRecord {
-            delegated: None,
+            delegated: admission,
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
             principal: "local".into(),
             attachment_owner: Sender::Local.owner(),
-            control_gen: origin.control_gen,
             route: Some(AcceptedRoute {
                 route_id: route.id.clone(),
                 route_revision: route.revision,
@@ -473,7 +475,6 @@ impl HostBridge {
             task,
             turn_id: None,
             user_message_id: None,
-            authorization_expires_at: None,
             message: None,
         })?;
         if queued {

@@ -731,9 +731,7 @@ impl HostBridge {
     /// followup lost, written at the first read of the loaded state, before
     /// admission. One fenced already is known no more: nothing twice. A
     /// release lifts the refusal; nothing of before comes back. A hold
-    /// changes no delegated task here (the record's own effects did); a v1
-    /// task the service had from before its cover ends as any §H fence ends
-    /// it (`sender's authority changed`).
+    /// changes no task here (the record's own effects did).
     fn sync_held(&mut self, cx: &mut Cx) {
         if !matches!(self.work.feeds, Feeds::Loaded(_)) || self.controls_stood_in() {
             return;
@@ -771,11 +769,9 @@ impl HostBridge {
     /// (one admitted before) is fenced then, once; so is one the session
     /// host still grants `control` (Task 37 review I1, ruling T37a): its
     /// revoke's fence, a followup in memory, was lost with a run that ended
-    /// between the record's commit and its followups. Written now, durably,
-    /// it ends the service's v1 tasks as the fence would have (§11.1:
-    /// `sender's authority changed`), rather than leave them holding their
-    /// sessions until their deadlines; a service fenced already holds no
-    /// `control`, so nothing is written twice.
+    /// between the record's commit and its followups. It is written now,
+    /// durably; a service fenced already holds no `control`, so nothing is
+    /// written twice.
     fn sync_revoked(&mut self, cx: &mut Cx) {
         if !matches!(self.work.feeds, Feeds::Loaded(_)) || self.controls_stood_in() {
             return;

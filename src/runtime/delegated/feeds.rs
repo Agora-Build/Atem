@@ -57,12 +57,12 @@
 //!   most one line an hour per source ([`ALERT_EVERY_MS`]), a feed's
 //!   origin; what came within the hour is reported with its count when the
 //!   hour has passed.
-//! - **The standings** ([`ControlView`]) are the committed state's, and go
+//! - **The standings** ([`FeedStore::standing`]) are the committed state's, and go
 //!   to the start view's publisher at each commit (Decision 16), whatever
 //!   host-work's pass does.
 use super::acks::{AckBook, Acked, Claim, DueAck};
 use super::station::StationLink;
-use super::{ControlView, FeedRef, SenderStanding};
+use super::{FeedRef, SenderStanding};
 use crate::runtime::host_work::Store;
 use crate::session_protocol::membership::ListState;
 use anyhow::{Context, Result, anyhow, bail};
@@ -1097,9 +1097,9 @@ impl FeedStore {
     }
 }
 
-impl ControlView for FeedStore {
-    /// As committed.
-    fn standing(&self, principal: &str) -> SenderStanding {
+impl FeedStore {
+    /// What the control state says of `principal`, as committed.
+    pub fn standing(&self, principal: &str) -> SenderStanding {
         let s = self.mem.state.standing(principal);
         SenderStanding {
             revoked: s.revoked,

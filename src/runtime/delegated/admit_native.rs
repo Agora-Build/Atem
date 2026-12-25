@@ -177,8 +177,6 @@ enum Decision {
 struct After {
     /// A cancel's withdrawal of an attempt waiting `accepted`.
     followups: Vec<Followup>,
-    /// A task stored (admitted, or a rollback task).
-    kept: Option<WorkRecord>,
     /// An interrupt whose Esc goes now, when its turn runs.
     interrupt: Option<InterruptPlan>,
     /// A refusal's runtime.log line.
@@ -526,13 +524,12 @@ impl HostBridge {
         if !store.work_room()? {
             return closed(WorkState::Failed, details::NOT_ADMITTED_AT_CAPACITY);
         }
-        // 6. The record: a delegated task, its admission and provenance.
-        let mut record = self.new_work_record(&a, digest, &task);
-        record.delegated = Some(
-            Admission::for_native(&at.list, &row.device_id, provenance(row))
-                .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?,
-        );
-        Ok(Decision::Task(record))
+        // 6. The record, its admission with the object it came in.
+        let admission = Admission::for_native(&at.list, &row.device_id, provenance(row))
+            .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?;
+        Ok(Decision::Task(
+            self.new_work_record(&a, admission, digest, &task),
+        ))
     }
 
     /// A refused task's `closed` row (§3.4): after its dedup and the
@@ -592,7 +589,7 @@ impl HostBridge {
     }
 
     /// A closed record (§3.4) of `a`'s task `task` (its deadline the
-    /// envelope's), settled `state` with `detail`, delegated with its admission and
+    /// envelope's), settled `state` with `detail`, with its admission and
     /// provenance, so its sender's `work_query` finds it.
     #[allow(clippy::too_many_arguments)]
     fn closed_record(
@@ -607,32 +604,10 @@ impl HostBridge {
     ) -> anyhow::Result<WorkRecord> {
         let admission = Admission::for_native(&at.list, &row.device_id, provenance(row))
             .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?;
-        Ok(WorkRecord {
-            principal: a.name(),
-            attachment_owner: attachment_owner(a),
-            control_gen: self.host.control_gen(&a.name()),
-            route: None,
-            project: self.session_task_project(&task.target.session_id),
-            digest,
-            status: WorkStatus {
-                task_id: task.task_id.clone(),
-                receipt_id: uuid::Uuid::new_v4().to_string(),
-                state,
-                detail: detail.to_owned(),
-                result: None,
-                resolved: None,
-            },
-            task,
-            turn_id: None,
-            user_message_id: None,
-            authorization_expires_at: None,
-            message: None,
-            delegated: Some(admission),
-            deadline_passed: false,
-            cancel_id: None,
-            list_stop: None,
-            rollback_of: None,
-        })
+        let mut record = self.new_work_record(a, admission, digest, &task);
+        record.status.state = state;
+        record.status.detail = detail.to_owned();
+        Ok(record)
     }
 
     /// §3.3 step 4: the target session of `a`'s `task`, among `sessions`.
@@ -702,22 +677,17 @@ impl HostBridge {
             };
             return Ok(Decision::Early { task_id, kind });
         };
-        // Another principal's task, or one outside the delegated lifecycle
-        // (a v1 task): nothing.
-        let Some(adm) = task
-            .delegated
-            .clone()
-            .filter(|_| task.principal == a.name())
-        else {
+        // Another principal's task: nothing.
+        if task.principal != a.name() {
             return Ok(Decision::Nothing);
-        };
+        }
         Ok(match plain {
             NativePlain::Cancel { .. } => {
                 // Its sender with current authority (design I.4.5): a rule
                 // that can't be decided now, or a list that doesn't serve,
                 // is a fault, tried again; no other verdict reaches the task
                 // (M1).
-                match self.delegated_caller(&a, &task, &adm) {
+                match self.delegated_caller(&a, &task) {
                     Ok(Caller::Sender) => {}
                     Err(Refused::Unchecked | Refused::NoList) => {
                         anyhow::bail!("its sender's authority can't be decided now")
@@ -777,12 +747,8 @@ impl HostBridge {
                         Decision::Waits
                     }
                     Ok(Interrupt::Go(mut plan)) => {
-                        if let Some(adm) = plan
-                            .rollback
-                            .as_mut()
-                            .and_then(|record| record.delegated.as_mut())
-                        {
-                            adm.mailbox = Some(provenance(row));
+                        if let Some(record) = plan.rollback.as_mut() {
+                            record.delegated.mailbox = Some(provenance(row));
                         }
                         // A plain interrupt of a turn not shown running yet
                         // (its prompt not taken): the durable stop intent,
@@ -855,7 +821,6 @@ impl HostBridge {
                     at.anchored,
                 )?;
                 store.enqueue(&record)?;
-                after.kept = Some(record);
             }
             Decision::Early { task_id, kind } => {
                 if !inbox::keep_stop(tx, row, &task_id, kind)? {
@@ -874,9 +839,6 @@ impl HostBridge {
             }
             Decision::Interrupt(plan) => {
                 self.store_stop(tx, &plan)?;
-                if let Some(record) = &plan.rollback {
-                    after.kept = Some(record.clone());
-                }
                 after.interrupt = Some(plan);
             }
         }
@@ -885,8 +847,7 @@ impl HostBridge {
     }
 
     /// What follows a row's commit: a cancel's withdrawal (the start view
-    /// told first), an interrupt's Esc, a stored task's sender kept, a
-    /// refusal's line.
+    /// told first), an interrupt's Esc, a refusal's line.
     fn native_after(&mut self, after: After, cx: &mut Cx) {
         for followup in &after.followups {
             if let Followup::Withdraw {
@@ -911,9 +872,6 @@ impl HostBridge {
                     plan.task_id, error.code
                 )
             });
-        }
-        if let Some(record) = &after.kept {
-            self.new_task_kept(record);
         }
         // One line each (§3.3 step 1): each an object a native member's key
         // signed, their number bounded by the native mailbox and the
@@ -949,7 +907,7 @@ impl HostBridge {
         settled.is_ok()
     }
 
-    /// The early stops a native's mailbox kept for its new delegated task
+    /// The early stops a native's mailbox kept for its new task
     /// `record`, taken in `tx` before the task is stored
     /// (designs/offline-tasks.md §3.5; §6.2: early stops make a stop placed
     /// before its task still apply): a `cancel` still in effect (its
@@ -969,9 +927,7 @@ impl HostBridge {
         tx: &Transaction,
         record: &mut WorkRecord,
     ) -> anyhow::Result<bool> {
-        let Some(DelegatedSender::Native { device_id }) =
-            record.delegated.as_ref().map(|adm| &adm.sender)
-        else {
+        let DelegatedSender::Native { device_id } = &record.delegated.sender else {
             return Ok(true);
         };
         let device = device_id.clone();
@@ -998,20 +954,15 @@ impl HostBridge {
 
     /// A channel `work_enqueue`'s new task `record` stored, its
     /// checks passed ([`HostBridge::store_new_task`]'s), with, for a
-    /// native's delegated task, the early
-    /// stops that native's mailbox kept for it taken first in the same
-    /// transaction ([`HostBridge::take_native_stops`]; Atem's reading,
+    /// native's, the early stops its mailbox kept for it taken first in the
+    /// same transaction ([`HostBridge::take_native_stops`]; Atem's reading,
     /// agreed with Astation, #120 7689760742, item 7). `busy` when such
     /// stops are kept but the committed list can't be read to judge them.
     pub(super) fn store_enqueued_task(
         &mut self,
         record: &mut WorkRecord,
     ) -> Result<(), HostWorkError> {
-        let native = matches!(
-            record.delegated.as_ref().map(|adm| &adm.sender),
-            Some(DelegatedSender::Native { .. })
-        );
-        if !native {
+        if !matches!(record.delegated.sender, DelegatedSender::Native { .. }) {
             return self.store_new_task(record);
         }
         let store = self.work.store.as_ref().ok_or("busy")?;
@@ -1029,7 +980,6 @@ impl HostBridge {
         }
         // A task a held stop may name, and places its stops freed.
         self.work.native_held_due = true;
-        self.new_task_kept(record);
         Ok(())
     }
 }

@@ -1,13 +1,13 @@
-//! Delegated host work (the delegated host-work design, Part I;
-//! host-work-v1 §11 and §11.6, session-v1 R9.14): the lifecycle a delegated
-//! sender's task has, and host senders' side of it. It runs on every host
-//! with a pinned device list.
+//! Host work's one lifecycle (the delegated host-work design, Part I;
+//! host-work-v1 §11 and §11.6, session-v1 R9.14): every task's, whoever sent
+//! it, and host senders' side of it. It runs on every host with a pinned
+//! device list.
 //!
-//! Here: who is delegated ([`classify`]: design I.1.3),
-//! the admission record a delegated sender's task gets ([`Admission`],
+//! Here: who sent a task ([`DelegatedSender`]: design I.1.3),
+//! the admission record it gets ([`Admission`],
 //! I.4.1), its attempts ([`attempts`], I.6.4), the start check and the
 //! gates ([`start`], [`gate`], I.4.3, I.5.8) and the same check of a
-//! delegated sender's launch at the spawn boundary
+//! launch at the spawn boundary
 //! ([`start::launch_check`], I.4.3 "Launches"), who may query, cancel or
 //! complete it ([`authority`], I.4.5), the interrupt intents
 //! that stop its attempt at its deadline ([`intents`], I.4.4, I.5.7), which
@@ -60,10 +60,10 @@ pub mod station;
 pub mod sync;
 pub mod task_hints;
 
-use atem_client::membership::entry::MemberKind;
+use atem_client::channel::Principal;
+use atem_client::membership::entry::{MemberKind, Role};
 use atem_client::membership::{MemberStatus, Membership, service_key_fingerprint};
 use atem_client::principal::{Authority, Need, Op, op_names};
-use atem_client::session::wire::is_delegated_sender;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -75,43 +75,55 @@ pub struct FeedRef {
     pub feed_id: String,
 }
 
-/// A sender whose every stop the host learns from signed data (design
-/// I.1.3), so its tasks run while it is offline.
+/// Who sent a task (design I.1.3; designs/messages-and-tasks.md §2): where
+/// its stops come from, so its tasks run while it is offline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DelegatedSender {
     /// A native member (`member:<id>`): its stops come from the device list.
     Native { device_id: String },
-    /// A service (`service:<id>`) the feed covers: its stops come from that
-    /// feed's control records and the device list.
-    Service { device_id: String, feed: FeedRef },
+    /// A service (`service:<id>`): its stops come from the device list and
+    /// the control records of the feed that covers it now
+    /// ([`SenderStanding::coverage`]); with none its tasks wait.
+    Service { device_id: String },
     /// Another host of the account (`host:<host_id>`): its stops come from
     /// the device list (`remove_host`, and a project entry after which it
-    /// may no longer send to this host, designs/projects.md §6). What it
-    /// held when classified: its membership epoch, which a task records at
-    /// admission and the start check compares (I.4.3, condition 2).
+    /// may no longer send to this host, designs/projects.md §6). Its
+    /// membership epoch at admission, which the start check compares
+    /// (I.4.3, condition 2).
     Host { host_id: String, epoch: u64 },
+    /// A browser grant (`browser:<grant_id>`): its stops come from the
+    /// device list (its issuer, the native `issuer` under the key of
+    /// fingerprint `issuer_key`, removed or without `control`) and from its
+    /// revocation (`revoke_grant`). The grant itself never changes: its ops,
+    /// session and expiry are the record's `ops_at_admission`,
+    /// `scope_at_admission` and `grant_expires_at`.
+    Browser { issuer: String, issuer_key: String },
+    /// This host's own agents and terminal (`local`): nobody revokes it.
+    Local,
 }
 
-/// Which lifecycle a sender's tasks get, decided when a task is admitted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SenderClass {
-    Delegated(DelegatedSender),
-    /// Host-work v1's (§4): browser grants, services no feed covers and
-    /// `local` (with no open device list, every sender but a host).
-    V1,
-    /// A service in effect on the list while the host's control state
-    /// can't be read (`feeds::Feeds` damaged or not loaded): whether a feed
-    /// covers it, revoked it or holds it isn't known, so its requests are
-    /// `busy` and nothing is stored; never v1, which a revoke or hold
-    /// wouldn't stop (ruling T32b: damage loosens nothing). `classify`
-    /// never gives it: the bridge does (`HostBridge::sender_class`).
-    Unchecked,
-    /// A host sender (`host:<host_id>`) that may not send now: not a current
-    /// host of the list. Never v1: a host sender has no v1 path (it never
-    /// opens a channel, design II.2.1), so its work is refused. No channel
-    /// principal is a `host:` one.
-    Refused,
+impl DelegatedSender {
+    /// The sender a channel's `authority`, resolved on `list`, is: none for
+    /// a browser grant whose issuer isn't in the list.
+    pub fn of(authority: &Authority, list: &Membership) -> Option<DelegatedSender> {
+        Some(match &authority.principal {
+            Principal::Native { device_id } => DelegatedSender::Native {
+                device_id: device_id.clone(),
+            },
+            Principal::Service { device_id } => DelegatedSender::Service {
+                device_id: device_id.clone(),
+            },
+            Principal::Browser { .. } => {
+                let issuer = authority.issuer.clone()?;
+                let key = &list.member(&issuer)?.member.auth_key;
+                DelegatedSender::Browser {
+                    issuer_key: service_key_fingerprint(key).ok()?,
+                    issuer,
+                }
+            }
+        })
+    }
 }
 
 /// What the host's control state says of a principal: revoked (by which
@@ -124,57 +136,40 @@ pub struct SenderStanding {
     pub coverage: Option<FeedRef>,
 }
 
-/// The host's control state, read by principal.
-pub trait ControlView {
-    fn standing(&self, principal: &str) -> SenderStanding;
-}
-
-/// The view while the host's control feeds aren't loaded, or don't read
-/// ([`feeds::Feeds`]): nobody is revoked, held or covered. The bridge never
-/// lets that loosen anything: a service is `SenderClass::Unchecked` then
-/// (`busy`), and no delegated task starts (`StartView::controls_damaged`).
-pub struct NoFeeds;
-
-impl ControlView for NoFeeds {
-    fn standing(&self, _principal: &str) -> SenderStanding {
-        SenderStanding::default()
-    }
-}
-
-/// A delegated sender's task's admission record (design I.4.1): what its
-/// execution depends on, stored with the task before the enqueue is
-/// answered and never changed. The task's own fields hold the rest of
-/// I.4.1's record: `task_id`, `workflow_id`, the deadline, the target
-/// triple with `session_id` and `process_gen`, the inputs and their
-/// digest, the profile.
+/// A task's admission record (design I.4.1): what its execution depends
+/// on, stored with the task before the enqueue is answered and never
+/// changed. The task's own fields hold the rest of I.4.1's record:
+/// `task_id`, `workflow_id`, the deadline, the target triple with
+/// `session_id` and `process_gen`, the inputs and their digest, the
+/// profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Admission {
-    /// `member:<id>` or `service:<id>`.
+    /// `member:<id>`, `service:<id>`, `host:<id>`, `browser:<grant_id>` or
+    /// `local`.
     pub principal: String,
     /// Hex SHA-256 of the principal's `auth_key` (its raw bytes), as
-    /// `r9_svc` is computed.
+    /// `r9_svc` is computed; a browser grant's `browser_key`'s; empty for
+    /// `local`, which has none.
     pub principal_key: String,
     pub sender: DelegatedSender,
-    /// The feed whose control records apply to it: a covered service's.
-    /// None for a native member, whose gate is the host's own Station's
-    /// (design I.5.8), not a feed of its own.
-    pub feed: Option<FeedRef>,
     /// The ops it held (`notify` and `prompt` among them), sorted: a
-    /// service's grant's, every op for a native member holding `control`,
-    /// none for a host sender (a project's `messaging` is its whole grant).
+    /// service's or a browser's grant's, every op for a native member
+    /// holding `control`, none for a host sender (a project's `messaging`
+    /// is its whole grant) and `local`.
     pub ops_at_admission: Vec<String>,
-    /// A service's grant scope (`ops`, `hosts`, and `sessions` and
-    /// `projects` when it has them); null for a native member (roles, no
-    /// scope).
+    /// A service's or a browser's grant's scope (`ops`, `hosts`, and
+    /// `sessions` and `projects` when it has them); null for every other
+    /// sender.
     pub scope_at_admission: Value,
-    /// A service's grant expiry; none for a native member.
+    /// A service's or a browser's grant's expiry; none for every other
+    /// sender.
     pub grant_expires_at: Option<u64>,
     /// The device list's head `seq` at admission.
     pub device_list_seq: u64,
     /// A native's task admitted from its native mailbox, or a rollback task
     /// a native's `interrupt` from there queued (designs/offline-tasks.md
     /// §3.3 step 6): the object it came in, for logs. None for every other
-    /// task (written as before: no field).
+    /// task (no field is written then).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<MailboxProvenance>,
 }
@@ -199,11 +194,22 @@ pub fn native_authority(list: &Membership, device_id: &str) -> Option<Authority>
     let member = list
         .member(device_id)
         .filter(|m| m.status == MemberStatus::Active)?;
-    let principal = atem_client::channel::Principal::Native {
+    let principal = Principal::Native {
         device_id: device_id.to_owned(),
     };
     // The host id and the clock matter only to a service's grant.
     Authority::of_member(&principal, &member.member, "", 0).ok()
+}
+
+/// The issuer of a browser grant on `list` now: a native member in effect
+/// under the key of fingerprint `key`, holding `control` (R9.6).
+pub fn grant_issuer(list: &Membership, device_id: &str, key: &str) -> bool {
+    list.member(device_id).is_some_and(|m| {
+        m.status == MemberStatus::Active
+            && m.member.is_native()
+            && m.member.has_role(Role::Control)
+            && service_key_fingerprint(&m.member.auth_key).is_ok_and(|now| now == key)
+    })
 }
 
 impl Admission {
@@ -212,11 +218,10 @@ impl Admission {
     /// membership epoch `epoch` ([`host_senders::host_sender_permits`]): its
     /// principal `host:<host_id>` and principal key (the hex SHA-256 of its
     /// newest `add_host` key, kept for audit: authorization follows the
-    /// `host_id`), no ops (a project's `messaging` is its whole grant), no
-    /// feed and no expiry. None when `host_id` isn't a current host of
+    /// `host_id`), no ops (a project's `messaging` is its whole grant) and
+    /// no expiry. None when `host_id` isn't a current host of
     /// `list`. Mailbox admission (`admit_pass.rs`) is its caller; tests make
     /// host senders' tasks with it too.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn for_host(list: &Membership, host_id: &str, epoch: u64) -> Option<Admission> {
         use atem_client::host_principal::{host_principal, host_principal_key};
         let key = &list.host(host_id)?.host_key;
@@ -227,13 +232,27 @@ impl Admission {
                 host_id: host_id.to_owned(),
                 epoch,
             },
-            feed: None,
             ops_at_admission: Vec::new(),
             scope_at_admission: Value::Null,
             grant_expires_at: None,
             device_list_seq: list.head().seq,
             mailbox: None,
         })
+    }
+
+    /// The record of a task of this host's own (`local`), admitted on the
+    /// device list whose head is `device_list_seq`.
+    pub fn for_local(device_list_seq: u64) -> Admission {
+        Admission {
+            principal: "local".into(),
+            principal_key: String::new(),
+            sender: DelegatedSender::Local,
+            ops_at_admission: Vec::new(),
+            scope_at_admission: Value::Null,
+            grant_expires_at: None,
+            device_list_seq,
+            mailbox: None,
+        }
     }
 
     /// The record of native member `device_id`'s task admitted from its
@@ -249,12 +268,9 @@ impl Admission {
         mailbox: MailboxProvenance,
     ) -> Option<Admission> {
         let authority = native_authority(list, device_id)?;
-        let sender = DelegatedSender::Native {
-            device_id: device_id.to_owned(),
-        };
         Some(Admission {
             mailbox: Some(mailbox),
-            ..Admission::freeze(&authority, sender, list.head().seq)
+            ..Admission::freeze(&authority, list)?
         })
     }
 
@@ -268,17 +284,10 @@ impl Admission {
         }
     }
 
-    /// The record of a task `authority` enqueued, its sender classified `sender` ([`classify`]) on
-    /// the device list whose head is `device_list_seq`.
-    pub fn freeze(
-        authority: &Authority,
-        sender: DelegatedSender,
-        device_list_seq: u64,
-    ) -> Admission {
-        let feed = match &sender {
-            DelegatedSender::Service { feed, .. } => Some(feed.clone()),
-            DelegatedSender::Native { .. } | DelegatedSender::Host { .. } => None,
-        };
+    /// The record of a task `authority`, resolved on `list`, enqueued. None
+    /// when it is no sender of `list` ([`DelegatedSender::of`]).
+    pub fn freeze(authority: &Authority, list: &Membership) -> Option<Admission> {
+        let sender = DelegatedSender::of(authority, list)?;
         let ops = Op::ALL
             .into_iter()
             .filter(|op| authority.allows(Need::Op(*op)))
@@ -296,70 +305,24 @@ impl Admission {
             }
             out
         });
-        Admission {
+        Some(Admission {
             principal: authority.name(),
             // `r9_svc`'s one definition. An auth key is P-256 or Ed25519
             // (the device list's verifier); any other gives no fingerprint,
             // which no caller's key ever matches (fail closed).
             principal_key: service_key_fingerprint(&authority.key).unwrap_or_default(),
             sender,
-            feed,
             ops_at_admission: op_names(&ops).into_iter().map(String::from).collect(),
             scope_at_admission,
             grant_expires_at: authority.expires_at,
-            device_list_seq,
+            device_list_seq: list.head().seq,
             mailbox: None,
-        }
+        })
     }
-}
-
-/// Who is delegated (design I.1.3, step 4's Decision 13): a native member in effect on the host's pinned
-/// device list (`list`), and a service in effect there that a feed this
-/// host syncs covers (`controls`). Everyone else keeps v1: browser grants,
-/// services no feed covers, `local` and anything that isn't a principal of
-/// the list.
-///
-/// A host sender (`host:<host_id>`, design II.2.1) is delegated only while
-/// it is a current host of the list (an `add_host`, no `remove_host`
-/// since), with its membership epoch now ([`DelegatedSender::Host`]);
-/// otherwise it is [`SenderClass::Refused`]: it has no v1 path. Whether a
-/// project lets it send is [`host_senders::host_sender_permits`].
-///
-/// The caller passes the host's device list only while it is open and
-/// serving (pinned, not held, frozen or faulted): otherwise a native member
-/// is v1, never delegated (`HostBridge::sender_class`).
-pub fn classify(principal: &str, list: &Membership, controls: &dyn ControlView) -> SenderClass {
-    if principal.starts_with("host:") {
-        return host_senders::classify_host(principal, list);
-    }
-    if !is_delegated_sender(principal) {
-        return SenderClass::V1;
-    }
-    let kind = |device_id: &str| {
-        list.member(device_id)
-            .filter(|m| m.status == MemberStatus::Active)
-            .map(|m| &m.member.kind)
-    };
-    if let Some(device_id) = principal.strip_prefix("member:")
-        && matches!(kind(device_id), Some(MemberKind::Native { .. }))
-    {
-        return SenderClass::Delegated(DelegatedSender::Native {
-            device_id: device_id.to_owned(),
-        });
-    }
-    if let Some(device_id) = active_service(principal, list)
-        && let Some(feed) = controls.standing(principal).coverage
-    {
-        return SenderClass::Delegated(DelegatedSender::Service {
-            device_id: device_id.to_owned(),
-            feed,
-        });
-    }
-    SenderClass::V1
 }
 
 /// The device id of `principal` when it is `service:<id>` and a service in
-/// effect on `list`: whom a feed may cover (`classify`'s service test).
+/// effect on `list`: whom a control record may cover, hold or revoke.
 pub fn active_service<'p>(principal: &'p str, list: &Membership) -> Option<&'p str> {
     let device_id = principal.strip_prefix("service:")?;
     list.member(device_id)
@@ -394,116 +357,8 @@ mod tests {
         log
     }
 
-    fn feed() -> FeedRef {
-        FeedRef {
-            origin: "https://station-dev.agora.build".into(),
-            feed_id: "feed-1".into(),
-        }
-    }
-
-    /// A control view whose feeds cover these principals (as the feeds
-    /// will, PR 10; until then the host's view is [`NoFeeds`]).
-    struct Covers(Vec<&'static str>);
-
-    impl ControlView for Covers {
-        fn standing(&self, principal: &str) -> SenderStanding {
-            SenderStanding {
-                coverage: self.0.contains(&principal).then(feed),
-                ..SenderStanding::default()
-            }
-        }
-    }
-
-    fn native(id: &str) -> SenderClass {
-        SenderClass::Delegated(DelegatedSender::Native {
-            device_id: id.into(),
-        })
-    }
-
-    /// Design I.1.3, Decision 13: a native member on a host with a pinned
-    /// device list is delegated (its stops come from the device list, so no
-    /// feed is needed). Only a native member in effect on the list is.
-    #[test]
-    fn native_member_tasks_are_delegated() {
-        let log = list();
-        assert_eq!(
-            classify("member:dev-phone", &log.log, &NoFeeds),
-            native("dev-phone")
-        );
-        assert_eq!(
-            classify("member:dev-mac", &log.log, &NoFeeds),
-            native("dev-mac")
-        );
-        // A feed's standing changes nothing for a native.
-        assert_eq!(
-            classify(
-                "member:dev-phone",
-                &log.log,
-                &Covers(vec!["member:dev-phone"])
-            ),
-            native("dev-phone")
-        );
-        // Removed, unknown, or a service named as a member: not a native
-        // member in effect.
-        for principal in ["member:dev-old", "member:dev-unknown", "member:svc-bot"] {
-            assert_eq!(
-                classify(principal, &log.log, &NoFeeds),
-                SenderClass::V1,
-                "{principal}"
-            );
-        }
-    }
-
-    /// Design I.1.3: a service is delegated only while a feed this host
-    /// syncs covers it (none while the feeds aren't loaded: [`NoFeeds`]); browser
-    /// grants, `local` and anything else keep v1, covered or not. A host
-    /// sender is never v1 (`host_senders_are_delegated_while_authorized`).
-    #[test]
-    fn uncovered_service_browser_and_local_keep_v1() {
-        let log = list();
-        assert_eq!(
-            classify("service:svc-bot", &log.log, &NoFeeds),
-            SenderClass::V1
-        );
-        let covers = Covers(vec![
-            "service:svc-bot",
-            "service:dev-phone",
-            "service:svc-gone",
-            "browser:grant-1",
-            "local",
-            "host:host-other",
-            "host-work",
-        ]);
-        assert_eq!(
-            classify("service:svc-bot", &log.log, &covers),
-            SenderClass::Delegated(DelegatedSender::Service {
-                device_id: "svc-bot".into(),
-                feed: feed(),
-            })
-        );
-        for principal in [
-            // Covered, but not a service in effect on the list.
-            "service:dev-phone",
-            "service:svc-gone",
-            "browser:grant-1",
-            "local",
-            "host-work",
-            "",
-            "member:",
-            "service:",
-            "member:dev phone",
-        ] {
-            assert_eq!(
-                classify(principal, &log.log, &covers),
-                SenderClass::V1,
-                "{principal:?}"
-            );
-        }
-        // Covered or not, a host sender is never v1.
-        assert_eq!(
-            classify("host:host-other", &log.log, &covers),
-            SenderClass::Refused
-        );
+    fn resolve(log: &TestLog, principal: Principal) -> Authority {
+        Authority::resolve(&log.log, &principal, None, HOST, 1, &host_now(), &|_| false).unwrap()
     }
 
     /// designs/offline-tasks.md §3.3 step 6: a native's task from its
@@ -515,50 +370,32 @@ mod tests {
     /// provenance is kept with the task and read back.
     #[test]
     fn a_natives_mailbox_task_is_admitted_as_its_channel_would() {
-        use atem_client::channel::Principal;
         let log = list();
-        let head = log.log.head().seq;
-        let now = host_now();
-        let phone = Authority::resolve(
-            &log.log,
-            &Principal::Native {
+        let phone = resolve(
+            &log,
+            Principal::Native {
                 device_id: "dev-phone".into(),
             },
-            None,
-            HOST,
-            1,
-            &now,
-            &|_| false,
-        )
-        .unwrap();
+        );
         assert_eq!(native_authority(&log.log, "dev-phone"), Some(phone.clone()));
         let provenance = MailboxProvenance {
             object_id: "1c0f7d0e-6a59-4a1b-9e8f-3d2c1b0a9f8e".into(),
-            signed_seq: head,
+            signed_seq: log.log.head().seq,
         };
         let a = Admission::for_native(&log.log, "dev-phone", provenance.clone()).unwrap();
-        let sender = DelegatedSender::Native {
-            device_id: "dev-phone".into(),
-        };
+        let channel = Admission::freeze(&phone, &log.log).unwrap();
+        // A channel's admission has none, and writes none.
+        assert!(!serde_json::to_string(&channel).unwrap().contains("mailbox"));
         assert_eq!(
             a,
             Admission {
                 mailbox: Some(provenance),
-                ..Admission::freeze(&phone, sender, head)
+                ..channel
             }
         );
         let text = serde_json::to_string(&a).unwrap();
         assert!(text.contains("\"mailbox\":{\"object_id\""), "{text}");
         assert_eq!(serde_json::from_str::<Admission>(&text).unwrap(), a);
-        // A channel's admission has none, and writes none.
-        let channel = Admission::freeze(
-            &phone,
-            DelegatedSender::Native {
-                device_id: "dev-phone".into(),
-            },
-            head,
-        );
-        assert!(!serde_json::to_string(&channel).unwrap().contains("mailbox"));
         for device in ["svc-bot", "dev-old", "dev-unknown"] {
             assert_eq!(
                 Admission::for_native(&log.log, device, a.mailbox.clone().unwrap()),
@@ -568,121 +405,66 @@ mod tests {
         }
     }
 
-    fn host_sender(host_id: &str, epoch: u64) -> SenderClass {
-        SenderClass::Delegated(DelegatedSender::Host {
-            host_id: host_id.into(),
-            epoch,
-        })
-    }
-
-    /// Design I.1.3: a host sender (`host:<host_id>`) is delegated while it
-    /// is a current host of the list; its class names its membership
-    /// epoch. Otherwise it is refused, never v1: a host no `add_host`
-    /// names, a removed one. A re-verification keeps its epoch; a re-add
-    /// gives a new one.
-    #[test]
-    fn host_senders_are_delegated_while_current() {
-        use crate::session_protocol::membership::r9log::MAC;
-        use atem_client::membership::entry::Action;
-        let mut log = list();
-        log.add_host("host-b", 1, &secret("host b"));
-        let added = log.log.head().seq;
-        let class = |log: &TestLog| classify("host:host-b", &log.log, &NoFeeds);
-        assert_eq!(class(&log), host_sender("host-b", added));
-        // No `add_host` names it, or not a host principal of the grammar.
-        for principal in ["host:host-z", "host:", "host:a b", "host:host-b "] {
-            assert_eq!(
-                classify(principal, &log.log, &NoFeeds),
-                SenderClass::Refused,
-                "{principal:?}"
-            );
-        }
-        // Re-verification (a newer `add_host`, no removal): unchanged.
-        log.add_host("host-b", 2, &secret("host b 2"));
-        assert_eq!(class(&log), host_sender("host-b", added));
-        // Removed: refused; added again: a new epoch.
-        log.append(
-            MAC,
-            Action::RemoveHost {
-                host_id: "host-b".into(),
-            },
-        );
-        assert_eq!(class(&log), SenderClass::Refused);
-        log.add_host("host-b", 3, &secret("host b 3"));
-        let re_added = log.log.head().seq;
-        assert_eq!(class(&log), host_sender("host-b", re_added));
-        // The admission record reads back (its sender is the task's).
-        let SenderClass::Delegated(sender) = class(&log) else {
-            unreachable!()
-        };
-        let text = serde_json::to_value(&sender).unwrap();
-        assert_eq!(
-            text,
-            serde_json::json!({"kind": "host", "host_id": "host-b", "epoch": re_added})
-        );
-        assert_eq!(
-            serde_json::from_value::<DelegatedSender>(text).unwrap(),
-            sender
-        );
-    }
-
-    /// Design I.4.1: what a delegated sender held at admission, frozen:
-    /// its principal and key fingerprint (hex SHA-256 of its `auth_key`, as
-    /// `r9_svc` is computed), its kind and feed, the route, the ops it
-    /// held, its scope, its grant's expiry and the device list's head.
+    /// Design I.4.1: what each sender held at admission, frozen: its
+    /// principal and key fingerprint (hex SHA-256 of its `auth_key`, as
+    /// `r9_svc` is computed), its kind, the ops it held, its scope, its
+    /// grant's expiry and the device list's head; a browser grant's issuer
+    /// and the issuer's key too; `local`, that it is this host's own.
     #[test]
     fn admission_freezes_what_the_sender_held() {
-        use atem_client::channel::Principal;
-        use atem_client::membership::service_key_fingerprint;
-        use atem_client::principal::{Authority, Op, op_names};
-        let log = list();
-        let now = host_now();
-        let resolve = |principal: Principal| {
-            Authority::resolve(&log.log, &principal, None, HOST, 1, &now, &|_| false).unwrap()
-        };
+        let mut log = list();
+        let wall = host_now().wall_ms;
+        let (grant, _) = log.grant(
+            "dev-phone",
+            "aaaaaaaa-1111-4111-8111-000000000001",
+            HOST,
+            1,
+            Some("ses-aaaaaaaaaaaa"),
+            &["notify", "prompt", "view"],
+            wall,
+            wall + 600_000,
+        );
         let head = log.log.head().seq;
-
-        let phone = resolve(Principal::Native {
-            device_id: "dev-phone".into(),
-        });
-        let SenderClass::Delegated(sender) = classify(&phone.name(), &log.log, &NoFeeds) else {
-            panic!("a native member is delegated");
-        };
-        let a = Admission::freeze(&phone, sender.clone(), head);
+        let phone = resolve(
+            &log,
+            Principal::Native {
+                device_id: "dev-phone".into(),
+            },
+        );
+        let phone_key = service_key_fingerprint(&phone.key).unwrap();
         assert_eq!(
-            a,
+            Admission::freeze(&phone, &log.log).unwrap(),
             Admission {
                 principal: "member:dev-phone".into(),
-                principal_key: service_key_fingerprint(&phone.key).unwrap(),
-                sender,
-                feed: None,
+                principal_key: phone_key.clone(),
+                sender: DelegatedSender::Native {
+                    device_id: "dev-phone".into()
+                },
                 // A native member holding `control` holds every op.
                 ops_at_admission: op_names(&Op::ALL.into_iter().collect())
                     .into_iter()
                     .map(String::from)
                     .collect(),
-                scope_at_admission: serde_json::Value::Null,
+                scope_at_admission: Value::Null,
                 grant_expires_at: None,
                 device_list_seq: head,
                 mailbox: None,
             }
         );
 
-        let bot = resolve(Principal::Service {
-            device_id: "svc-bot".into(),
-        });
-        let covers = Covers(vec!["service:svc-bot"]);
-        let SenderClass::Delegated(sender) = classify(&bot.name(), &log.log, &covers) else {
-            panic!("a covered service is delegated");
-        };
-        let a = Admission::freeze(&bot, sender, head);
+        let bot = resolve(
+            &log,
+            Principal::Service {
+                device_id: "svc-bot".into(),
+            },
+        );
+        let a = Admission::freeze(&bot, &log.log).unwrap();
         assert_eq!(a.principal, "service:svc-bot");
         assert_eq!(a.principal_key, service_key_fingerprint(&bot.key).unwrap());
-        assert_eq!(a.feed, Some(feed()));
         assert_eq!(a.ops_at_admission, ["notify", "prompt", "view"]);
         assert_eq!(
             a.scope_at_admission,
-            serde_json::json!({"ops": ["notify", "prompt", "view"], "hosts": [HOST]})
+            json!({"ops": ["notify", "prompt", "view"], "hosts": [HOST]})
         );
         assert_eq!(a.grant_expires_at, bot.expires_at);
         assert!(a.grant_expires_at.is_some());
@@ -695,6 +477,29 @@ mod tests {
             hw::digest(bot.key.as_bytes()),
             a.principal_key,
             "one definition of the key's fingerprint"
+        );
+
+        let grant = atem_client::principal::BrowserGrant::parse(grant).unwrap();
+        let browser = Authority::of_grant(&grant, &log.log, HOST, 1, wall, &|_| false).unwrap();
+        let a = Admission::freeze(&browser, &log.log).unwrap();
+        assert_eq!(a.principal, "browser:aaaaaaaa-1111-4111-8111-000000000001");
+        assert_eq!(a.principal_key, hw::digest(browser.key.as_bytes()));
+        assert_eq!(
+            a.sender,
+            DelegatedSender::Browser {
+                issuer: "dev-phone".into(),
+                issuer_key: phone_key,
+            }
+        );
+        assert_eq!(a.scope_at_admission["sessions"], json!(["ses-aaaaaaaaaaaa"]));
+        assert_eq!(a.grant_expires_at, Some(wall + 600_000));
+        let text = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<Admission>(&text).unwrap(), a);
+
+        let local = Admission::for_local(head);
+        assert_eq!(
+            (local.principal.as_str(), &local.sender, local.device_list_seq),
+            ("local", &DelegatedSender::Local, head)
         );
     }
 }

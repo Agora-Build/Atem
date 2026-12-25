@@ -32,11 +32,6 @@ pub(super) const SENDER_GONE: &str = "sender gone; reply kept, not delivered";
 /// taking the result.
 pub(super) const SENDER_ROUTE_CHANGED: &str = "sender's route changed; reply kept, not delivered";
 
-// A task whose target route or profile approval changed since it was
-// accepted: it can never be dispatched, or its result delivered, under it
-// (host-work-v1's text; §11.6 names it too, so it has one definition).
-pub(super) use crate::runtime::delegated::details::ROUTE_CHANGED;
-
 /// A reply's text fits the task that carries it to its sender.
 const MAX_REPLY_TEXT: usize = atem_client::session::host_work::MAX_REPLY_TEXT_BYTES;
 
@@ -50,15 +45,14 @@ const GRANTS_PER_PASS: i64 = 256;
 /// task. Once its turn ended, its submitted reply completes it: from the
 /// publishing window (`awaiting_result`) and from an unknown outcome (a
 /// reply proves the prompt ran; an explicit reply takes precedence, and is
-/// final), its result the snapshot naming the reply. A settled task (a
-/// delegated one resolved `failed` among them, design I.4.6) stays as it
-/// is. A delegated task of unknown outcome past its deadline is moved by
-/// no reply: it stays `outcome_unknown` until it is resolved (design
-/// I.4.6, host-work-v1 §11.3). A delegated task that stays
-/// `outcome_unknown` keeps its reason as its detail (`agent exited`, …, or
-/// the deadline's), the one its alert names (§11.6 Details; PR 7 review
-/// I1): a reply publishing or refused shows in `reply_query`, not there. A
-/// v1 task's detail says how its reply stands.
+/// final), its result the snapshot naming the reply. A settled task (one
+/// resolved `failed` among them, design I.4.6) stays as it is. A task of
+/// unknown outcome past its deadline is moved by no reply: it stays
+/// `outcome_unknown` until it is resolved (design I.4.6, host-work-v1
+/// §11.3). One that stays `outcome_unknown` keeps its reason as its detail
+/// (`agent exited`, …, or the deadline's), the one its alert names (§11.6
+/// Details; PR 7 review I1): a reply publishing or refused shows in
+/// `reply_query`, not there.
 pub(super) fn apply_reply(task: &mut WorkRecord, reply: &ResultRow) {
     if reply.state == ReplyState::Submitted
         && (task.status.state == WorkState::AwaitingResult
@@ -74,28 +68,23 @@ pub(super) fn apply_reply(task: &mut WorkRecord, reply: &ResultRow) {
         task.status.detail = crate::runtime::turn_results::REPLY_IS_THE_RESULT.into();
         return;
     }
-    let keeps_reason = task.delegated.is_some() && task.status.state == WorkState::OutcomeUnknown;
     if matches!(
         task.status.state,
-        WorkState::Submitted | WorkState::AwaitingResult | WorkState::OutcomeUnknown
-    ) && !keeps_reason
-    {
+        WorkState::Submitted | WorkState::AwaitingResult
+    ) {
         task.status.detail = reply.task_detail();
     }
 }
 
 /// Whether `task` takes its agent's reply (spec section 10): in its turn,
-/// awaiting its result or of unknown outcome; and a delegated task resolved
-/// `failed` (design I.4.6: the reply is stored, the task stays `failed`),
+/// awaiting its result or of unknown outcome; and one resolved `failed` (design I.4.6: the reply is stored, the task stays `failed`),
 /// named with `--task` as its prompt says (a reply without it goes to a
 /// task still waiting for one, `collab_reply_task`).
 fn takes_reply(task: &WorkRecord) -> bool {
     matches!(
         task.status.state,
         WorkState::Submitted | WorkState::AwaitingResult | WorkState::OutcomeUnknown
-    ) || (task.status.state == WorkState::Failed
-        && task.delegated.is_some()
-        && task.status.resolved.is_some())
+    ) || (task.status.state == WorkState::Failed && task.status.resolved.is_some())
 }
 
 /// A task state as `atem message status` names it.
@@ -660,8 +649,7 @@ impl HostBridge {
     }
 
     /// Whether `task`'s deadline passed for a reply to it, at wall time
-    /// `wall`: a v1 task's on the wall clock, as always; a delegated
-    /// sender's on the delegated clock `D` (step 4's clock rule; `d` keeps
+    /// `wall`: on the delegated clock `D` (step 4's clock rule; `d` keeps
     /// the reading taken for it, one a pass; without one, the wall clock,
     /// which `D` never trails), or once it was marked past it
     /// (`deadline_passed`). A reply then is refused, `expired`, whatever the
@@ -673,9 +661,6 @@ impl HostBridge {
         wall: u64,
         d: &mut Option<u64>,
     ) -> bool {
-        if task.delegated.is_none() {
-            return wall >= task.task.expires_at;
-        }
         let now = *d.get_or_insert_with(|| {
             let d = self
                 .work
@@ -749,15 +734,17 @@ impl HostBridge {
             if !store.has_room()? {
                 return Ok(false);
             }
+            let Ok(admission) = self.admission(&Sender::Local) else {
+                return Ok(false);
+            };
             store.enqueue(&WorkRecord {
-                delegated: None,
+                delegated: admission,
                 deadline_passed: false,
                 cancel_id: None,
                 list_stop: None,
                 rollback_of: None,
                 principal: "local".into(),
                 attachment_owner: Sender::Local.owner(),
-                control_gen: grant.origin.control_gen,
                 route: Some(AcceptedRoute {
                     route_id: route.id.clone(),
                     route_revision: route.revision,
@@ -777,7 +764,6 @@ impl HostBridge {
                 task,
                 turn_id: None,
                 user_message_id: None,
-                authorization_expires_at: None,
                 message: None,
             })?;
             tx.execute(
@@ -857,8 +843,8 @@ impl HostBridge {
     /// sender's process ended, the sender's route changed) ends only the
     /// grant, its reason recorded: the task goes on through the queue and
     /// its agent may still reply, stored and readable, never delivered
-    /// (`collab_early_end`). The sender's lost authority, or a change of the
-    /// task's own route, fails the task (`work_lost`, in `schedule_work`). A
+    /// (`collab_early_end`). A change of the task's own route fails a task
+    /// that hasn't started (the start check). A
     /// grant that ran out ends with its task, which expires at its deadline
     /// (`Store::settle_due`). An open, live grant permits the one delivery
     /// of a submitted reply, its turn's answer included (where the origin
@@ -984,7 +970,7 @@ impl HostBridge {
         if now < grant.expires_at && self.origin_unchecked(&grant.origin, sessions) {
             return Ok(Some(now.saturating_add(1_000).min(grant.expires_at)));
         }
-        let route_valid = self.work_permitted(&task, &Sender::Local);
+        let route_valid = !self.work.config.route_changed(&task.accepted());
         let live = self.collab_origin_live(&grant.origin, sessions)
             && grant.live(
                 now,
@@ -1044,8 +1030,7 @@ impl HostBridge {
     /// Why `origin` no longer takes the result of a task it sent, recorded
     /// when its return grant ends early: its session is gone (ended, or its
     /// process replaced), or it runs but its route no longer takes results.
-    /// None while it takes them, and when `local`'s authority changed (the
-    /// task then fails, `work_lost`).
+    /// None while it takes them, and when `local`'s authority changed.
     pub(super) fn collab_origin_end(
         &self,
         origin: &Origin,
@@ -1550,14 +1535,15 @@ impl HostBridge {
             };
             let task = local_task(message, &r.task_id, target);
             let record = WorkRecord {
-                delegated: None,
+                delegated: self
+                    .admission(&Sender::Local)
+                    .map_err(|_| anyhow!("the device list isn't open"))?,
                 deadline_passed: false,
                 cancel_id: None,
                 list_stop: None,
                 rollback_of: None,
                 principal: "local".into(),
                 attachment_owner: Sender::Local.owner(),
-                control_gen: self.host.control_gen("local"),
                 route: Some(AcceptedRoute {
                     route_id: route.id.clone(),
                     route_revision: route.revision,
@@ -1577,7 +1563,6 @@ impl HostBridge {
                 },
                 turn_id: None,
                 user_message_id: None,
-                authorization_expires_at: None,
                 message: None,
             };
             if !self.work_allowed(&record, &Sender::Local, sessions) {
@@ -1670,41 +1655,6 @@ impl HostBridge {
         if !self.local_healthy() {
             return Ok(false);
         }
-        let local = self.local_attachment().to_string();
-        let idle: Vec<_> = cx
-            .sessions
-            .values()
-            .filter(|s| {
-                self.host.lease_holder(s.id.as_str()) == Some(local.as_str())
-                    && !self.prompts.values().any(|id| id == s.id.as_str())
-            })
-            .map(|s| s.id.to_string())
-            .collect();
-        for sid in idle {
-            let host = self.work_host();
-            let target = self.host.descriptor_of(&sid).map(|d| wire::Target {
-                account_id: host.account_id,
-                atem_device_id: host.atem_device_id,
-                host_trust_gen: host.host_trust_gen,
-                session_id: d.session_id,
-                process_gen: d.process_gen,
-            });
-            if let Some(target) = target
-                && let Some((binding, _)) = self.host.binding_for_work(&local, &target)
-            {
-                // A finished local prompt gives up its lease before the next
-                // FIFO task. Other controllers keep their leases unchanged.
-                let effects = self.host.receive(
-                    &local,
-                    json!({"type":"session","data":{"v":1,"op":"release",
-                    "id":uuid::Uuid::new_v4().to_string(),"binding":binding}})
-                    .to_string()
-                    .as_bytes(),
-                    self.clock.now(),
-                );
-                self.exec(effects, cx);
-            }
-        }
         self.collab_result_pass(cx.sessions, full)?;
         let now = host_now().wall_ms;
         let store = self.work.store.as_ref().unwrap();
@@ -1739,7 +1689,7 @@ impl HostBridge {
             // under an authority `local` no longer has.
             if self.host.control_gen("local") != publication.origin.control_gen {
                 self.work.context_jobs.remove(&id);
-                collab::publication_state(store, &id, "refused", AUTHORITY_CHANGED, 0)?;
+                collab::publication_state(store, &id, "refused", details::AUTHORITY_CHANGED, 0)?;
                 continue;
             }
             if let Some(job) = self.work.context_jobs.get_mut(&id) {

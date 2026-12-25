@@ -1,6 +1,6 @@
 //! The revocation gate (design I.5.8; host-work-v1 §11.6, start check
-//! condition 5): an unstarted delegated task starts only while its sender's
-//! gate is open.
+//! condition 5): an unstarted task starts only while its sender's gate is
+//! open.
 //!
 //! - **A Station's gate** has two parts (I.5.8): its feed, applied up to
 //!   the announced head (the host's sync, [`super::sync`]), and the device
@@ -8,15 +8,20 @@
 //!   deferred entry (`StartView::fetched`, from the host's own fetch on its
 //!   link, so only the host's own Station's gate can have it). It opens
 //!   only with both.
-//! - **A covered service** waits for the gate of the origin of its
-//!   principal's **current** coverage (step 4's Decision 14).
+//! - **A service** waits for the gate of the origin of its principal's
+//!   **current** coverage (step 4's Decision 14); with none it waits
+//!   (agreed with Astation, #320 comment 8050821479, point 6).
 //! - **A native member** waits for the gate of the host's own Station (the
 //!   selected route's relay origin), or passes while it holds an authorized
 //!   channel whose `hello` carriage brought the host up to the native's own
-//!   head (I.5.8, "Native senders"; `R9Host::native_caught_up`). That is
-//!   v1's rule (a native's task dispatches while its channel is open), so a
+//!   head (I.5.8, "Native senders"; `R9Host::native_caught_up`), so a
 //!   host reached only on a local network, with no Station, still runs a
 //!   connected native's work (VII.A test 20).
+//! - **A browser grant** waits for its issuer's gate, a native's: the
+//!   device list says whether the issuer may still send. It never waits for
+//!   the native mailbox: a browser has none.
+//! - **`local`** has no gate: nobody revokes it, so a host runs its own
+//!   agents' tasks with the Station unreachable.
 //!
 //! - **A host sender** waits for the host's own Station's gate and, with
 //!   it, the gate's mailbox part (design II.5): the host's own mailbox read
@@ -49,19 +54,24 @@
 //! gate opens. The start view holds a copy ([`Gates`]), given at each
 //! change ([`Gates::set_feeds`], Decision 16), beside the natives'
 //! caught-up channels.
-use super::DelegatedSender;
+use super::{DelegatedSender, FeedRef};
 use std::collections::BTreeSet;
 
-/// Tests: whether a delegated sender's gate is open now; `fetched`: the
+/// Tests: whether a sender's gate is open now, a service's under
+/// the coverage given with it; `fetched`: the
 /// Station whose gate has its device-list part (`StartView::fetched`).
 /// The start check reads [`Gates::wait_for`], which also says which part
 /// holds it; the tests ask the gates and the feed sync alike through this.
 #[cfg(test)]
 pub trait GateView {
-    fn open_for(&self, sender: &DelegatedSender, fetched: Option<&str>) -> bool;
+    fn open_for(
+        &self,
+        sender: &(DelegatedSender, Option<FeedRef>),
+        fetched: Option<&str>,
+    ) -> bool;
 }
 
-/// Which part of a delegated sender's gate holds it ([`Gates::wait_for`]).
+/// Which part of a sender's gate holds it ([`Gates::wait_for`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateWait {
     /// Its Station's gate (the feed and device-list parts) and no channel
@@ -173,7 +183,7 @@ impl Gates {
     }
 
     /// Every Station's gate closed (design I.6.2 step 7, at a start's
-    /// recovery): a delegated sender's remote tasks wait until its feed is
+    /// recovery): the remote senders' tasks wait until their feed is
     /// synced again (the sync is told too, `FeedSync::restart`), and the
     /// native mailbox's part with them, until the bridge reads it again.
     /// The natives' caught-up channels stay: each one's carriage was
@@ -188,16 +198,28 @@ impl Gates {
 
     /// Which part of `sender`'s gate holds it now (none: open): the
     /// Station's (or a channel's) first, then, for a native, the native
-    /// mailbox's alone ([`GateWait`]).
-    pub fn wait_for(&self, sender: &DelegatedSender, fetched: Option<&str>) -> Option<GateWait> {
+    /// mailbox's alone ([`GateWait`]). `coverage`: the feed that covers a
+    /// service now.
+    pub fn wait_for(
+        &self,
+        sender: &DelegatedSender,
+        coverage: Option<&FeedRef>,
+        fetched: Option<&str>,
+    ) -> Option<GateWait> {
         let own_open = || {
             self.own
                 .as_deref()
                 .is_some_and(|own| self.station_open(own, fetched))
         };
+        let native_open =
+            |id: &str| own_open() || self.caught_up.contains(&format!("member:{id}"));
         match sender {
+            DelegatedSender::Local => None,
+            DelegatedSender::Browser { issuer, .. } => {
+                (!native_open(issuer)).then_some(GateWait::Station)
+            }
             DelegatedSender::Native { device_id } => {
-                if !own_open() && !self.caught_up.contains(&format!("member:{device_id}")) {
+                if !native_open(device_id) {
                     return Some(GateWait::Station);
                 }
                 // With one announced, the caught-up channel needs the
@@ -208,8 +230,9 @@ impl Gates {
                 (!part_open || self.native_undecided.contains(device_id))
                     .then_some(GateWait::Mailbox)
             }
-            DelegatedSender::Service { feed, .. } => {
-                (!self.station_open(&feed.origin, fetched)).then_some(GateWait::Station)
+            DelegatedSender::Service { .. } => {
+                let open = coverage.is_some_and(|feed| self.station_open(&feed.origin, fetched));
+                (!open).then_some(GateWait::Station)
             }
             // The host's own Station's gate (design II.5): its feed and its
             // device list, which carry every stop of a host sender. No
@@ -265,8 +288,12 @@ impl Gates {
 
 #[cfg(test)]
 impl GateView for Gates {
-    fn open_for(&self, sender: &DelegatedSender, fetched: Option<&str>) -> bool {
-        self.wait_for(sender, fetched).is_none()
+    fn open_for(
+        &self,
+        (sender, coverage): &(DelegatedSender, Option<FeedRef>),
+        fetched: Option<&str>,
+    ) -> bool {
+        self.wait_for(sender, coverage.as_ref(), fetched).is_none()
     }
 }
 

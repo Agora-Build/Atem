@@ -99,6 +99,7 @@ use envelope::{Event, Transport, reason};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// §R9.7a "Bounds".
 #[derive(Debug, Clone, Copy)]
@@ -501,7 +502,9 @@ pub struct R9Host {
     /// Lifecycle closes in `global` (flagged `true` there): each holds its channel's slot until it
     /// is sent, so open channels plus these never pass `open_channels`.
     lifecycle: usize,
-    revoked: RevokedGrants,
+    /// Shared with the start check of browser grants' tasks
+    /// ([`R9Host::revoked_grants`]).
+    revoked: Arc<RevokedGrants>,
     revoked_until: BTreeMap<String, u64>,
     revoked_path: Option<PathBuf>,
     /// The bound's copy in `pairing/` (`revoked_floor`), outside the
@@ -1033,7 +1036,7 @@ impl R9Host {
             approval_order: VecDeque::new(),
             global: VecDeque::new(),
             lifecycle: 0,
-            revoked: RevokedGrants::new(),
+            revoked: Default::default(),
             revoked_until: BTreeMap::new(),
             revoked_path,
             quarantine: None,
@@ -1164,6 +1167,13 @@ impl R9Host {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The revoked browser grants, for the start check of their tasks: none
+    /// while they couldn't be read (the quarantine), when nobody knows
+    /// whether a grant was revoked.
+    pub fn revoked_grants(&self) -> Option<Arc<RevokedGrants>> {
+        self.quarantine.is_none().then(|| self.revoked.clone())
     }
 
     /// The r9 attachments, with their principals.
@@ -3036,7 +3046,10 @@ impl R9Host {
             // after the host's trusted time (a wall clock that went back
             // can't shorten it).
             .unwrap_or(self.trusted_now(wall) + GRANT_MAX_LIFETIME_MS + GRANT_ISSUED_AHEAD_MS);
-        if self.revoked.revoke(&grant_id, until, wall).is_err() {
+        if Arc::make_mut(&mut self.revoked)
+            .revoke(&grant_id, until, wall)
+            .is_err()
+        {
             // Not recorded (a later hello with that grant isn't refused),
             // but a live browser is fenced at once anyway (fail closed).
             log("revoked grants journal full; a live browser is fenced in memory only");
@@ -3786,7 +3799,7 @@ impl R9Host {
             effects.extend(parts.host.fence_principal(&principal, 0));
         }
         let before = self.revoked.len();
-        self.revoked.prune(wall);
+        Arc::make_mut(&mut self.revoked).prune(wall);
         if self.revoked.len() < before {
             // An entry pruned at this wall time would name a valid grant
             // again if the clock went back below it.
@@ -3877,7 +3890,7 @@ impl R9Host {
             } => {
                 for (id, until) in map {
                     self.revoked_until.insert(id.clone(), until);
-                    let _ = self.revoked.revoke(&id, until, 0);
+                    let _ = Arc::make_mut(&mut self.revoked).revoke(&id, until, 0);
                 }
                 record = quarantine;
                 false

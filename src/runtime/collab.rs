@@ -745,12 +745,15 @@ pub(super) fn views(
                 "SELECT task_id FROM resolutions WHERE message_id=?1
                 AND (?2 IS NULL OR session_id=?2) ORDER BY rowid",
             )?;
-            let tasks = q
+            // One whose record can't be read isn't shown.
+            let records = q
                 .query_map(params![&message_id, only], |r| r.get::<_, String>(0))?
-                .map(|id| {
-                    let r = store
-                        .work(&id?)?
-                        .ok_or_else(|| anyhow::anyhow!("missing resolved task"))?;
+                .map(|id| store.work(&id?))
+                .collect::<Result<Vec<_>>>()?;
+            let tasks = records
+                .into_iter()
+                .flatten()
+                .map(|r| {
                     let result = results::load(&store.db, &r.task.task_id)?.map(|row| ResultView {
                         context: row
                             .reply

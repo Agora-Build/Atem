@@ -1,14 +1,13 @@
-//! The requests about a delegated sender's task, in the bridge (design
+//! The requests about a task, in the bridge (design
 //! I.4.5, I.4.6, I.5.5, I.5.6; host-work-v1 §11.2 "Authority"; step 4's
 //! Decision 15): who may query, cancel or resolve it and read its
 //! reply (the interaction rule, [`interaction`]), a cancel that withdraws a
 //! live attempt in the session host before the task is cancelled, and
-//! `work_resolve` ([`resolve`]).
-//!
-//! v1 tasks never come here: `work_request_as` keeps host-work v1's caller
-//! rule for them, byte for byte.
+//! `work_resolve` ([`resolve`]). The requests of this host's own agents and
+//! terminal (`local`) don't come here: the bridge answers them for the
+//! task's own session or the owner's terminal (`collab_reply`,
+//! `collab_cancel`).
 use super::*;
-use crate::runtime::delegated::Admission;
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::authority::{Caller, Grounds, Refused, every_caller, interaction};
 use crate::runtime::delegated::resolve::{ResolveRefusal, resolve};
@@ -16,8 +15,7 @@ use crate::runtime::delegated::start::Event;
 use crate::session_protocol::host::{Immutable, Provenance, Withdrawal};
 use crate::session_protocol::wire::ReceiptState;
 
-/// A task cancelled before its prompt was submitted (host-work v1's text,
-/// kept for delegated tasks: §11.6 adds none for a cancel).
+/// A task cancelled before its prompt was submitted.
 pub(super) use crate::runtime::delegated::start::CANCELLED_BEFORE_SUBMISSION;
 
 impl HostBridge {
@@ -38,7 +36,7 @@ impl HostBridge {
     /// (`forbidden`, no detail), whoever asks: a v5 id grants nothing. A
     /// UUID v4 passes untouched, its rules today's. Then the op's own path
     /// (the owner rule of `delegated_caller`, the op's effect) runs as for
-    /// any delegated task: `reply_query`'s a read of the reply as stored,
+    /// any task: `reply_query`'s a read of the reply as stored,
     /// nothing completed, cancelled or sent again. (`work_cancel` never
     /// names a v5: the core's reader refuses one, and the owner may not
     /// cancel one; its arm calls this all the same.)
@@ -116,21 +114,16 @@ impl HostBridge {
         Ok(())
     }
 
-    /// Who `a` is to the delegated task `r`, admitted as `adm` (design
-    /// I.4.5, Decision 15): its sender with current authority, or the owner.
+    /// Who `a` is to the task `r` (design I.4.5, Decision 15): its sender
+    /// with current authority, or the owner.
     /// A service sender is `Refused::Unchecked` (`busy`) while the control
     /// state can't be read (ruling T32b); the owner still reads.
     /// Read on the host's device list while it is open and serving, the
     /// sender's control standing, and a grant's expiry against the later of
     /// the wall clock (what resolved the caller's channel authority) and the
     /// delegated clock's `D`, which never trails it in a real build.
-    pub(super) fn delegated_caller(
-        &self,
-        a: &Sender,
-        r: &WorkRecord,
-        adm: &Admission,
-    ) -> Result<Caller, Refused> {
-        self.delegated_caller_by(a, r, adm, interaction)
+    pub(super) fn delegated_caller(&self, a: &Sender, r: &WorkRecord) -> Result<Caller, Refused> {
+        self.delegated_caller_by(a, r, interaction)
     }
 
     /// [`HostBridge::delegated_caller`] under `rule` ([`interaction`], or
@@ -139,7 +132,6 @@ impl HostBridge {
         &self,
         a: &Sender,
         r: &WorkRecord,
-        adm: &Admission,
         rule: crate::runtime::delegated::authority::Rule,
     ) -> Result<Caller, Refused> {
         let Some(authority) = a.remote() else {
@@ -151,7 +143,7 @@ impl HostBridge {
         let standing = self
             .start_view()
             .standings
-            .get(&adm.principal)
+            .get(&r.delegated.principal)
             .cloned()
             .unwrap_or_default();
         let now_d = self.start_view().now_d_ms.unwrap_or(0);
@@ -163,7 +155,7 @@ impl HostBridge {
         rule(
             &authority.name(),
             authority.key.as_bytes(),
-            adm,
+            &r.delegated,
             session,
             &Grounds {
                 list,
@@ -177,8 +169,8 @@ impl HostBridge {
         )
     }
 
-    /// Who `a` is to a message whose agent recipients include delegated
-    /// tasks (`tasks`, each with its admission), for `message_query` and a
+    /// Who `a` is to a message whose agent recipients became the tasks
+    /// `tasks`, for `message_query` and a
     /// `message_publish` retry: the tasks' caller rule, every one of them
     /// (the owner, or the sender with current authority over each); why
     /// not when it may not: a refusal that stands (`forbidden`) before one
@@ -189,16 +181,14 @@ impl HostBridge {
         a: &Sender,
         tasks: &[WorkRecord],
     ) -> Result<Caller, Refused> {
-        every_caller(tasks.iter().map(|t| {
-            let adm = t.delegated.as_ref().ok_or(Refused::NotTheSender)?;
-            self.delegated_caller(a, t, adm)
-        }))
+        every_caller(tasks.iter().map(|t| self.delegated_caller(a, t)))
     }
 
-    /// `work_cancel` of the delegated task `r` by its sender (design I.4.5,
-    /// I.5.5, I.5.6). With no attempt live, v1's rule: `queued` or
-    /// `blocked` becomes `cancelled` (again on `cancelled`: the status),
-    /// anything else is `busy`. With one live:
+    /// The cancel of the task `r` by its sender (`work_cancel`, or `atem
+    /// message cancel` for this host's own; design I.4.5, I.5.5, I.5.6).
+    /// With no attempt live, `queued` or `blocked` becomes `cancelled`
+    /// (again on `cancelled`: the status), anything else is `busy`. With one
+    /// live:
     /// - **never admitted** (no receipt): nothing submits it again (the
     ///   dispatch submits only an attempt it just made), so it ends
     ///   unadmitted with the cancel;
@@ -290,11 +280,10 @@ impl HostBridge {
     }
 
     /// `work_resolve` (design I.4.5, I.4.6, host-work-v1 §11.2) of `task_id`
-    /// as `resolution`, from `a`. A delegated task its caller
-    /// may name, the task's sender with current authority or the owner (the
-    /// interaction rule, `delegated_caller`), else `forbidden`: a v1 task,
-    /// one the host doesn't have, `local` (the host's own command is not
-    /// this op); `busy` while the rule can't be decided yet (a service while
+    /// as `resolution`, from `a`. A task its caller may name, the task's
+    /// sender with current authority or the owner (the interaction rule,
+    /// `delegated_caller`), else `forbidden`: one the host doesn't have,
+    /// `local` (the host's own command is not this op); `busy` while the rule can't be decided yet (a service while
     /// the control state doesn't read, ruling T32b; a `projects` comparison
     /// not made yet), as for the task's other requests. Its launch project
     /// is registered first, as `work_query` registers it (ruling T20c): an
@@ -318,8 +307,7 @@ impl HostBridge {
             .work(task_id)
             .map_err(crate::runtime::store_busy::store_busy("work"))?
             .ok_or("forbidden")?;
-        let adm = r.delegated.as_ref().ok_or("forbidden")?;
-        self.delegated_caller(a, &r, adm).map_err(Refused::code)?;
+        self.delegated_caller(a, &r).map_err(Refused::code)?;
         let store = self.work.store.as_ref().ok_or("busy")?;
         let tx = store
             .immediate()
@@ -362,7 +350,7 @@ impl HostBridge {
 
 /// Whether `r` is a host sender's selector task as this host recorded it
 /// (host-work-v1 §11.5, "The selector task id" and "On the receiving
-/// host"): delegated as host sender `host:<host_id>` (its principal and its
+/// host"): from host sender `host:<host_id>` (its principal and its
 /// admission's), from the stored message `message` of that sender (the one
 /// its record names), one of whose `select` recipients for this host
 /// (`host`) resolved to it: its id is `selector_task_id` of the message,
@@ -375,9 +363,10 @@ pub(super) fn host_selector_task(
 ) -> bool {
     use atem_client::session::messages::{Delivery, Destination};
     use atem_client::session::select::selector_task_id;
-    let (Some(admission), Some(frame), Some(record)) = (&r.delegated, &r.message, message) else {
+    let (Some(frame), Some(record)) = (&r.message, message) else {
         return false;
     };
+    let admission = &r.delegated;
     let crate::runtime::delegated::DelegatedSender::Host { host_id, .. } = &admission.sender else {
         return false;
     };

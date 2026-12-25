@@ -71,10 +71,8 @@ pub fn not_admitted(reason: &str) -> String {
 /// whose deadline (its envelope's `expires_at`) passed on `D` before the
 /// host took it (§3.3 step 3).
 pub const EXPIRED_BEFORE_TAKEN: &str = "expired before the host took it";
-/// `expired`: a running turn interrupted at the task's deadline: a
-/// `work_enqueue` task expires with it (designs/task-results.md §1.4); a
-/// message's or a host sender's task awaits its result with it, then
-/// expires, as in v1.
+/// `expired`: a running turn interrupted at the task's deadline: the task
+/// expires with it (designs/task-results.md §1.4).
 pub const INTERRUPTED_AT_DEADLINE: &str = "interrupted at deadline";
 /// `outcome_unknown`: its deadline passed unresolved.
 pub const DEADLINE_PASSED_OUTCOME_UNKNOWN: &str = "deadline passed; outcome unknown";
@@ -86,8 +84,8 @@ pub use crate::session_protocol::host::{
     DETAIL_AGENT_EXITED as AGENT_EXITED, DETAIL_UNRECONCILED as OUTCOME_NOT_ESTABLISHED,
     DETAIL_WRITE_INTERRUPTED as WRITE_INTERRUPTED,
 };
-/// The reasons a delegated task of unknown outcome takes from its
-/// attempt's receipt.
+/// The reasons a task of unknown outcome takes from its attempt's
+/// receipt.
 pub const UNKNOWN_OUTCOME_REASONS: [&str; 3] =
     [AGENT_EXITED, OUTCOME_NOT_ESTABLISHED, WRITE_INTERRUPTED];
 /// A `work_interrupt` result: the task's turn isn't the session's current

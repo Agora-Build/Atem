@@ -69,14 +69,14 @@ impl OwnerPublication {
 
 impl HostBridge {
     /// The `Delegated:` line's data (`atem status`): the unresolved
-    /// outcomes, on a host with a pinned device list, or while a delegated
-    /// task is open or one is unresolved. Read from the store as it is (an
-    /// unresolved count through its partial index, and the open delegated
-    /// tasks through `open_records`); none without one.
+    /// outcomes, on a host with a pinned device list, or while a task is open
+    /// or one is unresolved. Read from the store as it is (an unresolved
+    /// count through its partial index, and the open tasks through
+    /// `open_records`); none without one.
     pub fn delegated_status(&self) -> Option<DelegatedStatus> {
         let store = self.work.store.as_ref()?;
         let unresolved = store.unresolved().ok()?.0;
-        let shown = self.custody_runs() || unresolved > 0 || store.has_delegated().unwrap_or(false);
+        let shown = self.custody_runs() || unresolved > 0 || store.has_open_tasks().unwrap_or(false);
         shown.then_some(DelegatedStatus { unresolved })
     }
 
@@ -124,9 +124,8 @@ impl HostBridge {
     }
 
     /// `atem task resolve <task_id> done (--memory ID | --vault
-    /// ID:ENTRY@VERSION)` before its publication: the task is checked (a
-    /// delegated task of unknown outcome, or one already resolved), and its
-    /// one snapshot captured as a reply's (`collab_context::capture`: a
+    /// ID:ENTRY@VERSION)` before its publication: the task is checked (one
+    /// of unknown outcome, or already resolved), and its one snapshot captured as a reply's (`collab_context::capture`: a
     /// memory as it is now, vault context only with the account's
     /// encryption `on`), to be published off the pass. A task already
     /// resolved publishes nothing (review M2): the same snapshot again (the
@@ -228,19 +227,14 @@ const INVALID_DETAIL: &str = "a failed task's detail is 1-1024 bytes on one line
 /// A resolution whose write failed: nothing was resolved.
 const NOT_WRITTEN: &str = "the resolution couldn't be recorded; nothing was resolved";
 
-/// The task `task_id` if a resolution may name it: a delegated task of
-/// unknown outcome, or one resolved already (the same resolution returns
+/// The task `task_id` if a resolution may name it: one of unknown outcome,
+/// or one resolved already (the same resolution returns
 /// its status). Anything else is refused with its own reason.
 fn owner_resolvable(store: &Store, task_id: &str) -> Result<WorkRecord> {
     let record = store
         .work(task_id)
         .map_err(|_| anyhow!(NOT_WRITTEN))?
         .ok_or_else(|| anyhow!("no task {task_id} in this runtime"))?;
-    if record.delegated.is_none() {
-        bail!(
-            "task {task_id} is not a delegated sender's task; only those are resolved (a v1 task's unknown outcome expires at its deadline)"
-        );
-    }
     if record.status.resolved.is_none() && record.status.state != WorkState::OutcomeUnknown {
         bail!(
             "task {task_id} is {}; only a task of unknown outcome is resolved",

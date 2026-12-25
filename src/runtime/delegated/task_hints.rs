@@ -1,8 +1,8 @@
 //! The `task_status` push hints' facts in the host-work store
 //! (designs/offline-tasks.md §4.4, feature `host.task_hints`; session-v1
-//! R9.9): which delegated native tasks owe their sender a hint.
+//! R9.9): which natives' tasks owe their sender a hint.
 //!
-//! - **Its `hint_id`.** A delegated native task (`member:<id>`'s
+//! - **Its `hint_id`.** A native's task (`member:<id>`'s
 //!   `work_enqueue`, by channel or from its native mailbox, its rollback
 //!   tasks and closed records included: [`native_sender`]) gets a fresh UUID
 //!   v4 at its admission, kept in its row's `hint_id` column (added to an
@@ -67,18 +67,18 @@ pub fn settles(state: WorkState) -> bool {
     )
 }
 
-/// The sender device of a delegated native task: a native member's
-/// (`member:<id>`) delegated `work_enqueue` task (no message frame; a
-/// message's task, which a phone reads with `message_query`, has none).
+/// The sender device of a native's task: a native member's (`member:<id>`)
+/// `work_enqueue` task (no message frame; a message's task, which a phone
+/// reads with `message_query`, has none).
 pub fn native_sender(record: &WorkRecord) -> Option<&str> {
-    if record.delegated.is_none() || record.message.is_some() {
+    if record.message.is_some() {
         return None;
     }
     record.principal.strip_prefix("member:")
 }
 
-/// The `hint_id` a task being admitted gets: a fresh UUID v4 for a delegated
-/// native task ([`native_sender`]), none for any other.
+/// The `hint_id` a task being admitted gets: a fresh UUID v4 for a native's
+/// task ([`native_sender`]), none for any other.
 pub(crate) fn hint_id_for(record: &WorkRecord) -> Option<String> {
     native_sender(record).map(|_| uuid::Uuid::new_v4().to_string())
 }
@@ -99,15 +99,15 @@ pub(crate) fn track_hint_ids(db: &Connection) -> Result<()> {
 }
 
 impl Store {
-    /// `record`, just inserted, owes its sender a hint if it is a delegated
-    /// native task (its admission).
+    /// `record`, just inserted, owes its sender a hint if it is a native's
+    /// task (its admission).
     pub(crate) fn owe_admission_hint(&self, record: &WorkRecord) {
         if native_sender(record).is_some() {
             self.task_hints.owe(&record.task.task_id, Owed::Admitted);
         }
     }
 
-    /// Whether writing `record` settles it (a delegated native task moving
+    /// Whether writing `record` settles it (a native's task moving
     /// into a settling state, read against its row before the write): its
     /// settling's hint is owed once the write is done
     /// ([`Store::owe_settling_hint`]).

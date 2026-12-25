@@ -9,7 +9,7 @@ use atem_client::session::host_work::{
 use atem_client::session::messages::{Delivery, Message, MessageReceipt, RecipientReceipt};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -32,14 +32,9 @@ const UNFINISHED: &str =
     "SELECT count(*) FROM work WHERE state IN ('queued','blocked','submitting','submitted')";
 /// The detail of a task that was still awaiting its result at its deadline.
 pub const EXPIRED_AWAITING: &str = "expired awaiting a result";
-/// The detail of a task whose outcome was still unknown at its deadline.
-pub const EXPIRED_UNKNOWN: &str = "expired with its outcome unknown";
 /// The detail of a task completed with an explicit result: a `done`
 /// resolution (`work_resolve`, design I.4.6).
 pub const RESULT_PUBLISHED: &str = "explicit correlated result published";
-/// A task whose sender's authorization (a service or browser grant) expired
-/// since it was accepted: a renewal or a new grant never revives it.
-pub const AUTHORIZATION_EXPIRED: &str = "sender's authorization expired";
 /// The detail of a launch found `starting` at a start whose workspace (one
 /// it was creating) never got ready: nothing was spawned.
 pub const NEVER_READY: &str = "its workspace was never ready; nothing was started";
@@ -1313,7 +1308,6 @@ pub struct WorkRecord {
     pub principal: String,
     #[serde(default)]
     pub attachment_owner: String,
-    pub control_gen: u64,
     /// The route a message's task, a local one or a result's delivery was
     /// accepted on. None for a task sent to a session (`work_enqueue`, a
     /// native's `task`, a rollback task).
@@ -1334,13 +1328,6 @@ pub struct WorkRecord {
     /// written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_message_id: Option<String>,
-    /// When the authorization the task was accepted under expires (a
-    /// service or browser grant's expiry); none for a native member and
-    /// `local`, whose authority doesn't expire, and in records written
-    /// before it was kept. Past it the task's sender has no authority over
-    /// it, whatever renews the grant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authorization_expires_at: Option<u64>,
     /// The message a remote sender's task came from (`message_publish`):
     /// Atem's lines around its text name it, and its mark is rendered with
     /// it, at dispatch (delegated host-work design III.2). None for a
@@ -1348,20 +1335,16 @@ pub struct WorkRecord {
     /// lines come from the outbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<MessageFrame>,
-    /// A delegated sender's task (design I.1.3, I.4.1): what it was
-    /// admitted under, frozen before the enqueue was answered. None for a
-    /// v1 task (`local`, a browser grant, a service no feed covers), whose record is as before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated: Option<crate::runtime::delegated::Admission>,
-    /// A delegated task of unknown outcome whose deadline passed
-    /// unresolved (design I.4.6, host-work-v1 §11.6 "Unknown outcomes"):
+    /// Who sent the task and what it was admitted under (design I.1.3,
+    /// I.4.1), frozen before the enqueue was answered.
+    pub delegated: crate::runtime::delegated::Admission,
+    /// A task of unknown outcome whose deadline passed unresolved (design I.4.6, host-work-v1 §11.6 "Unknown outcomes"):
     /// it stays `outcome_unknown`, with its alert, until it is resolved (no
     /// reply moves it any more: `apply_reply`, and a reply then is refused
     /// `expired`), and no longer holds its session (`work_waits` has no row
     /// for it, so no pass reads it again). Set once, by `Store::settle_due`,
     /// and kept as a fact of its history once the task is resolved (the
-    /// triggers read it only with `outcome_unknown`); never on a v1 task,
-    /// whose record is as before.
+    /// triggers read it only with `outcome_unknown`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deadline_passed: bool,
     /// A host sender's or a native's mailbox `cancel` that reached the
@@ -1430,15 +1413,12 @@ pub struct MessageFrame {
     pub mark: Option<atem_client::session::mark::MarkTask>,
 }
 
-/// What a task was accepted under: its sender's principal, control
-/// generation and authorization expiry, and the route and profile approval
-/// of one that has a route.
-/// A task under any other is never dispatched, completed or answered.
+/// What a task was accepted under besides its admission record: the route
+/// and profile approval of one that has a route, its sender's principal,
+/// which the route names, and its session's project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Accepted {
     pub principal: String,
-    pub control_gen: u64,
-    pub authorization_expires_at: Option<u64>,
     pub route: Option<AcceptedRoute>,
     pub project: String,
 }
@@ -1447,8 +1427,6 @@ impl WorkRecord {
     pub fn accepted(&self) -> Accepted {
         Accepted {
             principal: self.principal.clone(),
-            control_gen: self.control_gen,
-            authorization_expires_at: self.authorization_expires_at,
             route: self.route.clone(),
             project: self.project.clone(),
         }
@@ -1522,8 +1500,8 @@ pub struct Dropped {
     pub task_sessions: BTreeSet<String>,
 }
 
-/// How long a delegated task's reply text and context are kept after the
-/// task settles (design I.4.7: a reply outlives a renewal that comes days
+/// How long a task's reply text and context are kept after the task
+/// settles (design I.4.7: a reply outlives a renewal that comes days
 /// later), past the day after its deadline when its task's own payloads go.
 pub const KEPT_REPLY_MS: u64 = 30 * PAYLOAD_RETENTION_MS;
 
@@ -1613,30 +1591,28 @@ const OPEN_COUNT: &str = "SELECT count(*) FROM open_records WHERE kind=?1";
 /// Settled tasks past the cutoff whose reply is no longer publishing and
 /// whose reply's carrier (the task delivering it to its local sender), if
 /// any, settled too. A record that isn't JSON is due at once (it is closed
-/// as it is, `Store::fail_unreadable`). A delegated task of unknown outcome
-/// counts as settled here (design I.4.6, "Capacity"): unresolved, it never
-/// expires, and drops its payloads a day after its deadline all the same.
+/// as it is, `Store::fail_unreadable`). A task of unknown outcome counts as
+/// settled here, the carrier too (design I.4.6, "Capacity"): unresolved, it
+/// never expires, and drops its payloads a day after its deadline all the
+/// same.
 const DUE_TASKS: &str = "SELECT w.id FROM open_records o CROSS JOIN work w ON w.id=o.id
-    WHERE o.kind='work' AND (w.state IN ('completed','failed','cancelled','expired')
-        OR w.state='outcome_unknown' AND json_valid(w.record)
-        AND json_extract(w.record,'$.delegated') IS NOT NULL)
+    WHERE o.kind='work'
+    AND w.state IN ('completed','failed','cancelled','expired','outcome_unknown')
     AND CASE WHEN json_valid(w.record) THEN json_extract(w.record,'$.task.expires_at')
         ELSE 0 END<=?1
     AND NOT EXISTS(SELECT 1 FROM results r LEFT JOIN work c ON c.id=r.work_id
         WHERE r.task_id=w.id AND (r.state='publishing'
-        OR c.state NOT IN ('completed','failed','cancelled','expired')))
+        OR c.state NOT IN ('completed','failed','cancelled','expired','outcome_unknown')))
     ORDER BY w.rowid";
 
-/// Messages past the cutoff whose tasks all settled (a delegated task of
-/// unknown outcome counting as settled, as in `DUE_TASKS`).
+/// Messages past the cutoff whose tasks all settled (one of unknown outcome
+/// counting as settled, as in `DUE_TASKS`).
 const DUE_MESSAGES: &str = "SELECT m.id FROM open_records o CROSS JOIN messages m ON m.id=o.id
     WHERE o.kind='messages' AND json_extract(m.record,'$.message.expires_at')<=?1
     AND NOT EXISTS(SELECT 1 FROM json_each(m.record,'$.receipt.recipients') r
         JOIN work w ON w.id=json_extract(r.value,'$.recipient_id')
         WHERE json_extract(r.value,'$.delivery.state')='work'
-        AND w.state NOT IN ('completed','failed','cancelled','expired')
-        AND NOT (w.state='outcome_unknown' AND json_valid(w.record)
-            AND json_extract(w.record,'$.delegated') IS NOT NULL))
+        AND w.state NOT IN ('completed','failed','cancelled','expired','outcome_unknown'))
     ORDER BY m.rowid";
 
 /// Local sends never accepted (refused or expired) past the cutoff.
@@ -1666,29 +1642,14 @@ const KEPT_TOTAL: &str = "SELECT coalesce((SELECT bytes FROM kept_replies WHERE 
 const KEPT_OLDEST: &str = "SELECT task_id,kept_bytes FROM results
     WHERE kept_bytes IS NOT NULL ORDER BY retain_until_ms,rowid LIMIT 1";
 
-/// `work_waits` rows due by the wall clock (`Store::settle_due`), through
-/// the due index.
-const DUE_BY_WALL: &str = "SELECT id,expires_at,authorization_expires_at,delegated,state
-    FROM work_waits WHERE due_ms<=?1";
-
-/// Delegated `work_waits` rows due between the wall clock and `D`
-/// (`Store::settle_due`), through the delegated rows' due index.
-const DUE_BY_D: &str =
-    "SELECT id,expires_at,authorization_expires_at,delegated,state FROM work_waits
-    WHERE delegated=1 AND due_ms>?1 AND due_ms<=?2";
+/// The waiting tasks due (`Store::settle_due`), through the due index.
+const DUE_WAITS: &str = "SELECT id FROM work_waits WHERE due_ms<=?1";
 
 /// The open launches and tasks (`Store::open_launches`, `open_tasks`).
 const OPEN_LAUNCHES: &str = "SELECT l.record FROM open_records o
     CROSS JOIN launches l ON l.id=o.id WHERE o.kind='launches' ORDER BY l.rowid";
 const OPEN_TASKS: &str = "SELECT w.id,w.record FROM open_records o
     CROSS JOIN work w ON w.id=o.id WHERE o.kind='work' ORDER BY w.rowid";
-
-/// The tasks in one state (`Store::tasks_in`).
-const TASKS_IN: &str = "SELECT id,record FROM work WHERE state=?1 ORDER BY rowid";
-
-/// The principals of unsettled tasks (`Store::named_principals_at`).
-const NAMED_PRINCIPALS: &str = "SELECT DISTINCT json_extract(record,'$.principal') FROM work
-    WHERE state IN ('queued','blocked','submitting','submitted','awaiting_result','outcome_unknown')";
 
 /// An open task names upload `?2` of owner `?1`.
 const NAMED_UPLOAD: &str = "SELECT EXISTS(SELECT 1 FROM open_records o
@@ -1699,7 +1660,7 @@ const NAMED_UPLOAD: &str = "SELECT EXISTS(SELECT 1 FROM open_records o
 /// The tables whose rows are kept for good (the records and what belongs
 /// to them): no recurring or per-request query may scan one.
 #[cfg(test)]
-const KEPT: [&str; 10] = [
+const KEPT: [&str; 9] = [
     "work",
     "messages",
     "outbox",
@@ -1709,7 +1670,6 @@ const KEPT: [&str; 10] = [
     "resolutions",
     "origins",
     "publications",
-    "closed_records",
 ];
 
 /// The query plan of `sql` on `db` (any parameter bound to `'x'`), and
@@ -1777,28 +1737,16 @@ pub struct MessageRecord {
     pub receipt: MessageReceipt,
 }
 
-/// The columns a delegated task's kept reply needs (design I.4.7):
-/// `retain_until_ms`, when its text and context may drop (30 days after its
-/// task settled, `Store::write_work`), and `kept_bytes`, the bytes it holds
-/// past its task's payload drop (none: not kept, or dropped since). Its
-/// index holds the kept replies only, in the order they drop, and a trigger
-/// keeps their total in `kept_replies` (`Store::drop_kept_replies` reads
-/// one row, never the kept table). Additive and in one transaction: a table
-/// without them gets them (no reply of a database from before has either:
-/// a v1 reply never does), and every open makes the total's row if it is
-/// missing (at 0: nothing is kept before this build's first open ends).
+/// What a kept reply needs besides its two columns in `results` (design
+/// I.4.7: `retain_until_ms`, when its text and context may drop, 30 days
+/// after its task settled, `Store::write_work`; and `kept_bytes`, the bytes
+/// it holds past its task's payload drop, none: not kept, or dropped
+/// since): an index of the kept replies only, in the order they drop, and
+/// their total in `kept_replies`, which a trigger keeps
+/// (`Store::drop_kept_replies` reads one row, never the kept table). Every
+/// open makes the total's row if it is missing.
 fn track_kept_replies(db: &Connection) -> Result<()> {
     let tx = db.unchecked_transaction()?;
-    for column in ["retain_until_ms", "kept_bytes"] {
-        let present: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('results') WHERE name=?1)",
-            [column],
-            |r| r.get(0),
-        )?;
-        if !present {
-            tx.execute_batch(&format!("ALTER TABLE results ADD COLUMN {column} INTEGER"))?;
-        }
-    }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS result_kept ON results(retain_until_ms)
             WHERE kept_bytes IS NOT NULL;
@@ -1818,11 +1766,8 @@ fn track_kept_replies(db: &Connection) -> Result<()> {
 /// `open_records` holds one row per record of a `TRACKED` table not closed
 /// yet: what the record caps count and what the payload pass reads, so
 /// neither steps over a closed record. An insert trigger on each table
-/// adds every record, whoever inserts it (a v0.8.2 binary too: triggers
-/// and the table change no v0.8.2 table, and its statements run as
-/// before), and a delete trigger takes out a record deleted (none is
-/// today). A database without the table (v0.8.2's, or a new one) gets it,
-/// filled once with what it holds and has not closed.
+/// adds every record, and a delete trigger takes out a record deleted (none
+/// is today).
 fn track_open_records(db: &Connection) -> Result<()> {
     let tracked: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='open_records')",
@@ -1839,9 +1784,7 @@ fn track_open_records(db: &Connection) -> Result<()> {
     )?;
     for (table, id) in TRACKED {
         tx.execute_batch(&format!(
-            "INSERT INTO open_records(kind,id) SELECT '{table}',t.{id} FROM {table} t
-            WHERE NOT EXISTS(SELECT 1 FROM closed_records c WHERE c.kind='{table}' AND c.id=t.{id});
-            CREATE TRIGGER {table}_opened AFTER INSERT ON {table} BEGIN
+            "CREATE TRIGGER {table}_opened AFTER INSERT ON {table} BEGIN
                 INSERT OR IGNORE INTO open_records(kind,id) VALUES('{table}',NEW.{id});
             END;
             CREATE TRIGGER {table}_deleted AFTER DELETE ON {table} BEGIN
@@ -1853,84 +1796,20 @@ fn track_open_records(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The columns of a `work_waits` row for the triggers' task `NEW`, from `r`
-/// (its record's JSON; a record that isn't JSON gives NULLs, due at once). A
-/// delegated task (one with an admission record) is due at its deadline
-/// only: no authorization expiry ends it (design I.2), and its deadline is
-/// compared with the delegated clock (`settle_due`).
-fn wait_columns() -> String {
-    let field = |path: &str| format!("json_extract(r,'$.{path}')");
-    format!(
-        "NEW.id,NEW.state,CASE WHEN {delegated} THEN coalesce({expires},0) \
-        ELSE min(coalesce({expires},0),coalesce({auth},{expires},0)) END,\
-        {expires},{auth},{session},{principal},{gen},{route},{project},\
-        {delegated}",
-        delegated = format!("({} IS NOT NULL)", field("delegated")),
-        expires = field("task.expires_at"),
-        auth = field("authorization_expires_at"),
-        session = field("task.target.session_id"),
-        principal = field("principal"),
-        gen = field("control_gen"),
-        route = field("route"),
-        project = field("project"),
-    )
-}
-
 /// A `record` column's text; anything else (a BLOB, NULL) as no text,
 /// which no record parses from.
 fn record_text(row: &rusqlite::Row, i: usize) -> rusqlite::Result<String> {
     Ok(row.get_ref(i)?.as_str().unwrap_or_default().to_string())
 }
 
-/// A `work_waits` row's columns after its id, from `settle_due` (2) or
-/// `settle_lost` (6): its deadline and what it was accepted under. `None`
-/// when one isn't of its type (its record isn't JSON, or lacks it).
-fn waiting(values: Vec<rusqlite::types::Value>) -> Option<(u64, Accepted)> {
-    use rusqlite::types::Value;
-    let int = |v: &Value| match v {
-        Value::Integer(i) => u64::try_from(*i).ok(),
-        _ => None,
-    };
-    let text = |v: &Value| match v {
-        Value::Text(t) => Some(t.clone()),
-        _ => None,
-    };
-    let deadline = int(values.first()?)?;
-    let authorization_expires_at = match values.get(1)? {
-        Value::Null => None,
-        other => Some(int(other)?),
-    };
-    let mut accepted = Accepted {
-        principal: String::new(),
-        control_gen: 0,
-        authorization_expires_at,
-        route: None,
-        project: String::new(),
-    };
-    if values.len() > 2 {
-        accepted.principal = text(values.get(2)?)?;
-        accepted.control_gen = int(values.get(3)?)?;
-        accepted.route = match values.get(4)? {
-            Value::Null => None,
-            route => Some(serde_json::from_str(&text(route)?).ok()?),
-        };
-        accepted.project = text(values.get(5)?)?;
-    }
-    Some((deadline, accepted))
-}
-
 /// `work_waits` holds one row per task awaiting its result or of unknown
-/// outcome: when it is next due (`due_ms`: its deadline, or its sender's
-/// authorization expiry if sooner), its target session, and what it was
-/// accepted under. Triggers on `work` keep it, so the scheduling passes read
-/// these columns through their indexes and never a task's record
-/// (`Store::settle_due`, `settle_lost`, `holds_unknown_outcome`).
+/// outcome: when it is next due (`due_ms`: its deadline, compared with the
+/// delegated clock; a record that isn't JSON is due at once) and its target
+/// session. Triggers on `work` keep it, so the scheduling passes read these
+/// columns through their indexes and never a task's record
+/// (`Store::settle_due`, `holds_unknown_outcome`).
 ///
-/// Its `delegated` column (a task with an admission record, step 4) has
-/// its own index with the due time, so `settle_due` reads v1 rows by the
-/// wall clock and delegated ones by the delegated clock.
-///
-/// A delegated task of unknown outcome whose deadline passed
+/// A task of unknown outcome whose deadline passed
 /// (`WorkRecord::deadline_passed`, design I.4.6) has no row: it is due for
 /// nothing and holds no session, so no pass reads it again.
 fn track_waits(db: &Connection) -> Result<()> {
@@ -1944,17 +1823,15 @@ fn track_waits(db: &Connection) -> Result<()> {
     }
     let waiting = "('awaiting_result','outcome_unknown')";
     let checked = "(SELECT CASE WHEN json_valid(NEW.record) THEN NEW.record ELSE '{}' END AS r)";
-    let new = wait_columns();
+    let new = "NEW.id,NEW.state,coalesce(json_extract(r,'$.task.expires_at'),0),
+        json_extract(r,'$.task.target.session_id')";
     let held = "NOT (NEW.state='outcome_unknown' AND json_extract(r,'$.deadline_passed') IS 1)";
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(&format!(
-        "CREATE TABLE work_waits (id TEXT PRIMARY KEY, state TEXT NOT NULL, due_ms INTEGER,
-            expires_at INTEGER, authorization_expires_at INTEGER, session_id TEXT,
-            principal TEXT, control_gen INTEGER, route TEXT, project TEXT,
-            delegated INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+        "CREATE TABLE work_waits (id TEXT PRIMARY KEY, state TEXT NOT NULL,
+            due_ms INTEGER NOT NULL, session_id TEXT) WITHOUT ROWID;
         CREATE INDEX work_waits_due ON work_waits(due_ms);
         CREATE INDEX work_waits_session ON work_waits(session_id, state);
-        CREATE INDEX work_waits_delegated ON work_waits(delegated, due_ms);
         CREATE TRIGGER work_waits_deleted AFTER DELETE ON work BEGIN
             DELETE FROM work_waits WHERE id=OLD.id;
         END;
@@ -2055,7 +1932,8 @@ impl Store {
                 task_id TEXT PRIMARY KEY, result_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
                 detail TEXT NOT NULL, digest TEXT NOT NULL, created_ms INTEGER NOT NULL,
                 submitted_at INTEGER, record TEXT NOT NULL, next_try_ms INTEGER NOT NULL,
-                attempts INTEGER NOT NULL, work_id TEXT);
+                attempts INTEGER NOT NULL, work_id TEXT, retain_until_ms INTEGER,
+                kept_bytes INTEGER);
             CREATE INDEX IF NOT EXISTS result_state ON results(state);
             CREATE INDEX IF NOT EXISTS result_work ON results(work_id);
             CREATE INDEX IF NOT EXISTS result_digest ON results(digest);
@@ -2065,9 +1943,6 @@ impl Store {
             CREATE TABLE IF NOT EXISTS attachments (
                 owner TEXT NOT NULL, id TEXT NOT NULL, descriptor TEXT NOT NULL,
                 size INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(owner,id));
-            CREATE TABLE IF NOT EXISTS closed_records (
-                kind TEXT NOT NULL, id TEXT NOT NULL, at_ms INTEGER NOT NULL,
-                PRIMARY KEY(kind,id)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT);
             CREATE TABLE IF NOT EXISTS attempts (
                 task_id TEXT NOT NULL, attempt_id TEXT PRIMARY KEY, n INTEGER NOT NULL,
@@ -2306,13 +2181,17 @@ impl Store {
             .transpose()
     }
 
+    /// Task `id`'s record; none when there is no such task, or its record
+    /// can't be read (an earlier build's, say: `fail_unreadable` settles it
+    /// when a pass reads the tasks), so one such record stops nothing else.
     pub fn work(&self, id: &str) -> Result<Option<WorkRecord>> {
         let text: Option<String> = self
             .db
-            .query_row("SELECT record FROM work WHERE id=?1", [id], |r| r.get(0))
+            .query_row("SELECT record FROM work WHERE id=?1", [id], |r| {
+                record_text(r, 0)
+            })
             .optional()?;
-        text.map(|s| serde_json::from_str(&s).context("invalid work record"))
-            .transpose()
+        Ok(text.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
     /// The task turns of `session_id`'s process `process_gen` as the work
@@ -2454,7 +2333,7 @@ impl Store {
     /// Unsettled, it fails (`RECORD_UNREADABLE`, in its record's `status`
     /// when the record is a JSON object; other bytes stay as they are) and
     /// its return grant ends. Settled or not, it is closed at once
-    /// (`closed_records`), so no pass reads it again, and its row stays.
+    /// (`open_records`), so no pass reads it again, and its row stays.
     /// One runtime.log line names it.
     pub(super) fn fail_unreadable(&self, id: &str) -> Result<()> {
         let tx = self
@@ -2476,7 +2355,7 @@ impl Store {
                 "UPDATE return_grants SET state='ended' WHERE task_id=?1 AND state IN ('open','consumed')",
                 [id],
             )?;
-            // A delegated task's alert ends with it (`failed`).
+            // Its alert ends with it (`failed`).
             self.end_alert(&self.db, id)?;
         }
         self.db
@@ -2485,10 +2364,6 @@ impl Store {
             .db
             .execute("DELETE FROM open_records WHERE kind='work' AND id=?1", [id])?
             == 1;
-        self.db.execute(
-            "INSERT OR IGNORE INTO closed_records(kind,id,at_ms) VALUES('work',?1,?2)",
-            params![id, crate::session_protocol::membership::host_now().wall_ms],
-        )?;
         if let Some(tx) = tx {
             tx.commit()?;
         }
@@ -2511,12 +2386,6 @@ impl Store {
         self.tasks(OPEN_TASKS, [])
     }
 
-    /// The tasks in `state`, oldest first, through the `work_state` index.
-    pub fn tasks_in(&self, state: WorkState) -> Result<Vec<WorkRecord>> {
-        let state = serde_json::to_value(state)?;
-        self.tasks(TASKS_IN, [state.as_str()])
-    }
-
     /// The tasks that hold, or wait for, a place in their session's queue
     /// (`UNFINISHED`, at most `MAX_QUEUED`), oldest first. A task of unknown
     /// outcome holds its session's queue too, but isn't read here: there may
@@ -2528,24 +2397,24 @@ impl Store {
         )
     }
 
-    /// The delegated tasks of `principal` that wait or run (`queued`,
-    /// `blocked`, `submitting`, `submitted`), oldest first: what a control
-    /// record's effects act on (`delegated::effects::act`), the principal
-    /// filtered in SQL so no other sender's record is parsed. A row whose
-    /// record isn't JSON is left out here (the passes that read every task
-    /// settle it, `fail_unreadable`).
-    pub fn delegated_active_of(&self, principal: &str) -> Result<Vec<WorkRecord>> {
+    /// The tasks of `principal` that wait or run (`queued`, `blocked`,
+    /// `submitting`, `submitted`), oldest first: what a control record's
+    /// effects act on (`delegated::effects::act`), the principal filtered in
+    /// SQL so no other sender's record is parsed. A row whose record isn't
+    /// JSON is left out here (the passes that read every task settle it,
+    /// `fail_unreadable`).
+    pub fn active_of(&self, principal: &str) -> Result<Vec<WorkRecord>> {
         self.tasks(
             "SELECT id,record FROM work WHERE state IN ('queued','blocked','submitting','submitted')
-            AND CASE WHEN json_valid(record) THEN json_extract(record,'$.delegated.principal') END=?1
+            AND CASE WHEN json_valid(record) THEN json_extract(record,'$.principal') END=?1
             ORDER BY rowid",
             [principal],
         )
     }
 
-    /// A task of unknown outcome holds `session_id`'s queue (until it
-    /// expires or a reply proves its turn ran; a delegated one until its
-    /// deadline, design I.4.6), through `work_waits`.
+    /// A task of unknown outcome holds `session_id`'s queue (until its
+    /// deadline, or a reply or a resolution settles it, design I.4.6),
+    /// through `work_waits`.
     pub fn holds_unknown_outcome(&self, session_id: &str) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM work_waits WHERE session_id=?1 AND state='outcome_unknown')",
@@ -2636,7 +2505,7 @@ impl Store {
             bail!("task queue is full");
         }
         let state = serde_json::to_value(record.status.state)?;
-        // A delegated native task's `hint_id`, drawn at its admission
+        // A native's task's `hint_id`, drawn at its admission
         // (designs/offline-tasks.md §4.4).
         self.db.execute(
             "INSERT INTO work(id,record,state,hint_id) VALUES(?1,?2,?3,?4)",
@@ -2686,222 +2555,57 @@ impl Store {
         Ok(())
     }
 
-    /// Tasks awaiting their result or whose outcome is unknown expire at
-    /// their deadline, whoever sent them and whatever became of their reply
-    /// or return grant (spec section 10), so none waits, or holds its
-    /// session's queue, forever; before it, one whose sender's authorization
-    /// expired fails (`AUTHORIZATION_EXPIRED`). Read by `work_waits`' due
-    /// time, so a pass reads only what is due. A record that can't be read
-    /// (`work_waits` has no deadline for it, so it is due at once) is
-    /// settled as such (`fail_unreadable`). Returns how many settled.
-    ///
-    /// A delegated task (one with an admission record) compares its deadline
-    /// with the delegated clock instead (`now_d`, §11.6 "Deadline
-    /// comparisons"; without a reading, the wall clock, which `D` never
-    /// trails), and no authorization expiry fails it (design I.2: expiry
-    /// stops new requests only). v1 rows are read by the wall clock and
-    /// delegated ones by `D`, each through an index on its due time
-    /// (`work_waits.delegated`), so a pass with `D` ahead reads no v1 row
-    /// before its time. A delegated task of unknown outcome doesn't expire
-    /// (design I.4.6, §11.6 "Unknown outcomes"): at its deadline it stops
-    /// holding its session, its detail `deadline passed; outcome unknown`,
-    /// and stays `outcome_unknown`, unresolved, with its alert, until it is
-    /// resolved (`deadline_passed`: its `work_waits` row goes, so no pass
-    /// reads it again; no reply moves it any more).
-    pub fn settle_due(&self, now: u64, now_d: Option<u64>) -> Result<usize> {
-        let d = now_d.unwrap_or(now);
-        let mut due = Vec::new();
-        let mut take = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<()> {
-            let mut q = self.db.prepare(sql)?;
-            let rows = q.query_map(params, |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    vec![r.get(1)?, r.get(2)?],
-                    r.get::<_, bool>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, values, delegated, state) = row?;
-                match waiting(values) {
-                    None => due.push((id, Some(RECORD_UNREADABLE))),
-                    Some((deadline, _)) if delegated => {
-                        if d >= deadline {
-                            let unknown = state == "outcome_unknown";
-                            due.push((id, unknown.then_some(DEADLINE_PASSED_OUTCOME_UNKNOWN)));
-                        }
-                    }
-                    Some((deadline, _)) if now >= deadline => due.push((id, None)),
-                    Some((_, accepted))
-                        if accepted
-                            .authorization_expires_at
-                            .is_some_and(|at| now >= at) =>
-                    {
-                        due.push((id, Some(AUTHORIZATION_EXPIRED)))
-                    }
-                    Some(_) => {}
-                }
-            }
-            Ok(())
+    /// The deadlines, on the delegated clock `d` (§11.6 "Deadline
+    /// comparisons"), of tasks whose turn ended or can't be known: one
+    /// awaiting its result expires, whatever became of its reply or return
+    /// grant (spec section 10); one of unknown outcome doesn't (design
+    /// I.4.6, §11.6 "Unknown outcomes"): it stops holding its session, its
+    /// detail `deadline passed; outcome unknown`, and stays
+    /// `outcome_unknown`, unresolved, with its alert, until it is resolved
+    /// (`deadline_passed`). The open return grant of either ends. So none
+    /// waits, or holds its session's queue, forever. Read by `work_waits`'
+    /// due time, so a pass reads only what is due. A record that can't be
+    /// read is settled as such (`fail_unreadable`). The tasks it expired.
+    pub fn settle_due(&self, d: u64) -> Result<Vec<String>> {
+        let due: Vec<String> = {
+            let mut q = self.db.prepare(DUE_WAITS)?;
+            q.query_map([d], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
         };
-        // Due by the wall clock: v1's rows, and delegated ones `D` (never
-        // behind the wall clock) settles too.
-        take(DUE_BY_WALL, &[&now])?;
-        // Delegated rows due by `D` only, through their own index: no v1 row
-        // due between the wall clock and `D` is read.
-        if d > now {
-            take(DUE_BY_D, &[&now, &d])?;
+        let mut expired = Vec::new();
+        if due.is_empty() {
+            return Ok(expired);
         }
-        self.settle(due)
-    }
-
-    /// Delegated tasks awaiting their result whose deadline `D` reached
-    /// (design I.6.2 step 6, at a start's recovery): expired, as
-    /// `settle_due` expires them, through the delegated rows' due index.
-    /// The tasks it expired.
-    pub fn settle_awaiting_delegated(&self, d: u64) -> Result<Vec<String>> {
-        let mut q = self.db.prepare(
-            "SELECT id,expires_at,authorization_expires_at FROM work_waits
-            WHERE delegated=1 AND due_ms<=?1 AND state='awaiting_result'",
-        )?;
-        let rows = q.query_map([d], |r| {
-            Ok((r.get::<_, String>(0)?, vec![r.get(1)?, r.get(2)?]))
-        })?;
-        let mut due = Vec::new();
-        for row in rows {
-            let (id, values) = row?;
-            match waiting(values) {
-                None => due.push((id, Some(RECORD_UNREADABLE))),
-                Some((deadline, _)) if d >= deadline => due.push((id, None)),
-                Some(_) => {}
+        let tx = self.db.unchecked_transaction()?;
+        for id in due {
+            let Some(mut record) = self.readable_work(&id)? else {
+                continue;
+            };
+            let unknown = record.status.state == WorkState::OutcomeUnknown;
+            if unknown {
+                record.deadline_passed = true;
+                record.status.detail = DEADLINE_PASSED_OUTCOME_UNKNOWN.into();
+            } else {
+                record.status.state = WorkState::Expired;
+                record.status.detail = EXPIRED_AWAITING.into();
+            }
+            self.save_work(&record)?;
+            tx.execute(
+                "UPDATE return_grants SET state='ended' WHERE task_id=?1 AND state='open'",
+                [&id],
+            )?;
+            if !unknown {
+                expired.push(id);
             }
         }
-        let expired = due
-            .iter()
-            .filter(|(_, why)| why.is_none())
-            .map(|(id, _)| id.clone())
-            .collect();
-        self.settle(due)?;
+        tx.commit()?;
         Ok(expired)
     }
 
-    /// Whether an open task is a delegated sender's: the store then needs
-    /// the delegated clock, a device list pinned or not (step 4, Decision
-    /// 10). Read through `open_records`, so closed records cost nothing.
-    pub fn has_delegated(&self) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM open_records o CROSS JOIN work w ON w.id=o.id
-            WHERE o.kind='work' AND json_extract(w.record,'$.delegated') IS NOT NULL)",
-            [],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// Before its deadline, a task awaiting its result or of unknown
-    /// outcome that `lost` names a reason for (from what it was accepted
-    /// under: its sender's authority, its route and profile approval) fails
-    /// with it, and its return grant ends: its sender can't complete it, nor
-    /// its agent answer it. Nothing is resubmitted. It reads every such task
-    /// (the columns `work_waits` keeps, never a record), so it runs only
-    /// when what `lost` depends on changed. Returns how many settled.
-    pub fn settle_lost(
-        &self,
-        now: u64,
-        mut lost: impl FnMut(&Accepted) -> Option<&'static str>,
-    ) -> Result<usize> {
-        let mut due = Vec::new();
-        {
-            // A delegated task has its own rules (design I.3.3: awaiting and
-            // unknown ones are kept) and its deadline is `settle_due`'s, on
-            // the delegated clock: never v1's.
-            let mut q = self.db.prepare(
-                "SELECT id,expires_at,principal,control_gen,authorization_expires_at,
-                route,project FROM work_waits
-                WHERE delegated=0",
-            )?;
-            let rows = q.query_map([], |r| {
-                let values = [1, 4, 2, 3, 5, 6]
-                    .into_iter()
-                    .map(|i| r.get(i))
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok((r.get::<_, String>(0)?, values))
-            })?;
-            for row in rows {
-                let (id, values) = row?;
-                match waiting(values) {
-                    None => due.push((id, Some(RECORD_UNREADABLE))),
-                    Some((deadline, _)) if now >= deadline => due.push((id, None)),
-                    Some((_, accepted)) => {
-                        if let Some(why) = lost(&accepted) {
-                            due.push((id, Some(why)));
-                        }
-                    }
-                }
-            }
-        }
-        self.settle(due)
-    }
-
-    /// `settle_due`, then `settle_lost`.
-    #[cfg(test)]
-    pub fn settle_overdue(
-        &self,
-        now: u64,
-        lost: impl FnMut(&Accepted) -> Option<&'static str>,
-    ) -> Result<usize> {
-        Ok(self.settle_due(now, None)? + self.settle_lost(now, lost)?)
-    }
-
-    /// Expires each of `due` (no reason) or fails it with its reason; an
-    /// open return grant ends with an expired task, an open or consumed one
-    /// with a failed task; a record that can't be read is settled as such
-    /// (`fail_unreadable`). A delegated task of unknown outcome at its
-    /// deadline (`DEADLINE_PASSED_OUTCOME_UNKNOWN`) settles nothing: it
-    /// stops holding its session, with that detail, and stays
-    /// `outcome_unknown` with its alert (design I.4.6). Writes only what is
-    /// due; returns how many.
-    fn settle(&self, due: Vec<(String, Option<&'static str>)>) -> Result<usize> {
-        if due.is_empty() {
-            return Ok(0);
-        }
-        let tx = self.db.unchecked_transaction()?;
-        for (id, why) in &due {
-            if *why == Some(RECORD_UNREADABLE) {
-                self.fail_unreadable(id)?;
-                continue;
-            }
-            let Some(mut record) = self.readable_work(id)? else {
-                continue;
-            };
-            if *why == Some(DEADLINE_PASSED_OUTCOME_UNKNOWN) {
-                record.deadline_passed = true;
-                record.status.detail = DEADLINE_PASSED_OUTCOME_UNKNOWN.into();
-                self.save_work(&record)?;
-                continue;
-            }
-            let end = match why {
-                Some(why) => {
-                    record.status.state = WorkState::Failed;
-                    record.status.detail = (*why).into();
-                    "UPDATE return_grants SET state='ended'
-                    WHERE task_id=?1 AND state IN ('open','consumed')"
-                }
-                None => {
-                    record.status.detail = if record.status.state == WorkState::OutcomeUnknown {
-                        EXPIRED_UNKNOWN
-                    } else {
-                        EXPIRED_AWAITING
-                    }
-                    .into();
-                    record.status.state = WorkState::Expired;
-                    "UPDATE return_grants SET state='ended' WHERE task_id=?1 AND state='open'"
-                }
-            };
-            self.save_work(&record)?;
-            tx.execute(end, [id])?;
-        }
-        tx.commit()?;
-        Ok(due.len())
+    /// Whether the store holds an open task: it then needs the delegated
+    /// clock, a device list pinned or not (step 4, Decision 10).
+    pub fn has_open_tasks(&self) -> Result<bool> {
+        Ok(open_records(&self.db, "work")? > 0)
     }
 
     /// The delegated clock's record in the store at `state`, read only (none
@@ -2926,24 +2630,6 @@ impl Store {
                 }
                 e => Err(e),
             })?)
-    }
-
-    /// The principals of every task in the store in `state` not settled yet
-    /// (its sender's authority over it still matters), read without opening
-    /// it for writing; none when there is no store yet.
-    pub fn named_principals_at(state: &Path) -> Result<HashSet<String>> {
-        let path = state.join("host-work.sqlite");
-        if !path.exists() {
-            return Ok(HashSet::new());
-        }
-        let db = Connection::open_with_flags(
-            &path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        let mut q = db.prepare(NAMED_PRINCIPALS)?;
-        q.query_map([], |r| r.get::<_, String>(0))?
-            .map(|r| Ok(r?))
-            .collect()
     }
 
     /// The open records due to close at `cutoff` (`open_records`; a closed
@@ -2975,16 +2661,15 @@ impl Store {
     /// `payloads_due`): its payloads go and every record stays, so every
     /// query and retry is answered as before, but it no longer counts
     /// toward `MAX_RECORDS`. Payloads: a task's prompt and context text
-    /// (`WorkRecord::drop_payload`) with its reply's text and context
-    /// (`Reply::drop_payload`), except a delegated task's reply once its
-    /// task settled: that is kept 30 days after the settling, in its own
-    /// budget (design I.4.7; `kept_bytes`, `drop_kept_replies`), the task
-    /// closed all the same; a message's text and context text, and those
+    /// (`WorkRecord::drop_payload`); its reply's text and context
+    /// (`Reply::drop_payload`) only once its 30 days after the settling
+    /// passed, until then kept in its own budget (design I.4.7;
+    /// `kept_bytes`, `drop_kept_replies`), the task closed all the same; a
+    /// message's text and context text, and those
     /// of its local outbox envelope and publication; the uploads that only
     /// closed tasks name (their bytes and cached PNG; the tasks keep their
     /// descriptors). A launch carries none. Each record leaves
-    /// `open_records` and gets its `closed_records` marker in the same
-    /// transaction. A live task is never touched, nor what it needs; an
+    /// `open_records` in the same transaction. A live task is never touched, nor what it needs; an
     /// upload no task ever named stays (its own bound holds it). Returns
     /// whose payloads it dropped.
     pub fn drop_payloads(&self, now: u64) -> Result<Dropped> {
@@ -3002,10 +2687,6 @@ impl Store {
             tx.execute(
                 "DELETE FROM open_records WHERE kind=?1 AND id=?2",
                 params![table, id],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO closed_records(kind,id,at_ms) VALUES(?1,?2,?3)",
-                params![table, id, now],
             )?;
             Ok(())
         };
@@ -3028,10 +2709,10 @@ impl Store {
                 .optional()?;
             if let Some((reply, until)) = reply {
                 let mut reply: super::collab::results::Reply = serde_json::from_str(&reply)?;
-                if record.delegated.is_some() && until.is_some_and(|u| u > now) && !reply.dropped {
-                    // A delegated task's reply, its task settled: kept 30
-                    // days after that (design I.4.7), in the kept replies'
-                    // own budget (`drop_kept_replies`).
+                if until.is_some_and(|u| u > now) && !reply.dropped {
+                    // Its task settled: kept 30 days after that (design
+                    // I.4.7), in the kept replies' own budget
+                    // (`drop_kept_replies`).
                     tx.execute(
                         "UPDATE results SET kept_bytes=?2 WHERE task_id=?1",
                         params![id, reply.payload_bytes()],
@@ -3117,10 +2798,9 @@ impl Store {
         })
     }
 
-    /// The delegated replies kept past their task's payload drop
-    /// (`drop_payloads`, design I.4.7): those whose 30 days after their task
-    /// settled passed (`KEPT_REPLY_MS`) drop their text and context, as a
-    /// v1 reply's drop; then, while the rest hold more than `budget` bytes,
+    /// The replies kept past their task's payload drop (`drop_payloads`,
+    /// design I.4.7): those whose 30 days after their task settled passed
+    /// (`KEPT_REPLY_MS`) drop their text and context; then, while the rest hold more than `budget` bytes,
     /// the oldest go first, before their time. Records, digests and states
     /// stay.
     pub fn drop_kept_replies(&self, now: u64, budget: u64) -> Result<KeptDropped> {
@@ -3170,12 +2850,14 @@ impl Store {
     /// concern (open or consumed, or ended while the task waits for its
     /// result), is due at once (`grant_dues`: `collab_result_pass` takes it
     /// on its next pass), so no pass has to read grants nothing happened to.
-    /// A delegated task's alert follows its state in the same transaction
+    /// The task's alert follows its state in the same transaction
     /// (`track_alert`: raised when it becomes `outcome_unknown`, ended when
     /// it leaves it or is resolved; host-work-v1 §11.3), in the caller's
     /// transaction or, without one, in its own.
     pub fn save_work(&self, record: &WorkRecord) -> Result<()> {
-        let tx = (record.delegated.is_some() && self.db.is_autocommit())
+        let tx = self
+            .db
+            .is_autocommit()
             .then(|| self.db.unchecked_transaction())
             .transpose()?;
         self.write_work(record)?;
@@ -3193,8 +2875,7 @@ impl Store {
     /// reply goes with it: the task completed with none, so `reply_query`
     /// answers `null`. A reply publishing or submitted is never replaced
     /// (`request_id_reused`, nothing written). The row is written first,
-    /// so a delegated task's reply gets its 30 days as the task settles
-    /// (`write_work`).
+    /// so the reply gets its 30 days as the task settles (`write_work`).
     pub fn complete_task(
         &self,
         record: &WorkRecord,
@@ -3228,7 +2909,7 @@ impl Store {
 
     fn write_work(&self, record: &WorkRecord) -> Result<()> {
         let state = serde_json::to_value(record.status.state)?;
-        // A delegated native task settling owes its sender a hint
+        // A native's task settling owes its sender a hint
         // (designs/offline-tasks.md §4.4), read before the write.
         let settles = self.settles_on_write(record)?;
         if self.db.execute(
@@ -3265,18 +2946,13 @@ impl Store {
             WHERE task_id=?1 AND (state IN ('open','consumed') OR ?2)",
             params![record.task.task_id, waits],
         )?;
-        // A delegated task settled: its reply, if it has one (or once it
-        // has: a reply after a `failed` resolution is written with its
-        // task), is kept 30 days from now (design I.4.7). Once only.
-        if record.delegated.is_some()
-            && matches!(
-                record.status.state,
-                WorkState::Completed
-                    | WorkState::Failed
-                    | WorkState::Cancelled
-                    | WorkState::Expired
-            )
-        {
+        // Settled: its reply, if it has one (or once it has: a reply after a
+        // `failed` resolution is written with its task), is kept 30 days
+        // from now (design I.4.7). Once only.
+        if matches!(
+            record.status.state,
+            WorkState::Completed | WorkState::Failed | WorkState::Cancelled | WorkState::Expired
+        ) {
             self.db.execute(
                 "UPDATE results SET retain_until_ms=?2 WHERE task_id=?1 AND retain_until_ms IS NULL",
                 params![
@@ -3299,13 +2975,11 @@ impl Store {
     /// (`LaunchedWorkspace::handed`, written before it is): [`NEVER_READY`]
     /// when that workspace never got ready (`never_ready` of its id: its
     /// record still `preparing`, `failed`, or missing), else
-    /// [`NOT_HANDED`]; else of unknown outcome; and a
-    /// task found submitting is of unknown outcome; neither is ever retried. Identities stay for the life of
-    /// the database (`drop_payloads` drops payloads only), so a retry is
-    /// always answered from its record, never turned into new work. A
-    /// delegated task (one with an admission record) is left to its own
-    /// recovery, by its attempt's receipt (design I.6.3, the bridge's
-    /// `recover_delegated`): its attempt may be proven never run.
+    /// [`NOT_HANDED`]; else of unknown outcome, never retried. Identities
+    /// stay for the life of the database (`drop_payloads` drops payloads
+    /// only), so a retry is always answered from its record, never turned
+    /// into new work. The tasks have their own recovery, by their attempts'
+    /// receipts (design I.6.3, the bridge's `recover_delegated`).
     pub fn recover(
         &self,
         sessions: &BTreeMap<crate::session::SessionId, super::broker::BrokerSession>,
@@ -3347,15 +3021,6 @@ impl Store {
                 record.status.state = LaunchState::OutcomeUnknown;
             }
             self.save_launch(&record)?;
-        }
-        for mut record in self.tasks_in(WorkState::Submitting)? {
-            if record.delegated.is_some() {
-                continue;
-            }
-            record.status.state = WorkState::OutcomeUnknown;
-            record.status.detail =
-                "submission interrupted; recover its receipt before any further action".into();
-            self.save_work(&record)?;
         }
         Ok(())
     }

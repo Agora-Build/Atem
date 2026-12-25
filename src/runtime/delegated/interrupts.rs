@@ -58,8 +58,7 @@
 //!   hook reads a copy of its own (Task 16b review m7).
 //! - **`work_interrupt`** (feature `host.delegated`; design I.4.5;
 //!   host-work-v1 §11.2): the task's sender holding `interrupt`, or the
-//!   owner, interrupts a delegated task's turn while it is the session's
-//!   current turn, through the same entries and the same record of this
+//!   owner, interrupts a task's turn while it is the session's current turn, through the same entries and the same record of this
 //!   run's writes (`Runs`), so a turn gets one Esc from it and a pending
 //!   intent together (ruling T27a: one Esc per attempt and turn, from any
 //!   source). A one-shot request: no intent, nothing repeated, and the
@@ -91,12 +90,11 @@ use crate::runtime::delegated::intents::{
 };
 use crate::session_protocol::host::{HostInterrupt, Immutable, Provenance, Withdrawal};
 
-/// Design I.4.4: the delegated task `r` waits to start or runs
+/// Design I.4.4: the task `r` waits to start or runs
 /// (`submitting`, `submitted`: an attempt `accepted`, or its turn) at its
 /// deadline on `D` (`now_d`; none: no reading, nothing compared).
 pub(super) fn past_deadline(r: &WorkRecord, now_d: Option<u64>) -> bool {
-    r.delegated.is_some()
-        && matches!(r.status.state, WorkState::Submitting | WorkState::Submitted)
+    matches!(r.status.state, WorkState::Submitting | WorkState::Submitted)
         && now_d.is_some_and(|d| d >= r.task.expires_at)
 }
 
@@ -264,7 +262,7 @@ impl HostBridge {
         }
     }
 
-    /// Design I.4.4: the delegated task `r`, unstarted or running
+    /// Design I.4.4: the task `r`, unstarted or running
     /// (`submitting`, `submitted`), reached its deadline on `D`: an
     /// interrupt intent with reason `deadline` for its current attempt
     /// (`receipt_id`), committed before anything acts on it. Once per
@@ -436,10 +434,10 @@ impl HostBridge {
     }
 
     /// `work_interrupt` of `task_id` from `a` (feature `host.delegated`;
-    /// design I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only a
-    /// delegated task, and only its sender holding `interrupt` with current
-    /// authority or the owner ([`interrupter`]): anything else is `forbidden`
-    /// (a v1 task, one the host doesn't have, `local`), or `busy` while the
+    /// design I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only the
+    /// task's sender holding `interrupt` with current authority or the owner
+    /// ([`interrupter`]): anything else is `forbidden` (a task the host
+    /// doesn't have, `local`), or `busy` while the
     /// rule can't be decided yet (a service while the control state doesn't
     /// read, ruling T32b; a `projects` comparison not made yet, its launch
     /// project registered first, ruling T20c), as for the task's other
@@ -532,9 +530,6 @@ impl HostBridge {
             .work(task_id)
             .map_err(crate::runtime::store_busy::store_busy("work"))?
             .ok_or("forbidden")?;
-        if r.delegated.is_none() {
-            return Err("forbidden".into());
-        }
         let plan = match self
             .interrupt_plan(a, host, r, rollback, wall, cx)
             .map_err(|refused| refused.error)?
@@ -543,7 +538,7 @@ impl HostBridge {
             Interrupt::Go(plan) => plan,
         };
         let answer = self.interrupt_now(&plan, cx)?;
-        if let Some(record) = &plan.rollback {
+        if plan.rollback.is_some() {
             let store = self.work.store.as_ref().ok_or("busy")?;
             let stored = (|| -> anyhow::Result<()> {
                 let tx = store.immediate()?;
@@ -555,12 +550,11 @@ impl HostBridge {
             // It may have taken a native's early stop: a held one gets its
             // place on the next admission pass.
             self.work.native_held_due = true;
-            self.new_task_kept(record);
         }
         Ok(ResultBody::Work { work: answer })
     }
 
-    /// `work_interrupt`'s checks of `a`'s request about the delegated task
+    /// `work_interrupt`'s checks of `a`'s request about the task
     /// `r` (its launch project already kept, `keep_task_project`), with
     /// `rollback` asked of `host` (the request's), each as
     /// [`HostBridge::work_interrupt`] makes them, before anything is
@@ -587,10 +581,9 @@ impl HostBridge {
     ) -> Result<Interrupt, PlanRefused> {
         use crate::runtime::delegated::authority::Refused;
         let task_id = r.task.task_id.clone();
-        let adm = r.delegated.as_ref().ok_or("forbidden")?;
         // The rule's own code, `busy` while it can't be decided yet (ruling
         // T32b); with no list serving, a fault too.
-        self.delegated_caller_by(a, &r, adm, interrupter)
+        self.delegated_caller_by(a, &r, interrupter)
             .map_err(|refused| PlanRefused {
                 error: refused.code().into(),
                 transient: matches!(refused, Refused::Unchecked | Refused::NoList),
@@ -890,11 +883,11 @@ impl HostBridge {
             context: vec![],
             attachments: vec![],
         };
-        let mut record = self.new_work_record(a, digest, &task);
+        let mut record = self.new_work_record(a, self.admission(a)?, digest, &task);
         record.rollback_of = Some(crate::runtime::host_work::RollbackOf {
             task_id: of.task.task_id.clone(),
         });
-        self.admit_new_task(&mut record, a, sessions, wall)?;
+        self.admit_new_task(&record, a, sessions, wall)?;
         Ok(record)
     }
 

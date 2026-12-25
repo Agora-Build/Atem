@@ -1,13 +1,11 @@
 //! `work_resolve` (feature `host.delegated`; design I.4.5, I.4.6;
-//! host-work-v1 §11.2 and §11.6 "Unknown outcomes"): a delegated sender's
-//! task of unknown outcome, settled by a person.
+//! host-work-v1 §11.2 and §11.6 "Unknown outcomes"): a task of unknown
+//! outcome, settled by a person.
 //!
-//! - **Only an unresolved delegated `outcome_unknown` task.** It becomes
+//! - **Only an unresolved `outcome_unknown` task.** It becomes
 //!   `failed` with the resolution's detail, kept byte for byte, or
 //!   `completed` with its result, and records `resolved{by, at}`: the
-//!   resolver and the host's wall clock then. A v1 task (`local`, a browser
-//!   grant, a service no feed covers) is never resolved: its
-//!   `outcome_unknown` keeps v1 and expires at its deadline.
+//!   resolver and the host's wall clock then.
 //! - **Once.** The same resolution again (the same canonical `resolution`,
 //!   whoever asks) returns the recorded status, the first resolver's
 //!   `resolved` included, and writes nothing; another is
@@ -28,8 +26,8 @@ use rusqlite::Transaction;
 /// Why [`resolve`] settles nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveRefusal {
-    /// No such task, a v1 task, or a task that isn't `outcome_unknown` and
-    /// wasn't resolved: `forbidden`.
+    /// No such task, or one that isn't `outcome_unknown` and wasn't
+    /// resolved: `forbidden`.
     Forbidden,
     /// A resolved task, and another resolution than its own:
     /// `request_id_reused`.
@@ -69,9 +67,6 @@ pub fn resolve(
         .work(task_id)
         .map_err(|_| ResolveRefusal::Store)?
         .ok_or(ResolveRefusal::Forbidden)?;
-    if record.delegated.is_none() {
-        return Err(ResolveRefusal::Forbidden);
-    }
     if record.status.resolved.is_some() {
         return if settled_as(&record.status, resolution) {
             Ok(record.status)

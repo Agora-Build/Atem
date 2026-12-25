@@ -1,17 +1,15 @@
 //! Owner alerts and the capacity limits on unknown outcomes (design I.4.6, host-work-v1 §11.3 and §11.6 "Unknown
 //! outcomes", "Capacity").
 //!
-//! An alert is the host's record that a delegated sender's task became
-//! `outcome_unknown` and nobody has resolved it: one per such task, in
+//! An alert is the host's record that a task became `outcome_unknown` and
+//! nobody has resolved it: one per such task, in
 //! `host-work.sqlite` (`alerts`; its sequence number from `alert_seq`).
 //! - **Raised** when the task becomes `outcome_unknown`, in the
 //!   transaction that writes that state ([`Store::save_work`] calls
 //!   [`Store::track_alert`]), so it is durable before anything shows it
 //!   (`atem task list --unknown`). A task reaches
-//!   `outcome_unknown` once: no task gets a second alert. A v1 task
-//!   (`local`, a browser grant, a service no feed covers) never gets one.
-//! - **Kept past the deadline.** A delegated task of unknown outcome doesn't
-//!   expire: at its deadline it stops holding its session and keeps its
+//!   `outcome_unknown` once: no task gets a second alert.
+//! - **Kept past the deadline.** A task of unknown outcome doesn't expire: at its deadline it stops holding its session and keeps its
 //!   alert, its reason the one it was raised with (`Store::settle_due`).
 //! - **Ended** when its task is resolved (`work_resolve`, or the host's own
 //!   command: [`crate::runtime::delegated::resolve::resolve`] calls
@@ -138,16 +136,13 @@ impl Store {
     }
 
     /// Keeps the alert of the task `record` in step with the record being
-    /// written, in `db`'s transaction ([`Store::save_work`]'s): a delegated
-    /// task `outcome_unknown` and not resolved has one (raised the first
+    /// written, in `db`'s transaction ([`Store::save_work`]'s): a task
+    /// `outcome_unknown` and not resolved has one (raised the first
     /// time, never again: a task reaches `outcome_unknown` once), its
     /// reason the receipt's (`alert_reason`: one of §11.6's
     /// `outcome_unknown` reasons, never a reply's or another detail); any
-    /// other state, or a resolution, ends it. A v1 task has none.
+    /// other state, or a resolution, ends it.
     pub(crate) fn track_alert(&self, db: &Connection, record: &WorkRecord) -> Result<()> {
-        if record.delegated.is_none() {
-            return Ok(());
-        }
         let id = &record.task.task_id;
         if record.status.state != WorkState::OutcomeUnknown || record.status.resolved.is_some() {
             self.end_alert(db, id)?;
@@ -211,7 +206,7 @@ impl Store {
 /// detail when that is one of §11.6's `outcome_unknown` reasons (`agent
 /// exited`, `outcome could not be established`, `write interrupted`), else
 /// `outcome could not be established`. Never another text a task's detail
-/// may carry (a reply's, v1's), whatever wrote the state (PR 7 review I1).
+/// may carry (a reply's), whatever wrote the state (PR 7 review I1).
 fn alert_reason(detail: &str) -> &str {
     if details::UNKNOWN_OUTCOME_REASONS.contains(&detail) {
         detail
