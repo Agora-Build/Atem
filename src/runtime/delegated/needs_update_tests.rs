@@ -1,9 +1,10 @@
 // A host held at an action its build doesn't know (designs/projects.md
 // §8), in the bridge: on its Station link it makes only the device list's
-// fetch; the entries it committed before the held one still reach host
-// senders' tasks; a send to another host is refused. Shares the rigs of
-// the feed pass's, the device-list effects' and the send pass's tests;
-// every name here starts with `nu_`.
+// fetch (no feed read, no acknowledgment, no mailbox put); the entries it
+// committed before the held one still reach host senders' tasks; a send
+// to another host is refused. Shares the rigs of the feed pass's, the
+// device-list effects' and the send pass's tests; every name here starts
+// with `nu_`.
 
 /// The action no build knows.
 const NU_ARCHIVE: &str = "project_archive";
@@ -172,5 +173,43 @@ fn a_held_host_refuses_a_send_to_another_host() {
             );
         }
         assert_eq!(stored(&rig), before);
+    });
+}
+
+/// A send to host B accepted before the hold waits in the outbox while the
+/// host is held: the Station step hands the link nothing, and its row
+/// stays as it was.
+#[test]
+fn a_held_host_puts_nothing_it_accepted_before_the_hold() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = sp_host(&mut rig, root, &os);
+        let id = sp_send(&mut rig, &["atem:host-b/rh"]).unwrap();
+        nu_hold(&mut rig, &host.s.log);
+        let mut sent = rig.app.astation_client.capture_sent_for_test();
+        rig.bridge.r9_link = Some(1);
+        // The Station step on the mailbox rig's clock, a second later.
+        host.mono += 1_000;
+        let now = crate::runtime::delegated::sync::Clocks {
+            mono_ms: host.mono,
+            boot_ms: None,
+        };
+        rig.bridge.feed_advance(now);
+        rig.bridge.station_pass_at(
+            Vec::new(),
+            now,
+            &mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        );
+        let texts = sent.texts();
+        assert!(texts.is_empty(), "nothing on the link: {texts:?}");
+        assert_eq!(sp_engine(&rig, &id).1, "queued");
+        assert_eq!(
+            sp_rows(&rig, &id),
+            [("host-b".into(), "ready".into(), None)]
+        );
     });
 }
