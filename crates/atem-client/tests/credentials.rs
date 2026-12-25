@@ -54,7 +54,7 @@ use atem_client::membership::{
     Action, Entry, HostNow, HostRecord, Member, MemberKind, Membership, Role, ServiceScope,
     draft_on, service_add, sign_entry,
 };
-use atem_client::project::{project_key_of_remote, remote_label};
+use atem_client::repo::{remote_label, repo_key_of_remote};
 use atem_client::{KeyId, KeyProvider, SoftwareKeys};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
@@ -225,6 +225,7 @@ fn device_list_entries(v: &Value) -> (Hash32, Vec<Value>, Value) {
             host_id: id.into(),
             host_trust_gen: 1,
             host_key: keys.public_key(&KeyId::new(key)).unwrap(),
+            machine: None,
         };
         append(&mut list, Action::AddHost { host });
     }
@@ -403,7 +404,7 @@ fn remotes_normalize_to_one_scope_and_a_label_is_never_the_key() {
             Some(s(&c["label"])),
             "{remote}"
         );
-        let key = project_key_of_remote(remote).unwrap();
+        let key = repo_key_of_remote(remote).unwrap();
         assert_eq!(key, s(&c["repo_key"]));
         assert_eq!(
             idx.scope_hmac(&Scope::repo(&key).unwrap()).to_hex(),

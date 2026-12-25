@@ -1,7 +1,7 @@
 //! Two real Atem hosts talking as host senders (the delegated host-work
 //! design Part II; host-work-v1 §11.5), end to end: host A and host B, each a real
 //! runtime on its own temp profile whose pinned device list gives each an
-//! encryption key and a shared project (`pair`, every op), each with a fake
+//! encryption key and a shared project (`pair`, messaging on), each with a fake
 //! agent on its route and its relay link (Astation in the room: a paired
 //! host connects only through the relay since the owner's decision of
 //! 2026-12-20) to a fake Station of its own; the two fake Stations are one
@@ -15,7 +15,6 @@
 #![cfg(target_os = "linux")]
 mod support;
 
-use atem_client::membership::{ProjectOp, host_sender_revoke, project_set};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -33,7 +32,7 @@ use support::{Sandbox, within};
 const ACCOUNT: &str = "acct-host-senders";
 const A: &str = "host-a";
 const B: &str = "host-b";
-/// The project both hosts share, granting every op.
+/// The project both hosts share, its messaging on.
 const PROJECT: &str = "pair";
 /// A call's deadline on a host's monotonic clock (§11.5 rule 8), and a
 /// little more.
@@ -66,7 +65,7 @@ impl Host {
     /// Host `id` (its `host_key` from `seed`, its encryption key from
     /// `enc`) on `log`'s account: its pairing verified, the list pinned,
     /// its encryption key made (the one `log` signs), and a route `backend`
-    /// for the owner, `project:pair` and `local` that takes results.
+    /// for the owner and `local` that takes results.
     fn new(id: &'static str, seed: &str, enc: &str, log: &TestLog) -> Host {
         let sandbox = Sandbox::new();
         let config = sandbox.config();
@@ -83,7 +82,6 @@ impl Host {
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
         );
         let mac = format!("member:{MAC}");
-        let pair = format!(r#", "project:{PROJECT}""#);
         let toml = format!(
             r#"
 {folders}
@@ -98,7 +96,7 @@ env_file = {env:?}
 id = "backend"
 revision = 1
 profile_id = "backend"
-principals = [{mac:?}{pair}, "local"]
+principals = [{mac:?}, "local"]
 paths = ["home"]
 results = true
 "#,
@@ -410,21 +408,7 @@ impl Pair {
             let host = SenderHost::new(&log, id, 1, &secret(seed)).with_enc(&secret(enc));
             log.append(MAC, host.enc_key_action());
         }
-        log.append(
-            MAC,
-            project_set(
-                PROJECT,
-                [A, B],
-                [
-                    ProjectOp::Launch,
-                    ProjectOp::Message,
-                    ProjectOp::Notify,
-                    ProjectOp::Prompt,
-                ],
-                0,
-            )
-            .unwrap(),
-        );
+        log.set_project(PROJECT, &[A, B], true);
         let a = Host::new(A, "host senders a", "host senders a enc", &log);
         let b = Host::new(B, "host senders b", "host senders b enc", &log);
         let courier = Courier::start(a.station.clone(), b.station.clone());
@@ -746,33 +730,38 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
     support::delegated::complete_turn(&pair.b, &task);
 }
 
-/// B's device list revokes A as a sender (A's own list doesn't have the
-/// revoke yet): A's unstarted task on B is cancelled (`sender revoked`),
-/// the one in its turn goes on, and A's later envelope is refused on B
-/// (`revoked_sender`), never admitted, so A's row for it waits unanswered.
+/// B's device list turns the shared project's `messaging` off (A's own
+/// list doesn't have the entry yet; designs/projects.md §6): A's unstarted
+/// task on B fails (`sender's authorization narrowed`), the one in its turn
+/// is interrupted and fails with its turn (`turn interrupted`), and A's
+/// later envelope is refused on B (`no_messaging_project`), never admitted,
+/// so A's row for it waits unanswered.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
-fn a_revoked_sender_is_refused_and_its_unstarted_tasks_cancelled() {
+fn a_sender_whose_project_stops_messaging_is_refused_and_its_tasks_stopped() {
     let mut pair = Pair::start();
     let first = pair.send(1, &format!("atem:{B}"), "HS_RUNNING");
     let t1 = pair.b.task_of(&first);
     support::delegated::in_turn(&pair.b, &t1, "HS_RUNNING");
     let second = pair.send(2, &format!("atem:{B}"), "HS_UNSTARTED");
     let t2 = pair.b.task_of(&second);
-    pair.log
-        .append(MAC, host_sender_revoke(A, false, 0).unwrap());
+    assert_eq!(support::delegated::escs(&pair.b), 0);
+    pair.log.set_project(PROJECT, &[A, B], false);
     pair.b.station().set_log(&pair.log);
-    support::delegated::wait_stored(&pair.b, &t2, "cancelled", "sender revoked");
-    assert_eq!(
-        support::delegated::stored(&pair.b, &t1)["state"],
-        "submitted"
-    );
+    support::delegated::wait_stored(&pair.b, &t2, "failed", "sender's authorization narrowed");
+    pair.b.within("the running turn's Esc", || {
+        support::delegated::escs(&pair.b) == 1
+    });
+    std::fs::write(pair.b.fake_dir().join("interrupt"), "").unwrap();
+    support::delegated::wait_stored(&pair.b, &t1, "failed", "turn interrupted");
     let third = pair.send(3, &format!("atem:{B}"), "HS_REFUSED");
     pair.b.within("A's envelope refused", || {
-        pair.b.count("mailbox_refused", "reason='revoked_sender'") == 1
+        pair.b
+            .count("mailbox_refused", "reason='no_messaging_project'")
+            == 1
     });
     assert_eq!(pair.b.count("messages", &format!("id='{third}'")), 0);
     pair.a.message_status(
@@ -783,8 +772,7 @@ fn a_revoked_sender_is_refused_and_its_unstarted_tasks_cancelled() {
         ],
     );
     support::delegated::never_ran(&pair.b, &t2, "HS_UNSTARTED");
-    support::delegated::complete_turn(&pair.b, &t1);
-    // Its reply (none here) and the task in its turn go on.
+    assert_eq!(support::delegated::escs(&pair.b), 1, "one Esc");
     pair.b.gone();
 }
 

@@ -6,9 +6,8 @@
 //!   list's state (frozen, held, faulted, deferred, its head and members),
 //!   the senders' standings (revoked, held, coverage), the routes of the
 //!   `runtime.toml` that loaded, the gates and the host's own device-list
-//!   fetch (their device-list part, [`StartView::fetched`]), the
-//!   project-scope hashes, the journal's halt and the delegated clock's
-//!   last reading. It sits behind `Arc<Mutex<_>>`, and what it shows is
+//!   fetch (their device-list part, [`StartView::fetched`]), the journal's
+//!   halt and the delegated clock's last reading. It sits behind `Arc<Mutex<_>>`, and what it shows is
 //!   updated at the moment it commits (step 4's Decision 16): the device
 //!   list tells it at each change, before any fence the change brings
 //!   reaches the session host (`MembershipHost::set_publisher`),
@@ -35,9 +34,10 @@
 use super::details;
 use super::fetch::ListPart;
 use super::gate::{GateWait, Gates};
-use super::host_senders::{HostOp, HostSender, host_sender_permits, host_standing};
+use super::host_senders::host_sender_permits;
 use super::{Admission, DelegatedSender, SenderStanding};
 use crate::runtime::host_work::{Accepted, Config, Profile, WorkRecord};
+use crate::runtime::session_project::recorded_project;
 use crate::session_protocol::host::{StartCheck, StartRequest, StartVerdict};
 use crate::session_protocol::membership::ListState;
 use crate::session_protocol::wire::Target;
@@ -47,7 +47,7 @@ use atem_client::membership::entry::MemberKind;
 use atem_client::membership::{MemberState, MemberStatus, Membership};
 use atem_client::principal::{Authority, Need, Op};
 use atem_client::session::host_work::WorkState;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// An unstarted task past its deadline: host-work v1's text (§4), the one
@@ -84,7 +84,9 @@ pub enum Event {
     /// own inbox row waiting for admission. Waits as [`Event::GateClosed`]
     /// does.
     MailboxClosed,
-    /// The host's last carriage stopped at a deferred entry.
+    /// The host's last carriage stopped at a deferred entry, or the list is
+    /// held at an action this build doesn't know (designs/projects.md §8:
+    /// nothing starts until an updated build reads on).
     Deferred,
     /// Host-work's effects of the device list's entries aren't written up
     /// to its committed head yet (`StartView::host_effects_at`): a host
@@ -92,8 +94,6 @@ pub enum Event {
     /// withdrawal of an attempt for it isn't counted (design I.6.4, as a
     /// hold's: host-work's own lag, not the sender's).
     EffectsPending,
-    /// A project scope can't be compared: a locked cred agent (R9.6).
-    ScopePending,
     /// The session journal halted, the device list usable.
     Halted,
     /// The deadline passed on the delegated clock.
@@ -120,7 +120,6 @@ impl Event {
             Event::Deferred | Event::EffectsPending => {
                 (WorkState::Blocked, details::DEVICE_LIST_UPDATE_PENDING)
             }
-            Event::ScopePending => (WorkState::Blocked, details::WAITING_FOR_UNLOCK),
             Event::Halted => (WorkState::Blocked, details::JOURNAL_HALTED),
             Event::Expired => (WorkState::Expired, EXPIRED_BEFORE_SUBMISSION),
             Event::Cancelled => (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION),
@@ -186,36 +185,6 @@ impl StartTask {
     }
 }
 
-/// The project-scope hashes the cred agent made (`ProjectScopes`), as the
-/// check compares a service scope's `projects` entries with them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ScopeHashes {
-    /// (session, kid) → `h1.<kid>.<hash>`.
-    pub hashes: HashMap<(String, String), String>,
-    /// The kids a comparison is pending under (`ProjectScopes::pending_for`).
-    pub pending: BTreeSet<String>,
-}
-
-impl ScopeHashes {
-    /// Whether a task on `session`, whose launch project is `project` (its
-    /// record's, host-private), is in `entry`'s project: the session's hash
-    /// under the entry's kid, else the task's project's (ruling T20c: it
-    /// outlives the session); `None` while pending.
-    fn matches(&self, session: &str, project: &str, entry: &str) -> Option<bool> {
-        let Some(kid) = crate::runtime::project_scope::kid_of(entry) else {
-            return Some(false);
-        };
-        let task = crate::runtime::project_scope::task_project_key(project);
-        let hash = |key: &str| self.hashes.get(&(key.to_string(), kid.to_string()));
-        match hash(session).or_else(|| hash(&task)) {
-            Some(hash) => Some(hash == entry),
-            None if self.pending.contains(kid) => None,
-            // No launch project recorded: never in a `projects` scope.
-            None => Some(false),
-        }
-    }
-}
-
 /// The host's own device-list fetch on its Station link, as the
 /// revocation gate reads it (design I.5.8): the gate's device-list part.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -247,7 +216,6 @@ pub struct StartView {
     /// The host's own device-list fetch on its Station link (none without
     /// one): set when the link changes and after each of its messages.
     pub fetch: Option<StationFetch>,
-    pub scopes: ScopeHashes,
     /// This host's id (a service scope's `hosts`; a host sender's
     /// receiving host, design II.2.3).
     pub host_id: String,
@@ -286,7 +254,6 @@ impl StartView {
             config: Config::default(),
             gates: Gates::default(),
             fetch: None,
-            scopes: ScopeHashes::default(),
             host_id: host_id.to_string(),
             host_applied: None,
             now_d_ms: None,
@@ -387,10 +354,9 @@ impl StartView {
 /// 3. the route or profile changed (4), the grant narrowed (3): `failed`;
 /// 4. the deadline passed: `expired`;
 /// 5. the journal halted (2a), a control state that doesn't read (5), the
-///    sender held (2), a deferred entry (2), the gate closed (5), a
-///    native's gate open but for the native mailbox's part (5,
-///    designs/offline-tasks.md §3.7), a project scope pending (3):
-///    `blocked`.
+///    sender held (2), a deferred entry or the list held at an unknown
+///    action (2), the gate closed (5), a native's gate open but for the
+///    native mailbox's part (5, designs/offline-tasks.md §3.7): `blocked`.
 ///
 /// Expiry alone is ignored: a lapsed grant is judged as it stood (3).
 /// Before all of them, a task its host sender cancelled while its attempt
@@ -415,9 +381,8 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
     if !authority.allows(Need::Op(Op::Notify)) || !authority.allows(Need::Op(Op::Prompt)) {
         return Err(Event::Narrowed);
     }
-    let scope_pending = scope_pending(
+    in_scope(
         view,
-        adm,
         &authority,
         &task.target.session_id,
         &task.accepted.project,
@@ -425,81 +390,49 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Event::Expired);
     }
-    waits(
-        view,
-        sender.list,
-        &sender.standing,
-        adm,
-        scope_pending,
-        false,
-    )
+    waits(view, sender.list, &sender.standing, adm, false)
 }
 
-/// [`may_start`] for a host sender's task (design I.4.3, "Changed for host
-/// senders"; II.2.3, II.5), in the same order:
+/// [`may_start`] for a host sender's task (designs/projects.md §6), in the
+/// same order:
 ///
 /// 1. the device list usable (2a): else `AuthorityChanged`;
-/// 2. its standing (2): a current host at the epoch its admission recorded,
-///    authorized at the generation it recorded; else `Removed` or
-///    `Revoked` (`cancelled`, `sender revoked`). A new key changes nothing;
-///    a host sender is never held;
-/// 3. the route (4): at its revision, its profile unchanged, still naming
-///    the entry that consented (`project:<name>` or `host:<host_id>`): else
+/// 2. its standing (2): a current host at the membership epoch its
+///    admission recorded: else `Removed` (`cancelled`, `sender revoked`). A
+///    new key changes nothing; a host sender is never held;
+/// 3. the rule (3): the two hosts still in one live project whose
+///    `messaging` is `true` ([`host_sender_permits`]): else `Narrowed`;
+/// 4. the route (4): at its revision, its profile unchanged: else
 ///    `RouteChanged`;
-/// 4. the grant (3): that entry's projects still list both hosts with
-///    `message`, `notify` and `prompt` ([`host_sender_permits`]): else
-///    `Narrowed`;
 /// 5. the deadline, then the waits: the journal halted, a control state that
-///    doesn't read, a deferred entry, the host's own Station's gate (II.5: its
-///    feed and device-list parts, and the mailbox's with none of its own inbox
-///    rows waiting for admission; another sender's rows don't hold it), and
-///    last host-work's effects of the device list's entries not yet written up
-///    to its head ([`StartView::host_effects_at`]): `EffectsPending`, `device
-///    list update pending` (an attempt withdrawn for it at `executing` isn't
-///    counted), so no start crosses a stop an entry has and the head doesn't
-///    show (a narrowing restored by a later entry, per entry).
+///    doesn't read, a deferred entry, the host's own Station's gate (its
+///    feed and device-list parts, and the mailbox's with none of its own
+///    inbox rows waiting for admission; another sender's rows don't hold
+///    it), and last host-work's effects of the device list's entries not yet
+///    written up to its head ([`StartView::host_effects_at`]):
+///    `EffectsPending`, `device list update pending` (an attempt withdrawn
+///    for it at `executing` isn't counted), so no start crosses a stop an
+///    entry has and the head doesn't show (a project left and joined again
+///    by a later entry, per entry).
 ///
-/// A record that names a host sender without its grant can't be checked:
-/// `Narrowed` (fail closed).
+/// A record that names a host sender without what its admission recorded
+/// can't be checked: `Narrowed` (fail closed).
 fn host_may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> Result<(), Event> {
     let adm = &task.admission;
     let list = usable(view)?;
-    let Some((host_id, admitted)) = adm.host_admitted() else {
+    let Some((host_id, epoch)) = adm.host_admitted() else {
         return Err(Event::Narrowed);
     };
-    host_standing(
-        &list.membership,
-        host_id,
-        Some((admitted.generation, admitted.epoch)),
-    )?;
-    if view
-        .config
-        .route_changed_as(&task.accepted, admitted.consent)
-    {
+    host_sender_permits(&list.membership, &view.host_id, host_id, Some(epoch))?;
+    if view.config.route_changed(&task.accepted) {
         return Err(Event::RouteChanged);
     }
-    let route = view
-        .config
-        .route(&task.accepted.route_id)
-        .ok_or(Event::RouteChanged)?;
-    let sender = HostSender {
-        host_id,
-        admitted: Some(admitted),
-    };
-    host_sender_permits(
-        &list.membership,
-        &view.host_id,
-        &sender,
-        route,
-        HostOp::Task,
-    )?;
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Event::Expired);
     }
-    // Its stops are the device list's and interrupts: never held, never
-    // covered (no control record holds a host principal, host-work-v1
-    // §11.1, `not_for_host_principal`).
-    waits(view, list, &SenderStanding::default(), adm, false, false)?;
+    // Its stops are the device list's: never held, never covered (no
+    // control record names a host principal).
+    waits(view, list, &SenderStanding::default(), adm, false)?;
     if !view.host_effects_at(&list.membership) {
         return Err(Event::EffectsPending);
     }
@@ -594,43 +527,29 @@ fn in_effect<'v>(view: &'v StartView, adm: &Admission) -> Result<InEffect<'v>, E
     })
 }
 
-/// Condition 3's scope for `key` (a task's session, or a launch's profile
-/// scope key) whose launch project is `project` (the task's record's, or
-/// the launch's profile's; its hashes outlive the session, ruling T20c):
-/// `Narrowed` when it is out of `authority`'s scope whatever the
-/// comparisons still pending say; else whether one is pending (in scope
-/// only if they match: waiting for unlock, never narrowed).
-fn scope_pending(
+/// Condition 3's scope: whether `authority` covers `session` on this
+/// host, a session whose recorded repo key is `repo_key` (the task's
+/// record's, or the launch's workspace's; `""` for none), by the project
+/// such a session belongs to (designs/projects.md §4, §7): else `Narrowed`.
+fn in_scope(
     view: &StartView,
-    adm: &Admission,
     authority: &Authority,
-    key: &str,
-    project: &str,
-) -> Result<bool, Event> {
-    // An entry the task's project matched at admission decides without a
-    // hash (Task 20 review I1); the hashes only for a kid it didn't see.
-    let live = |entry: &str| view.scopes.matches(key, project, entry);
-    let pending = !authority.session_in_scope(&view.host_id, key, &|entry| {
-        adm.project_matches(entry, &live)
-    });
-    if pending {
-        // In scope if every comparison still pending matched: waiting for
-        // unlock, never narrowed; out of it whatever they say: narrowed.
-        let pending_in = authority.session_in_scope(&view.host_id, key, &|entry| {
-            adm.project_matches(entry, &live).or(Some(true))
-        });
-        if !pending_in {
-            return Err(Event::Narrowed);
-        }
+    session: &str,
+    repo_key: &str,
+) -> Result<(), Event> {
+    let project = recorded_project(repo_key);
+    match authority.session_in_scope(&view.host_id, session, project.as_deref()) {
+        true => Ok(()),
+        false => Err(Event::Narrowed),
     }
-    Ok(pending)
 }
 
 /// What makes it wait: the journal halted (2a), a control state that
-/// doesn't read (5), the sender held (2), a deferred entry (2), the gate
-/// closed (5: its Station's part or channel first, `GateClosed`, then, for
-/// a native's task, the native mailbox's part alone, `MailboxClosed`,
-/// designs/offline-tasks.md §3.7), then a project scope pending (3). The
+/// doesn't read (5), the sender held (2), a deferred entry or the list
+/// held at an unknown action (2), the gate closed (5: its Station's part
+/// or channel first, `GateClosed`, then, for a native's task, the native
+/// mailbox's part alone, `MailboxClosed`, designs/offline-tasks.md §3.7).
+/// The
 /// control state that doesn't read holds every task (fail closed), but of
 /// launches (`launch`) a service's only: a native's authority is the device
 /// list's, never a control record's (ruling T35a). Nor does the native
@@ -642,7 +561,6 @@ fn waits(
     list: &ListState,
     standing: &SenderStanding,
     adm: &Admission,
-    scope_pending: bool,
     launch: bool,
 ) -> Result<(), Event> {
     if view.halted {
@@ -656,7 +574,7 @@ fn waits(
     if standing.held {
         return Err(Event::Held);
     }
-    if list.deferred.is_some() {
+    if list.deferred.is_some() || list.needs_update {
         return Err(Event::Deferred);
     }
     // A service's gate is its current coverage's origin (Decision 14); a
@@ -683,9 +601,6 @@ fn waits(
         Some(GateWait::Mailbox) if !launch => return Err(Event::MailboxClosed),
         Some(GateWait::Mailbox) | None => {}
     }
-    if scope_pending {
-        return Err(Event::ScopePending);
-    }
     Ok(())
 }
 
@@ -696,8 +611,7 @@ pub enum LaunchVerdict {
     /// It may be spawned now.
     Go,
     /// A reason that can clear (§11.6's `blocked` details: the sender held,
-    /// the gate closed, a deferred entry, a scope waiting for unlock, the
-    /// journal halted): it waits at the spawn boundary while its expiry
+    /// the gate closed, a deferred entry, the journal halted): it waits at the spawn boundary while its expiry
     /// holds, nothing spawned.
     Wait(&'static str),
     /// A reason that can't clear, with the event's detail (the sender
@@ -712,9 +626,9 @@ pub enum LaunchVerdict {
 /// (`host_launch`, §3): its admission record, the profile it was approved
 /// under, the workspace it runs in and its expiry. A launch has no route:
 /// the admission's `route_id` is empty, and the profile stands for the
-/// route of condition 4 (its id, revision and principals as approved); its
-/// `projects` entries were matched against its workspace's project (as the
-/// launch itself was authorized: `task_project_key`).
+/// route of condition 4 (its id, revision and principals as approved); a
+/// `projects` scope is compared with the project a session in its
+/// workspace belongs to (as the launch itself was authorized).
 #[derive(Clone)]
 pub struct StartLaunch {
     pub admission: Admission,
@@ -765,27 +679,14 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
     if !launch.profile.permits(&authority) {
         return Err(Event::Narrowed);
     }
-    // "" when the launch couldn't read it (ruling R10): no hash is ever
-    // made for it, so a `projects` scope never holds it.
-    let project = launch.workspace.project.as_deref().unwrap_or_default();
-    let scope_pending = scope_pending(
-        view,
-        adm,
-        &authority,
-        &crate::runtime::project_scope::task_project_key(project),
-        project,
-    )?;
+    // None when the launch couldn't read it (ruling R10): a `projects`
+    // scope never holds it. A launch names no session.
+    let repo_key = launch.workspace.project.as_deref().unwrap_or_default();
+    in_scope(view, &authority, "", repo_key)?;
     if now_d_ms >= launch.expires_at {
         return Err(Event::Expired);
     }
-    waits(
-        view,
-        sender.list,
-        &sender.standing,
-        adm,
-        scope_pending,
-        true,
-    )
+    waits(view, sender.list, &sender.standing, adm, true)
 }
 
 /// Host-work's start check in the session host (session-v1 R9.14 item 3):

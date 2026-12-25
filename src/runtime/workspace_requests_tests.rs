@@ -129,38 +129,6 @@ fn wr_stranger() -> Authority {
     .unwrap()
 }
 
-/// A service `svc-proj` scoped to `projects` (keyed hashes under
-/// [`WS_KID`], the kid `ws_scoped_service`'s pinned list names) with `ops`.
-fn wr_scoped(ops: &[&str], projects: &[&str]) -> Authority {
-    let mut log = TestLog::genesis("acct", &secret("workspaces astation"));
-    log.add_host("host", 1, &secret("workspaces host"));
-    log.add_service_projects(
-        "svc-proj",
-        &["host"],
-        Some(projects),
-        None,
-        ops,
-        now().wall_ms + 3_600_000,
-    );
-    Authority::resolve(
-        &log.log,
-        &Principal::Service {
-            device_id: "svc-proj".into(),
-        },
-        None,
-        "host",
-        1,
-        &now(),
-        &|_| false,
-    )
-    .unwrap()
-}
-
-/// A keyed hash of the tests' own under [`WS_KID`].
-fn wr_hash(i: usize) -> String {
-    format!("h1.{WS_KID}.{i:064x}")
-}
-
 /// Spec §4: `workspace_list` answers the host's bounds (its roots as
 /// configured, each repo with its ref patterns, never its URL) and the
 /// workspaces it knows, each with its project read from its directory and
@@ -354,11 +322,9 @@ fn wr_a_list_reads_each_directory_off_the_pass() {
 /// Review I1: with more than 256 records, one ask and no other until the
 /// pass has read them (no polling): the next ask gets the 256 most
 /// recently used, sorted by id, `more` set; a caller scoped to `projects`
-/// over those 300 records gets its few, from one ask too, while the pass
-/// makes their hashes.
+/// over those 300 records gets none of them, from one ask too.
 #[test]
 fn wr_a_list_of_many_records_answers_after_one_ask() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, "");
@@ -415,41 +381,18 @@ fn wr_a_list_of_many_records_answers_after_one_ask() {
         assert!(paths.contains(&"d299".to_string()) && paths.contains(&"d045".to_string()));
         assert!(!paths.contains(&"d044".to_string()));
         assert!(workspaces.windows(2).all(|w| w[0].id < w[1].id));
-        // A scoped caller over the same 300: its five.
-        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
-        let agent = ws_table();
-        let hash = wr_hash;
-        {
-            let mut table = agent.table.lock().unwrap();
-            for i in 0..300 {
-                table.insert((format!("local:d{i:03}"), WS_KID.into()), hash(i + 10));
-            }
-            table.insert(("local:project".into(), WS_KID.into()), hash(9));
-        }
-        rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-            agent,
-            astation_id: "astation-test".into(),
-        }));
-        // Its scope: five of these.
-        drop(service);
-        let five: Vec<String> = (0..5).map(|i| hash(i + 10)).collect();
-        let five: Vec<&str> = five.iter().map(String::as_str).collect();
-        let service = wr_scoped(&["launch", "view"], &five);
-        let first = ask(&mut rig, &service).unwrap_err();
-        assert!(
-            first == ws_refused("busy", "reading the workspaces' projects")
-                || first
-                    == ws_refused(
-                        "busy",
-                        "the projects are being compared with the caller's scope"
-                    ),
-            "{first:?}"
+        // A scoped caller over the same 300: none (no session, so no
+        // workspace, belongs to a project).
+        let service = ws_service_as(&["launch", "view"], true);
+        assert_eq!(
+            ask(&mut rig, &service).unwrap_err(),
+            ws_refused("busy", "reading the workspaces' projects")
         );
         let caller = Sender::Remote(Box::new(service.clone())).name();
         rig.until(|r| r.bridge.work.lists.done(&caller, None, None))
             .await;
         let mine = wr_workspaces(ask(&mut rig, &service));
-        assert_eq!(wr_paths(&mine), ["d000", "d001", "d002", "d003", "d004"]);
+        assert!(mine.is_empty(), "{:?}", wr_paths(&mine));
         assert_eq!(asks, 4);
     });
 }
@@ -580,18 +523,13 @@ fn wr_a_browse_reads_its_directory_off_the_pass() {
     });
 }
 
-/// Spec §2, "An integration", and the review's I2 and M1: a service
-/// scoped to `projects` lists and browses only what its scope holds
-/// (`busy` while a comparison is pending), by the key a launch there takes:
-/// the workspaces of its projects, with only the sessions it may see; the
-/// repos whose key its scope holds (the roots, the host's bounds, to every
-/// launcher); in a browse, the checkouts and plain directories
-/// (`local:<name>`) of its projects. A `project` filter never tells whether
-/// a project out of its scope exists: the same answers for one that does
-/// and one that doesn't, pending or not.
+/// designs/projects.md §4: a service scoped to `projects` lists and
+/// browses what belongs to its projects, and no workspace, repo or
+/// directory does: the roots (the host's bounds, to every launcher) and
+/// nothing under them. A `project` filter never tells whether a project
+/// exists: the same answer for one that does and one that doesn't.
 #[test]
-fn wr_a_scoped_service_lists_and_browses_only_its_projects() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
+fn wr_a_service_scoped_to_projects_lists_and_browses_nothing() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(
@@ -603,9 +541,7 @@ fn wr_a_scoped_service_lists_and_browses_only_its_projects() {
             std::fs::create_dir_all(root.join(name)).unwrap();
             wr_git(&root.join(name), &["init", "-q"]);
         }
-        for name in ["proj-c", "plain-in"] {
-            std::fs::create_dir_all(root.join(name)).unwrap();
-        }
+        std::fs::create_dir_all(root.join("proj-c")).unwrap();
         let phone = ws_phone();
         for name in ["proj-a", "proj-b", "proj-c"] {
             let (_, answer) = ws_launch(&mut rig, &phone, ws_at(root, name));
@@ -615,86 +551,35 @@ fn wr_a_scoped_service_lists_and_browses_only_its_projects() {
             );
         }
         rig.bridge.take_remote_launches();
-        // The pinned list names the kid; this service's scope: proj-a,
-        // plain-in and the repo example.com/a/in.
-        ws_scoped_service(&mut rig, &["launch", "view"]);
-        let service = wr_scoped(&["launch", "view"], &[WS_PROJECT, &wr_hash(1), &wr_hash(2)]);
-        let agent = ws_table();
-        rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-            agent: agent.clone(),
-            astation_id: "astation-test".into(),
-        }));
-        let sid = ws_session(&mut rig, &root.join("proj-a")).await;
-        // Every key a list or a browse here compares, hashed.
-        {
-            let mut table = agent.table.lock().unwrap();
-            for (i, entry) in std::fs::read_dir(root).unwrap().enumerate() {
-                let name = entry.unwrap().file_name().into_string().unwrap();
-                table
-                    .entry((format!("local:{name}"), WS_KID.into()))
-                    .or_insert_with(|| wr_hash(100 + i));
-            }
-            table.insert(("local:plain-in".into(), WS_KID.into()), wr_hash(2));
-            table.insert(("example.com/a/in".into(), WS_KID.into()), wr_hash(1));
-            table.insert(("example.com/a/out".into(), WS_KID.into()), wr_hash(3));
-        }
-        let comparing = ws_refused(
-            "busy",
-            "the projects are being compared with the caller's scope",
-        );
-        // M1: a project out of its scope that exists, and one that doesn't.
-        let probe = |rig: &mut LocalRig, project: &str| wr_list(rig, &service, None, Some(project));
-        let (b, none) = (
-            probe(&mut rig, "local:proj-b"),
-            probe(&mut rig, "local:nothing"),
-        );
-        assert_eq!(b, none);
-        assert_eq!(b.unwrap_err(), comparing);
+        let service = ws_service_as(&["launch", "view"], true);
+        ws_session(&mut rig, &root.join("proj-a")).await;
         let top = root.to_str().unwrap().to_string();
-        assert_eq!(
-            wr_browse(&mut rig, &service, &top, "").unwrap_err(),
-            comparing
-        );
-        let caller = Sender::Remote(Box::new(service.clone())).name();
-        rig.until(|r| {
-            r.bridge
-                .work
-                .lists
-                .done(&caller, None, Some("local:proj-b"))
-                && r.bridge
-                    .work
-                    .lists
-                    .done(&caller, None, Some("local:nothing"))
-                && r.bridge.projects.matches(sid.as_str(), WS_PROJECT) == Some(true)
-        })
-        .await;
+        let list = |rig: &mut LocalRig, a: &Authority, project: Option<&str>| {
+            wr_list(rig, a, None, project)
+        };
+        // A project that exists, and one that doesn't.
         let (b, none) = (
-            probe(&mut rig, "local:proj-b"),
-            probe(&mut rig, "local:nothing"),
+            list(&mut rig, &service, Some("local:proj-b")),
+            list(&mut rig, &service, Some("local:nothing")),
         );
         assert_eq!(b, none);
         assert!(wr_workspaces(b).is_empty());
-        // Its list: proj-a with its session; the repo of its scope.
+        // Its list: the roots, no repo, no workspace.
         let Ok(ResultBody::Workspaces {
             roots,
             repos,
             workspaces,
-            ..
-        }) = wr_list(&mut rig, &service, None, None)
+            more,
+        }) = list(&mut rig, &service, None)
         else {
             panic!("a workspaces result");
         };
         assert_eq!(roots, vec![top.clone()]);
-        assert_eq!(
-            repos.iter().map(|r| r.repo.as_str()).collect::<Vec<_>>(),
-            ["example.com/a/in"]
-        );
-        assert_eq!(wr_paths(&workspaces), ["proj-a"]);
-        assert_eq!(workspaces[0].sessions, [sid.to_string()]);
+        assert!(repos.is_empty() && workspaces.is_empty() && !more);
         // The phone (unscoped) sees them all, every repo and session.
         let Ok(ResultBody::Workspaces {
             repos, workspaces, ..
-        }) = wr_list(&mut rig, &phone, None, None)
+        }) = list(&mut rig, &phone, None)
         else {
             panic!("a workspaces result");
         };
@@ -703,35 +588,19 @@ fn wr_a_scoped_service_lists_and_browses_only_its_projects() {
             wr_paths(&workspaces),
             ["proj-a", "proj-b", "proj-c", "project"]
         );
-        // Its browse: proj-a (a checkout) and plain-in (`local:plain-in`).
-        let mut entries = Vec::new();
-        ws_until(&mut rig, |rig| match wr_browse(rig, &service, &top, "") {
-            Ok(answer) => {
-                entries = wr_entries(Ok(answer));
-                true
-            }
-            Err(e) if e == comparing => false,
-            Err(e) => panic!("{e:?}"),
-        })
-        .await;
-        assert_eq!(
-            entries
-                .iter()
-                .map(|e| (e.name.as_str(), e.git, e.in_use))
-                .collect::<Vec<_>>(),
-            [("plain-in", false, false), ("proj-a", true, true)]
-        );
+        assert!(workspaces.iter().any(|w| !w.sessions.is_empty()));
+        // Its browse: no entry; the phone's: the directories.
+        assert!(wr_entries(wr_browse(&mut rig, &service, &top, "")).is_empty());
         let entries = wr_entries(wr_browse(&mut rig, &phone, &top, ""));
         assert!(entries.iter().any(|e| e.name == "proj-c"));
     });
 }
 
-/// A scoped caller's browse compares the first 1,024 names with its scope
-/// (no cursor): a subdirectory of its project beyond them isn't listed;
-/// an unscoped one gets the first 256, `more` set.
+/// A browse of a directory with more than 256 subdirectories gives the
+/// first 256 by name, `more` set; a caller scoped to `projects` gets none
+/// of them.
 #[test]
-fn wr_a_scoped_browse_compares_the_first_1024_names() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
+fn wr_a_browse_of_many_names_gives_the_first_256() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, "");
@@ -739,44 +608,38 @@ fn wr_a_scoped_browse_compares_the_first_1024_names() {
         for i in 0..1030 {
             std::fs::create_dir_all(many.join(format!("n{i:04}"))).unwrap();
         }
-        ws_scoped_service(&mut rig, &["launch", "view"]);
-        let agent = ws_table();
-        {
-            let mut table = agent.table.lock().unwrap();
-            for i in 0..1030 {
-                table.insert((format!("local:n{i:04}"), WS_KID.into()), wr_hash(100 + i));
-            }
-        }
-        rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-            agent,
-            astation_id: "astation-test".into(),
-        }));
-        let service = wr_scoped(&["launch", "view"], &[&wr_hash(103), &wr_hash(100 + 1027)]);
+        let service = ws_service_as(&["launch", "view"], true);
         let top = root.to_str().unwrap().to_string();
-        let mut entries = Vec::new();
+        let reading = ws_refused("busy", "reading the directory");
+        let mut answer = None;
         ws_until(&mut rig, |rig| {
             match wr_browse(rig, &service, &top, "many") {
-                Ok(answer) => {
-                    entries = wr_entries(Ok(answer));
+                Err(e) if e == reading => false,
+                other => {
+                    answer = Some(other);
                     true
                 }
-                Err(e)
-                    if e == ws_refused(
-                        "busy",
-                        "the projects are being compared with the caller's scope",
-                    ) =>
-                {
-                    false
-                }
-                Err(e) => panic!("{e:?}"),
             }
         })
         .await;
-        assert_eq!(
-            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
-            ["n0003"]
-        );
-        match wr_browse(&mut rig, &ws_phone(), &top, "many") {
+        match answer.unwrap() {
+            Ok(ResultBody::Browse { entries, more, .. }) => {
+                assert!(entries.is_empty() && !more);
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut answer = None;
+        ws_until(&mut rig, |rig| {
+            match wr_browse(rig, &ws_phone(), &top, "many") {
+                Err(e) if e == reading => false,
+                other => {
+                    answer = Some(other);
+                    true
+                }
+            }
+        })
+        .await;
+        match answer.unwrap() {
             Ok(ResultBody::Browse { entries, more, .. }) => {
                 assert_eq!(entries.len(), 256);
                 assert!(more);
@@ -787,13 +650,11 @@ fn wr_a_scoped_browse_compares_the_first_1024_names() {
 }
 
 /// Ruling R10: a row whose project couldn't be read (a `.git` Git can't
-/// read) is left out of a list and a browse for every caller, scoped or
-/// not, never shown under `local:<folder>`, and its record never takes a
-/// guessed key; a service whose scope holds `local:<folder>`'s hash sees
-/// nothing of it. Read again once it reads.
+/// read) is left out of a list and a browse, never shown under
+/// `local:<folder>`, and its record never takes a guessed key. Read again
+/// once it reads.
 #[test]
 fn wr_a_row_whose_project_was_cut_short_is_left_out_not_guessed() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, "");
@@ -846,44 +707,6 @@ fn wr_a_row_whose_project_was_cut_short_is_left_out_not_guessed() {
                 .filter(|n| !others.contains(&n.as_str()))
                 .collect()
         };
-        assert_eq!(names(&entries), ["fine", "project"]);
-        // A service holding `local:broken`'s hash (and nothing else's).
-        ws_scoped_service(&mut rig, &["launch", "view"]);
-        let service = wr_scoped(&["launch", "view"], &[&wr_hash(7)]);
-        let agent = ws_table();
-        {
-            let mut table = agent.table.lock().unwrap();
-            for entry in std::fs::read_dir(root).unwrap() {
-                let name = entry.unwrap().file_name().into_string().unwrap();
-                table.insert((format!("local:{name}"), WS_KID.into()), wr_hash(7));
-            }
-        }
-        rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-            agent,
-            astation_id: "astation-test".into(),
-        }));
-        // Its scope holds `local:fine` and `local:project` under that
-        // hash here, so only the unread one separates the answers: it is
-        // missing from the list and from the browse.
-        let mut listed = Vec::new();
-        ws_until(&mut rig, |rig| match wr_list(rig, &service, None, None) {
-            Ok(answer) => {
-                listed = wr_workspaces(Ok(answer));
-                true
-            }
-            Err(_) => false,
-        })
-        .await;
-        assert_eq!(wr_paths(&listed), ["fine", "project"]);
-        let mut entries = Vec::new();
-        ws_until(&mut rig, |rig| match wr_browse(rig, &service, &top, "") {
-            Ok(answer) => {
-                entries = wr_entries(Ok(answer));
-                true
-            }
-            Err(_) => false,
-        })
-        .await;
         assert_eq!(names(&entries), ["fine", "project"]);
         // Read again once it reads: Git can read it now.
         std::fs::remove_file(root.join("broken/.git")).unwrap();

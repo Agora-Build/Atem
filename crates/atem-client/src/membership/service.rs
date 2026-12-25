@@ -90,8 +90,8 @@ impl ServiceScope {
         self.ops_kept_with_view()
     }
 
-    /// `h1.<kid>.<hash>` launch project hashes ([`crate::project`]);
-    /// `None` doesn't restrict.
+    /// Project ids (designs/projects.md §7): the sessions that belong to
+    /// one of them; `None` doesn't restrict.
     pub fn projects<I, S>(mut self, projects: Option<I>) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -334,10 +334,8 @@ mod tests {
     use crate::membership::{ChangeRefusal, check_change};
 
     const T0: u64 = 1_800_000_000_000;
-    const HASH_A: &str =
-        "h1.0123abcd.1111111111111111111111111111111111111111111111111111111111111111";
-    const HASH_B: &str =
-        "h1.0123abcd.2222222222222222222222222222222222222222222222222222222222222222";
+    const PROJECT_A: &str = "11111111-1111-4111-8111-111111111111";
+    const PROJECT_B: &str = "22222222-2222-4222-8222-222222222222";
 
     fn ed_key() -> PublicKey {
         crate::kit::recovery_key_of_seed(&[3; 32])
@@ -448,13 +446,13 @@ mod tests {
     fn builders_return_what_the_verifier_parses_or_its_refusal() {
         let scope = ServiceScope::new(["host-a"])
             .ops(["prompt"])
-            .projects(Some([HASH_B, HASH_A]));
+            .projects(Some([PROJECT_B, PROJECT_A]));
         let add = service_add("svc-bot", ed_key(), &scope, T0 + 3_600_000, T0).unwrap();
         let Action::Add { member } = &add else {
             panic!("an add")
         };
         assert!(matches!(&member.kind, MemberKind::Service { scope: s, .. }
-            if s.projects.as_deref() == Some(&[HASH_A.to_owned(), HASH_B.to_owned()][..])));
+            if s.projects.as_deref() == Some(&[PROJECT_A.to_owned(), PROJECT_B.to_owned()][..])));
         // The verifier's own rules, never the builder's.
         let cases: Vec<(ServiceScope, u64, Invalid)> = vec![
             (
@@ -473,7 +471,8 @@ mod tests {
                 Invalid::BadScope,
             ),
             (
-                ServiceScope::new(["host-a"]).projects(Some(["h1.k.zz"])),
+                ServiceScope::new(["host-a"])
+                    .projects(Some(["11111111-1111-1111-8111-111111111111"])),
                 T0,
                 Invalid::BadScope,
             ),
@@ -528,7 +527,7 @@ mod tests {
         let (mut log, mut append) = signed_log();
         let scope = ServiceScope::new(["host-a", "host-b"])
             .ops(["prompt", "interrupt"])
-            .projects(Some([HASH_A, HASH_B]));
+            .projects(Some([PROJECT_A, PROJECT_B]));
         let add = service_add("svc-bot", ed_key(), &scope, T0 + 3_600_000, T0).unwrap();
         append(&mut log, add, T0);
         assert_eq!(
@@ -573,7 +572,7 @@ mod tests {
             .clone()
             .hosts(["host-a"])
             .ops(["prompt"])
-            .projects(Some([HASH_A]))
+            .projects(Some([PROJECT_A]))
             .sessions(Some(["ses-aaaaaaaaaaaa"]));
         let narrow = service_narrowing(&log, "svc-bot", &narrower, None, T0 + 60_000).unwrap();
         assert_eq!(check_change(&log, &narrow, T0 + 60_000), Ok(()));

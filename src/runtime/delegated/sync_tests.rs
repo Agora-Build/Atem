@@ -88,6 +88,7 @@ fn serving(log: &TestLog) -> ListState {
         membership: Arc::new(log.log.clone()),
         frozen: false,
         held: false,
+        needs_update: false,
         faulted: false,
         unpaired: false,
         deferred: None,
@@ -404,7 +405,6 @@ impl Rig {
                     store: &self.store,
                     feeds: &mut self.feeds,
                     list,
-                    applied_seq: 0,
                 }),
             )
             .unwrap();
@@ -2317,7 +2317,6 @@ fn a_page_asked_under_another_device_list_applies_nothing() {
                 store: &store,
                 feeds: &mut feeds,
                 list: &list,
-                applied_seq: 0,
             }),
         )
         .unwrap();

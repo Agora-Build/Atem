@@ -164,12 +164,14 @@ data_enum! {
 data_enum! {
     /// The sending host's verdict on a result.
     pub enum ResultVerdictInfo {
-        /// It answers the row and its sender is a current, authorized host.
+        /// It answers the row and its sender is a current host this host may
+        /// message.
         Accepted { plain_json: String, sender: String },
-        /// It verified and answers the row, but its sender is revoked or
-        /// removed: kept as data, never delivered; `reason` is the return
-        /// grant's detail (`result not delivered: sender revoked` or
-        /// `… sender removed`).
+        /// It verified and answers the row, but its sender is a host the
+        /// list removed, or one no live project with `messaging` holds with
+        /// this host: kept as data, never delivered; `reason` is the return
+        /// grant's detail (`result not delivered: sender removed` or
+        /// `… no project with messaging holds both hosts`).
         NotDelivered {
             plain_json: String,
             sender: String,
@@ -738,7 +740,7 @@ mod tests {
         let kept = ResultVerdictInfo::from(ResultVerdict::NotDelivered {
             plain: bad_result(),
             sender: "host:host-b".into(),
-            reason: "result not delivered: sender revoked",
+            reason: "result not delivered: sender removed",
         });
         assert!(
             matches!(kept, ResultVerdictInfo::Unavailable { .. }),

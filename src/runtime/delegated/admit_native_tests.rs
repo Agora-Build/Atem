@@ -600,8 +600,8 @@ fn an_a_target_session_that_ended_closes_the_task() {
         assert_eq!(settled(&rig, exited.task_id()), ended);
         // Its project still being read: the row waits.
         let sid = rig.sid.to_string();
-        let key = rig.bridge.projects.key_of(&sid).map(String::from);
-        rig.bridge.projects.forget(&sid);
+        let key = rig.bridge.repos.key_of(&sid).map(String::from);
+        rig.bridge.repos.forget(&sid);
         let reading = fresh(&|_| {});
         an_inbox(&rig, &reading, start + HOUR);
         an_admit(&mut rig);
@@ -612,7 +612,7 @@ fn an_a_target_session_that_ended_closes_the_task() {
             rig.bridge.work.native_admit_failures.is_empty(),
             "no failure"
         );
-        rig.bridge.projects.session(&sid, key);
+        rig.bridge.repos.session(&sid, key);
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
         assert_eq!(
@@ -1876,15 +1876,15 @@ fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
         // The session's launch project not read yet: uncounted, past a
         // minute too.
         let sid = rig.sid.to_string();
-        let key = rig.bridge.projects.key_of(&sid).map(String::from);
-        rig.bridge.projects.forget(&sid);
+        let key = rig.bridge.repos.key_of(&sid).map(String::from);
+        rig.bridge.repos.forget(&sid);
         for _ in 0..10 {
             an_admit(&mut rig);
         }
         rig.bridge.clock.skip(61_000);
         an_admit(&mut rig);
         waits(&rig, &row, &rb, &[]);
-        rig.bridge.projects.session(&sid, key);
+        rig.bridge.repos.session(&sid, key);
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
         assert!(rollback_record(&rig, &rb).is_some());

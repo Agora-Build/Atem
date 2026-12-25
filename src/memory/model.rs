@@ -86,7 +86,7 @@ impl Memory {
 /// never has this shape: it is `<host>/<path>` (a `/` is neither hex nor a
 /// kid character) or `local:<folder>`.
 pub fn is_unresolved_project(project: &str) -> bool {
-    atem_client::project::is_project_hash(project)
+    atem_client::repo::is_repo_key_hash(project)
 }
 
 /// The wire/queue shape of `Memory`. Rows without the 1.1 fields (an older

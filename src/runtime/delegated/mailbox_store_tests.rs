@@ -179,7 +179,8 @@ fn uuid() -> String {
 }
 
 /// This host (`host`, generation 1) and host B (`host-b`, generation 1)
-/// in one device list; B's `host_key` and this host's encryption key.
+/// in one device list, both in the project `mail` with messaging on; B's
+/// `host_key` and this host's encryption key.
 struct Mail {
     log: TestLog,
     sender: SoftwareKeys,
@@ -193,6 +194,7 @@ impl Mail {
         let mut log = TestLog::genesis("acct-m", &secret("mail astation"));
         log.add_host("host", 1, &secret("mail host"));
         log.add_host("host-b", 1, &secret("mail host b"));
+        log.set_project("mail", &["host", "host-b"], true);
         let mut sender = SoftwareKeys::new();
         sender.insert_ed25519(KeyId::new("host-b"), &secret("mail host b"));
         let mut keys = SoftwareKeys::new();
@@ -211,6 +213,16 @@ impl Mail {
                 generated: vec![],
             },
         }
+    }
+
+    /// Host C (`host-c`, generation 1) joins the list and the project; the
+    /// list as it was before.
+    fn add_c(&mut self) -> atem_client::membership::Membership {
+        let before = self.log.log.clone();
+        self.log.add_host("host-c", 1, &secret("mail host c"));
+        self.log
+            .set_project("mail", &["host", "host-b", "host-c"], true);
+        before
     }
 
     fn cx(&self) -> DecideCx<'_> {
@@ -592,8 +604,9 @@ fn the_pending_limits_and_overflow_marked_done() {
 fn a_waiting_object_is_judged_again_when_the_list_advances() {
     let mut mail = Mail::new();
     let mut b = Box::new();
-    // Host C signs at a head this host doesn't hold yet: its `add_host`.
-    mail.log.add_host("host-c", 1, &secret("mail host c"));
+    // Host C signs at a head this host doesn't hold yet: its `add_host`
+    // and the project entry that lists it.
+    let short = mail.add_c();
     let mut sender = SoftwareKeys::new();
     sender.insert_ed25519(KeyId::new("host-b"), &secret("mail host c"));
     let fields = mail.fields("host-c", mail.log.log.head(), now_ms() + HOUR);
@@ -606,7 +619,6 @@ fn a_waiting_object_is_judged_again_when_the_list_advances() {
     )
     .unwrap();
     // This host's list stops before C's `add_host`.
-    let short = short_list(&mail.log);
     let full = std::mem::replace(&mut mail.log.log, short);
     assert_eq!(decided(b.put(&mail, &object.to_json())), Decision::Pending);
     assert_eq!(
@@ -639,10 +651,10 @@ fn short_list(log: &TestLog) -> atem_client::membership::Membership {
 }
 
 /// Host C's cancel to this host, signed at the head of `mail`'s list after
-/// C's `add_host`; this host's list stops before it (the returned full
-/// list goes back in later).
+/// C's `add_host` and the project entry that lists it; this host's list
+/// stops before them (the returned full list goes back in later).
 fn waiting_from_c(mail: &mut Mail) -> (SignedObject, atem_client::membership::Membership) {
-    mail.log.add_host("host-c", 1, &secret("mail host c"));
+    let short = mail.add_c();
     let mut sender = SoftwareKeys::new();
     sender.insert_ed25519(KeyId::new("host-c"), &secret("mail host c"));
     let fields = mail.fields("host-c", mail.log.log.head(), now_ms() + HOUR);
@@ -654,7 +666,6 @@ fn waiting_from_c(mail: &mut Mail) -> (SignedObject, atem_client::membership::Me
         &mail.enc_pub,
     )
     .unwrap();
-    let short = short_list(&mail.log);
     let full = std::mem::replace(&mut mail.log.log, short);
     (object, full)
 }
@@ -1039,7 +1050,7 @@ fn one_sender_filling_its_share_doesnt_block_another() {
         Decision::Result
     );
     // The inbox: B's second open waits; C's first fits.
-    mail.log.add_host("host-c", 1, &secret("mail host c"));
+    mail.add_c();
     let cx = DecideCx {
         limits: Limits {
             inbox_per_sender: 1,
@@ -1239,7 +1250,7 @@ fn the_lowest_skipped_position_is_kept() {
 #[test]
 fn the_inbox_total_holds_every_sender() {
     let mut mail = Mail::new();
-    mail.log.add_host("host-c", 1, &secret("mail host c"));
+    mail.add_c();
     let mut b = Box::new();
     let cx = DecideCx {
         limits: Limits {
@@ -1524,7 +1535,7 @@ fn only_a_skipped_request_or_cancel_holds_the_gate() {
 #[test]
 fn a_skip_left_again_on_a_reread_still_holds_the_gate() {
     let mut mail = Mail::new();
-    mail.log.add_host("host-c", 1, &secret("mail host c"));
+    mail.add_c();
     let b = Box::new();
     let cx = DecideCx {
         limits: Limits {
@@ -1607,8 +1618,7 @@ fn a_skip_left_again_on_a_reread_still_holds_the_gate() {
 fn a_waiting_object_that_opens_with_no_room_holds_the_gate() {
     let mut mail = Mail::new();
     let mut b = Box::new();
-    let old = mail.log.log.clone();
-    mail.log.add_host("host-c", 1, &secret("mail host c"));
+    let old = mail.add_c();
     let limits = Limits {
         inbox: 1,
         ..Limits::default()

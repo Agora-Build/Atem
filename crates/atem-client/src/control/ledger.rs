@@ -67,13 +67,12 @@
 //!   `pending` and `refused`, nor an effect's reason (`why`, O5): it is
 //!   information for the Station, never evidence and never a re-sign.
 //! - Counts are per host and per effect of a principal: its revocation, and
-//!   the interrupt for that revocation (for a host principal, per
-//!   `revoke_seq`), each once per host, through whichever record first said
-//!   so. An interrupt never counts as the revocation.
+//!   the interrupt for that revocation, each once per host, through
+//!   whichever record first said so. An interrupt never counts as the
+//!   revocation.
 //! - Only `revoke` and `interrupt_running` records are tracked. A `cover`,
 //!   `hold` or `release` makes no report and no alert, so results about
-//!   them, and about a host sender's device-list revoke (an entry, which
-//!   needs no re-signing), are accepted and count nothing.
+//!   them are accepted and count nothing.
 //! - Counts come from the link's verified host, never from the ack's claim,
 //!   and only a covered host is reported.
 //!
@@ -153,7 +152,7 @@ use crate::membership::entry::id_ok;
 use crate::session::wire::is_uuid_v4;
 use crate::station_route::normalize_relay;
 
-use super::record::{ControlAction, ControlPrincipal, ControlRecord, ControlSigner};
+use super::record::{ControlPrincipal, ControlRecord, ControlSigner};
 use super::relay::{AckResult, CallRefused, ControlAck, RefusalCode, RefusedCall, RelayError};
 use super::state::{ApplicationResult, EffectKind};
 
@@ -656,10 +655,8 @@ pub struct AckLedger {
 /// A tracked record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Tracked {
-    /// `service:<id>` or `host:<host_id>`.
+    /// `service:<id>`.
     principal: String,
-    /// A host principal's interrupt: the revocation it follows.
-    revoke_seq: Option<u64>,
     /// The effects it carries, in `EffectKind::of`'s order.
     effects: Vec<EffectKind>,
     /// Signed by a native member (`member:<device_id>`): alerted until in
@@ -704,11 +701,11 @@ impl Done {
 }
 
 /// What is counted: a principal's revocation, or the interrupt for its
-/// revocation (a host principal's at its `revoke_seq`).
+/// revocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Counted {
     Revocation,
-    Interrupt(Option<u64>),
+    Interrupt,
 }
 
 /// An intent not yet settled, with the principal whose revocation it
@@ -794,7 +791,7 @@ impl AckLedger {
         if rec.account_id() != self.account_id || rec.genesis_hash() != self.genesis_hash {
             return Err(RecordRefusal::OtherAccount);
         }
-        if rec.feed().is_some_and(|(origin, _)| origin != self.origin) {
+        if rec.feed().0 != self.origin {
             return Err(RecordRefusal::OtherStation);
         }
         if revoked_at_ms.is_some_and(|at| at > MAX_SAFE_INTEGER) {
@@ -826,10 +823,6 @@ impl AckLedger {
 
         let principal = rec.principal().name();
         let native = matches!(rec.signer(), ControlSigner::Member(_));
-        let revoke_seq = match rec.action() {
-            ControlAction::InterruptRunning { revoke_seq } => revoke_seq,
-            _ => None,
-        };
         let starts = !native
             && effects.contains(&EffectKind::Revocation)
             && !self.revocations.contains_key(&principal);
@@ -837,7 +830,6 @@ impl AckLedger {
             rec.record_id().to_owned(),
             Tracked {
                 principal: principal.clone(),
-                revoke_seq,
                 effects,
                 native,
                 covered: covered.clone(),
@@ -845,12 +837,7 @@ impl AckLedger {
             },
         );
         if starts {
-            // A service's record always names its integration (`record`).
-            let integration_id = rec
-                .about()
-                .integration_id
-                .clone()
-                .ok_or(RecordRefusal::Malformed("about.integration_id"))?;
+            let integration_id = rec.about().integration_id.clone();
             // No authenticated original time: the own revoke's `issued_at`,
             // at or after the revocation (late, never early).
             next.revocations.insert(
@@ -967,11 +954,7 @@ impl AckLedger {
 
         // Every result checked before anything counts.
         let mut counts = Vec::new();
-        for result in &ack.results {
-            // A host sender's device-list revoke is no record.
-            let AckResult::Record { record_id, effects } = result else {
-                continue;
-            };
+        for AckResult { record_id, effects } in &ack.results {
             // Not tracked: a cover, hold or release, or no record of ours.
             let Some(tracked) = self.records.get(record_id) else {
                 continue;
@@ -1173,7 +1156,7 @@ impl AckLedger {
                 t.native
                     && t.covered.iter().any(|host| {
                         t.effects.iter().any(|effect| {
-                            Self::counted(t, *effect).is_some_and(|counted| {
+                            Self::counted(*effect).is_some_and(|counted| {
                                 !self.done.contains_key(&Done {
                                     principal: t.principal.clone(),
                                     effect: counted,
@@ -1194,10 +1177,10 @@ impl AckLedger {
     /// {"v":1,"origin":"https://…","account_id":"…","genesis_hash":"<hex>",
     ///  "records":{"<record_id>":{"principal":"service:svc-1",
     ///    "effects":["revocation","interrupt"],"native":true,
-    ///    "covered":["host-a"],"digest":"<hex>","revoke_seq"?:5}},
+    ///    "covered":["host-a"],"digest":"<hex>"}},
     ///  "revocations":{"service:svc-1":{"integration_id":"i-…",
     ///    "revoked_at_ms":…,"covered":[…],"outcome"?:"all_applied"}},
-    ///  "done":[{"principal","effect","revoke_seq"?,"host","record_id"}],
+    ///  "done":[{"principal","effect","host","record_id"}],
     ///  "pending":[{"principal","report_id","report":{…},"not_before":[…]}],
     ///  "refused":["<report_id>"],"dropped":{"<report_id>":"<client id>"},
     ///  "stopped"?:"<report client id>"}
@@ -1284,10 +1267,8 @@ impl AckLedger {
         }
         let own_revoke = |t: &Tracked| !t.native && t.effects.contains(&EffectKind::Revocation);
         for (principal, r) in object(&o["revocations"], "ack ledger revocations")? {
-            let service = matches!(
-                ControlPrincipal::parse(principal),
-                Some(p @ ControlPrincipal::Service(_)) if p.name() == *principal
-            );
+            let service =
+                ControlPrincipal::parse(principal).is_some_and(|p| p.name() == *principal);
             let recorded = ledger
                 .records
                 .values()
@@ -1402,12 +1383,12 @@ impl AckLedger {
         ids
     }
 
-    /// What `effect` of `tracked` counts as; `None` for an effect the
-    /// ledger doesn't count (it tracks none).
-    fn counted(tracked: &Tracked, effect: EffectKind) -> Option<Counted> {
+    /// What `effect` counts as; `None` for an effect the ledger doesn't
+    /// count (it tracks none).
+    fn counted(effect: EffectKind) -> Option<Counted> {
         match effect {
             EffectKind::Revocation => Some(Counted::Revocation),
-            EffectKind::Interrupt => Some(Counted::Interrupt(tracked.revoke_seq)),
+            EffectKind::Interrupt => Some(Counted::Interrupt),
             _ => None,
         }
     }
@@ -1423,7 +1404,7 @@ impl AckLedger {
         record_id: &str,
         intents: &mut Vec<ReportIntent>,
     ) {
-        let Some(counted) = Self::counted(tracked, effect) else {
+        let Some(counted) = Self::counted(effect) else {
             return;
         };
         let key = Done {
@@ -1680,25 +1661,21 @@ impl Tracked {
         o.insert("effects".into(), json!(effects));
         o.insert("native".into(), json!(self.native));
         o.insert("principal".into(), json!(self.principal));
-        if let Some(seq) = self.revoke_seq {
-            o.insert("revoke_seq".into(), json!(seq));
-        }
         Value::Object(o)
     }
 
-    /// A service's record carries the revocation, the revocation and its
-    /// interrupt, or the interrupt; a host principal's the interrupt at its
-    /// `revoke_seq`.
+    /// A record carries the revocation, the revocation and its interrupt,
+    /// or the interrupt.
     fn read(value: &Value) -> Result<Self> {
         let what = "ack ledger record";
         let o = fields(
             value,
             &["principal", "effects", "native", "covered", "digest"],
-            &["revoke_seq"],
+            &[],
             what,
         )?;
         let name = o["principal"].as_str().ok_or(Error::Malformed(what))?;
-        let principal = ControlPrincipal::parse(name)
+        ControlPrincipal::parse(name)
             .filter(|p| p.name() == name)
             .ok_or(Error::Malformed("ack ledger record principal"))?;
         let effects = o["effects"]
@@ -1708,33 +1685,18 @@ impl Tracked {
             .map(|e| e.as_str().and_then(EffectKind::from_code))
             .collect::<Option<Vec<_>>>()
             .ok_or(Error::Malformed("ack ledger record effects"))?;
-        let revoke_seq = match o.get("revoke_seq") {
-            None => None,
-            Some(seq) => Some(
-                seq.as_u64()
-                    .filter(|seq| (1..=MAX_SAFE_INTEGER).contains(seq))
-                    .ok_or(Error::Malformed("ack ledger record revoke_seq"))?,
-            ),
-        };
         use EffectKind::{Interrupt, Revocation};
-        let fits = match principal {
-            ControlPrincipal::Service(_) => {
-                revoke_seq.is_none()
-                    && [
-                        &[Revocation][..],
-                        &[Revocation, Interrupt][..],
-                        &[Interrupt][..],
-                    ]
-                    .contains(&effects.as_slice())
-            }
-            ControlPrincipal::Host(_) => revoke_seq.is_some() && effects == [Interrupt],
-        };
+        let fits = [
+            &[Revocation][..],
+            &[Revocation, Interrupt][..],
+            &[Interrupt][..],
+        ]
+        .contains(&effects.as_slice());
         if !fits {
             return Err(Error::Malformed("ack ledger record effects"));
         }
         Ok(Tracked {
             principal: name.to_owned(),
-            revoke_seq,
             effects,
             native: o["native"].as_bool().ok_or(Error::Malformed(what))?,
             covered: host_set(&o["covered"], "ack ledger record covered")?,
@@ -1789,29 +1751,26 @@ impl Revocation {
 
 impl Done {
     fn to_json(&self, record_id: &str) -> Value {
-        let (effect, revoke_seq) = match self.effect {
-            Counted::Revocation => (EffectKind::Revocation, None),
-            Counted::Interrupt(seq) => (EffectKind::Interrupt, seq),
+        let effect = match self.effect {
+            Counted::Revocation => EffectKind::Revocation,
+            Counted::Interrupt => EffectKind::Interrupt,
         };
         let mut o = Map::new();
         o.insert("effect".into(), json!(effect.code()));
         o.insert("host".into(), json!(self.host));
         o.insert("principal".into(), json!(self.principal));
         o.insert("record_id".into(), json!(record_id));
-        if let Some(seq) = revoke_seq {
-            o.insert("revoke_seq".into(), json!(seq));
-        }
         Value::Object(o)
     }
 
     /// A count: of a tracked record, its principal and an effect it
-    /// carries (an interrupt at the record's `revoke_seq`).
+    /// carries.
     fn read(value: &Value, records: &BTreeMap<String, Tracked>) -> Result<(Self, String)> {
         let what = "ack ledger done";
         let o = fields(
             value,
             &["principal", "effect", "host", "record_id"],
-            &["revoke_seq"],
+            &[],
             what,
         )?;
         let record_id = o["record_id"].as_str().ok_or(Error::Malformed(what))?;
@@ -1821,17 +1780,7 @@ impl Done {
             .and_then(EffectKind::from_code)
             .filter(|e| tracked.effects.contains(e))
             .ok_or(Error::Malformed(what))?;
-        let revoke_seq = match o.get("revoke_seq") {
-            None => None,
-            Some(seq) => Some(seq.as_u64().ok_or(Error::Malformed(what))?),
-        };
-        let counted = match effect {
-            EffectKind::Revocation if revoke_seq.is_none() => Counted::Revocation,
-            EffectKind::Interrupt if revoke_seq == tracked.revoke_seq => {
-                Counted::Interrupt(revoke_seq)
-            }
-            _ => return Err(Error::Malformed(what)),
-        };
+        let counted = AckLedger::counted(effect).ok_or(Error::Malformed(what))?;
         if o["principal"].as_str() != Some(tracked.principal.as_str()) {
             return Err(Error::Malformed(what));
         }
@@ -1951,7 +1900,7 @@ mod ack_ledger_tests {
         build_control,
     };
     use crate::control::relay::{
-        AckResult, CallRefused, ControlAck, EntryRef, RefusalCode, RefusedCall, RelayError,
+        AckResult, CallRefused, ControlAck, RefusalCode, RefusedCall, RelayError,
     };
     use crate::control::state::{ApplicationResult, EffectKind, EffectResult, EffectWhy, Why};
     use crate::control::verify::{PendingReason, RefusalReason};
@@ -1990,9 +1939,8 @@ mod ack_ledger_tests {
         Native,
     }
 
-    /// A record of `svc-1` (or of the host principal `host:host-z` when
-    /// `action` carries a `revoke_seq`), record id `n`. The ledger never
-    /// verifies a signature, so one key signs everything.
+    /// A record of `svc-1`, record id `n`. The ledger never verifies a
+    /// signature, so one key signs everything.
     fn rec(by: By, action: ControlAction, n: u32) -> ControlRecord {
         rec_of(ACCOUNT, ORIGIN, by, action, n)
     }
@@ -2010,26 +1958,15 @@ mod ack_ledger_tests {
         action: ControlAction,
         n: u32,
     ) -> ControlRecord {
-        let host_principal = matches!(
-            action,
-            ControlAction::InterruptRunning {
-                revoke_seq: Some(_)
-            }
-        );
-        let principal = if host_principal {
-            ControlPrincipal::Host("host-z".into())
-        } else {
-            ControlPrincipal::Service(service.into())
-        };
         let body = ControlBody {
             account_id: account.into(),
             genesis_hash: genesis(),
-            feed: (!host_principal).then(|| ControlFeed {
+            feed: ControlFeed {
                 origin: origin.into(),
                 feed_id: FEED.into(),
-            }),
-            principal,
-            principal_key: (!host_principal).then_some(Hash32([1; 32])),
+            },
+            principal: ControlPrincipal::service(service).unwrap(),
+            principal_key: Hash32([1; 32]),
             signer: match by {
                 By::Own => ControlSigner::Principal,
                 By::Native => ControlSigner::Member("mac".into()),
@@ -2038,13 +1975,11 @@ mod ack_ledger_tests {
             record_id: rid(n),
             issued_at: T0 + u64::from(n),
             about: ControlAbout {
-                integration_id: (!host_principal).then(|| {
-                    if service == "svc-1" {
-                        INTEGRATION.into()
-                    } else {
-                        format!("i-{service}")
-                    }
-                }),
+                integration_id: if service == "svc-1" {
+                    INTEGRATION.into()
+                } else {
+                    format!("i-{service}")
+                },
                 by: "owner".into(),
             },
         };
@@ -2059,18 +1994,7 @@ mod ack_ledger_tests {
     }
 
     fn interrupt(by: By, n: u32) -> ControlRecord {
-        rec(by, ControlAction::InterruptRunning { revoke_seq: None }, n)
-    }
-
-    /// A native manager's later interrupt of the host principal `host-z`.
-    fn host_interrupt(revoke_seq: u64, n: u32) -> ControlRecord {
-        rec(
-            By::Native,
-            ControlAction::InterruptRunning {
-                revoke_seq: Some(revoke_seq),
-            },
-            n,
-        )
+        rec(by, ControlAction::InterruptRunning, n)
     }
 
     fn hosts(names: &[&str]) -> Vec<String> {
@@ -2102,7 +2026,7 @@ mod ack_ledger_tests {
 
     /// A record's result, per effect.
     fn res(record: &ControlRecord, effects: &[(EffectKind, ApplicationResult)]) -> AckResult {
-        AckResult::Record {
+        AckResult {
             record_id: record.record_id().into(),
             effects: effects
                 .iter()
@@ -2120,7 +2044,7 @@ mod ack_ledger_tests {
         record: &ControlRecord,
         effects: &[(EffectKind, ApplicationResult, Option<EffectWhy>)],
     ) -> AckResult {
-        AckResult::Record {
+        AckResult {
             record_id: record.record_id().into(),
             effects: effects
                 .iter()
@@ -2420,13 +2344,6 @@ mod ack_ledger_tests {
         assert_eq!(l.pending_reports(), vec![]);
         // The interrupts are counted, apart: `s2`'s revocation isn't.
         assert_eq!(l.resign_alerts(), vec![rid(3)]);
-        // A host principal's interrupt, too.
-        let h = host_interrupt(5, 4);
-        l.rec(&h, T0, &["a"]);
-        assert_eq!(
-            l.ack_by("a", vec![res(&h, &[(E::Interrupt, R::Applied)])], T0 + 2),
-            vec![]
-        );
         // The revocation still waits for both hosts, and its deadline.
         assert_eq!(
             reports(&l.tick_at(T0 + DAY)),
@@ -2435,7 +2352,7 @@ mod ack_ledger_tests {
     }
 
     #[test]
-    fn untracked_records_and_device_list_entries_are_ignored() {
+    fn untracked_records_are_ignored() {
         let (mut l, s) = revoked_ledger();
         let before = l.clone();
         // Cover, hold and release records carry nothing the ledger counts.
@@ -2461,35 +2378,26 @@ mod ack_ledger_tests {
                 .unwrap();
             assert_eq!((t.next, t.made), (before.clone(), vec![]));
         }
-        // A record the ledger never saw, and a host sender's revoke entry.
+        // A record the ledger never saw.
         let unknown = revoke(By::Own, false, 99);
-        let entry = AckResult::Entry {
-            entry: EntryRef {
-                seq: 5,
-                entry_hash: Hash32([3; 32]),
-            },
-            applied_seq: 5,
-            effects: vec![EffectResult {
-                effect: E::Revocation,
-                result: R::Applied,
-                why: None,
-            }],
-        };
         let t = l
             .ack(
                 &link("a"),
-                &ack(
-                    "a",
-                    vec![res(&unknown, &[(E::Revocation, R::Applied)]), entry.clone()],
-                ),
+                &ack("a", vec![res(&unknown, &[(E::Revocation, R::Applied)])]),
                 T0,
             )
             .unwrap();
         assert_eq!((t.next, t.made), (before.clone(), vec![]));
-        // Beside them, a tracked record's result counts as usual.
+        // Beside it, a tracked record's result counts as usual.
         let mixed = l.ack(
             &link("a"),
-            &ack("a", vec![entry, res(&s, &[(E::Revocation, R::Applied)])]),
+            &ack(
+                "a",
+                vec![
+                    res(&unknown, &[(E::Revocation, R::Applied)]),
+                    res(&s, &[(E::Revocation, R::Applied)]),
+                ],
+            ),
             T0,
         );
         assert_eq!(reports(&mixed.unwrap().made), vec![applied("a", &s)]);
@@ -2564,17 +2472,10 @@ mod ack_ledger_tests {
             "an interrupt is never reported"
         );
 
-        // A host principal's interrupt likewise, per `revoke_seq`.
-        let h5 = host_interrupt(5, 3);
-        let h6 = host_interrupt(6, 4);
-        l.rec(&h5, T0, &["a"]);
-        l.rec(&h6, T0, &["a"]);
-        l.ack_by("a", vec![res(&h5, &[(E::Interrupt, R::Applied)])], T0);
-        assert_eq!(l.resign_alerts(), vec![rid(4)], "another revocation's");
         // Only native-signed records are alerted.
         let own = interrupt(By::Own, 5);
         l.rec(&own, T0, &["a", "b"]);
-        assert_eq!(l.resign_alerts(), vec![rid(4)]);
+        assert_eq!(l.resign_alerts(), Vec::<String>::new());
     }
 
     /// A re-signed `revoke` that adds `interrupt_running: true` to a revoke
@@ -3379,18 +3280,13 @@ mod ack_ledger_tests {
                     interrupt_running: true,
                 }) => Some(Hold),
                 Some(Hold) => Some(Release),
-                Some(Release) => Some(InterruptRunning { revoke_seq: None }),
-                Some(InterruptRunning { revoke_seq: None }) => Some(InterruptRunning {
-                    revoke_seq: Some(7),
-                }),
-                Some(InterruptRunning {
-                    revoke_seq: Some(_),
-                }) => None,
+                Some(Release) => Some(InterruptRunning),
+                Some(InterruptRunning) => None,
             }
         }
         let actions: Vec<ControlAction> =
             std::iter::successors(after(None), |a| after(Some(*a))).collect();
-        assert_eq!(actions.len(), 7);
+        assert_eq!(actions.len(), 6);
         for action in actions {
             let effects = EffectKind::of(action)
                 .into_iter()
@@ -3402,7 +3298,7 @@ mod ack_ledger_tests {
                 .collect();
             let a = ack(
                 "a",
-                vec![AckResult::Record {
+                vec![AckResult {
                     record_id: rid(1),
                     effects,
                 }],
@@ -3498,14 +3394,14 @@ mod ack_ledger_tests {
 
     // ------------------------------------------------------------- state
 
-    /// A ledger with every kind of entry: tracked own, native and host
-    /// principal records, counted effects of both kinds, revocations with
-    /// and without an outcome, pending intents with `not_before`.
+    /// A ledger with every kind of entry: tracked own and native records,
+    /// counted effects of both kinds, revocations with and without an
+    /// outcome, pending intents with `not_before`.
     fn full() -> AckLedger {
         let (mut l, s) = revoked_ledger();
         let n = revoke(By::Native, true, 2);
         l.rec(&n, T0, &["a", "c"]);
-        let h = host_interrupt(5, 3);
+        let h = interrupt(By::Native, 3);
         l.rec(&h, T0, &["b"]);
         l.ack_by(
             "a",
@@ -3558,7 +3454,7 @@ mod ack_ledger_tests {
             v["records"][rid(2)]["effects"],
             json!(["revocation", "interrupt"])
         );
-        assert_eq!(v["records"][rid(3)]["revoke_seq"], json!(5));
+        assert_eq!(v["records"][rid(3)]["effects"], json!(["interrupt"]));
         assert_eq!(
             v["revocations"]["service:svc-1"]["revoked_at_ms"],
             json!(T0)
@@ -3597,21 +3493,8 @@ mod ack_ledger_tests {
                 Box::new(|v| v["records"][rid(1)]["effects"] = json!(["interrupt", "revocation"])),
             ),
             (
-                "host effects",
-                Box::new(|v| v["records"][rid(3)]["effects"] = json!(["revocation"])),
-            ),
-            (
-                "revoke_seq on a service",
-                Box::new(|v| v["records"][rid(1)]["revoke_seq"] = json!(5)),
-            ),
-            (
-                "no revoke_seq on a host",
-                Box::new(|v| {
-                    v["records"][rid(3)]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("revoke_seq");
-                }),
+                "a host principal",
+                Box::new(|v| v["records"][rid(3)]["principal"] = json!("host:host-z")),
             ),
             (
                 "covered unsorted",

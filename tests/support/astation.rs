@@ -710,7 +710,7 @@ pub fn write_encryption_mode(config: &Path, log: &mut super::r9log::TestLog, mod
 /// checks of the reveal (the host's encryption key and `enc_sig` among
 /// them), the device list grown with the host's `add_host` and, under the
 /// same confirmation, the `host_enc_key` of the revealed key at the next
-/// `seq` (unless the account's signing gate is closed), and the signed
+/// `seq` (`key_entry`), and the signed
 /// `deviceVerified` (the account has no key: no state, no grants).
 pub struct Ceremony {
     pub account: String,

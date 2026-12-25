@@ -79,27 +79,6 @@
     {
       "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
       "chain": [
-        "RC7_hs7_revoke",
-        "RC8_demote_phone"
-      ],
-      "copy": "C5_host_interrupt",
-      "copy_json": "{\"body\":{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620900035,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000023\",\"revoke_seq\":7,\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"4w0_k_5CtY76Xcf1Ui3j40ax6ppGPuTKTQt0kVas_hVcoOhsc7AjOh5msO59kexD_hk5LiL2Ps_E4odMGg-y1A\"}",
-      "expect": {
-        "action": "interrupt_running",
-        "copy_record_id": "00000000-0000-4000-8000-000000000023",
-        "original_record_id": "00000000-0000-4000-8000-000000000004",
-        "principal": "host:host-a",
-        "signer": "member:dev-mac"
-      },
-      "label": "host_interrupt_running",
-      "note": "a demoted manager's interrupt_running of host-a (on HS7, then demoted), its copy: a host principal's record names no feed",
-      "now_ms": 1793620850000,
-      "original": "O4_host_interrupt",
-      "original_json": "{\"body\":{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620807500,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000004\",\"revoke_seq\":7,\"signer\":\"member:dev-phone\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"DBncn5dXYlmUDdBnEbHDdUiZJkmuihy0rtaJPNWT8HJ1xfJvgHZMGpE1ktetEJzUy0c6_5MThbWIBzM3dcSHKw\"}"
-    },
-    {
-      "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
-      "chain": [
         "RC7_demote_phone"
       ],
       "copy": "C1_revoke",
@@ -263,21 +242,6 @@
     {
       "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
       "chain": [
-        "RC7_hs7_revoke"
-      ],
-      "code": "original_invalid",
-      "copy": "C5_host_interrupt",
-      "copy_json": "{\"body\":{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620900035,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000023\",\"revoke_seq\":7,\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"4w0_k_5CtY76Xcf1Ui3j40ax6ppGPuTKTQt0kVas_hVcoOhsc7AjOh5msO59kexD_hk5LiL2Ps_E4odMGg-y1A\"}",
-      "detail": "host_key_signed",
-      "label": "original_by_a_hosts_key",
-      "note": "the original is signed by host-a's own key",
-      "now_ms": 1793620850000,
-      "original": "B3_host_key",
-      "original_json": "{\"body\":{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620807500,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000017\",\"revoke_seq\":7,\"signer\":\"host:host-a\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"uXv7tHqHaepfDyOMxGkNk2cKfTflBAG-ZmsZ-epanxi-o-BIyf-FbusWN6KwHl9oskFGRgAw2vUN6j-nBsGgCQ\"}"
-    },
-    {
-      "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
-      "chain": [
         "RC7_demote_phone"
       ],
       "code": "copy_invalid",
@@ -341,19 +305,6 @@
       "now_ms": 1793620850000,
       "original": "O1_revoke",
       "original_json": "{\"body\":{\"about\":{\"by\":\"owner\",\"integration_id\":\"i-01jc5zq9x8w7v6t5s4r3q2p1n0\"},\"account_id\":\"acct-test-1\",\"action\":\"revoke\",\"feed_id\":\"6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"interrupt_running\":false,\"issued_at\":1792400004500,\"origin\":\"https://station-dev.agora.build\",\"principal\":\"service:svc-discord\",\"principal_key\":\"5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5\",\"record_id\":\"00000000-0000-4000-8000-000000000001\",\"signer\":\"member:dev-ipad\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"qCGsmPmpCFol5SP8CO7IEY6xufcMAgXnhkduzq9iDVVc-UA6OWh489gqoncN9_nNp6QyjysfMsQxfBrs7rVZkw\"}"
-    },
-    {
-      "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
-      "chain": [],
-      "code": "copy_invalid",
-      "copy": "C5_host_interrupt",
-      "copy_json": "{\"body\":{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620900035,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000023\",\"revoke_seq\":7,\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"4w0_k_5CtY76Xcf1Ui3j40ax6ppGPuTKTQt0kVas_hVcoOhsc7AjOh5msO59kexD_hk5LiL2Ps_E4odMGg-y1A\"}",
-      "detail": "revoke_not_in_list",
-      "label": "host_copy_before_its_revoke",
-      "note": "the host principal's copy on L, before the list holds its revoke at seq 7",
-      "now_ms": 1793620850000,
-      "original": "O4_host_interrupt",
-      "original_json": "{\"body\":{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620807500,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000004\",\"revoke_seq\":7,\"signer\":\"member:dev-phone\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"DBncn5dXYlmUDdBnEbHDdUiZJkmuihy0rtaJPNWT8HJ1xfJvgHZMGpE1ktetEJzUy0c6_5MThbWIBzM3dcSHKw\"}"
     },
     {
       "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
@@ -472,21 +423,6 @@
     },
     {
       "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
-      "chain": [
-        "RC7_hs7_revoke"
-      ],
-      "code": "intent_mismatch",
-      "copy": "C5_host_interrupt",
-      "copy_json": "{\"body\":{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620900035,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000023\",\"revoke_seq\":7,\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"4w0_k_5CtY76Xcf1Ui3j40ax6ppGPuTKTQt0kVas_hVcoOhsc7AjOh5msO59kexD_hk5LiL2Ps_E4odMGg-y1A\"}",
-      "detail": "revoke_seq",
-      "label": "revoke_seq_differs",
-      "note": "a host principal's interrupt for revoke_seq 12, the copy for 7",
-      "now_ms": 1793620850000,
-      "original": "X7_host_revoke_seq_12",
-      "original_json": "{\"body\":{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620807500,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000011\",\"revoke_seq\":12,\"signer\":\"member:dev-phone\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"jvZPyeVdmN9lINuZJ0d6YjSKoAtUMfviXG377VAd2vhmyyRUuQFrZqRaObo1k4nixFKxBMoAbagGWD82Ty2j_g\"}"
-    },
-    {
-      "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
       "chain": [],
       "code": "intent_mismatch",
       "copy": "C1_revoke",
@@ -510,21 +446,6 @@
       "now_ms": 1793620850000,
       "original": "X6_by",
       "original_json": "{\"body\":{\"about\":{\"by\":\"station\",\"integration_id\":\"i-01jc5zq9x8w7v6t5s4r3q2p1n0\"},\"account_id\":\"acct-test-1\",\"action\":\"revoke\",\"feed_id\":\"6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"interrupt_running\":false,\"issued_at\":1792400004500,\"origin\":\"https://station-dev.agora.build\",\"principal\":\"service:svc-discord\",\"principal_key\":\"5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5\",\"record_id\":\"00000000-0000-4000-8000-000000000010\",\"signer\":\"member:dev-ipad\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"QK2FBTURK0JQtN0ZhKpUtFCkthEqmr5dXPIL605Z0k1d30EL7-8qQHthaJIM8HgKwElgG9r86tYEY1d5DIhWNA\"}"
-    },
-    {
-      "candidate_feed_id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
-      "chain": [
-        "RC7_hs7_revoke"
-      ],
-      "code": "intent_mismatch",
-      "copy": "C1_revoke",
-      "copy_json": "{\"body\":{\"about\":{\"by\":\"owner\",\"integration_id\":\"i-01jc5zq9x8w7v6t5s4r3q2p1n0\"},\"account_id\":\"acct-test-1\",\"action\":\"revoke\",\"feed_id\":\"6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"interrupt_running\":false,\"issued_at\":1793620900031,\"origin\":\"https://station-dev.agora.build\",\"principal\":\"service:svc-discord\",\"principal_key\":\"5db949c5704087fea26ecf19d2ef09fda3adb44e485cf6346d23b837f7aff7f5\",\"record_id\":\"00000000-0000-4000-8000-00000000001f\",\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"Wd3Ub79UPrljR74u4yFxcCPAGBqBuWNztzgYs3E9s1sxOlJ_jdIP74PGYfT5HFoal0BgG-VIt6Vzgv05SLAr2g\"}",
-      "detail": "origin",
-      "label": "host_stop_as_a_services",
-      "note": "a host principal's original, a service's copy: the forms differ first at origin",
-      "now_ms": 1793620850000,
-      "original": "O4_host_interrupt",
-      "original_json": "{\"body\":{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620807500,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000004\",\"revoke_seq\":7,\"signer\":\"member:dev-phone\",\"type\":\"atem-host-work-control\",\"v\":1},\"sig\":\"DBncn5dXYlmUDdBnEbHDdUiZJkmuihy0rtaJPNWT8HJ1xfJvgHZMGpE1ktetEJzUy0c6_5MThbWIBzM3dcSHKw\"}"
     }
   ],
   "checker_passes": [
@@ -599,32 +520,10 @@
       "entry": {
         "body": {
           "account_id": "acct-test-1",
-          "action": "host_sender_revoke",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "host_id": "host-a",
-          "interrupt_running": false,
-          "prev_hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
-          "seq": 7,
-          "signed_at": 1793620807000,
-          "signer": "dev-mac",
-          "type": "atem-membership-entry",
-          "v": 1
-        },
-        "sig": "SZ1Og4eNXaG6Cu0XVhCdjviSWVdQbb8Uvb1Mc2LD9VgBsDUnlyhFy_HlG2qCZwJDWW-NO69mnsD0-0QbGtUJBA"
-      },
-      "entry_hash": "c67a263830fa86740b515f200cfad113ac5242a4fb924753ae92f2695e9fb1b3",
-      "label": "RC7_hs7_revoke",
-      "note": "r9-vectors-membership-log's HS7_revoke (dev-mac's host_sender_revoke of host-a at seq 7, interrupt_running false) on E6, byte for byte",
-      "on": []
-    },
-    {
-      "entry": {
-        "body": {
-          "account_id": "acct-test-1",
           "action": "set_roles",
           "device_id": "dev-phone",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+          "prev_hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
           "roles": [
             "control",
             "view"
@@ -635,39 +534,12 @@
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "2Ka85JslngQWAd2CYI-HTs0DRBv6xiHfIV6EbeRvTswmooxyoR5x4xxy2w_DgNnJjZp5rVDx-vCxS3DrZuPkhQ"
+        "sig": "zHcCR7IwRAUvvXdk-i_BqGROwIbhwRWPymTOWsMpkLZ5Ej_rEcs5Ai1VPZYpPNjJWql8Y7EkVruqq4m34v8AuA"
       },
-      "entry_hash": "04fe8a1c20021d64e6d8ca295923fb13ce39c8832a39391ebecd6320ad8bdf1a",
+      "entry_hash": "8495bd952d463ddb0203278f2868737cd42b5e2d5e4de3ffa6d46cb153867282",
       "label": "RC7_demote_phone",
       "note": "set_roles dev-phone to [control, view] on E6, by dev-mac: a manager demoted, still a current native member",
       "on": []
-    },
-    {
-      "entry": {
-        "body": {
-          "account_id": "acct-test-1",
-          "action": "set_roles",
-          "device_id": "dev-phone",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "c67a263830fa86740b515f200cfad113ac5242a4fb924753ae92f2695e9fb1b3",
-          "roles": [
-            "control",
-            "view"
-          ],
-          "seq": 8,
-          "signed_at": 1793620808000,
-          "signer": "dev-mac",
-          "type": "atem-membership-entry",
-          "v": 1
-        },
-        "sig": "OhDiyJO6I19WRGvZKv7pEqARXCyROOI9DOZUSRyDywkUCMxyMw-QVlkO23_QKY1w4cxrHrOH_A-d2W1jPmUzYg"
-      },
-      "entry_hash": "5c541ea34867216c3f1e57182c22cfb7c8d7a5e42fb90d631dc36cc10ae081d2",
-      "label": "RC8_demote_phone",
-      "note": "the same demotion on RC7_hs7_revoke: dev-phone demoted after it signed host-a's interrupt",
-      "on": [
-        "RC7_hs7_revoke"
-      ]
     },
     {
       "entry": {
@@ -691,16 +563,16 @@
               "view"
             ]
           },
-          "prev_hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+          "prev_hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
           "seq": 7,
           "signed_at": 1792400006000,
           "signer": "dev-mac",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "L1utGI5quVku0f6xcAKTI7U2GXHbJPMM92UaVrimGWdw6qGuNaLB1E_OZOcXlNZER-DoT1Uqwc9hcmv_LUuvpg"
+        "sig": "BzrSeSn6mDtOOsHTF8RNvYfKtldynEbmcieboQCaNPIo5WePqVjAvQGB5tl7eCyo339vFGqpZlxQCY4y55kbdw"
       },
-      "entry_hash": "55c8d13365bdd6b79b758f910a0bacb0c6e3e99c4a483c4fa5ded9f0962f5ecb",
+      "entry_hash": "3c14ff3edcf6a07c0ca22b3c0b13b45c1d33476dee1304644292ee30dca3de28",
       "label": "RC7_add_desk",
       "note": "add dev-desk, a native member with roles [control, view] (never manage), on E6, by dev-mac",
       "on": []
@@ -708,7 +580,7 @@
   ],
   "kind": "vectors",
   "name": "r9-vectors-resigned-copy",
-  "note": "A current native manager's re-signed copy of a stop that a removed or demoted manager signed (host-work-v1 §11.1 \"A current manager's copy of a former manager's stop\", condition (c); agreed with Astation, Astation #114 comments 7208700195 and 7209301522): check_resigned_copy(list, original_json, copy_json, candidate_feed_id) (bindings check_resigned_copy, JS checkResignedCopy), one shared judgement so the Mac and the Station judge a copy alike. Pure: no clock, no storage. Records are control records (r9-vectors-host-work-control's form, wire {\"body\":{…},\"sig\"}, signing input enc([\"atem-host-work-control-v1\", jcs(body)])), each with `signed_with` (r9-vectors-keys' test key) and `checks`, verify_control's verdict on each of the file's chains (valid with the verified signer, member:<id> for a current manager or the principal for its own key; pending or refused with its reason). Device lists: log L of r9-vectors-membership-log followed by `chain` (labels of `entries`, signed by dev-mac on L but RC7_hs7_revoke, r9-vectors-membership-log's HS7_revoke byte for byte: host-a revoked at seq 7; RC7_demote_phone and RC8_demote_phone take manage from dev-phone, on L and on RC7_hs7_revoke; RC7_add_desk adds dev-desk, a native without manage, on L), then the carriage `freeze` (a label of r9-vectors-membership-log's others) when a case names one, which freezes it, each verified at `now_ms`. dev-ipad is the manager E6 removed, dev-phone the one the RC entries demote, dev-mac the current manager that signs the copies. `cases`: check_resigned_copy on the case's list with `original_json`, `copy_json` (exact texts; `original` and `copy` name the file's records when they are) and `candidate_feed_id`: `expect` {original_record_id, copy_record_id, signer (the copy's, member:<id>), principal, action, feed: original | candidate, absent for a host principal's record, which names no feed}, or `code` with `detail` where it has one. The checks, in this order, the first that fails the answer: malformed (either object isn't a signed control record that reads strictly, a non-v4 record_id among them; a candidate_feed_id that isn't a UUID v4; detail which); not_a_stop (the original's action isn't revoke or interrupt_running: a cover, hold or release is never copied, the Station signs those anew with its own key); original_invalid (the original isn't a former or current manager's stop that verifies: detail service_key_signed for the service's own key, host_key_signed for a host's own key, unknown_signer when the list records no key of its member:, not_a_manager for a member that never held manage at any seq, bad_signature when no auth_key that member had in the list's history verifies it; its signer may since have been removed or demoted); copy_invalid (the copy isn't valid at the list's head with a current native manager as its signer: detail verify_control's pending or refusal reason, or signed_by_principal for a record valid under the principal's own key); same_record_id (the copy's record_id is the original's); then the stop intent, field by field in the body's order, the first that differs the answer: intent_mismatch with that field as detail (account_id, genesis_hash, origin, principal, principal_key, action, interrupt_running, revoke_seq, about.integration_id, about.by), but a service's feed_id, which may be the original's (feed original) or candidate_feed_id (feed candidate), else feed_mismatch at its place (after origin). signer, record_id and issued_at may differ; origin never. The field order, the details, the frozen list's refusal (malformed, detail list frozen, as the snapshot checker refuses one), signed_by_principal and the original's signer (a native that held manage at some seq, never the principal's own key) are Atem's readings. What it says: the copy, by a current manager, carries exactly the original's stop intent, so it discharges the original's obligation; whether the original needs one, and the publication's other conditions (the copy in its author's final verified signer report, the final snapshot checked), are the Station's. `checker_passes`: two snapshots check_snapshot_consistency (r9-vectors-host-work-control's snapshot checker, its station-dev origin and candidate feed) finds consistent although their stop isn't a conforming copy of the removed manager's retained original: the checker is effect-only (stop_not_resigned fires only when the snapshot alone drops an effect of the original), and a conforming copy always keeps every effect, so the two never disagree the other way; the copy rule is the adapter's publication rule, built on check_resigned_copy. Each gives its snapshot inputs ({retained, snapshot, marks, covered, provisioned} by record label) with the checker's `expect`, and the copy check's `code` and `detail` for (original, copy).",
+  "note": "A current native manager's re-signed copy of a stop that a removed or demoted manager signed (host-work-v1 §11.1 \"A current manager's copy of a former manager's stop\", condition (c); agreed with Astation, Astation #114 comments 7208700195 and 7209301522): check_resigned_copy(list, original_json, copy_json, candidate_feed_id) (bindings check_resigned_copy, JS checkResignedCopy), one shared judgement so the Mac and the Station judge a copy alike. Pure: no clock, no storage. Records are control records (r9-vectors-host-work-control's form, wire {\"body\":{…},\"sig\"}, signing input enc([\"atem-host-work-control-v1\", jcs(body)])), each with `signed_with` (r9-vectors-keys' test key) and `checks`, verify_control's verdict on each of the file's chains (valid with the verified signer, member:<id> for a current manager or the principal for its own key; pending or refused with its reason). Device lists: log L of r9-vectors-membership-log followed by `chain` (labels of `entries`, signed by dev-mac on L: RC7_demote_phone takes manage from dev-phone; RC7_add_desk adds dev-desk, a native without manage, on L), then the carriage `freeze` (a label of r9-vectors-membership-log's others) when a case names one, which freezes it, each verified at `now_ms`. dev-ipad is the manager E6 removed, dev-phone the one RC7_demote_phone demotes, dev-mac the current manager that signs the copies. `cases`: check_resigned_copy on the case's list with `original_json`, `copy_json` (exact texts; `original` and `copy` name the file's records when they are) and `candidate_feed_id`: `expect` {original_record_id, copy_record_id, signer (the copy's, member:<id>), principal, action, feed: original | candidate}, or `code` with `detail` where it has one. The checks, in this order, the first that fails the answer: malformed (either object isn't a signed control record that reads strictly, a non-v4 record_id among them; a candidate_feed_id that isn't a UUID v4; detail which); not_a_stop (the original's action isn't revoke or interrupt_running: a cover, hold or release is never copied, the Station signs those anew with its own key); original_invalid (the original isn't a former or current manager's stop that verifies: detail service_key_signed for the service's own key, unknown_signer when the list records no key of its member:, not_a_manager for a member that never held manage at any seq, bad_signature when no auth_key that member had in the list's history verifies it; its signer may since have been removed or demoted); copy_invalid (the copy isn't valid at the list's head with a current native manager as its signer: detail verify_control's pending or refusal reason, or signed_by_principal for a record valid under the principal's own key); same_record_id (the copy's record_id is the original's); then the stop intent, field by field in the body's order, the first that differs the answer: intent_mismatch with that field as detail (account_id, genesis_hash, origin, principal, principal_key, action, interrupt_running, about.integration_id, about.by), but feed_id, which may be the original's (feed original) or candidate_feed_id (feed candidate), else feed_mismatch at its place (after origin). signer, record_id and issued_at may differ; origin never. The field order, the details, the frozen list's refusal (malformed, detail list frozen, as the snapshot checker refuses one), signed_by_principal and the original's signer (a native that held manage at some seq, never the principal's own key) are Atem's readings. What it says: the copy, by a current manager, carries exactly the original's stop intent, so it discharges the original's obligation; whether the original needs one, and the publication's other conditions (the copy in its author's final verified signer report, the final snapshot checked), are the Station's. `checker_passes`: two snapshots check_snapshot_consistency (r9-vectors-host-work-control's snapshot checker, its station-dev origin and candidate feed) finds consistent although their stop isn't a conforming copy of the removed manager's retained original: the checker is effect-only (stop_not_resigned fires only when the snapshot alone drops an effect of the original), and a conforming copy always keeps every effect, so the two never disagree the other way; the copy rule is the adapter's publication rule, built on check_resigned_copy. Each gives its snapshot inputs ({retained, snapshot, marks, covered, provisioned} by record label) with the checker's `expect`, and the copy check's `code` and `detail` for (original, copy).",
   "records": [
     {
       "checks": [
@@ -720,21 +592,6 @@
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "reason": "removed_manager",
           "verdict": "refused"
@@ -791,21 +648,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "reason": "removed_manager",
@@ -856,21 +698,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "reason": "removed_manager",
@@ -908,88 +735,12 @@
       "checks": [
         {
           "chain": [],
-          "reason": "revoke_not_in_list",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "RC7_demote_phone"
-          ],
-          "reason": "not_a_revoke",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-phone",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_add_desk"
-          ],
-          "reason": "not_a_revoke",
-          "verdict": "refused"
-        }
-      ],
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620807500,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000004\",\"revoke_seq\":7,\"signer\":\"member:dev-phone\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "O4_host_interrupt",
-      "note": "dev-phone's interrupt_running of host-a after its revoke at seq 7 (no origin, no feed), signed before RC8 demoted it",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
-          "action": "interrupt_running",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620807500,
-          "principal": "host:host-a",
-          "record_id": "00000000-0000-4000-8000-000000000004",
-          "revoke_seq": 7,
-          "signer": "member:dev-phone",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "DBncn5dXYlmUDdBnEbHDdUiZJkmuihy0rtaJPNWT8HJ1xfJvgHZMGpE1ktetEJzUy0c6_5MThbWIBzM3dcSHKw"
-      },
-      "signed_with": "dev-phone/auth",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d76310000015a7b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303830373530302c227072696e636970616c223a22686f73743a686f73742d61222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303034222c227265766f6b655f736571223a372c227369676e6572223a226d656d6265723a6465762d70686f6e65222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "checks": [
-        {
-          "chain": [],
           "signer": "member:dev-phone",
           "verdict": "valid"
         },
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-phone",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "reason": "removed_manager",
           "verdict": "refused"
@@ -1046,21 +797,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "service:svc-discord",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "signer": "service:svc-discord",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "signer": "service:svc-discord",
@@ -1110,21 +846,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "service:svc-discord",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "signer": "service:svc-discord",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "signer": "service:svc-discord",
@@ -1168,21 +889,6 @@
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "reason": "wrong_account",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "wrong_account",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "reason": "wrong_account",
           "verdict": "refused"
@@ -1239,21 +945,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "wrong_account",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "reason": "wrong_account",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "reason": "wrong_account",
@@ -1298,21 +989,6 @@
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "reason": "removed_manager",
           "verdict": "refused"
@@ -1369,21 +1045,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "reason": "removed_manager",
@@ -1428,21 +1089,6 @@
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "reason": "removed_manager",
           "verdict": "refused"
@@ -1499,21 +1145,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "reason": "removed_manager",
@@ -1552,88 +1183,12 @@
       "checks": [
         {
           "chain": [],
-          "reason": "revoke_not_in_list",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "RC7_demote_phone"
-          ],
-          "reason": "revoke_not_in_list",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "revoke_not_in_list",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "reason": "revoke_not_in_list",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "RC7_add_desk"
-          ],
-          "reason": "revoke_not_in_list",
-          "verdict": "pending"
-        }
-      ],
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620807500,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000011\",\"revoke_seq\":12,\"signer\":\"member:dev-phone\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "X7_host_revoke_seq_12",
-      "note": "O4 for another revoke_seq (12), signed by dev-phone",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
-          "action": "interrupt_running",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620807500,
-          "principal": "host:host-a",
-          "record_id": "00000000-0000-4000-8000-000000000011",
-          "revoke_seq": 12,
-          "signer": "member:dev-phone",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "jvZPyeVdmN9lINuZJ0d6YjSKoAtUMfviXG377VAd2vhmyyRUuQFrZqRaObo1k4nixFKxBMoAbagGWD82Ty2j_g"
-      },
-      "signed_with": "dev-phone/auth",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d76310000015b7b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303830373530302c227072696e636970616c223a22686f73743a686f73742d61222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303131222c227265766f6b655f736571223a31322c227369676e6572223a226d656d6265723a6465762d70686f6e65222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "checks": [
-        {
-          "chain": [],
           "reason": "bad_signature",
           "verdict": "refused"
         },
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "reason": "bad_signature",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "bad_signature",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "reason": "bad_signature",
           "verdict": "refused"
@@ -1690,21 +1245,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "signer_unknown",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "reason": "signer_unknown",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "reason": "signer_unknown",
@@ -1749,21 +1289,6 @@
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "reason": "signer_unknown",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "signer_unknown",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "reason": "signer_unknown",
           "verdict": "pending"
@@ -1820,21 +1345,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "service:svc-discord",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "signer": "service:svc-discord",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "signer": "service:svc-discord",
@@ -1873,88 +1383,12 @@
       "checks": [
         {
           "chain": [],
-          "reason": "host_key_signed",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_demote_phone"
-          ],
-          "reason": "host_key_signed",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "host_key_signed",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "reason": "host_key_signed",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_add_desk"
-          ],
-          "reason": "host_key_signed",
-          "verdict": "refused"
-        }
-      ],
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620807500,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000017\",\"revoke_seq\":7,\"signer\":\"host:host-a\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "B3_host_key",
-      "note": "O4 signed as host-a itself, by its host_key: a host's own key signs no control record",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
-          "action": "interrupt_running",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620807500,
-          "principal": "host:host-a",
-          "record_id": "00000000-0000-4000-8000-000000000017",
-          "revoke_seq": 7,
-          "signer": "host:host-a",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "uXv7tHqHaepfDyOMxGkNk2cKfTflBAG-ZmsZ-epanxi-o-BIyf-FbusWN6KwHl9oskFGRgAw2vUN6j-nBsGgCQ"
-      },
-      "signed_with": "host-a/host_key",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000001557b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303830373530302c227072696e636970616c223a22686f73743a686f73742d61222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303137222c227265766f6b655f736571223a372c227369676e6572223a22686f73743a686f73742d61222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "checks": [
-        {
-          "chain": [],
           "signer": "member:dev-mac",
           "verdict": "valid"
         },
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "signer": "member:dev-mac",
           "verdict": "valid"
@@ -2011,21 +1445,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "signer": "member:dev-mac",
@@ -2070,21 +1489,6 @@
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "signer": "member:dev-mac",
           "verdict": "valid"
@@ -2141,21 +1545,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "signer": "member:dev-mac",
@@ -2193,88 +1582,12 @@
       "checks": [
         {
           "chain": [],
-          "reason": "revoke_not_in_list",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "RC7_demote_phone"
-          ],
-          "reason": "not_a_revoke",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_add_desk"
-          ],
-          "reason": "not_a_revoke",
-          "verdict": "refused"
-        }
-      ],
-      "jcs": "{\"about\":{\"by\":\"owner\"},\"account_id\":\"acct-test-1\",\"action\":\"interrupt_running\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"issued_at\":1793620900035,\"principal\":\"host:host-a\",\"record_id\":\"00000000-0000-4000-8000-000000000023\",\"revoke_seq\":7,\"signer\":\"member:dev-mac\",\"type\":\"atem-host-work-control\",\"v\":1}",
-      "label": "C5_host_interrupt",
-      "note": "dev-mac's copy of O4 (host-a, revoke_seq 7)",
-      "record": {
-        "body": {
-          "about": {
-            "by": "owner"
-          },
-          "account_id": "acct-test-1",
-          "action": "interrupt_running",
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "issued_at": 1793620900035,
-          "principal": "host:host-a",
-          "record_id": "00000000-0000-4000-8000-000000000023",
-          "revoke_seq": 7,
-          "signer": "member:dev-mac",
-          "type": "atem-host-work-control",
-          "v": 1
-        },
-        "sig": "4w0_k_5CtY76Xcf1Ui3j40ax6ppGPuTKTQt0kVas_hVcoOhsc7AjOh5msO59kexD_hk5LiL2Ps_E4odMGg-y1A"
-      },
-      "signed_with": "dev-mac/auth",
-      "signing_input_hex": "000000196174656d2d686f73742d776f726b2d636f6e74726f6c2d7631000001587b2261626f7574223a7b226279223a226f776e6572227d2c226163636f756e745f6964223a22616363742d746573742d31222c22616374696f6e223a22696e746572727570745f72756e6e696e67222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226973737565645f6174223a313739333632303930303033352c227072696e636970616c223a22686f73743a686f73742d61222c227265636f72645f6964223a2230303030303030302d303030302d343030302d383030302d303030303030303030303233222c227265766f6b655f736571223a372c227369676e6572223a226d656d6265723a6465762d6d6163222c2274797065223a226174656d2d686f73742d776f726b2d636f6e74726f6c222c2276223a317d"
-    },
-    {
-      "checks": [
-        {
-          "chain": [],
           "signer": "member:dev-mac",
           "verdict": "valid"
         },
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "signer": "member:dev-mac",
           "verdict": "valid"
@@ -2331,21 +1644,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "signer": "member:dev-mac",
@@ -2390,21 +1688,6 @@
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "reason": "removed_manager",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-phone",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "reason": "removed_manager",
           "verdict": "refused"
@@ -2461,21 +1744,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "service:svc-discord",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "signer": "service:svc-discord",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "signer": "service:svc-discord",
@@ -2520,21 +1788,6 @@
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "signer": "member:dev-mac",
           "verdict": "valid"
@@ -2591,21 +1844,6 @@
         },
         {
           "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "signer_not_allowed",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
-          ],
-          "reason": "signer_not_allowed",
-          "verdict": "refused"
-        },
-        {
-          "chain": [
             "RC7_add_desk"
           ],
           "reason": "signer_not_allowed",
@@ -2649,21 +1887,6 @@
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "reason": "signer_unknown",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "reason": "signer_unknown",
-          "verdict": "pending"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "reason": "signer_unknown",
           "verdict": "pending"
@@ -2714,21 +1937,6 @@
         {
           "chain": [
             "RC7_demote_phone"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke"
-          ],
-          "signer": "member:dev-mac",
-          "verdict": "valid"
-        },
-        {
-          "chain": [
-            "RC7_hs7_revoke",
-            "RC8_demote_phone"
           ],
           "signer": "member:dev-mac",
           "verdict": "valid"

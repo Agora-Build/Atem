@@ -337,6 +337,10 @@ fn shifted(stop: Stop, by: usize) -> Stop {
             index: index + by,
             outcome,
         },
+        Stop::UnknownAction { index, unknown } => Stop::UnknownAction {
+            index: index + by,
+            unknown,
+        },
     }
 }
 

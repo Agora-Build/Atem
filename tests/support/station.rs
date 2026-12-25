@@ -1165,18 +1165,18 @@ impl FakeStation {
         let body = ControlBody {
             account_id: served.account_id.clone(),
             genesis_hash: served.genesis_hash,
-            feed: Some(ControlFeed {
+            feed: ControlFeed {
                 origin: self.origin.clone(),
                 feed_id: served.feed_id.clone(),
-            }),
-            principal: ControlPrincipal::Service(service.to_owned()),
-            principal_key: Some(principal_key_of(&public).unwrap()),
+            },
+            principal: ControlPrincipal::service(service).expect("a service id"),
+            principal_key: principal_key_of(&public).unwrap(),
             signer: ControlSigner::Principal,
             action,
             record_id,
             issued_at: self.now(),
             about: ControlAbout {
-                integration_id: Some(format!("i-{service}")),
+                integration_id: format!("i-{service}"),
                 by: "owner".into(),
             },
         };
@@ -1592,7 +1592,7 @@ impl FakeStation {
                     .filter(|r| {
                         matches!(
                             r.action(),
-                            ControlAction::Revoke { .. } | ControlAction::InterruptRunning { .. }
+                            ControlAction::Revoke { .. } | ControlAction::InterruptRunning
                         )
                     })
                     .map(|r| (*r).clone()),
@@ -1604,19 +1604,17 @@ impl FakeStation {
     /// `record` signed anew for the served feed with its service's key,
     /// issued after it; as it is when the Station doesn't hold that key.
     fn anew(&mut self, record: &ControlRecord) -> ControlRecord {
-        let ControlPrincipal::Service(service) = record.principal() else {
-            return record.clone();
-        };
+        let service = record.principal().id();
         let keys = service_key(service);
         let public = keys.public_key(&auth(service)).unwrap();
-        if principal_key_of(&public).ok() != record.principal_key() {
+        if principal_key_of(&public).ok() != Some(record.principal_key()) {
             return record.clone();
         }
         let mut body = record.body().clone();
-        body.feed = Some(ControlFeed {
+        body.feed = ControlFeed {
             origin: self.origin.clone(),
             feed_id: self.served().feed_id.clone(),
-        });
+        };
         body.signer = ControlSigner::Principal;
         body.record_id = self.mint();
         body.issued_at = self.now().max(record.issued_at() + 1);

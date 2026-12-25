@@ -97,8 +97,8 @@ async function main() {
   const replyTo = (id) => (ev) => ev.some((e) => (e.type === "error" || e.type === "session") && e.re === id);
   const receipts = (ev) => ev.filter((e) => e.type === "session" && e.op === "receipt").map((e) => JSON.parse(e.json).data.state);
 
-  // The registry shows only the sessions in scope: ses-a's launch project
-  // hash is in the scope's projects, ses-b's isn't.
+  // The registry shows only the sessions in scope: ses-a's project is in
+  // the scope's projects, ses-b's isn't.
   await exchange(conn.list(mono()).frame, (ev) => ev.some((e) => e.type === "registry"));
   console.log(`SESSIONS ${conn.sessions().map((s) => s.sessionId).join(",")}`);
 

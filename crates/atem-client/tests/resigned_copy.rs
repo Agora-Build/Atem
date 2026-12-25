@@ -37,7 +37,7 @@ use support::{Book, Vectors, fixtures_dir, load, strict};
 
 const FILE: &str = "r9-vectors-resigned-copy";
 
-const NOTE: &str = "A current native manager's re-signed copy of a stop that a removed or demoted manager signed (host-work-v1 §11.1 \"A current manager's copy of a former manager's stop\", condition (c); agreed with Astation, Astation #114 comments 7208700195 and 7209301522): check_resigned_copy(list, original_json, copy_json, candidate_feed_id) (bindings check_resigned_copy, JS checkResignedCopy), one shared judgement so the Mac and the Station judge a copy alike. Pure: no clock, no storage. Records are control records (r9-vectors-host-work-control's form, wire {\"body\":{…},\"sig\"}, signing input enc([\"atem-host-work-control-v1\", jcs(body)])), each with `signed_with` (r9-vectors-keys' test key) and `checks`, verify_control's verdict on each of the file's chains (valid with the verified signer, member:<id> for a current manager or the principal for its own key; pending or refused with its reason). Device lists: log L of r9-vectors-membership-log followed by `chain` (labels of `entries`, signed by dev-mac on L but RC7_hs7_revoke, r9-vectors-membership-log's HS7_revoke byte for byte: host-a revoked at seq 7; RC7_demote_phone and RC8_demote_phone take manage from dev-phone, on L and on RC7_hs7_revoke; RC7_add_desk adds dev-desk, a native without manage, on L), then the carriage `freeze` (a label of r9-vectors-membership-log's others) when a case names one, which freezes it, each verified at `now_ms`. dev-ipad is the manager E6 removed, dev-phone the one the RC entries demote, dev-mac the current manager that signs the copies. `cases`: check_resigned_copy on the case's list with `original_json`, `copy_json` (exact texts; `original` and `copy` name the file's records when they are) and `candidate_feed_id`: `expect` {original_record_id, copy_record_id, signer (the copy's, member:<id>), principal, action, feed: original | candidate, absent for a host principal's record, which names no feed}, or `code` with `detail` where it has one. The checks, in this order, the first that fails the answer: malformed (either object isn't a signed control record that reads strictly, a non-v4 record_id among them; a candidate_feed_id that isn't a UUID v4; detail which); not_a_stop (the original's action isn't revoke or interrupt_running: a cover, hold or release is never copied, the Station signs those anew with its own key); original_invalid (the original isn't a former or current manager's stop that verifies: detail service_key_signed for the service's own key, host_key_signed for a host's own key, unknown_signer when the list records no key of its member:, not_a_manager for a member that never held manage at any seq, bad_signature when no auth_key that member had in the list's history verifies it; its signer may since have been removed or demoted); copy_invalid (the copy isn't valid at the list's head with a current native manager as its signer: detail verify_control's pending or refusal reason, or signed_by_principal for a record valid under the principal's own key); same_record_id (the copy's record_id is the original's); then the stop intent, field by field in the body's order, the first that differs the answer: intent_mismatch with that field as detail (account_id, genesis_hash, origin, principal, principal_key, action, interrupt_running, revoke_seq, about.integration_id, about.by), but a service's feed_id, which may be the original's (feed original) or candidate_feed_id (feed candidate), else feed_mismatch at its place (after origin). signer, record_id and issued_at may differ; origin never. The field order, the details, the frozen list's refusal (malformed, detail list frozen, as the snapshot checker refuses one), signed_by_principal and the original's signer (a native that held manage at some seq, never the principal's own key) are Atem's readings. What it says: the copy, by a current manager, carries exactly the original's stop intent, so it discharges the original's obligation; whether the original needs one, and the publication's other conditions (the copy in its author's final verified signer report, the final snapshot checked), are the Station's. `checker_passes`: two snapshots check_snapshot_consistency (r9-vectors-host-work-control's snapshot checker, its station-dev origin and candidate feed) finds consistent although their stop isn't a conforming copy of the removed manager's retained original: the checker is effect-only (stop_not_resigned fires only when the snapshot alone drops an effect of the original), and a conforming copy always keeps every effect, so the two never disagree the other way; the copy rule is the adapter's publication rule, built on check_resigned_copy. Each gives its snapshot inputs ({retained, snapshot, marks, covered, provisioned} by record label) with the checker's `expect`, and the copy check's `code` and `detail` for (original, copy).";
+const NOTE: &str = "A current native manager's re-signed copy of a stop that a removed or demoted manager signed (host-work-v1 §11.1 \"A current manager's copy of a former manager's stop\", condition (c); agreed with Astation, Astation #114 comments 7208700195 and 7209301522): check_resigned_copy(list, original_json, copy_json, candidate_feed_id) (bindings check_resigned_copy, JS checkResignedCopy), one shared judgement so the Mac and the Station judge a copy alike. Pure: no clock, no storage. Records are control records (r9-vectors-host-work-control's form, wire {\"body\":{…},\"sig\"}, signing input enc([\"atem-host-work-control-v1\", jcs(body)])), each with `signed_with` (r9-vectors-keys' test key) and `checks`, verify_control's verdict on each of the file's chains (valid with the verified signer, member:<id> for a current manager or the principal for its own key; pending or refused with its reason). Device lists: log L of r9-vectors-membership-log followed by `chain` (labels of `entries`, signed by dev-mac on L: RC7_demote_phone takes manage from dev-phone; RC7_add_desk adds dev-desk, a native without manage, on L), then the carriage `freeze` (a label of r9-vectors-membership-log's others) when a case names one, which freezes it, each verified at `now_ms`. dev-ipad is the manager E6 removed, dev-phone the one RC7_demote_phone demotes, dev-mac the current manager that signs the copies. `cases`: check_resigned_copy on the case's list with `original_json`, `copy_json` (exact texts; `original` and `copy` name the file's records when they are) and `candidate_feed_id`: `expect` {original_record_id, copy_record_id, signer (the copy's, member:<id>), principal, action, feed: original | candidate}, or `code` with `detail` where it has one. The checks, in this order, the first that fails the answer: malformed (either object isn't a signed control record that reads strictly, a non-v4 record_id among them; a candidate_feed_id that isn't a UUID v4; detail which); not_a_stop (the original's action isn't revoke or interrupt_running: a cover, hold or release is never copied, the Station signs those anew with its own key); original_invalid (the original isn't a former or current manager's stop that verifies: detail service_key_signed for the service's own key, unknown_signer when the list records no key of its member:, not_a_manager for a member that never held manage at any seq, bad_signature when no auth_key that member had in the list's history verifies it; its signer may since have been removed or demoted); copy_invalid (the copy isn't valid at the list's head with a current native manager as its signer: detail verify_control's pending or refusal reason, or signed_by_principal for a record valid under the principal's own key); same_record_id (the copy's record_id is the original's); then the stop intent, field by field in the body's order, the first that differs the answer: intent_mismatch with that field as detail (account_id, genesis_hash, origin, principal, principal_key, action, interrupt_running, about.integration_id, about.by), but feed_id, which may be the original's (feed original) or candidate_feed_id (feed candidate), else feed_mismatch at its place (after origin). signer, record_id and issued_at may differ; origin never. The field order, the details, the frozen list's refusal (malformed, detail list frozen, as the snapshot checker refuses one), signed_by_principal and the original's signer (a native that held manage at some seq, never the principal's own key) are Atem's readings. What it says: the copy, by a current manager, carries exactly the original's stop intent, so it discharges the original's obligation; whether the original needs one, and the publication's other conditions (the copy in its author's final verified signer report, the final snapshot checked), are the Station's. `checker_passes`: two snapshots check_snapshot_consistency (r9-vectors-host-work-control's snapshot checker, its station-dev origin and candidate feed) finds consistent although their stop isn't a conforming copy of the removed manager's retained original: the checker is effect-only (stop_not_resigned fires only when the snapshot alone drops an effect of the original), and a conforming copy always keeps every effect, so the two never disagree the other way; the copy rule is the adapter's publication rule, built on check_resigned_copy. Each gives its snapshot inputs ({retained, snapshot, marks, covered, provisioned} by record label) with the checker's `expect`, and the copy check's `code` and `detail` for (original, copy).";
 
 const ORIGIN: &str = "https://station-dev.agora.build";
 /// The old feed the originals name (the control vectors' `A`).
@@ -57,18 +57,14 @@ const NOW: u64 = 1_793_620_850_000;
 /// A removed manager's stop: signed while dev-ipad was a manager, before
 /// E6 removed it.
 const BEFORE_E6: u64 = 1_792_400_004_500;
-/// A host principal's stop: after HS7_revoke, before dev-phone's demotion.
-const AFTER_HS7: u64 = 1_793_620_807_500;
 /// The copies, signed now.
 const COPIED_AT: u64 = 1_793_620_900_000;
 
 const L: &[&str] = &[];
 const DEMOTED: &[&str] = &["RC7_demote_phone"];
-const HOST: &[&str] = &["RC7_hs7_revoke"];
-const HOST_DEMOTED: &[&str] = &["RC7_hs7_revoke", "RC8_demote_phone"];
 /// dev-desk added without `manage`: a native that never managed.
 const VIEWER: &[&str] = &["RC7_add_desk"];
-const CHAINS: [&[&str]; 5] = [L, DEMOTED, HOST, HOST_DEMOTED, VIEWER];
+const CHAINS: [&[&str]; 3] = [L, DEMOTED, VIEWER];
 
 fn record_id(n: u64) -> String {
     format!("00000000-0000-4000-8000-{n:012x}")
@@ -119,7 +115,7 @@ struct Rec {
 /// The expected answer, written here.
 #[derive(Debug, Clone)]
 enum Want {
-    Copy { feed: Option<&'static str> },
+    Copy { feed: &'static str },
     Code(&'static str, Option<&'static str>),
 }
 
@@ -179,30 +175,15 @@ impl Gen {
             entries: Vec::new(),
             records: Vec::new(),
         };
-        let hs7 = made.v.object("HS7_revoke");
-        made.entries.push((
-            "RC7_hs7_revoke",
-            "r9-vectors-membership-log's HS7_revoke (dev-mac's host_sender_revoke of host-a at seq 7, interrupt_running false) on E6, byte for byte",
-            L,
-            hs7,
-        ));
-        let demote = || Action::SetRoles {
-            device_id: "dev-phone".into(),
-            change: RolesChange::Native([Role::Control, Role::View].into_iter().collect()),
-        };
         made.push(
             "RC7_demote_phone",
             "set_roles dev-phone to [control, view] on E6, by dev-mac: a manager demoted, still a current native member",
             L,
             1_792_400_006_000,
-            demote(),
-        );
-        made.push(
-            "RC8_demote_phone",
-            "the same demotion on RC7_hs7_revoke: dev-phone demoted after it signed host-a's interrupt",
-            HOST,
-            1_793_620_808_000,
-            demote(),
+            Action::SetRoles {
+                device_id: "dev-phone".into(),
+                change: RolesChange::Native([Role::Control, Role::View].into_iter().collect()),
+            },
         );
         let desk = Action::Add {
             member: Member {
@@ -274,12 +255,12 @@ impl Gen {
         ControlBody {
             account_id: support::ACCOUNT.into(),
             genesis_hash: self.v.hash("E1"),
-            feed: Some(ControlFeed {
+            feed: ControlFeed {
                 origin: origin.into(),
                 feed_id: feed.into(),
-            }),
-            principal: ControlPrincipal::Service("svc-discord".into()),
-            principal_key: Some(principal_key_of(&self.public("svc-discord/auth")).unwrap()),
+            },
+            principal: ControlPrincipal::service("svc-discord").unwrap(),
+            principal_key: principal_key_of(&self.public("svc-discord/auth")).unwrap(),
             signer: match signer.strip_prefix("member:") {
                 Some(id) => ControlSigner::Member(id.into()),
                 None => ControlSigner::Principal,
@@ -288,29 +269,7 @@ impl Gen {
             record_id: record_id(n),
             issued_at: at,
             about: ControlAbout {
-                integration_id: Some(INTEGRATION.into()),
-                by: "owner".into(),
-            },
-        }
-    }
-
-    /// `signer`'s interrupt_running `n` of host-a after the revoke at
-    /// `revoke_seq`.
-    fn host(&self, n: u64, signer: &str, revoke_seq: u64, at: u64) -> ControlBody {
-        ControlBody {
-            account_id: support::ACCOUNT.into(),
-            genesis_hash: self.v.hash("E1"),
-            feed: None,
-            principal: ControlPrincipal::Host("host-a".into()),
-            principal_key: None,
-            signer: ControlSigner::Member(signer.strip_prefix("member:").unwrap().into()),
-            action: ControlAction::InterruptRunning {
-                revoke_seq: Some(revoke_seq),
-            },
-            record_id: record_id(n),
-            issued_at: at,
-            about: ControlAbout {
-                integration_id: None,
+                integration_id: INTEGRATION.into(),
                 by: "owner".into(),
             },
         }
@@ -331,13 +290,12 @@ impl Gen {
 
     fn records(&self) -> Vec<Rec> {
         let revoke = |interrupt_running| ControlAction::Revoke { interrupt_running };
-        let interrupt = ControlAction::InterruptRunning { revoke_seq: None };
+        let interrupt = ControlAction::InterruptRunning;
         let ipad = "member:dev-ipad";
         let phone = "member:dev-phone";
         let o1 = self.svc(1, ipad, revoke(false), ORIGIN, FEED, BEFORE_E6);
         let o2 = self.svc(2, ipad, revoke(true), ORIGIN, FEED, BEFORE_E6 + 1);
         let o3 = self.svc(3, ipad, interrupt, ORIGIN, FEED, BEFORE_E6 + 2);
-        let o4 = self.host(4, phone, 7, AFTER_HS7);
         let o5 = self.svc(5, phone, revoke(false), ORIGIN, FEED, BEFORE_E6 + 3);
         let edit = |base: &ControlBody, n: u64, f: &dyn Fn(&mut ControlBody)| {
             let mut b = base.clone();
@@ -355,10 +313,10 @@ impl Gen {
         };
         let to_feed = |origin: &'static str, feed: &'static str| {
             move |b: &mut ControlBody| {
-                b.feed = Some(ControlFeed {
+                b.feed = ControlFeed {
                     origin: origin.into(),
                     feed_id: feed.into(),
-                })
+                }
             }
         };
         let keep = |_: &mut ControlBody| {};
@@ -390,12 +348,6 @@ impl Gen {
                 self.signed("dev-ipad/auth", &o3),
             ),
             r(
-                "O4_host_interrupt",
-                "dev-phone's interrupt_running of host-a after its revoke at seq 7 (no origin, no feed), signed before RC8 demoted it",
-                "dev-phone/auth",
-                self.signed("dev-phone/auth", &o4),
-            ),
-            r(
                 "O5_revoke_by_demoted",
                 "dev-phone's revoke of svc-discord at the old feed (O1's intent), signed before RC7 demoted it",
                 "dev-phone/auth",
@@ -419,7 +371,7 @@ impl Gen {
                     &self.svc(7, SVC, ControlAction::Hold, ORIGIN, FEED, BEFORE_E6),
                 ),
             ),
-            // ---- originals O1 or O4 but for one field, signed by its signer
+            // ---- originals that are O1 but for one field, signed by its signer
             r(
                 "X1_account",
                 "O1 under another account_id (acct-other), signed by dev-ipad",
@@ -445,7 +397,7 @@ impl Gen {
                 self.signed(
                     "dev-ipad/auth",
                     &edit(&o1, 13, &|b| {
-                        b.principal = ControlPrincipal::Service("svc-other".into())
+                        b.principal = ControlPrincipal::service("svc-other").unwrap()
                     }),
                 ),
             ),
@@ -455,7 +407,7 @@ impl Gen {
                 "dev-ipad/auth",
                 self.signed(
                     "dev-ipad/auth",
-                    &edit(&o1, 14, &|b| b.principal_key = Some(evil_key)),
+                    &edit(&o1, 14, &|b| b.principal_key = evil_key),
                 ),
             ),
             r(
@@ -465,7 +417,7 @@ impl Gen {
                 self.signed(
                     "dev-ipad/auth",
                     &edit(&o1, 15, &|b| {
-                        b.about.integration_id = Some(OTHER_INTEGRATION.into())
+                        b.about.integration_id = OTHER_INTEGRATION.into()
                     }),
                 ),
             ),
@@ -476,19 +428,6 @@ impl Gen {
                 self.signed(
                     "dev-ipad/auth",
                     &edit(&o1, 16, &|b| b.about.by = "station".into()),
-                ),
-            ),
-            r(
-                "X7_host_revoke_seq_12",
-                "O4 for another revoke_seq (12), signed by dev-phone",
-                "dev-phone/auth",
-                self.signed(
-                    "dev-phone/auth",
-                    &edit(&o4, 17, &|b| {
-                        b.action = ControlAction::InterruptRunning {
-                            revoke_seq: Some(12),
-                        }
-                    }),
                 ),
             ),
             // ---- originals that don't verify
@@ -529,15 +468,6 @@ impl Gen {
                     &edit(&o1, 25, &|b| b.signer = ControlSigner::Principal),
                 ),
             ),
-            r(
-                "B3_host_key",
-                "O4 signed as host-a itself, by its host_key: a host's own key signs no control record",
-                "host-a/host_key",
-                self.signed(
-                    "host-a/host_key",
-                    &edit(&o4, 23, &|b| b.signer = ControlSigner::Principal),
-                ),
-            ),
             // ---- dev-mac's copies, and copies by others
             r(
                 "C1_revoke",
@@ -562,12 +492,6 @@ impl Gen {
                 "dev-mac's copy of O3 at the original's feed",
                 "dev-mac/auth",
                 self.signed("dev-mac/auth", &copy(&o3, 34, &keep)),
-            ),
-            r(
-                "C5_host_interrupt",
-                "dev-mac's copy of O4 (host-a, revoke_seq 7)",
-                "dev-mac/auth",
-                self.signed("dev-mac/auth", &copy(&o4, 35, &keep)),
             ),
             r(
                 "C6_revoke_other_origin",
@@ -698,7 +622,7 @@ impl Gen {
                 L,
                 "O1_revoke",
                 "C1_revoke",
-                ok(Some("original")),
+                ok("original"),
             ),
             c(
                 "service_revoke_candidate_feed",
@@ -706,7 +630,7 @@ impl Gen {
                 L,
                 "O1_revoke",
                 "C2_revoke_candidate",
-                ok(Some("candidate")),
+                ok("candidate"),
             ),
             c(
                 "revoke_with_interrupt_running",
@@ -714,7 +638,7 @@ impl Gen {
                 L,
                 "O2_revoke_interrupt",
                 "C3_revoke_interrupt",
-                ok(Some("candidate")),
+                ok("candidate"),
             ),
             c(
                 "service_interrupt_running",
@@ -722,15 +646,7 @@ impl Gen {
                 L,
                 "O3_interrupt",
                 "C4_interrupt",
-                ok(Some("original")),
-            ),
-            c(
-                "host_interrupt_running",
-                "a demoted manager's interrupt_running of host-a (on HS7, then demoted), its copy: a host principal's record names no feed",
-                HOST_DEMOTED,
-                "O4_host_interrupt",
-                "C5_host_interrupt",
-                ok(None),
+                ok("original"),
             ),
             c(
                 "demoted_managers_revoke",
@@ -738,7 +654,7 @@ impl Gen {
                 DEMOTED,
                 "O5_revoke_by_demoted",
                 "C1_revoke",
-                ok(Some("original")),
+                ok("original"),
             ),
             // ---- malformed
             Case {
@@ -843,14 +759,6 @@ impl Gen {
                 "C1_revoke",
                 code("original_invalid", Some("service_key_signed")),
             ),
-            c(
-                "original_by_a_hosts_key",
-                "the original is signed by host-a's own key",
-                HOST,
-                "B3_host_key",
-                "C5_host_interrupt",
-                code("original_invalid", Some("host_key_signed")),
-            ),
             // ---- the copy isn't a current manager's valid stop
             c(
                 "copy_by_a_demoted_manager",
@@ -891,14 +799,6 @@ impl Gen {
                 "O1_revoke",
                 "C13_by_pending",
                 code("copy_invalid", Some("signer_unknown")),
-            ),
-            c(
-                "host_copy_before_its_revoke",
-                "the host principal's copy on L, before the list holds its revoke at seq 7",
-                L,
-                "O4_host_interrupt",
-                "C5_host_interrupt",
-                code("copy_invalid", Some("revoke_not_in_list")),
             ),
             // ---- the same record_id
             c(
@@ -975,14 +875,6 @@ impl Gen {
                 mismatch("interrupt_running"),
             ),
             c(
-                "revoke_seq_differs",
-                "a host principal's interrupt for revoke_seq 12, the copy for 7",
-                HOST,
-                "X7_host_revoke_seq_12",
-                "C5_host_interrupt",
-                mismatch("revoke_seq"),
-            ),
-            c(
                 "about_integration_id_differs",
                 "the original names another integration",
                 L,
@@ -997,14 +889,6 @@ impl Gen {
                 "X6_by",
                 "C1_revoke",
                 mismatch("about.by"),
-            ),
-            c(
-                "host_stop_as_a_services",
-                "a host principal's original, a service's copy: the forms differ first at origin",
-                HOST,
-                "O4_host_interrupt",
-                "C1_revoke",
-                mismatch("origin"),
             ),
         ]
     }
@@ -1106,17 +990,14 @@ impl Gen {
 }
 
 fn copy_json(copy: &ResignedCopy) -> Value {
-    let mut out = json!({
+    json!({
         "original_record_id": copy.original_record_id,
         "copy_record_id": copy.copy_record_id,
         "signer": copy.signer,
         "principal": copy.principal,
         "action": copy.action.name(),
-    });
-    if let Some(feed) = copy.feed {
-        out["feed"] = json!(feed.code());
-    }
-    out
+        "feed": copy.feed.code(),
+    })
 }
 
 /// The snapshot checker's answer as the control vectors write it.
@@ -1134,9 +1015,6 @@ fn consistency_json(answer: &SnapshotConsistency) -> Value {
     }
     if let Some(e) = i.effect {
         v["effect"] = json!(e.code());
-    }
-    if let Some(seq) = i.revoke_seq {
-        v["revoke_seq"] = json!(seq);
     }
     v
 }
@@ -1187,7 +1065,7 @@ fn resigned_copy_vectors() -> Value {
             out.insert("candidate_feed_id".into(), json!(case.candidate));
             match (case.want, got) {
                 (Want::Copy { feed }, Ok(got)) => {
-                    assert_eq!(got.feed.map(CopyFeed::code), feed, "{}", case.label);
+                    assert_eq!(got.feed.code(), feed, "{}", case.label);
                     assert_eq!(got.signer, "member:dev-mac", "{}", case.label);
                     out.insert("expect".into(), copy_json(&got));
                 }
@@ -1397,8 +1275,7 @@ fn resigned_copy_vectors_run_through_the_shared_core() {
             "interrupt_running",
             "origin",
             "principal",
-            "principal_key",
-            "revoke_seq"
+            "principal_key"
         ]
         .into_iter()
         .map(String::from)
@@ -1496,7 +1373,7 @@ fn a_conforming_copy_satisfies_the_snapshot_checker() {
         assert_eq!(answer, SnapshotConsistency::Consistent, "{label}");
         checked += 1;
     }
-    assert_eq!(checked, 6);
+    assert_eq!(checked, 5);
 }
 
 /// The input's own grammar, beyond the file: a frozen list verifies
@@ -1532,7 +1409,7 @@ fn a_frozen_list_judges_no_copy() {
             action: ControlAction::Revoke {
                 interrupt_running: false
             },
-            feed: Some(CopyFeed::Original),
+            feed: CopyFeed::Original,
         }
     );
 }

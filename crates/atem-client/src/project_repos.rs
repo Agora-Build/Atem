@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 use crate::canonical::{Numbers, jcs, parse_strict};
 use crate::encoding::{Hash32, b64u, b64u_decode_array};
 use crate::field_seal::{FieldRefusal, open_field, seal_field};
-use crate::project::is_repo_key;
+use crate::repo::is_repo_key;
 use crate::session::wire::is_uuid_v4;
 
 /// The field a document is sealed as (its record is the project's id).

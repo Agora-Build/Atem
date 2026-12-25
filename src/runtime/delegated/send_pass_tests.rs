@@ -1,7 +1,7 @@
 // The sending host in the bridge (design II.4.4, II.6; host-work-v1
 // §11.5): the rig's host (`host`, its `atem_id` `atem-host`) as a
 // host-sender host whose list gives host B (`host-b`) an encryption key,
-// and project `build` lists both with a task's ops. A send to B is planned,
+// and project `build` lists both with messaging on. A send to B is planned,
 // its envelope sealed to B's key and committed with the message before
 // any put. Shares the mailbox tests' rig (`mb_host`); every name here
 // starts with `sp_`.
@@ -9,9 +9,19 @@
 /// The rig as a sending host: `mb_host`, and B's encryption key in the
 /// list (its `enc_sig` by B's host key).
 fn sp_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
+    let mut host = mb_host(rig, root, os);
+    sp_b_key(rig, &mut host, 1);
+    mb_tick(rig, &mut host, 0);
+    // The Station associated the link: its `heads` with this host's mailbox.
+    mb_heads(rig, MB_MAILBOX, 0);
+    host
+}
+
+/// B's encryption key for its trust generation `generation` (vouched for
+/// by B's host key), signed into the list and carried to the host.
+fn sp_b_key(rig: &mut LocalRig, host: &mut MbHost, generation: u64) {
     use crate::session_protocol::membership::r9log::secret;
     use atem_client::KeyProvider;
-    let mut host = mb_host(rig, root, os);
     let mut keys = atem_client::SoftwareKeys::new();
     let (host_key, enc) = (
         atem_client::KeyId::new("b"),
@@ -26,17 +36,14 @@ fn sp_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
         "acct",
         &host.s.log.genesis_hash(),
         "host-b",
-        1,
+        generation,
         enc_key.as_32().unwrap(),
     )
     .unwrap();
     let action =
-        atem_client::membership::host_enc_key("host-b", 1, &enc_key, &sig, false, 0).unwrap();
+        atem_client::membership::host_enc_key("host-b", generation, &enc_key, &sig, false, 0)
+            .unwrap();
     sign_and_carry(rig, &mut host.s, action);
-    mb_tick(rig, &mut host, 0);
-    // The Station associated the link: its `heads` with this host's mailbox.
-    mb_heads(rig, MB_MAILBOX, 0);
-    host
 }
 
 /// B's view of an envelope: its plaintext, opened with B's key after its
@@ -826,7 +833,7 @@ fn a_fan_out_skips_a_host_without_a_key_and_says_why() {
         sign_and_carry(
             &mut rig,
             &mut host.s,
-            project_set("wide", ["host", "host-b", "host-c"], task_ops(), 0).unwrap(),
+            hs_project("wide", "wide", &["host", "host-b", "host-c"], true),
         );
         let id = sp_send(&mut rig, &["project:wide"]).unwrap();
         const WHY: &str = "host host-c has no encryption key in the device list yet; it can't receive messages from other hosts";
@@ -967,7 +974,7 @@ fn a_list_move_between_a_put_and_its_forbidden_counts() {
         sign_and_carry(
             &mut rig,
             &mut host.s,
-            project_set("more", ["host", "host-b"], task_ops(), 0).unwrap(),
+            hs_project("more", "more", &["host", "host-b"], true),
         );
         sp_refused(&mut rig, &put, PutRefusal::Forbidden);
         assert_eq!(sp_rows(&rig, &id)[0].2.as_deref(), Some("forbidden"));

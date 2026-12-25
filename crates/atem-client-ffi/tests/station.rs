@@ -16,10 +16,10 @@ use std::sync::Arc;
 
 use atem_client_ffi::AtemError;
 use atem_client_ffi::station::{
-    relay_custody_put, relay_custody_put_result, relay_custody_put_result_answers,
     AckLedgerHandle, AckTransition, check_control_snapshot_consistency, relay_control_ack,
     relay_control_ack_refused, relay_control_sync, relay_control_sync_answers,
-    relay_control_sync_refused, relay_control_sync_result, relay_decode_host_features,
+    relay_control_sync_refused, relay_control_sync_result, relay_custody_put,
+    relay_custody_put_result, relay_custody_put_result_answers, relay_decode_host_features,
     relay_decode_to_host, relay_decode_to_host_with, relay_decode_to_station, relay_heads,
     relay_host_features, relay_membership_fetch, relay_membership_fetch_refused,
     relay_membership_fetch_result, report_answer,
@@ -936,17 +936,9 @@ fn golden_ack(f: &Value) -> ControlAckInfo {
             .as_array()
             .unwrap()
             .iter()
-            .map(|r| match r.get("entry") {
-                Some(entry) => RelayAckResult::Entry {
-                    seq: entry["seq"].as_u64().unwrap(),
-                    entry_hash: s(&entry["entry_hash"]),
-                    applied_seq: r["applied_seq"].as_u64().unwrap(),
-                    effects: golden_effects(&r["effects"]),
-                },
-                None => RelayAckResult::Record {
-                    record_id: s(&r["record_id"]),
-                    effects: golden_effects(&r["effects"]),
-                },
+            .map(|r| RelayAckResult {
+                record_id: s(&r["record_id"]),
+                effects: golden_effects(&r["effects"]),
             })
             .collect(),
     }
@@ -961,14 +953,8 @@ fn golden_ack_json(ack: &ControlAckInfo) -> Value {
         "origin": ack.origin,
         "feed_id": ack.feed_id,
         "cursor": ack.cursor,
-        "results": ack.results.iter().map(|r| match r {
-            RelayAckResult::Record { record_id, effects } =>
-                json!({"record_id": record_id, "effects": golden_effects_json(effects)}),
-            RelayAckResult::Entry { seq, entry_hash, applied_seq, effects } => json!({
-                "entry": {"seq": seq, "entry_hash": entry_hash},
-                "applied_seq": applied_seq,
-                "effects": golden_effects_json(effects),
-            }),
+        "results": ack.results.iter().map(|r| {
+            json!({"record_id": r.record_id, "effects": golden_effects_json(&r.effects)})
         }).collect::<Vec<_>>(),
     })
 }
@@ -1156,11 +1142,7 @@ fn reasons_through_the_bindings() {
         };
         ack
     };
-    let effects = |r: &RelayAckResult| match r {
-        RelayAckResult::Record { effects, .. } | RelayAckResult::Entry { effects, .. } => {
-            effects.clone()
-        }
-    };
+    let effects = |r: &RelayAckResult| r.effects.clone();
     let later = golden("control_ack_with_unrecognized_reasons");
     let first = effects(&later.results[0]).remove(0);
     assert_eq!(
@@ -1187,17 +1169,11 @@ fn reasons_through_the_bindings() {
     let mut ack = reasoned.clone();
     let bad = |ack: &ControlAckInfo| code(relay_control_ack(ack.clone()).unwrap_err());
     // Beside an effect in force (S1_cover's applied).
-    let RelayAckResult::Record { effects, .. } = &mut ack.results[2] else {
-        panic!("a record's result")
-    };
-    effects[0].why = Some("order".into());
+    ack.results[2].effects[0].why = Some("order".into());
     assert_eq!(bad(&ack), "malformed");
     for text in ["", "Order", "not after hold", &"z".repeat(65)] {
         let mut ack = reasoned.clone();
-        let RelayAckResult::Record { effects, .. } = &mut ack.results[0] else {
-            panic!("a record's result")
-        };
-        effects[0].why = Some(text.into());
+        ack.results[0].effects[0].why = Some(text.into());
         assert_eq!(bad(&ack), "malformed", "{text:?}");
     }
     assert!(relay_control_ack(reasoned).is_ok());
@@ -1416,7 +1392,10 @@ fn custody_goldens_through_the_bindings() {
         let accepts = &case["accepts"];
         match relay_decode_to_station(wire.clone()) {
             Ok(RelayToStation::CustodyPut { object_json, .. }) => {
-                assert_eq!(object_json.len() as u64, accepts["object_bytes"].as_u64().unwrap())
+                assert_eq!(
+                    object_json.len() as u64,
+                    accepts["object_bytes"].as_u64().unwrap()
+                )
             }
             _ => match relay_decode_to_host(wire).unwrap() {
                 RelayToHost::CustodyPutResult {
@@ -1514,7 +1493,6 @@ fn consistency_json(answer: &ControlSnapshotConsistency) -> Value {
             record_id,
             reason,
             effect,
-            revoke_seq,
         } => {
             let mut v = json!({"consistent": false, "index": index, "code": code,
                 "principal": principal});
@@ -1526,9 +1504,6 @@ fn consistency_json(answer: &ControlSnapshotConsistency) -> Value {
             }
             if let Some(e) = effect {
                 v["effect"] = json!(e);
-            }
-            if let Some(seq) = revoke_seq {
-                v["revoke_seq"] = json!(seq);
             }
             v
         }
@@ -1760,8 +1735,12 @@ fn host_features_vectors_through_the_bindings() {
 #[test]
 fn custody_frames_are_read_and_written() {
     let id = "5d6c7b8a-9e0f-4a1b-8c2d-3e4f5a6b7c8d";
-    let put = format!(r#"{{"object":{{ "b" : 1 ,"a":"x"}},"op":"custody_put","request_id":"{id}","type":"relay"}}"#);
-    let result = format!(r#"{{"op":"custody_put_result","outcome":"head_unknown","request_id":"{id}","type":"relay"}}"#);
+    let put = format!(
+        r#"{{"object":{{ "b" : 1 ,"a":"x"}},"op":"custody_put","request_id":"{id}","type":"relay"}}"#
+    );
+    let result = format!(
+        r#"{{"op":"custody_put_result","outcome":"head_unknown","request_id":"{id}","type":"relay"}}"#
+    );
     assert_eq!(
         relay_decode_to_station(put.clone()).unwrap(),
         RelayToStation::CustodyPut {
@@ -1797,7 +1776,8 @@ fn custody_frames_are_read_and_written() {
         }
     );
     let stored = r#"{"body":{}}"#;
-    let built = relay_custody_put_result(id.into(), "unchanged".into(), Some(stored.into())).unwrap();
+    let built =
+        relay_custody_put_result(id.into(), "unchanged".into(), Some(stored.into())).unwrap();
     assert_eq!(
         relay_decode_to_host(built).unwrap(),
         RelayToHost::CustodyPutResult {
@@ -1814,7 +1794,10 @@ fn custody_frames_are_read_and_written() {
         ("unavailable", None),
     ] {
         assert_eq!(
-            code(relay_custody_put_result(id.into(), outcome.into(), stored.map(Into::into)).unwrap_err()),
+            code(
+                relay_custody_put_result(id.into(), outcome.into(), stored.map(Into::into))
+                    .unwrap_err()
+            ),
             "malformed",
             "{outcome}"
         );
@@ -1822,9 +1805,13 @@ fn custody_frames_are_read_and_written() {
     assert!(relay_custody_put("not-a-uuid".into(), "{}".into()).is_err());
     assert!(relay_custody_put(id.into(), "[1]".into()).is_err());
     // A refusal's stored copy is the slot's.
-    let refused = relay_custody_put_result(id.into(), "bad_signature".into(), Some(stored.into())).unwrap();
+    let refused =
+        relay_custody_put_result(id.into(), "bad_signature".into(), Some(stored.into())).unwrap();
     assert!(matches!(
         relay_decode_to_host(refused).unwrap(),
-        RelayToHost::CustodyPutResult { stored_json: Some(_), .. }
+        RelayToHost::CustodyPutResult {
+            stored_json: Some(_),
+            ..
+        }
     ));
 }

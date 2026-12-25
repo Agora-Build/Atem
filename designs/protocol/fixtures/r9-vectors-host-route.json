@@ -19,16 +19,16 @@
           "action": "remove_host",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
           "host_id": "host-a",
-          "prev_hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+          "prev_hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
           "seq": 7,
           "signed_at": 1792400007000,
           "signer": "dev-mac",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "6xZ3HI_BgZe9OoMKXzthBklSiVwYJ0r27xPtMWcBGNY4MpLNq-vR9xL_PUqCEvuwpeOTJkux2-m82P4Um9I0_g"
+        "sig": "122C1BNIMiOf8ySWSpwlseAQTR7V6Ckz4zuLSfoVNSNiliV73sthSsdm_y8Un8lHP3y7SvdrFvsVBSZKByP8AA"
       },
-      "entry_hash": "4bebe3e1c4f615257b5df33b6075d2199f84b4877c13b6938e993f51c5876243",
+      "entry_hash": "5ffc366d477a107d6150599beedb706c0a6b0ff44eb0d2c45b4d3c0c8c39775e",
       "label": "H7_remove_host",
       "note": "remove_host host-a on E6, by dev-mac"
     },
@@ -46,16 +46,16 @@
             },
             "host_trust_gen": 2
           },
-          "prev_hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+          "prev_hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
           "seq": 7,
           "signed_at": 1792400007000,
           "signer": "dev-mac",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "kLVnHXTS9XgKTf0lQPZrkHcOzLXASXQ2o650g6x6TE1TKHwA5Q95xA2s8xTwY5OBUcwhy_kGkwsmlQQw5QV6XQ"
+        "sig": "BXooyJ7P4d-SmWLKGbLS4w6APuyZwBxkSQP53DUT8agLMPnFeUML4m7L8co_uCD7BncA9zUiIVnaMUpQdaV2xw"
       },
-      "entry_hash": "a659d582f83ee1406e088a0944564dd2b582b902d1411b889bd3c2ab7819f1be",
+      "entry_hash": "f1ad4b75425ebc0be194ff5a85c795ec87449ee7460eabdc4705f91e494cf5fc",
       "label": "H7_rekey_host_a",
       "note": "add_host host-a again with a new host_channel_key (host-evil's key), host_trust_gen 2, on E6, by dev-mac"
     },
@@ -73,16 +73,16 @@
             },
             "host_trust_gen": 1
           },
-          "prev_hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+          "prev_hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
           "seq": 7,
           "signed_at": 1792400007000,
           "signer": "dev-mac",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "rsUz2j4EmhdLxxvv0J8_Ne0JBfatWLUGOzFm7UPowhIovrNA-T-xYIsC_swVyfvT0Xa3EvWIoLFulMc4XuldnQ"
+        "sig": "NomE6pMai5BwltfU7Sj13zQ4HK4TqWoYFdGyRKf91iE0Xv9DwCl5iYGmPy40S-W00cstvTDPwtnPA6YNgCYBlQ"
       },
-      "entry_hash": "3a04a5154985f0b834d99f9bd1b780dbddf92b5a0854de392c6c6cdfc3a46555",
+      "entry_hash": "07395f7b5bce850d394f7d6643475217a4ec9b81992e775eb2cc12b31609c16c",
       "label": "H7_add_host_b",
       "note": "add_host host-b (host-evil's key), host_trust_gen 1, on E6, by dev-mac"
     }
@@ -400,7 +400,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -410,7 +410,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "o8evywIwxN3GWw7vT6OTB6_bKCIggH4kwnt2iywLW4gF871oCWdkzo-aVVRmpO7U9xu3_kzKoIERrTfyyGupAg"
+          "sig": "-qnGbhwqF3Olxz3ZtSupio9d76TJJWGR5Gl2ZhhRaghbsSUmrw1ax1Di0jBGPtLIqN2oXUZBmhyTrFAb3Mo_CQ"
         },
         "type": "relay",
         "v": 1
@@ -430,7 +430,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -439,7 +439,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "sna0kIyn_XGrsq1EAQaD9v4poH-aUrJHy__gD_M-OlgAhm4JnZ8shZvGDyfYiAm-tl6i4jGnUeHtXngXFEvTBg"
+          "sig": "qc0I7kevOvHfFBWxnEWc77yaFTDCtrOeSTkETUsXmTcJEDSFbTjmBM8rnESPgh5VtiHnN1jG3Onysof7w6uICw"
         },
         "type": "relay",
         "v": 1
@@ -458,7 +458,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -468,7 +468,7 @@
             "v": 1
           },
           "note": "x",
-          "sig": "sna0kIyn_XGrsq1EAQaD9v4poH-aUrJHy__gD_M-OlgAhm4JnZ8shZvGDyfYiAm-tl6i4jGnUeHtXngXFEvTBg"
+          "sig": "qc0I7kevOvHfFBWxnEWc77yaFTDCtrOeSTkETUsXmTcJEDSFbTjmBM8rnESPgh5VtiHnN1jG3Onysof7w6uICw"
         },
         "type": "relay",
         "v": 1
@@ -487,7 +487,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -496,7 +496,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "PEmQeAAeNAKSYnslVcoMhqZJd2MHliGbXmRVmgl2DkSjajhHcw45AiCYsaP0rkwFY5uQheeYmOXV2G-o8a4cAg"
+          "sig": "pm4YTO8PeC3rcTArV7RRtM6ooTITw1B1c1K3X3yGiC4aN6_xPB69Z7EugUQXkYDYLgjzrTxWg2TiSovAJXe7BA"
         },
         "type": "relay",
         "v": 1
@@ -515,7 +515,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 0
             },
             "host_id": "host-a",
@@ -524,7 +524,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "1fonSRSZht9GLuNe77LelYCxyjO3se5wHDsaFQtildyAAZouPdkaEH9IOEc_nLhVpOwygjxW07wcYshhZwwCDQ"
+          "sig": "bcIkIlFgV31Lx6Yt0kgSzu-h97s3oS8eQ6Y9ywnqxvcWiXZ9BZng4JAYt570BLnoz07L4foipInvdckbP3OxBw"
         },
         "type": "relay",
         "v": 1
@@ -543,7 +543,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -552,7 +552,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "3e1vi6ASGFSTG2_eWPuSzumObhsdYiOJEZrWz7Sev1Rk0BEp7usyLgdp6bDEoHwSa9CnaoyF195_x9LANPH7Dg"
+          "sig": "LCEqipEetXCA_uh6lYkBhEvwWD687-sJBXZEsZqnBx7o12N28m-m-_Q6AWc_WUpBVYzuaYQpj3ByQ0NPcWh0DA"
         },
         "type": "relay",
         "v": 1
@@ -571,7 +571,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "f9244b1b5b4f4eb1ff4aaebad021a0a66ab1a3164762673cb71bba6c74541b94",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -580,7 +580,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "MTF8mOUeHDUULV30H6jMV2I3f0A3hdMmT0SZnqrCUHkLRRyYtM9EW6SM2Dh3OzfnhmEM3YtfSzQDS9lMfjThDg"
+          "sig": "37UE-TxvV9bRtmt0CsNxJfFbwgDXK5pSWG6nFWPt8GNUafxNAQAqEAjfewH8ffOAFMFJZrJjohwsLC4k9aBBAw"
         },
         "type": "relay",
         "v": 1
@@ -599,7 +599,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-evil",
@@ -608,7 +608,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "t5ewI5MTE6UynCD0PmePgv19H-0pfTajXl48NNm8vnWSL2t0vnmFKGyzcsWakQdWLALh2jJwdUtGkzm5HZVsCQ"
+          "sig": "ZM0Gs2Rg2PjSIezm-VZHJT08a1J8mj56s67RcIm4TvAOFwdPRNe3R8ErCdEA-oHtevefPO1ZesYGbJlU5T03Cw"
         },
         "type": "relay",
         "v": 1
@@ -627,7 +627,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -636,7 +636,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "OGYza3_t3OrWmV5CWW0mSDiD45IKfYCl3oRrsk4rfLUaFNm5V0LFt2tv0HcMMggPtOBaS84eCTiPl9SXUDA9BA"
+          "sig": "dHKkVOEAUqGE8cVLXaUDvM5QOGpbDVpahdfCpqtCIC0IHMx6DDlt4EJbI57me_KyzKr4Wkql2yaxLy7FCvACAg"
         },
         "type": "relay",
         "v": 1
@@ -655,7 +655,7 @@
             "atem_id": "other-atem",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -683,7 +683,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "ba58542d3968ae575e15e6bd9920d40385480e2a973af93224767725bdb44963",
+              "hash": "511f64e579083eabf6b4f4d097023e0ae89054ae823b79c6478ede140682b714",
               "seq": 7
             },
             "host_id": "host-a",
@@ -692,7 +692,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "UWelWznN7ykFrncLBB-JB4dngF0j0u2yauFDa0dZIEWbA4nEUPGbSGASyxeWsbKLWydJVogYXZFETPBj8Uy5AQ"
+          "sig": "QMq-RW_Ng4WmbJIpJGM9IpsbNqfyWxou054TgDhw1ooi3QoCSXlUL2YhZrz9BJ1924KGsy5cLrFv62adFJLwCg"
         },
         "type": "relay",
         "v": 1
@@ -711,7 +711,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "cc226da573521376381a3ba3913624c3fe4db084d8e1d641703a53b3706d7de5",
+              "hash": "b8eae6a0f904a2b7bda1c988147ac05ccf7b7f18ec52b1f7773a215dc18940a7",
               "seq": 6
             },
             "host_id": "host-a",
@@ -720,7 +720,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "7RGzWeVb0OB0tvA5v0cZ1fjshVmHd-slukKR32CHYnn6LqVhTyufBNTWux_oxyaN4NLeLMHLHq4teu7ktEURAQ"
+          "sig": "1JRhWBkglJE-YwANI3eyqWZsY2FYEIC_Q9Y6hHYDGzZg6nKpEKep0GfZbY0fy1ROE-o_lVA5x5HsXS4yXFtlAg"
         },
         "type": "relay",
         "v": 1
@@ -739,7 +739,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -748,7 +748,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "zJJKGqokejnVmqN5fotl9Q9u9scDKEMFaYPy6rtKW1w3d2OUuAJDIRQ1NGv82RQoW1qoHDhdeFX6SVakM0QODA"
+          "sig": "8H0VPD11mmKU2kCgB-DnbbbYgas4CO8DUjrr8FqZ-BTd3E1d2Y3OawJMEGkk7kf3l4s5Ga14KG3xfRjBKMCxCw"
         },
         "type": "relay",
         "v": 1
@@ -767,7 +767,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -776,7 +776,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "HGnE4XTrpVLHySzFMq6w_EdNszIZwPtSnVOskEVOvTVzHXZySDnH24_laj0lSIbXOCglff_PWtsJGEzSwRzMAQ"
+          "sig": "Zyn7zwkOQqGHh2S4FeFoK-sKj7V8Kuxveyc6okCj81g9Pdu0zkiiIHBi6FxS_XvRK0LPwQVA_dInNJ7KKfjpDw"
         },
         "type": "relay",
         "v": 1
@@ -795,7 +795,7 @@
             "atem_id": "other-atem-00000000",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -804,7 +804,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "1gQdc3xdlk8xFy-KFADtx4kCPGgaTdrKq0XlB5-N7osfZVZzTCP9DmvDiIS3Atk3O18CxcAiLaoPhe9D8CHfAQ"
+          "sig": "_u-KxDWkfJt-ld9tCjXhoVHuCtP41HY5JpQTcAwarBRRXCPN814DthvOWd1poCFmNRt5RNETXok0mL2Uho7vCg"
         },
         "type": "relay",
         "v": 1
@@ -825,7 +825,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -834,7 +834,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "sna0kIyn_XGrsq1EAQaD9v4poH-aUrJHy__gD_M-OlgAhm4JnZ8shZvGDyfYiAm-tl6i4jGnUeHtXngXFEvTBg"
+          "sig": "qc0I7kevOvHfFBWxnEWc77yaFTDCtrOeSTkETUsXmTcJEDSFbTjmBM8rnESPgh5VtiHnN1jG3Onysof7w6uICw"
         },
         "type": "relay",
         "v": 1
@@ -855,7 +855,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -864,7 +864,7 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "sna0kIyn_XGrsq1EAQaD9v4poH-aUrJHy__gD_M-OlgAhm4JnZ8shZvGDyfYiAm-tl6i4jGnUeHtXngXFEvTBg"
+          "sig": "qc0I7kevOvHfFBWxnEWc77yaFTDCtrOeSTkETUsXmTcJEDSFbTjmBM8rnESPgh5VtiHnN1jG3Onysof7w6uICw"
         },
         "type": "relay",
         "v": 1
@@ -937,7 +937,7 @@
       "code": "malformed",
       "label": "duplicate_key",
       "reason": "op twice (strict I-JSON refuses duplicate keys)",
-      "text": "{\"op\":\"host_route\",\"op\":\"host_route\",\"proof\":{\"body\":{\"account_id\":\"acct-test-1\",\"atem_id\":\"hosta-0000000-1a2b3c4d\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"head\":{\"hash\":\"beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79\",\"seq\":6},\"host_id\":\"host-a\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"room\":\"astation-test-1\",\"type\":\"atem-host-route\",\"v\":1},\"sig\":\"sna0kIyn_XGrsq1EAQaD9v4poH-aUrJHy__gD_M-OlgAhm4JnZ8shZvGDyfYiAm-tl6i4jGnUeHtXngXFEvTBg\"},\"type\":\"relay\",\"v\":1}"
+      "text": "{\"op\":\"host_route\",\"op\":\"host_route\",\"proof\":{\"body\":{\"account_id\":\"acct-test-1\",\"atem_id\":\"hosta-0000000-1a2b3c4d\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"head\":{\"hash\":\"c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5\",\"seq\":6},\"host_id\":\"host-a\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"room\":\"astation-test-1\",\"type\":\"atem-host-route\",\"v\":1},\"sig\":\"qc0I7kevOvHfFBWxnEWc77yaFTDCtrOeSTkETUsXmTcJEDSFbTjmBM8rnESPgh5VtiHnN1jG3Onysof7w6uICw\"},\"type\":\"relay\",\"v\":1}"
     }
   ],
   "kind": "vectors",
@@ -948,22 +948,22 @@
       {
         "label": "ok_extra_field",
         "reason": "a field beyond type/op/v/host_id/head",
-        "text": "{\"extra\":1,\"head\":{\"hash\":\"beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79\",\"seq\":6},\"host_id\":\"host-a\",\"op\":\"host_route_ok\",\"type\":\"relay\",\"v\":1}"
+        "text": "{\"extra\":1,\"head\":{\"hash\":\"c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5\",\"seq\":6},\"host_id\":\"host-a\",\"op\":\"host_route_ok\",\"type\":\"relay\",\"v\":1}"
       },
       {
         "label": "ok_v2",
         "reason": "v is not 1",
-        "text": "{\"head\":{\"hash\":\"beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79\",\"seq\":6},\"host_id\":\"host-a\",\"op\":\"host_route_ok\",\"type\":\"relay\",\"v\":2}"
+        "text": "{\"head\":{\"hash\":\"c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5\",\"seq\":6},\"host_id\":\"host-a\",\"op\":\"host_route_ok\",\"type\":\"relay\",\"v\":2}"
       },
       {
         "label": "ok_head_seq_zero",
         "reason": "head.seq 0",
-        "text": "{\"head\":{\"hash\":\"beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79\",\"seq\":0},\"host_id\":\"host-a\",\"op\":\"host_route_ok\",\"type\":\"relay\",\"v\":1}"
+        "text": "{\"head\":{\"hash\":\"c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5\",\"seq\":0},\"host_id\":\"host-a\",\"op\":\"host_route_ok\",\"type\":\"relay\",\"v\":1}"
       },
       {
         "label": "ok_no_host_id",
         "reason": "host_id missing",
-        "text": "{\"head\":{\"hash\":\"beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79\",\"seq\":6},\"op\":\"host_route_ok\",\"type\":\"relay\",\"v\":1}"
+        "text": "{\"head\":{\"hash\":\"c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5\",\"seq\":6},\"op\":\"host_route_ok\",\"type\":\"relay\",\"v\":1}"
       },
       {
         "label": "refused_unknown_code",
@@ -1081,7 +1081,7 @@
       {
         "expect": {
           "head": {
-            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
             "seq": 6
           },
           "host_id": "host-a"
@@ -1089,7 +1089,7 @@
         "label": "ok_at_head",
         "message": {
           "head": {
-            "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+            "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
             "seq": 6
           },
           "host_id": "host-a",
@@ -1372,12 +1372,12 @@
       "chain": [],
       "expect": {
         "head": {
-          "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+          "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
           "seq": 6
         },
         "host_id": "host-a"
       },
-      "jcs": "{\"account_id\":\"acct-test-1\",\"atem_id\":\"hosta-0000000-1a2b3c4d\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"head\":{\"hash\":\"beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79\",\"seq\":6},\"host_id\":\"host-a\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"room\":\"astation-test-1\",\"type\":\"atem-host-route\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"atem_id\":\"hosta-0000000-1a2b3c4d\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"head\":{\"hash\":\"c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5\",\"seq\":6},\"host_id\":\"host-a\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"room\":\"astation-test-1\",\"type\":\"atem-host-route\",\"v\":1}",
       "label": "at_head",
       "message": {
         "op": "host_route",
@@ -1387,7 +1387,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -1396,13 +1396,13 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "sna0kIyn_XGrsq1EAQaD9v4poH-aUrJHy__gD_M-OlgAhm4JnZ8shZvGDyfYiAm-tl6i4jGnUeHtXngXFEvTBg"
+          "sig": "qc0I7kevOvHfFBWxnEWc77yaFTDCtrOeSTkETUsXmTcJEDSFbTjmBM8rnESPgh5VtiHnN1jG3Onysof7w6uICw"
         },
         "type": "relay",
         "v": 1
       },
       "note": "host-a at log L's head (6)",
-      "signing_input_hex": "000000126174656d2d686f73742d726f7574652d76310000016d7b226163636f756e745f6964223a22616363742d746573742d31222c226174656d5f6964223a22686f7374612d303030303030302d3161326233633464222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c2268656164223a7b2268617368223a2262656231383436396235383363316161393831623039646138656434363135333865613631373136393364333435663633313035633561623564306165613739222c22736571223a367d2c22686f73745f6964223a22686f73742d61222c226e6f6e6365223a2241414543417751464267634943516f4c4441304f4478415245684d554652595847426b6147787764486838222c22726f6f6d223a226173746174696f6e2d746573742d31222c2274797065223a226174656d2d686f73742d726f757465222c2276223a317d"
+      "signing_input_hex": "000000126174656d2d686f73742d726f7574652d76310000016d7b226163636f756e745f6964223a22616363742d746573742d31222c226174656d5f6964223a22686f7374612d303030303030302d3161326233633464222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c2268656164223a7b2268617368223a2263316431303661323734393365373133326563363337386465323232623136323265366561623234613735326131343230376633343731633166346661336135222c22736571223a367d2c22686f73745f6964223a22686f73742d61222c226e6f6e6365223a2241414543417751464267634943516f4c4441304f4478415245684d554652595847426b6147787764486838222c22726f6f6d223a226173746174696f6e2d746573742d31222c2274797065223a226174656d2d686f73742d726f757465222c2276223a317d"
     },
     {
       "chain": [],
@@ -1446,12 +1446,12 @@
       ],
       "expect": {
         "head": {
-          "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+          "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
           "seq": 6
         },
         "host_id": "host-a"
       },
-      "jcs": "{\"account_id\":\"acct-test-1\",\"atem_id\":\"hosta-0000000-1a2b3c4d\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"head\":{\"hash\":\"beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79\",\"seq\":6},\"host_id\":\"host-a\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"room\":\"astation-test-1\",\"type\":\"atem-host-route\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"atem_id\":\"hosta-0000000-1a2b3c4d\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"head\":{\"hash\":\"c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5\",\"seq\":6},\"host_id\":\"host-a\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"room\":\"astation-test-1\",\"type\":\"atem-host-route\",\"v\":1}",
       "label": "verifier_ahead",
       "message": {
         "op": "host_route",
@@ -1461,7 +1461,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "beb18469b583c1aa981b09da8ed461538ea6171693d345f63105c5ab5d0aea79",
+              "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
               "seq": 6
             },
             "host_id": "host-a",
@@ -1470,13 +1470,13 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "sna0kIyn_XGrsq1EAQaD9v4poH-aUrJHy__gD_M-OlgAhm4JnZ8shZvGDyfYiAm-tl6i4jGnUeHtXngXFEvTBg"
+          "sig": "qc0I7kevOvHfFBWxnEWc77yaFTDCtrOeSTkETUsXmTcJEDSFbTjmBM8rnESPgh5VtiHnN1jG3Onysof7w6uICw"
         },
         "type": "relay",
         "v": 1
       },
       "note": "the at_head proof, verified on L + H7_add_host_b (head 7): head 6 is an ancestor",
-      "signing_input_hex": "000000126174656d2d686f73742d726f7574652d76310000016d7b226163636f756e745f6964223a22616363742d746573742d31222c226174656d5f6964223a22686f7374612d303030303030302d3161326233633464222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c2268656164223a7b2268617368223a2262656231383436396235383363316161393831623039646138656434363135333865613631373136393364333435663633313035633561623564306165613739222c22736571223a367d2c22686f73745f6964223a22686f73742d61222c226e6f6e6365223a2241414543417751464267634943516f4c4441304f4478415245684d554652595847426b6147787764486838222c22726f6f6d223a226173746174696f6e2d746573742d31222c2274797065223a226174656d2d686f73742d726f757465222c2276223a317d"
+      "signing_input_hex": "000000126174656d2d686f73742d726f7574652d76310000016d7b226163636f756e745f6964223a22616363742d746573742d31222c226174656d5f6964223a22686f7374612d303030303030302d3161326233633464222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c2268656164223a7b2268617368223a2263316431303661323734393365373133326563363337386465323232623136323265366561623234613735326131343230376633343731633166346661336135222c22736571223a367d2c22686f73745f6964223a22686f73742d61222c226e6f6e6365223a2241414543417751464267634943516f4c4441304f4478415245684d554652595847426b6147787764486838222c22726f6f6d223a226173746174696f6e2d746573742d31222c2274797065223a226174656d2d686f73742d726f757465222c2276223a317d"
     },
     {
       "chain": [
@@ -1484,12 +1484,12 @@
       ],
       "expect": {
         "head": {
-          "hash": "a659d582f83ee1406e088a0944564dd2b582b902d1411b889bd3c2ab7819f1be",
+          "hash": "f1ad4b75425ebc0be194ff5a85c795ec87449ee7460eabdc4705f91e494cf5fc",
           "seq": 7
         },
         "host_id": "host-a"
       },
-      "jcs": "{\"account_id\":\"acct-test-1\",\"atem_id\":\"hosta-0000000-1a2b3c4d\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"head\":{\"hash\":\"a659d582f83ee1406e088a0944564dd2b582b902d1411b889bd3c2ab7819f1be\",\"seq\":7},\"host_id\":\"host-a\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"room\":\"astation-test-1\",\"type\":\"atem-host-route\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"atem_id\":\"hosta-0000000-1a2b3c4d\",\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"head\":{\"hash\":\"f1ad4b75425ebc0be194ff5a85c795ec87449ee7460eabdc4705f91e494cf5fc\",\"seq\":7},\"host_id\":\"host-a\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"room\":\"astation-test-1\",\"type\":\"atem-host-route\",\"v\":1}",
       "label": "after_rekey",
       "message": {
         "op": "host_route",
@@ -1499,7 +1499,7 @@
             "atem_id": "hosta-0000000-1a2b3c4d",
             "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
             "head": {
-              "hash": "a659d582f83ee1406e088a0944564dd2b582b902d1411b889bd3c2ab7819f1be",
+              "hash": "f1ad4b75425ebc0be194ff5a85c795ec87449ee7460eabdc4705f91e494cf5fc",
               "seq": 7
             },
             "host_id": "host-a",
@@ -1508,13 +1508,13 @@
             "type": "atem-host-route",
             "v": 1
           },
-          "sig": "adRRcYKT_DQE0CsBvihEJePhXy0outO2pBYKUBQGMewqk1Cglmnwsab-BLyghlivfd3vDVIfBCQSzvP-jJxgCw"
+          "sig": "RKVp84GgiXuG8Hcas3oWJ78zWYfh-M9uKt2-PXdQYCS0S-9TorMi6pEuOofbmakqaOZzNZRTPywLTG9lljJEAA"
         },
         "type": "relay",
         "v": 1
       },
       "note": "host-a after H7_rekey_host_a, signed with its new key at head 7",
-      "signing_input_hex": "000000126174656d2d686f73742d726f7574652d76310000016d7b226163636f756e745f6964223a22616363742d746573742d31222c226174656d5f6964223a22686f7374612d303030303030302d3161326233633464222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c2268656164223a7b2268617368223a2261363539643538326638336565313430366530383861303934343536346464326235383262393032643134313162383839626433633261623738313966316265222c22736571223a377d2c22686f73745f6964223a22686f73742d61222c226e6f6e6365223a2241414543417751464267634943516f4c4441304f4478415245684d554652595847426b6147787764486838222c22726f6f6d223a226173746174696f6e2d746573742d31222c2274797065223a226174656d2d686f73742d726f757465222c2276223a317d"
+      "signing_input_hex": "000000126174656d2d686f73742d726f7574652d76310000016d7b226163636f756e745f6964223a22616363742d746573742d31222c226174656d5f6964223a22686f7374612d303030303030302d3161326233633464222c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c2268656164223a7b2268617368223a2266316164346237353432356562633062653139346666356138356337393565633837343439656537343630656162646334373035663931653439346366356663222c22736571223a377d2c22686f73745f6964223a22686f73742d61222c226e6f6e6365223a2241414543417751464267634943516f4c4441304f4478415245684d554652595847426b6147787764486838222c22726f6f6d223a226173746174696f6e2d746573742d31222c2274797065223a226174656d2d686f73742d726f757465222c2276223a317d"
     }
   ]
 }

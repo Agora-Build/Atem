@@ -742,7 +742,7 @@ fn fake_station_speaks_only_the_shared_builders() {
         origin: FS_ORIGIN.into(),
         feed_id: feed_id.clone(),
         cursor: 2,
-        results: vec![AckResult::Record {
+        results: vec![AckResult {
             record_id: revoke_id,
             effects: vec![
                 effect(EffectKind::Revocation, ApplicationResult::Applied),
@@ -1057,7 +1057,7 @@ fn fake_station_reset_mints_a_feed_and_snapshots_each_principals_state() {
     // ones; its revoke as it is.
     for (anew, old) in [(&snapshot[0], &cover), (&snapshot[1], &hold)] {
         assert_eq!(anew.action(), old.action());
-        assert_eq!(anew.feed(), Some((FS_ORIGIN, new_feed.as_str())));
+        assert_eq!(anew.feed(), (FS_ORIGIN, new_feed.as_str()));
         assert_ne!(anew.record_id(), old.record_id());
         assert!(anew.issued_at() > old.issued_at());
         assert_eq!(anew.signer(), &ControlSigner::Principal);
@@ -1079,23 +1079,22 @@ fn fake_station_reset_mints_a_feed_and_snapshots_each_principals_state() {
             feed_seq,
         })
     };
-    let seq = log.log.head().seq;
     let (mut fresh, mut seen) = (ControlState::new(&log.log), ControlState::new(&log.log));
     for (n, rec) in [&cover, &hold, &revoke].into_iter().enumerate() {
         seen = seen
-            .apply(rec, &log.log, at(&old_feed, n as u64 + 1), seq)
+            .apply(rec, &log.log, at(&old_feed, n as u64 + 1))
             .next;
     }
     for (n, rec) in snapshot.iter().enumerate() {
         let pos = at(&new_feed, n as u64 + 1);
-        let applied = fresh.apply(rec, &log.log, pos.clone(), seq);
+        let applied = fresh.apply(rec, &log.log, pos.clone());
         assert_eq!(
             applied.applied.record_result,
             ApplicationResult::Applied,
             "{n}"
         );
         fresh = applied.next;
-        let again = seen.apply(rec, &log.log, pos, seq);
+        let again = seen.apply(rec, &log.log, pos);
         assert_eq!(
             again.applied.record_result,
             ApplicationResult::Duplicate,

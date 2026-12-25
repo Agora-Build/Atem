@@ -24,7 +24,6 @@ mod support;
 use atem_client::control::RefusedCall;
 use atem_client::host_mail::ResultPlain;
 use atem_client::host_mail::mailbox::{MailboxDone, MailboxToStation, PutRefusal};
-use atem_client::membership::ProjectOp;
 use atem_client::session::host_work::WorkState;
 use atem_client::session::messages::Delivery;
 use serde_json::{Value, json};
@@ -128,9 +127,7 @@ impl Rig {
 
     /// [`Rig::start`] on the relay with Astation in the room (a paired
     /// host's only link), for admission: the sending host has an encryption key in the list (so
-    /// statuses go back to it) and shares project [`PROJECT`] with this
-    /// host, granting a task's ops; the route `backend` consents to
-    /// `project:hm` too. Admission runs.
+    /// statuses go back to it). Admission runs.
     fn admitting() -> Rig {
         Rig::build(Via::Relay, true)
     }
@@ -147,6 +144,12 @@ impl Rig {
     /// host: project [`PROJECT`] lists it too.
     fn admitting_two() -> Rig {
         Rig::build_with(Via::Relay, true, false, true)
+    }
+
+    /// [`Rig::start`] on the relay, the other host ([`OTHER_HOST`]) a
+    /// second sending host: project [`PROJECT`] lists it too.
+    fn start_two() -> Rig {
+        Rig::build_with(Via::Relay, false, false, true)
     }
 
     fn build(via: Via, admitting: bool) -> Rig {
@@ -171,22 +174,15 @@ impl Rig {
         if admitting {
             sender = sender.with_enc(&secret("host mail sender enc"));
             log.append(support::r9log::MAC, sender.enc_key_action());
-            let hosts: &[&str] = if two {
-                &[HOST, SENDER, OTHER_HOST]
-            } else {
-                &[HOST, SENDER]
-            };
-            log.append(
-                support::r9log::MAC,
-                atem_client::membership::project_set(
-                    PROJECT,
-                    hosts.iter().copied(),
-                    [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt],
-                    0,
-                )
-                .unwrap(),
-            );
         }
+        // The project that lets the sending host message this one
+        // (designs/projects.md §6): messaging on.
+        let hosts: &[&str] = if two {
+            &[HOST, SENDER, OTHER_HOST]
+        } else {
+            &[HOST, SENDER]
+        };
+        log.set_project(PROJECT, hosts, true);
         write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
         // The host's profile and route, its fake agent.
         let fake = sandbox.dir.path().join("fake");
@@ -221,7 +217,7 @@ env_file = {env:?}
 id = "backend"
 revision = 1
 profile_id = "backend"
-principals = [{mac:?}, "project:{PROJECT}"{local}]
+principals = [{mac:?}{local}]
 {results}
 "#,
                 folders = support::folders_toml(&sandbox.home),
@@ -1781,7 +1777,7 @@ fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_request_left_again_on_a_reread_holds_the_gate_until_read_again() {
-    let rig = Rig::start(Via::Relay);
+    let rig = Rig::start_two();
     let to = rig.receiver(1);
     let head = rig.log.log.head();
     let b = SenderHost::new(&rig.log, OTHER_HOST, 1, &secret("host mail other host"));
@@ -2071,8 +2067,11 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
     let record = support::delegated::record(&rig, &task);
     assert_eq!(record["principal"], format!("host:{SENDER}"));
     assert_eq!(
-        record["delegated"]["host"]["consent"],
-        format!("project:{PROJECT}")
+        (
+            &record["delegated"]["sender"]["kind"],
+            &record["delegated"]["sender"]["host_id"]
+        ),
+        (&json!("host"), &json!(SENDER))
     );
     let done = support::delegated::stored(&rig, &task);
     assert_eq!(
@@ -2263,19 +2262,18 @@ fn a_kill_after_admission_applies_nothing_twice() {
     assert!(rig.inbox().is_empty());
 }
 
-/// VII.B 30 at admission: a request opened before a revoke and a readmit
-/// of its sender (admission held meanwhile) is refused when admitted after
-/// them (`forbidden`: signed before the sender's current generation), and
-/// so is the same envelope read again after them, at its opening
-/// (`signed_at_head_before_generation`); a request signed after the
-/// readmit is admitted.
+/// VII.B 30 at admission (designs/projects.md §6): a request opened while
+/// its sender could message this host (admission held meanwhile) and
+/// admitted after their project's `messaging` was turned off is stored
+/// with its recipient refused (`forbidden`); an envelope read after it is
+/// refused at its opening (`no_messaging_project`); with messaging on again
+/// a request is admitted.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_request_signed_before_a_readmit_is_refused() {
-    use atem_client::membership::{host_sender_readmit, host_sender_revoke};
+fn a_request_opened_before_messaging_went_off_is_refused_at_its_admission() {
     let mut rig = Rig::admitting();
     rig.online();
     let to = rig.receiver(1);
@@ -2284,49 +2282,55 @@ fn a_request_signed_before_a_readmit_is_refused() {
     let early = rig.sender.message(&to, &["tag:nobody"], 1, "HM_EARLY");
     rig.put(&rig.sender.request_of(&to, before, &early));
     rig.within("opened", || rig.inbox().len() == 1);
-    rig.log.append(
-        support::r9log::MAC,
-        host_sender_revoke(SENDER, false, 0).unwrap(),
-    );
-    rig.log
-        .append(support::r9log::MAC, host_sender_readmit(SENDER, 0).unwrap());
+    rig.log.set_project(PROJECT, &[HOST, SENDER], false);
     rig.station().set_log(&rig.log);
     let head = rig.log.log.head().seq;
-    rig.within("the readmit applied", || {
+    rig.within("messaging off applied", || {
         rig.dump()["membership"]["head"]["seq"].as_u64() == Some(head)
     });
     std::fs::remove_file(rig.faults().join("hold_admission")).unwrap();
-    rig.until_status("the early request refused", |s| {
-        *s == ResultPlain::Refusal {
-            object_id: early.message_id.clone(),
-            refused: "forbidden".into(),
+    let status = rig.until_status(
+        "the early request's status",
+        |s| matches!(s, ResultPlain::Status { message_id, .. } if *message_id == early.message_id),
+    );
+    let ResultPlain::Status { recipients, .. } = status else {
+        unreachable!()
+    };
+    assert_eq!(
+        recipients[0].delivery,
+        Delivery::Refused {
+            code: "forbidden".into()
         }
-    });
-    assert!(!rig.has_message(&early.message_id));
-    // The same bytes again: refused at their opening, unreported.
-    let replay = rig.sender.message(&to, &["tag:nobody"], 1, "HM_REPLAY");
-    rig.put(&rig.sender.request_of(&to, before, &replay));
+    );
+    assert!(rig.tasks_of(&early.message_id).is_empty());
+    // An envelope read now: refused at its opening.
+    let late = rig.sender.message(&to, &["tag:nobody"], 1, "HM_LATE");
+    rig.put(&rig.sender.request_of(&to, before, &late));
     rig.within("refused", || {
         rig.refused()
-            .contains(&("signed_at_head_before_generation".into(), false))
+            .iter()
+            .any(|(reason, _)| reason == "no_messaging_project")
     });
+    assert!(!rig.has_message(&late.message_id));
+    rig.log.set_project(PROJECT, &[HOST, SENDER], true);
+    rig.station().set_log(&rig.log);
     let fresh = rig.sender.message(&to, &["tag:nobody"], 1, "HM_FRESH");
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &fresh));
     rig.within("admitted", || rig.has_message(&fresh.message_id));
 }
 
-/// VII.B 28: the Station withholds the sending host's `host_sender_revoke`
-/// (it keeps serving the list before it) and keeps delivering its
-/// envelopes; the Mac connects to this host and carries the entry on its
-/// channel. The host applies it: the sender's queued task is `cancelled`,
-/// `sender revoked`, and its envelopes are refused (`revoked_sender`).
+/// VII.B 28: the Station withholds the entry that turns the project's
+/// `messaging` off (it keeps serving the list before it) and keeps
+/// delivering the sending host's envelopes; the Mac connects to this host
+/// and carries the entry on its channel. The host applies it: the
+/// sender's queued task is `failed`, `sender's authorization narrowed`,
+/// and its envelopes are refused (`no_messaging_project`).
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_withheld_revoke_carried_by_a_native_cancels_and_refuses() {
-    use atem_client::membership::host_sender_revoke;
+fn a_withheld_project_entry_carried_by_a_native_stops_and_refuses() {
     use support::delegated::{Dev, HostIds};
     use support::r9::Router;
     let mut rig = Rig::admitting();
@@ -2337,14 +2341,12 @@ fn a_withheld_revoke_carried_by_a_native_cancels_and_refuses() {
     let before = rig.log.log.head();
     let message = rig
         .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_REVOKED");
+        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_STOPPED");
     rig.put(&rig.sender.request_of(&to, before, &message));
     let task = task_of(&message, &sid);
     rig.within("admitted", || !rig.tasks_of(&message.message_id).is_empty());
-    let entry = rig.log.append(
-        support::r9log::MAC,
-        host_sender_revoke(SENDER, false, 0).unwrap(),
-    );
+    rig.log.set_project(PROJECT, &[HOST, SENDER], false);
+    let entry = rig.log.entries.last().unwrap().object().to_json();
     let ids = HostIds {
         account: ACCOUNT,
         host: HOST,
@@ -2352,109 +2354,17 @@ fn a_withheld_revoke_carried_by_a_native_cancels_and_refuses() {
     let mut r = Router::on(&rig.astation, rig.link());
     let mut mac = Dev::new_via(&mut r, "direct", ids, &rig.log, support::r9log::MAC, false);
     mac.carry(&mut r, &[entry]);
-    support::delegated::wait_stored(&rig, &task, "cancelled", "sender revoked");
+    support::delegated::wait_stored(&rig, &task, "failed", "sender's authorization narrowed");
     let late = rig
         .sender
         .message(&to, &[&format!("atem:{HOST}")], 1, "HM_LATE");
     rig.put(&rig.sender.request_of(&to, before, &late));
     rig.within("refused", || {
-        rig.refused().contains(&("revoked_sender".into(), false))
+        rig.refused()
+            .iter()
+            .any(|(reason, _)| reason == "no_messaging_project")
     });
     assert!(!rig.has_message(&late.message_id));
-}
-
-/// Host-work-v1 §11.4 wire rules 3 to 6 and 9 (design II.3.1, "Reporting
-/// a revoke as applied"): a `host_sender_revoke` of the sending host, with
-/// `interrupt_running`, that the Station's device list carries to this
-/// host reaches the fake Station, once host-work wrote its effects (the
-/// sender's queued task `cancelled`, `sender revoked`), as an entry-form
-/// result: the entry's `seq` and `entry_hash`, host-work's applied
-/// device-list `seq` (at least the entry's), the revocation and the
-/// interrupt `applied`, in a `control_ack` under the host's claim naming
-/// the host's own Station's feed and its cursor there. The reference
-/// ledger takes it (no refusal; an entry counts nothing there: no Portal
-/// report, no re-sign alert).
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
-)]
-fn a_host_sender_revoke_reaches_the_station_as_an_entry_result() {
-    use atem_client::control::{AckResult, ApplicationResult, EffectKind};
-    use atem_client::membership::host_sender_revoke;
-    let mut rig = Rig::admitting();
-    rig.online();
-    let sid = rig.launch();
-    let to = rig.receiver(1);
-    rig.fault("hold_host_work");
-    let before = rig.log.log.head();
-    let message = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_EACK");
-    rig.put(&rig.sender.request_of(&to, before, &message));
-    let task = task_of(&message, &sid);
-    rig.within("admitted", || !rig.tasks_of(&message.message_id).is_empty());
-    rig.log.append(
-        support::r9log::MAC,
-        host_sender_revoke(SENDER, true, 0).unwrap(),
-    );
-    rig.station().set_log(&rig.log);
-    let seq = rig.log.log.head().seq;
-    support::delegated::wait_stored(&rig, &task, "cancelled", "sender revoked");
-    let mut found = None;
-    rig.within("the entry's result at the Station", || {
-        found = rig.station().acks_sent().into_iter().find_map(|ack| {
-            let result = ack
-                .results
-                .iter()
-                .find(|r| matches!(r, AckResult::Entry { entry, .. } if entry.seq == seq))
-                .cloned()?;
-            Some((ack, result))
-        });
-        found.is_some()
-    });
-    let (ack, result) = found.unwrap();
-    let station = rig.station();
-    assert_eq!(
-        (
-            ack.account_id.as_str(),
-            ack.genesis_hash,
-            ack.host_id.as_str(),
-            ack.host_trust_gen
-        ),
-        (ACCOUNT, rig.log.genesis_hash(), HOST, 1)
-    );
-    assert_eq!(
-        (ack.origin.as_str(), ack.feed_id.as_str(), ack.cursor),
-        (station.origin(), station.feed_id(), 0),
-        "the host's own Station's feed and cursor"
-    );
-    let AckResult::Entry {
-        entry,
-        applied_seq,
-        effects,
-    } = result
-    else {
-        unreachable!()
-    };
-    assert_eq!(entry.entry_hash, rig.log.log.entry(seq).unwrap().hash());
-    assert!(applied_seq >= seq, "applied_seq {applied_seq}, entry {seq}");
-    assert_eq!(
-        effects
-            .iter()
-            .map(|e| (e.effect, e.result, e.why.is_some()))
-            .collect::<Vec<_>>(),
-        [
-            (EffectKind::Revocation, ApplicationResult::Applied, false),
-            (EffectKind::Interrupt, ApplicationResult::Applied, false),
-        ]
-    );
-    assert!(
-        station.ack_refusals().is_empty(),
-        "{:?}",
-        station.ack_refusals()
-    );
-    assert!(station.acks().pending_reports().is_empty());
 }
 
 /// Host-work-v1 §11.2, §11.5 (Astation's ask, #120 comment 7028723996),
@@ -3084,27 +2994,24 @@ fn a_reply_from_another_host_is_delivered_and_shown() {
     );
 }
 
-/// The other host is revoked as a sender after this host sent to it: its
-/// status is still recorded, its reply is kept as data, never delivered,
-/// and `atem message status` says why.
+/// The project the two hosts share stops messaging after this host sent
+/// to the other (designs/projects.md §6): its status is still recorded,
+/// its reply is kept as data, never delivered, and `atem message status`
+/// says why.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_reply_from_a_host_revoked_meanwhile_is_kept_as_data() {
-    use atem_client::membership::host_sender_revoke;
+fn a_reply_from_a_host_it_may_no_longer_message_is_kept_as_data() {
     let mut rig = Rig::sending();
     rig.online();
     let _sid = rig.launch();
-    let (id, recipient, task) = rig.send_to_other("HM_TO_REVOKED");
-    rig.log.append(
-        support::r9log::MAC,
-        host_sender_revoke(SENDER, false, 0).unwrap(),
-    );
+    let (id, recipient, task) = rig.send_to_other("HM_TO_MUTED");
+    rig.log.set_project(PROJECT, &[HOST, SENDER], false);
     rig.station().set_log(&rig.log);
     let head = rig.log.log.head().seq;
-    rig.within("the revoke applied", || {
+    rig.within("messaging off applied", || {
         rig.dump()["membership"]["head"]["seq"].as_u64() == Some(head)
     });
     rig.answer_back(&id, &recipient, &task, "HM_KEPT");
@@ -3114,7 +3021,7 @@ fn a_reply_from_a_host_revoked_meanwhile_is_kept_as_data() {
         &[
             format!("    {task}  completed  turn done; its final answer is the reply"),
             format!("      reply {result_id}: HM_KEPT"),
-            "      result not delivered: sender revoked".into(),
+            "      result not delivered: no project with messaging holds both hosts".into(),
         ],
     );
     let delivery = delivery_id(&id, &task);
@@ -3133,18 +3040,18 @@ fn a_reply_from_a_host_revoked_meanwhile_is_kept_as_data() {
 
 /// VII.B 25, per entry (the owner's decision, 2026-11-22; host-work-v1
 /// §11.6, "Project entries are judged per entry"): the sending host's task
-/// is admitted and queued (host-work's scheduling held), then a narrowing
-/// of their project and its restore reach the host together from the
-/// Station. The task fails at the narrowing, `sender's authorization
-/// narrowed`, never runs once scheduling is back, and its status says
-/// `failed`; a request sent after the restore is admitted and runs.
+/// is admitted and queued (host-work's scheduling held), then their
+/// project's `messaging` turned off and on again reach the host together
+/// from the Station. The task fails at the first entry, `sender's
+/// authorization narrowed`, never runs once scheduling is back, and its
+/// status says `failed`; a request sent after the second is admitted and
+/// runs.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_narrowing_and_its_restore_read_together_fail_the_queued_task() {
-    use atem_client::membership::project_set;
+fn messaging_off_and_on_again_read_together_fail_the_queued_task() {
     let mut rig = Rig::admitting();
     rig.online();
     let sid = rig.launch();
@@ -3156,13 +3063,8 @@ fn a_narrowing_and_its_restore_read_together_fail_the_queued_task() {
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &message));
     let task = task_of(&message, &sid);
     rig.within("admitted", || !rig.tasks_of(&message.message_id).is_empty());
-    let ops = |ops: &[ProjectOp]| project_set(PROJECT, [HOST, SENDER], ops.iter().copied(), 0);
-    rig.log
-        .append(support::r9log::MAC, ops(&[ProjectOp::Message]).unwrap());
-    rig.log.append(
-        support::r9log::MAC,
-        ops(&[ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt]).unwrap(),
-    );
+    rig.log.set_project(PROJECT, &[HOST, SENDER], false);
+    rig.log.set_project(PROJECT, &[HOST, SENDER], true);
     rig.station().set_log(&rig.log);
     let head = rig.log.log.head().seq;
     rig.within("the restore committed", || {
