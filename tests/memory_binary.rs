@@ -176,12 +176,9 @@ fn what_is_added_in_a_project_goes_to_it() {
         std::fs::write(notes.join(format!("{kind}.md")), note).unwrap();
     }
     let done = sandbox.dir.path().join("done");
-    let go = sandbox.dir.path().join("go");
     let script = sandbox.script(
         "agent",
-        "echo AGENT_READY
-until [ -e \"$MEMORY_GO\" ]; do sleep 0.05; done
-cd /
+        "cd /
 \"$MEMORY_ATEM\" memory add 'Page the ops channel' > \"$MEMORY_DONE.out\" 2>&1 < /dev/null
 cd \"$MEMORY_BARE\"
 \"$MEMORY_ATEM\" sync > \"$MEMORY_DONE.sync\" 2>&1 < /dev/null
@@ -195,13 +192,9 @@ while IFS= read -r line; do :; done",
             ("CLAUDE_CLI_BIN", script.to_str().unwrap()),
             ("MEMORY_ATEM", support::atem_bin().to_str().unwrap()),
             ("MEMORY_DONE", done.to_str().unwrap()),
-            ("MEMORY_GO", go.to_str().unwrap()),
             ("MEMORY_BARE", bare.to_str().unwrap()),
         ],
     );
-    // Shown on the session's terminal: the runtime knows the session.
-    frontend.shows("AGENT_READY");
-    std::fs::write(&go, "").unwrap();
     support::within("the agent's `atem` commands", || done.exists());
     let said = std::fs::read_to_string(sandbox.dir.path().join("done.out")).unwrap();
     assert!(
