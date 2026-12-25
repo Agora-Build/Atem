@@ -5097,7 +5097,7 @@ fun main(args: Array<String>) {
         for (c in cust["request_checks"].arr()) {
             val name = c["name"].s()
             val r = custRequest(c["request"].s())
-            val mode = when (c["mode"].s()) { "prompt" -> UnlockMode.PROMPT; "stale" -> UnlockMode.STALE; else -> UnlockMode.AUTO }
+            val mode = if (c["mode"].s() == "prompt") UnlockMode.PROMPT else UnlockMode.STALE
             val now = custodianNow(c["custodian_wall"].l().toULong(), c["custodian_high_water"].l().toULong())
             val expect = c["expect"]
             try {

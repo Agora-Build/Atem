@@ -6063,7 +6063,7 @@ final class ConformanceTests: XCTestCase {
             for c in a(cust["request_checks"]).map(o) {
                 let name = s(c["name"])
                 let r = custRequest(s(c["request"]))
-                let mode: UnlockMode = s(c["mode"]) == "prompt" ? .prompt : (s(c["mode"]) == "stale" ? .stale : .auto)
+                let mode: UnlockMode = s(c["mode"]) == "prompt" ? .prompt : .stale
                 let now = custodianNow(wallMs: u(c["custodian_wall"]), highWaterMs: u(c["custodian_high_water"]))
                 let expect = o(c["expect"])
                 do {

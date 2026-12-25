@@ -13,6 +13,9 @@
 //!   order ([`check_request`]), its [`DeniedCode`]s and the [`Verdict`]
 //!   with the confirmations the owner gives; a custodian on a frozen list
 //!   releases nothing;
+//! - [`auto`]: whether a custodian's app grants a request by itself
+//!   ([`check_request_auto`]: checks 1 to 6, then the five conditions of an
+//!   automatic unlock, the first that fails named in [`AskPerson`]);
 //! - [`grant`]: `atem-unlock-grant-v2` ([`UnlockGrantV2`]), its wire
 //!   ([`GrantWire`]), the custodian's builder ([`UnlockGrantRequest`],
 //!   [`sign_unlock_grant`]) and the host's acceptance, steps 1 to 4 at its
@@ -29,6 +32,7 @@
 //! Every Atem reading here, for Astation's agreement, is marked where it is
 //! made.
 pub mod ask;
+pub mod auto;
 pub mod check;
 pub mod grant;
 pub mod request;
@@ -38,6 +42,7 @@ pub mod window;
 pub use ask::{
     Ask, AskedBy, MachineProof, MachineRefusal, machine_proof_input, verify_machine_proof,
 };
+pub use auto::{AskPerson, AutoEvidence, AutoUnlock, check_request_auto};
 pub use check::{
     CheckedRequest, Confirmation, DeniedCode, HeldKid, Mode, REQUEST_WINDOW_MS, RequestRefusal,
     Verdict, check_request,

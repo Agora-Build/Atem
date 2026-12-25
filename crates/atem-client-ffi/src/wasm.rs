@@ -5872,6 +5872,7 @@ impl CheckedUnlockRequest {
     pub fn custodian(&self) -> String {
         self.0.custodian()
     }
+    /// `"prompt"`, `"stale"`, or `undefined` for an automatic unlock.
     pub fn mode(&self) -> JsResult<JsValue> {
         to_js(&self.0.mode())
     }
@@ -5886,7 +5887,7 @@ impl CheckedUnlockRequest {
 }
 
 /// A custodian's checks of an unlock request (`unlock_check_request`);
-/// `mode` `"prompt"`, `"stale"` or `"auto"`. A refusal throws `kind:
+/// `mode` `"prompt"` or `"stale"`. A refusal throws `kind:
 /// "custody"` with `denied`, the answer to send.
 #[wasm_bindgen(js_name = unlockCheckRequest)]
 #[allow(clippy::too_many_arguments)]
@@ -5907,7 +5908,7 @@ pub fn unlock_check_request(
             statement,
             signature,
             ms(now_ms)?,
-            io_name(mode, "mode (prompt, stale or auto)")?,
+            io_name(mode, "mode (prompt or stale)")?,
         ),
     )?))
 }

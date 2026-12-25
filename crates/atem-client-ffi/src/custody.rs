@@ -913,16 +913,13 @@ io_record! {
 }
 
 io_unit_enum! {
-    /// How the custodian means to release: asking the owner, through the
-    /// stale-key confirmation the owner chose for a copy beyond W, or by a
-    /// policy auto-unlock (build step 7's; never beyond W). `Auto` isn't
-    /// built yet: its verdict (`AutoRelease`) lists no confirmation, but a
-    /// grant's `sign_request()` still says `fresh_confirmation: true` until
-    /// step 7 defines how a policy release signs.
+    /// How the custodian asks the owner: for the grant, or through the
+    /// stale-key confirmation the owner chose for a copy beyond W. An
+    /// automatic unlock is no mode of the app's: `unlock_check_request_auto`
+    /// decides it.
     pub enum UnlockMode {
         Prompt,
         Stale,
-        Auto,
     }
 }
 
@@ -961,7 +958,8 @@ io_data_enum! {
         /// A copy beyond W, through the stale-key path: the fresh
         /// confirmation, then the stale-key one with these facts.
         StaleKeyPrompt { stale_key: UnlockStaleKey },
-        /// A policy auto-unlock inside W: no confirmation.
+        /// An automatic unlock, every condition of it met
+        /// (`unlock_check_request_auto`): no confirmation.
         AutoRelease,
     }
 }
@@ -1062,7 +1060,6 @@ fn mode_of(m: UnlockMode) -> Mode {
     match m {
         UnlockMode::Prompt => Mode::Prompt,
         UnlockMode::Stale => Mode::Stale,
-        UnlockMode::Auto => Mode::Auto,
     }
 }
 
@@ -1070,7 +1067,6 @@ fn mode_info(m: Mode) -> UnlockMode {
     match m {
         Mode::Prompt => UnlockMode::Prompt,
         Mode::Stale => UnlockMode::Stale,
-        Mode::Auto => UnlockMode::Auto,
     }
 }
 
@@ -1271,18 +1267,18 @@ pub fn unlock_info(
     ))
 }
 
-/// A request every check of a custodian passed (`unlock_check_request`):
-/// its verdict and the confirmations the owner gives, and what the grant
-/// needs. Only the checks make one.
+/// A request every check of a custodian passed (`unlock_check_request`,
+/// `unlock_check_request_auto`): its verdict and the confirmations the owner
+/// gives, and what the grant needs. Only the checks make one.
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct CheckedUnlockRequest {
-    checked: CheckedRequest,
+    pub(crate) checked: CheckedRequest,
 }
 
 /// The copy a custodian holds, read strictly from the object it read (or a
 /// handoff carried); a held copy that doesn't read is the app's error,
 /// `Custody{malformed}`.
-fn held_of(held_json: Option<&str>) -> Result<Option<core::CustodyBody>> {
+pub(crate) fn held_of(held_json: Option<&str>) -> Result<Option<core::CustodyBody>> {
     held_json
         .map(|text| Ok(object_of(text)?.body().clone()))
         .transpose()
@@ -1294,7 +1290,7 @@ fn held_of(held_json: Option<&str>) -> Result<Option<core::CustodyBody>> {
 /// copy its read accepted, or the one a handoff carried: none if it holds
 /// none); the request's exact `statement` and unlock-auth `signature`
 /// (`unlock_pending`'s); its clock `now_ms` (`custodian_now`); how it means
-/// to release (`mode`). Refused `Custody{code, detail, denied}`, `denied`
+/// to ask the owner (`mode`). Refused `Custody{code, detail, denied}`, `denied`
 /// the answer to send as it is (`not_a_custodian`, also on a frozen list;
 /// `bad_request`; `no_custody`; `storage_kid_not_current` with `held`;
 /// `time`; `copy_too_old`): each is recorded by the host and never ends the
@@ -1347,8 +1343,9 @@ impl CheckedUnlockRequest {
         self.checked.custodian().into()
     }
 
-    pub fn mode(&self) -> UnlockMode {
-        mode_info(self.checked.mode())
+    /// The mode it was checked with; none for an automatic unlock.
+    pub fn mode(&self) -> Option<UnlockMode> {
+        self.checked.mode().map(mode_info)
     }
 
     pub fn verdict(&self) -> UnlockVerdict {
@@ -1566,17 +1563,21 @@ impl UnlockGrantRequest {
     }
 
     /// What `key_id` signs: purpose `UnlockGrant` (a fresh confirmation
-    /// every time), `label` `atem-unlock-grant-v2`, `input` the statement
-    /// itself, `body_json` the statement's fields with the `confirmations`
-    /// the provider asks, in order, and for a stale-key prompt the
-    /// `stale_key` facts (`days`, `host`, `date`) its second confirmation
-    /// states. `fresh_confirmation` stays true for an `Auto` verdict too
-    /// (its `confirmations` empty): auto-unlock isn't built (build step 7).
+    /// every time), or `UnlockGrantRoutine` (none) for an automatic unlock
+    /// (`AutoRelease`), `label` `atem-unlock-grant-v2`, `input` the
+    /// statement itself, `body_json` the statement's fields with the
+    /// `confirmations` the provider asks, in order (`[]` for an automatic
+    /// unlock), and for a stale-key prompt the `stale_key` facts (`days`,
+    /// `host`, `date`) its second confirmation states.
     pub fn sign_request(&self) -> SignRequest {
+        let purpose = match self.request.verdict() {
+            Verdict::AutoRelease => SigningPurpose::UnlockGrantRoutine,
+            Verdict::Prompt | Verdict::StaleKeyPrompt(_) => SigningPurpose::UnlockGrant,
+        };
         SignRequest {
             key_id: self.key_id.clone(),
-            purpose: SigningPurpose::UnlockGrant,
-            fresh_confirmation: SigningPurpose::UnlockGrant.needs_fresh_confirmation(),
+            purpose,
+            fresh_confirmation: purpose.needs_fresh_confirmation(),
             label: atem_client::SignLabel::UnlockGrantV2.as_str().into(),
             input: self.request.bytes().to_vec(),
             body_json: Some(self.body_json()),
@@ -1675,10 +1676,11 @@ pub trait CustodianClock: Send + Sync {
 }
 
 /// `request` signed at once through the app's provider, then finished: the
-/// provider is asked (the `sign_request()`, purpose `UnlockGrant`, a fresh
-/// confirmation every time; it asks `body_json`'s confirmations in order
-/// and returns the signature only once each was given) only when
-/// `confirmed` are the verdict's; once it returned, `log` (the app's live
+/// provider is asked (the `sign_request()`: purpose `UnlockGrant`, a fresh
+/// confirmation every time, or `UnlockGrantRoutine`, none, for an automatic
+/// unlock; it asks `body_json`'s confirmations in order and returns the
+/// signature only once each was given) only when `confirmed` are the
+/// verdict's; once it returned, `log` (the app's live
 /// list) and `clock` are read, and `finish` runs at them, so a host removed
 /// during the prompt is never released to. `Custody{cancelled}` when the
 /// owner declined (`ProviderError.Cancelled`: answer nothing, the unlock
