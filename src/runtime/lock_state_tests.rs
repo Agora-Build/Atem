@@ -17,7 +17,20 @@ struct Agent {
     runs: bool,
     unreachable: bool,
     open: Option<Opening>,
+    /// A grant it takes before it says its status.
+    granted: Option<(CredPaths, Opening)>,
     asked: Vec<String>,
+}
+
+impl Agent {
+    /// A custodian's grant opens the keys: one for the whole host ends the
+    /// lock by command first (`custody_grant::finish`).
+    fn open(&mut self, paths: &CredPaths, open: Opening) {
+        if open.sessions.is_none() {
+            host_lock::update(paths, |kept| kept.command_since = None).unwrap();
+        }
+        self.open = Some(open);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -29,8 +42,11 @@ impl CredAgentApi for Fake {
     }
 
     fn status(&self) -> anyhow::Result<AgentStatus> {
-        let agent = self.0.lock().unwrap();
+        let mut agent = self.0.lock().unwrap();
         anyhow::ensure!(!agent.unreachable, "no answer");
+        if let Some((paths, open)) = agent.granted.take() {
+            agent.open(&paths, open);
+        }
         Ok(AgentStatus {
             unlocked: agent.open.is_some(),
             open: agent.open.clone(),
@@ -78,6 +94,14 @@ impl AgentSource for Fake {
 
     fn pid(&self) -> Option<u32> {
         None
+    }
+}
+
+fn opening(since: u64, sessions: Option<&[&str]>) -> Opening {
+    Opening {
+        since,
+        by: Some(MAC.into()),
+        sessions: sessions.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
     }
 }
 
@@ -146,11 +170,14 @@ impl Rig {
 
     /// A custodian's grant opened the keys at `since`.
     fn grant(&mut self, since: u64, sessions: Option<&[&str]>) {
-        self.agent.0.lock().unwrap().open = Some(Opening {
-            since,
-            by: Some(MAC.into()),
-            sessions: sessions.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
-        });
+        let open = opening(since, sessions);
+        self.agent.0.lock().unwrap().open(&self.paths, open);
+    }
+
+    /// `atem cred lock` at `since`, which has the agent wipe its keys too.
+    fn command(&mut self, since: u64) {
+        host_lock::update(&self.paths, |kept| kept.command_since = Some(since)).unwrap();
+        self.agent.0.lock().unwrap().open = None;
     }
 
     fn asked(&self) -> Vec<String> {
@@ -295,15 +322,18 @@ fn a_lock_by_command_holds_until_a_whole_host_grant_after_it() {
     let mut rig = Rig::new();
     rig.grant(150, None);
     rig.turn();
-    // The command writes it, then locks the agent itself.
-    host_lock::update(&rig.paths, |kept| kept.command_since = Some(180)).unwrap();
-    rig.agent.0.lock().unwrap().open = None;
+    rig.command(180);
     assert!(rig.turn().shut);
     assert_eq!(rig.cred(), "locked command 180 - 0");
 
     // Over a restart too, and when the command didn't reach the agent.
     rig.restart(300);
-    rig.grant(150, None);
+    assert_eq!(
+        rig.cred(),
+        "locked command 180 - 0",
+        "before its first look"
+    );
+    rig.agent.0.lock().unwrap().open = Some(opening(150, None));
     assert!(rig.turn().shut);
     assert_eq!(rig.asked(), ["lock"]);
     assert_eq!(rig.cred(), "locked command 180 - 0");
@@ -325,6 +355,79 @@ fn a_lock_by_command_holds_until_a_whole_host_grant_after_it() {
     rig.turn();
     assert_eq!(rig.cred(), format!("unlocked grant 500 {MAC} 2"));
     assert_eq!(host_lock::load(&rig.paths).command_since, None);
+}
+
+#[test]
+fn no_clock_decides_what_a_grant_opens() {
+    let mut rig = Rig::new();
+    rig.turn();
+    // Locked while the clock was fast; the owner approves once it is right.
+    rig.command(5000);
+    rig.turn();
+    rig.now = 1000;
+    rig.grant(1100, None);
+    assert_eq!(rig.turn(), Passed::default());
+    assert_eq!(rig.cred(), format!("unlocked grant 1100 {MAC} 0"));
+    assert_eq!(rig.asked(), Vec::<String>::new());
+
+    // A lock after it holds, though its clock says it came before.
+    rig.command(900);
+    assert!(rig.turn().shut);
+    assert_eq!(rig.cred(), "locked command 900 - 0");
+
+    // The grant comes while the turn is under way, its agent asked last.
+    let open = opening(950, None);
+    rig.agent.0.lock().unwrap().granted = Some((rig.paths.clone(), open));
+    rig.turn();
+    assert_eq!(rig.cred(), format!("unlocked grant 950 {MAC} 0"));
+    assert_eq!(rig.asked(), Vec::<String>::new());
+}
+
+#[test]
+fn a_lock_by_command_ends_what_is_open_for_sessions() {
+    let mut rig = Rig::new();
+    rig.command(180);
+    rig.turn();
+    rig.grant(400, Some(&[S1]));
+    rig.turn();
+    // A second one, which didn't reach the agent.
+    host_lock::update(&rig.paths, |kept| kept.command_since = Some(300)).unwrap();
+    assert!(rig.turn().shut);
+    assert_eq!(rig.asked(), ["lock"]);
+    assert_eq!(rig.cred(), "locked command 300 - 0");
+}
+
+#[test]
+fn a_statement_is_answered_once_the_keys_are_known_to_be_shut() {
+    let mut rig = Rig::new();
+    rig.grant(150, None);
+    rig.turn();
+    let lock = rig.log.host_lock(MAC, HOST, 3, (true, true));
+    rig.agent.0.lock().unwrap().unreachable = true;
+    rig.holder.statement(lock, Some(Caller::Client(1)));
+    assert_eq!(rig.turn(), Passed::default(), "nobody knows yet");
+    assert_eq!(rig.cred(), format!("unlocked grant 150 {MAC} 0"));
+
+    rig.agent.0.lock().unwrap().unreachable = false;
+    let passed = rig.turn();
+    let answers = [(Caller::Client(1), Answer::Counter(3))];
+    assert_eq!(passed.answers, answers);
+    assert!(passed.shut && passed.ends_unlocks);
+    assert!(rig.cred().starts_with("locked manager "), "{}", rig.cred());
+    assert_eq!(rig.turn(), Passed::default(), "each once");
+}
+
+#[test]
+fn a_runtime_that_starts_ends_no_unlock_for_the_lock_it_finds() {
+    let mut rig = Rig::new();
+    let lock = rig.log.host_lock(MAC, HOST, 3, (true, true));
+    rig.give(lock);
+    let locked = rig.cred();
+    rig.restart(500);
+    assert_eq!(rig.cred(), locked, "before its first look");
+    // One the owner opened meanwhile waits for the clearing statement.
+    assert_eq!(rig.turn(), Passed::default());
+    assert_eq!(rig.cred(), locked);
 }
 
 #[test]
@@ -408,16 +511,48 @@ fn a_removed_host_locks_and_deletes_its_keys_and_names() {
     assert_eq!(rig.cred(), "locked removed 800 - 0");
     assert!(files.iter().all(|file| !file.exists()));
 
-    // The keys go only once the agent let go of them.
+    assert!(!rig.turn().shut);
+    assert_eq!(rig.cred(), "locked removed 800 - 0", "its first time stays");
+
+    // Done once, it isn't done at every look; once more when the runtime
+    // starts, and for the next removal of a host paired again.
     let files = on_disk(&rig);
+    rig.turn();
+    assert!(files.iter().all(|file| file.exists()));
+    rig.restart(900);
+    rig.turn();
+    assert!(files.iter().all(|file| !file.exists()));
+    rig.removed = false;
+    let files = on_disk(&rig);
+    rig.turn();
+    assert!(files.iter().all(|file| file.exists()));
+    rig.removed = true;
+    rig.turn();
+    assert!(files.iter().all(|file| !file.exists()));
+}
+
+#[test]
+fn a_removed_hosts_keys_go_once_the_agent_let_go_of_them_and_the_disk_lets_them() {
+    let mut rig = Rig::new();
+    rig.grant(150, None);
+    rig.turn();
+    let files = on_disk(&rig);
+    rig.removed = true;
+    rig.now = 800;
     rig.agent.0.lock().unwrap().unreachable = true;
-    rig.now = 900;
     rig.turn();
     assert!(files.iter().all(|file| file.exists()));
     rig.agent.0.lock().unwrap().unreachable = false;
+
+    // A folder in a file's place can't be removed: tried again until it is.
+    std::fs::remove_file(&files[0]).unwrap();
+    std::fs::create_dir(&files[0]).unwrap();
+    assert!(rig.turn().shut);
+    assert_eq!(rig.cred(), "locked removed 800 - 0", "it is locked already");
+    assert!(files[1].exists());
+    std::fs::remove_dir(&files[0]).unwrap();
     rig.turn();
     assert!(files.iter().all(|file| !file.exists()));
-    assert_eq!(rig.cred(), "locked removed 800 - 0", "its first time stays");
 }
 
 #[test]

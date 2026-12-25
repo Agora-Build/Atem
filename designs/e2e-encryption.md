@@ -1039,6 +1039,8 @@ Policy:
   lock statement the host applied, and a lock by command. While that
   statement has `locked` set, the agent refuses every grant
   (`locked_by_manager`) and the runtime asks the Station for a newer one.
+  The agent itself removes the lock by command when it accepts a grant for
+  the whole host; one still in the file means locked. No times are compared.
 
 ```mermaid
 flowchart TD
@@ -1668,7 +1670,7 @@ once; the first valid grant wins.
     hinted at the next pass, a demoted one no more; the resolved hint at
     the request's expiry or the run's end, both of a retry's). Session-v1
     R9.9 and R9.15, "The host".
-- **An unlock's paths** (`atem cred unlock`, a session's, or one a manager's
+- **An unlock's paths** (`atem cred unlock`'s, a session's, or one a manager's
   app began with `unlock_begin`).
   - It asks every custodian through the hints.
   - When the paired Astation is a custodian at the committed head and
@@ -5308,7 +5310,8 @@ for Astation's confirmation):
   its first refresh of an adopted session reads them again (one fetch-log
   entry per row).
 - **`atem cred lock`** writes the lock by command to `cred/host_lock.json`,
-  locks the keys, then sends a running runtime `cred_lock` (never starting one; it waits up to 5 s for `Credentials
+  locks the keys and writes it again (a grant that the agent accepted in
+  between removed it), then sends a running runtime `cred_lock` (never starting one; it waits up to 5 s for `Credentials
   dropped`), which sends every `credentials` session's worker an unasked
   `credential_refused` `cred_locked`: the credential goes at once, and an
   answer to a refresh asked before it is ignored, so a resolve that finished
@@ -5607,9 +5610,9 @@ an unlock (bounded, `check: "unlocking"`) or refuse at once with
 `cred_locked`?
 - Answer: refuse at once with `cred_locked`; the detail names `atem cred
   unlock`. An unlock prompt should be the owner's own act ("An unexpected
-  prompt is the alarm", "Unlock policy"), and today's unlock runs as an
-  Astation operation on the link to the home Astation, one at a time and up
-  to 300 s, which a launch would hold. The launching app shows the refusal
+  prompt is the alarm", "Unlock policy"), and an unlock waits up to 300 s
+  for a custodian (one is open at a time for the whole host, and one for
+  each session), which a launch would hold. The launching app shows the refusal
   and launches again after the unlock. Astation shows `cred_locked` naming
   `atem cred unlock` on that host, doesn't retry on its own, and the user
   launches again (agreed, #236 7671136081).
@@ -5627,8 +5630,8 @@ forces a re-unlock on every host after the upgrade, or add ops to v2?
   unknown op as malformed, which the client already turns into "run `atem
   cred lock`, then `atem cred unlock`" (`cred_agent::OLDER_BUILD`), on the
   hosts that read credentials only. The agent says it has the ops in its
-  `status` reply (`"creds"`, beside `"frames"`), at `3` since `cred_token`
-  and `cred_key`.
+  `status` reply (`"creds"`, beside `"frames"`), at `4` since its keys can be
+  open for some sessions only.
 - No change to `device_keys.sealed`: credential keys stay in their grants,
   sealed to the device key. Each op names the grant it uses (the caller
   passes the grant this read verified), and the agent opens it with the

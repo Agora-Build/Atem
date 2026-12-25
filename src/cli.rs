@@ -535,7 +535,7 @@ pub enum CredCommands {
         #[arg(long)]
         clear: bool,
     },
-    /// Unlock this device's keys (approve on your Astation device)
+    /// Unlock this device's keys (approve on your Astation device); in an agent's session, for that session only
     Unlock,
     /// Wipe the unlocked keys from memory and stop the cred agent
     Lock,
@@ -1417,7 +1417,7 @@ async fn run_pair(src: &crate::profile::Sources) -> Result<()> {
             }
             Ok(())
         },
-        || crate::runtime::op_client::run(crate::runtime::protocol::OpKind::Pair, Default::default()),
+        || crate::runtime::op_client::run(crate::runtime::protocol::OpKind::Pair),
     )
     .await
 }

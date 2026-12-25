@@ -1411,9 +1411,7 @@ impl HostBridge {
         // key no longer the list's after a restart, so before the key's
         // check): a proof would be refused (`unknown_host`), so none is
         // signed and nothing reconnects for one.
-        if crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
-            .is_some()
-        {
+        if m.removed(&host_now()).is_some() {
             return RouteState::Off(crate::session_protocol::membership::HOST_REMOVED);
         }
         let Some(key) = &self.host_key else {
@@ -5645,9 +5643,7 @@ pub(crate) fn device_list_status_of(
     // whatever followed from it (its key no longer the list's after a
     // restart: the key's error), once the list's own state (frozen, paused,
     // held) is said first.
-    let removed = m.filter(|_| wait.is_none()).and_then(|m| {
-        crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
-    });
+    let removed = m.and_then(|m| m.removed(now));
     if let Some(error) = error.filter(|_| removed.is_none() && wait.is_none()) {
         return Some(DeviceListStatus {
             state: "failed".into(),

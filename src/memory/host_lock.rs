@@ -32,14 +32,6 @@ pub enum InForce {
     Manager { since: u64, by: String },
 }
 
-impl InForce {
-    pub fn since(&self) -> u64 {
-        match self {
-            InForce::Command { since } | InForce::Manager { since, .. } => *since,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeptLock {
     /// The newest statement applied.
@@ -121,7 +113,8 @@ impl KeptLock {
     }
 }
 
-/// What the file says; nothing without one.
+/// What the file says; nothing without one. One that doesn't read counts as
+/// a lock by command, and is said once: the runtime reads it every second.
 pub fn load(paths: &CredPaths) -> KeptLock {
     let path = &paths.host_lock;
     let read = match std::fs::read(path) {
@@ -130,10 +123,13 @@ pub fn load(paths: &CredPaths) -> KeptLock {
         Err(error) => Err(error.into()),
     };
     read.unwrap_or_else(|error| {
-        eprintln!(
-            "atem: {} doesn't read ({error:#}); this host stays locked until its owner unlocks it",
-            path.display()
-        );
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!(
+                "atem: {} doesn't read ({error:#}); this host stays locked until its owner unlocks it",
+                path.display()
+            )
+        });
         KeptLock {
             applied: None,
             command_since: Some(written_at(path)),

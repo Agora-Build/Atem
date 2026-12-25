@@ -2,7 +2,8 @@
 //! states", "Unlock", "A removed host"; session-v1 R9.17). Each pass, on a
 //! host with a pinned list: `host.creds`' requests answered, or handed to
 //! [`Holder`] or to the runtime's unlock; the Station's newest lock
-//! statement asked for when Atem's link to it came up; the projects the
+//! statement asked for when Atem's link to it came up, and again until it
+//! answered (after the pause of the other reads there); the projects the
 //! host left; the holder's turn; and what that changed: the unlocks that
 //! end, the key proxies that drop what they hold, the state the r9 host
 //! gives its native members.
@@ -10,6 +11,7 @@ use super::*;
 use crate::runtime::cred_launch;
 use crate::runtime::custody::carrier::pending_bytes;
 use crate::runtime::custody::jobs::AgentSource;
+use crate::runtime::delegated::fetch::REFUSAL_BACKOFF_MS;
 use crate::runtime::lock_state::{Answer, Caller, Facts, Holder};
 use crate::runtime::protocol::LockedStatus;
 use atem_client::account_key::SignedStatement;
@@ -58,8 +60,10 @@ pub struct Locks {
     pub(super) station: Arc<dyn LockSource>,
     /// The Station link the statement was last asked on.
     link: Option<(u64, u64)>,
-    /// It is to be asked.
-    ask: bool,
+    /// When it is to be asked: at once, or again after it failed.
+    pub(super) ask: Option<Instant>,
+    /// Why it failed the last time, as runtime.log has it.
+    failed: Option<String>,
     asking: Option<mpsc::Receiver<Result<Option<SignedStatement>, String>>>,
     /// Station refuses this host's route now.
     refused: bool,
@@ -85,7 +89,8 @@ impl Locks {
             holder: Holder::new(agent, paths, host_now().wall_ms),
             station,
             link: None,
-            ask: false,
+            ask: None,
+            failed: None,
             asking: None,
             refused: false,
             projects: None,
@@ -122,13 +127,23 @@ impl Locks {
             };
             self.asking = None;
             match came {
-                Ok(signed) => return signed,
+                Ok(signed) => {
+                    self.failed = None;
+                    return signed;
+                }
                 Err(why) => {
-                    eprintln!("atem runtime: lock state: the Station's lock statement: {why}")
+                    // A link that comes up asks by itself.
+                    let again = Instant::now() + Duration::from_millis(REFUSAL_BACKOFF_MS);
+                    self.ask = self.ask.or(self.link.is_some().then_some(again));
+                    if self.failed.as_ref() != Some(&why) {
+                        eprintln!("atem runtime: lock state: the Station's lock statement: {why}");
+                        self.failed = Some(why);
+                    }
                 }
             }
         }
-        if std::mem::take(&mut self.ask) {
+        if self.ask.is_some_and(|at| at <= Instant::now()) {
+            self.ask = None;
             let (tx, rx) = mpsc::channel();
             let station = self.station.clone();
             self.asking = Some(rx);
@@ -145,19 +160,15 @@ impl HostBridge {
     /// this host's route, `unknown_host`.
     pub(in crate::runtime::host_bridge) fn lock_pass(&mut self, refused: bool, cx: &mut Cx) {
         let host = host_now();
-        let Some(membership) = self
-            .membership
-            .as_ref()
-            .filter(|_| self.custody_list())
-            .map(|m| (m.membership(), m.recovery_wait(&host).is_some()))
-        else {
+        let Some(membership) = self.membership.as_ref().filter(|_| self.custody_list()) else {
             self.locks.begins.clear();
             return self.give_cred(cx);
         };
-        let (list, waits) = membership;
+        let list = membership.membership();
         let host_id = self.host.context().atem_device_id.clone();
         let runs = |sid: &str| runs(cx.sessions, sid);
-        let removed = membership::host_removed_at(list, &host_id);
+        let removed = membership.removed(&host);
+        let waits = membership.recovery_wait(&host).is_some();
 
         // Station refuses this host, and its list doesn't say why.
         if refused && !self.locks.refused && removed.is_none() && !waits {
@@ -176,11 +187,13 @@ impl HostBridge {
         });
         if link != self.locks.link {
             self.locks.link = link;
-            self.locks.ask |= link.is_some();
+            self.locks.ask = link.is_some().then(Instant::now);
         }
         // A grant came while a manager's lock is in force: the statement
         // that clears it may be there.
-        self.locks.ask |= self.unlock.unlocks.take_lock_due();
+        if self.unlock.unlocks.take_lock_due() {
+            self.locks.ask = Some(Instant::now());
+        }
         if let Some(signed) = self.locks.asked() {
             self.locks.holder.statement(signed, None);
         }

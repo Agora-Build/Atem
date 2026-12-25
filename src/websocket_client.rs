@@ -715,12 +715,11 @@ impl RouteRefusedError {
     }
 }
 
-/// How long the Station answers a removed host's `membership_fetch` on the
-/// link it refused `unknown_host` (designs/projects.md §10).
-const REMOVAL_WINDOW: Duration = Duration::from_secs(60);
-/// How long the host waits there for one answer: a Station that knows no key
-/// of this host's answers none, and the refusal itself waits for this.
-const REMOVAL_ANSWER: Duration = Duration::from_secs(10);
+/// How long a host that the Station refused `unknown_host` reads the device
+/// list on that link (designs/projects.md §10: the Station answers for up to
+/// 60 s). A Station that knows no key of this host's answers nothing, and
+/// the refusal itself waits for this.
+const REMOVAL_READ: Duration = Duration::from_secs(15);
 
 impl std::fmt::Display for RouteRefusedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2677,7 +2676,7 @@ impl AstationClient {
             Ok(()) => Ok(()),
             Err(Ok(mut refused)) => {
                 if refused.code == "unknown_host" {
-                    refused.removal = self.read_removal().await;
+                    refused.removal = self.read_removal(REMOVAL_READ).await;
                 }
                 Err(refused.into())
             }
@@ -2697,9 +2696,9 @@ impl AstationClient {
 
     /// The device list after this host's head, on a link the Station
     /// refused `unknown_host` (designs/projects.md §10): the entries up to
-    /// the one that removed this host, as many pages as it answers. Nothing
-    /// is judged here: the runtime applies them as any carriage.
-    async fn read_removal(&mut self) -> Vec<Vec<atem_client::SignedObject>> {
+    /// the one that removed this host, as many pages as it answers `within`.
+    /// Nothing is judged here: the runtime applies them as any carriage.
+    async fn read_removal(&mut self, within: Duration) -> Vec<Vec<atem_client::SignedObject>> {
         use crate::session_protocol::r9::route::RouteState;
         use atem_client::control::{MembershipFetch, MembershipFetchResult};
         use atem_client::membership::Entry;
@@ -2712,7 +2711,7 @@ impl AstationClient {
         let Some(mut after) = head else {
             return Vec::new();
         };
-        let window = tokio::time::Instant::now() + REMOVAL_WINDOW;
+        let until = tokio::time::Instant::now() + within;
         let mut pages = Vec::new();
         // Each page goes further, and a list holds at most `MAX_ENTRIES`.
         while after < atem_client::membership::MAX_ENTRIES {
@@ -2722,7 +2721,6 @@ impl AstationClient {
             if !sent {
                 break;
             }
-            let until = window.min(tokio::time::Instant::now() + REMOVAL_ANSWER);
             let answer = async {
                 while let Some(message) = self.recv_message_async().await {
                     if let AstationMessage::Relay(text, _) = message
@@ -3093,6 +3091,61 @@ mod tests {
             assert_eq!(refused.removal, told);
             server.await.unwrap();
         }
+    }
+
+    /// The whole read has one bound, whatever each page takes: a host that
+    /// is refused waits no longer for a slow Station than for a silent one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slow_station_does_not_stretch_the_read_of_the_removal() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use atem_client::control::{MembershipFetch, MembershipFetchResult};
+        use atem_client::host_route::{HostChallenge, RelayReply};
+        const PAGES: usize = 6;
+        const EACH: Duration = Duration::from_millis(200);
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let handle = crate::session_protocol::r9::route::new_handle();
+        crate::session_protocol::r9::route::set(&handle, route_ready(&log, "ws host"));
+        let ok = RelayReply::Ok { host_id: "host-1".into(), head: log.log.head() };
+        let ok = ok.to_json().to_string();
+        for page in 0..PAGES {
+            log.add_native(&format!("dev-phone-{page}"), &["view"]);
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let challenge = HostChallenge::new("mac-room").to_json().to_string();
+            socket.send(Message::Text(challenge)).await.unwrap();
+            while let Some(Ok(frame)) = socket.next().await {
+                let Message::Text(text) = frame else { continue };
+                let reply = if text.contains("\"host_route\"") {
+                    ok.clone()
+                } else if text.contains("membership_fetch") {
+                    tokio::time::sleep(EACH).await;
+                    let after = MembershipFetch::decode(text.as_bytes()).unwrap().after as usize;
+                    let entries = vec![log.entries[after].object().clone()];
+                    let page = MembershipFetchResult { head: log.log.head(), entries };
+                    page.to_json().unwrap().to_string()
+                } else {
+                    continue;
+                };
+                if socket.send(Message::Text(reply)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut client = client.with_host_route(handle);
+        client.connect_relay_identity_without_pairing(&base, "mac-room").await.unwrap();
+        // More than one page takes, and less than all of them.
+        let pages = client.read_removal(EACH * 3).await;
+        assert!(pages.len() < PAGES, "{}", pages.len());
+        client.abort_transport();
+        server.abort();
     }
 
     /// The delegated host-work design III.5 (Atem's proposal, #120 7207832274,

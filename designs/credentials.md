@@ -231,7 +231,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | Unlocked | `unlocked` | The keys are open in the cred agent's memory. Agents use what their scopes give them |
 | Locked, except for one session | `session` | The keys are open, and the host serves only the sessions in `sessions` |
 
-- A host is Locked when it starts.
+- A host is Locked when it starts. A restart of Atem's runtime alone isn't a start: the cred agent keeps the keys of an unlocked host. Keys open for sessions only are locked then.
 - While Locked, tokens and values already handed out go on working, and so do `cred list` and `cred default`.
 
 **The host reports its state** to native members in the `cred` member of every r9 welcome. When it changes, each attached native member gets `cred_changed {id, cred}`.
@@ -258,7 +258,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 
    | Field | Rule |
    |---|---|
-   | `by` | `auto`: the host asks by itself after it starts. `person`: `atem cred unlock` in a terminal, or a manager's `unlock_begin`. `session`: a session needs a credential |
+   | `by` | `auto`: the host asks by itself after it starts. `person`: `atem cred unlock` in a terminal outside a session, or a manager's `unlock_begin`. `session`: a session needs a credential, or `atem cred unlock` was run in it |
    | `session_id` | With `session`: the session the unlock is for |
    | `why` | Optional, by the rule of a request's `why` |
    | `machine` | The machine proof (below) |

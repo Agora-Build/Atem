@@ -341,23 +341,17 @@ impl AskUnlock {
     }
 }
 
-/// The unlock a read asks for: `atem cred unlock`'s offline checks, then
-/// the unlock in `atem runtime`, which makes it `session`'s, the caller's,
-/// or the whole host's; everything it prints goes to stderr.
+/// The unlock a read asks for, which is `atem cred unlock`'s: `session`'s,
+/// the caller's, or the whole host's. Everything it prints goes to stderr.
 async fn unlock(src: &crate::profile::Sources, session: Option<&str>) -> Result<(), Failure> {
     let failed = |e: anyhow::Error| match session {
         Some(_) => Failure::new(4, CRED_LOCKED, format!("this session got no unlock: {e:#}")),
         None => locked(&format!("the unlock didn't complete ({e:#})")),
     };
     crate::memory::unlock::unlock_home(src).map_err(failed)?;
-    crate::runtime::op_client::run_on_stderr(
-        crate::runtime::protocol::OpKind::CredUnlock,
-        crate::runtime::protocol::OpOptions {
-            for_credential: true,
-        },
-    )
-    .await
-    .map_err(failed)
+    crate::runtime::op_client::run_on_stderr(crate::runtime::protocol::OpKind::CredUnlock)
+        .await
+        .map_err(failed)
 }
 
 async fn off_runtime<T: Send + 'static>(

@@ -142,9 +142,11 @@ way and what it waits for). `atem cred unlock` asks every custodian at once
 cred-agent` that holds the keys in memory; on a device no Astation verified
 it stops with `This device isn't verified. Run atem pair first.` and
 never starts pairing or verification. `atem cred lock` wipes them and stops
-the agent; the host stays locked, also after a restart, until the next unlock.
-`atem cred get` on a locked host asks for one itself: in an agent session, for
-that session alone. After upgrading atem, run `atem cred lock` then `atem cred
+the agent; the host stays locked, also after a restart, until the next unlock
+(before the first rotation no custodian can unlock it: only a new pairing
+does, and the command says so). `atem cred get` and `atem cred run` on a locked
+host ask for one themselves; in an agent session an unlock, `atem cred
+unlock`'s too, is for that session alone. After upgrading atem, run `atem cred lock` then `atem cred
 unlock` to pick up the new agent (the unlock first updates Atem's runtime,
 which starts the agent, to the new build); not on a host paired before
 unlock custody, which pairs again instead (below): its unlock refuses.

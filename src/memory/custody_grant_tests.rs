@@ -1359,6 +1359,25 @@ fn a_whole_host_grant_widens_a_sessions() {
     assert_whole(&host, None);
 }
 
+/// A grant for the whole host ends the lock by `atem cred lock`, whatever
+/// the two clocks say; one for a session leaves it.
+#[test]
+fn a_whole_host_grant_ends_the_lock_by_command() {
+    use crate::memory::host_lock;
+    let host = locked_host();
+    let mac = custodian(&host, "dev-mac");
+    let since = || host_lock::load(&host.cred).command_since;
+    host_lock::update(&host.cred, |kept| kept.command_since = Some(u64::MAX)).unwrap();
+    let one = ask_for(&host, Some("ses-1"));
+    finish(&host, &one, &mac.grant(&one, OLD_KID, &OLD_KEY)).unwrap();
+    assert_eq!(served(&host), Some(vec!["ses-1".into()]));
+    assert_eq!(since(), Some(u64::MAX));
+    let whole = ask_for(&host, None);
+    finish(&host, &whole, &mac.grant(&whole, OLD_KID, &OLD_KEY)).unwrap();
+    assert_eq!(served(&host), None);
+    assert_eq!(since(), None);
+}
+
 /// While the newest lock statement has `locked` set, no grant opens the
 /// keys; the same grant does once a newer statement cleared it.
 #[test]

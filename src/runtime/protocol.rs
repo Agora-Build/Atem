@@ -175,8 +175,6 @@ pub enum ClientMsg {
     AstationOp {
         request_id: String,
         kind: OpKind,
-        #[serde(default)]
-        options: OpOptions,
     },
     /// The answer to an `ask`.
     Answer {
@@ -225,6 +223,9 @@ pub enum OpKind {
     /// `atem pair`, by the profile's state: pair and verify, or verify an
     /// existing pairing.
     Pair,
+    /// `atem cred unlock`, or the unlock a credential read needs: in an agent
+    /// session for that session only, else for the whole host
+    /// (designs/credentials.md "Unlock").
     CredUnlock,
 }
 
@@ -235,16 +236,6 @@ impl OpKind {
             OpKind::CredUnlock => "cred_unlock",
         }
     }
-}
-
-/// An operation's options.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpOptions {
-    /// The unlock is the one a credential read needs (`atem cred get`): in an
-    /// agent session, for that session only; from the owner's terminal, for
-    /// the whole host (designs/credentials.md "Unlock").
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub for_credential: bool,
 }
 
 /// What a client answered: `yes`/`no` (yes_no), `text`, or why it couldn't
@@ -996,14 +987,10 @@ mod tests {
             ClientMsg::AstationOp {
                 request_id: "r".into(),
                 kind: OpKind::Pair,
-                options: OpOptions::default(),
             },
             ClientMsg::AstationOp {
                 request_id: "r".into(),
                 kind: OpKind::CredUnlock,
-                options: OpOptions {
-                    for_credential: true,
-                },
             },
             ClientMsg::Answer {
                 request_id: "r".into(),

@@ -19,7 +19,8 @@
 //! host's lock state (session-v1 R9.17, designs/credentials.md "Unlock") as
 //! a manager's app reads it: `unlock_begin`; `host_lock`, in force over a
 //! restart and until a statement clears it; `atem cred lock`; the unlock an
-//! agent's own `atem cred get` opens for its session alone, and its denial.
+//! agent's own `atem cred get`, `atem cred run` or `atem cred unlock` opens
+//! for its session alone, and its denial.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -663,8 +664,8 @@ fn a_lock_by_command_lasts_until_a_grant() {
     keeper.cred_when(&mut router, is(LockState::Unlocked));
 }
 
-/// An agent's session that runs `atem cred get API_KEY` each time it is
-/// told, and ends when it is told.
+/// An agent's session that runs the `atem` commands it is told, and ends
+/// when it is told.
 struct Agent {
     _frontend: support::Frontend,
     dir: PathBuf,
@@ -672,8 +673,9 @@ struct Agent {
 }
 
 impl Agent {
-    /// `first`: `hold_record`'s file: its first read runs at once, before
-    /// the runtime knows which process the agent is; removed a second later.
+    /// `first`: `hold_record`'s file: its first command, `atem cred get
+    /// API_KEY`, runs at once, before the runtime knows which process the
+    /// agent is; removed a second later.
     fn start(rig: &Rig, name: &str, first: Option<PathBuf>) -> Agent {
         let dir = rig.sandbox.dir.path().join(format!("{name}-out"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -681,7 +683,7 @@ impl Agent {
         let mut start = String::new();
         if let Some(hold) = first {
             std::fs::write(&hold, "").unwrap();
-            std::fs::write(dir.join("go-1"), "").unwrap();
+            std::fs::write(dir.join("go-1"), "cred get API_KEY").unwrap();
             start = format!("(sleep 1; rm '{}') &\n", hold.display());
         }
         let script = rig.sandbox.script(
@@ -694,7 +696,7 @@ while :; do
     [ -e \"$OUT/end\" ] && exit 0
     sleep 0.05
   done
-  \"$ATEM_BIN\" cred get API_KEY > \"$OUT/$n.out\" 2> \"$OUT/$n.err\" < /dev/null
+  \"$ATEM_BIN\" $(cat \"$OUT/go-$n\") > \"$OUT/$n.out\" 2> \"$OUT/$n.err\" < /dev/null
   echo $? > \"$OUT/code\"
   mv \"$OUT/code\" \"$OUT/$n.code\"
   n=$((n+1))
@@ -720,15 +722,18 @@ done"
         }
     }
 
-    fn read(&mut self) {
+    /// Runs `atem` with `args` (words without a space).
+    fn runs(&mut self, args: &str) {
         self.asked += 1;
-        std::fs::write(self.dir.join(format!("go-{}", self.asked)), "").unwrap();
+        let next = self.dir.join("next");
+        std::fs::write(&next, args).unwrap();
+        std::fs::rename(next, self.dir.join(format!("go-{}", self.asked))).unwrap();
     }
 
-    /// The exit code, stdout and stderr of the last read.
+    /// The exit code, stdout and stderr of the last command.
     fn got(&self) -> (String, String, String) {
         let file = |what: &str| self.dir.join(format!("{}.{what}", self.asked));
-        support::within("the agent's `atem cred get`", || file("code").exists());
+        support::within("the agent's command", || file("code").exists());
         let text = |what| std::fs::read_to_string(file(what)).unwrap();
         (text("code").trim().to_string(), text("out"), text("err"))
     }
@@ -762,8 +767,10 @@ fn write_credentials(rig: &Rig) {
 /// On a locked host an agent's `atem cred get` asks for its session, even
 /// as the agent's first command, before its worker said which process it
 /// is. A grant opens the keys for that session alone: another session asks
-/// for its own, and once the owner denied it, asks no more; a command
-/// outside any session finds the host locked. The session's end locks them.
+/// for its own, by `atem cred unlock` too, and once the owner denied it,
+/// asks no more; `atem cred run` asks as `cred get` does, and starts its
+/// command only after the grant; a command outside any session finds the
+/// host locked. The session's end locks them.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -776,42 +783,69 @@ fn a_sessions_read_opens_the_keys_for_it_alone() {
     let mut link = Link::default();
     let mut keeper = Channel::open(&mut router, &rig, KEEPER);
 
-    let first = Agent::start(&rig, "first", Some(rig.faults().join("hold_record")));
-    let hint = link.open_for(&mut router, &rig, KEEPER, &[]);
-    let first_id = hint.key().unlock_id.clone();
-    let asked = UnlockPending::from_data(&keeper.get(&mut router, &rig, &hint)).unwrap();
-    let AskedBy::Session { session_id } = asked.ask.by.clone() else {
-        panic!("{:?}", asked.ask)
+    let mut before: Vec<String> = Vec::new();
+    // The unlock a session opened next: its request, and which session.
+    let mut asks = |router: &mut Router, keeper: &mut Channel| {
+        let seen: Vec<&str> = before.iter().map(String::as_str).collect();
+        let hint = link.open_for(router, &rig, KEEPER, &seen);
+        before.push(hint.key().unlock_id.clone());
+        let asked = UnlockPending::from_data(&keeper.get(router, &rig, &hint)).unwrap();
+        let AskedBy::Session { session_id } = asked.ask.by.clone() else {
+            panic!("{:?}", asked.ask)
+        };
+        (asked, session_id)
     };
+
+    let mut first = Agent::start(&rig, "first", Some(rig.faults().join("hold_record")));
+    let (asked, session_id) = asks(&mut router, &mut keeper);
     assert_eq!(rig.sandbox.list()[0][0], session_id);
     assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
     let (code, out, err) = first.got();
     assert_eq!((code.as_str(), out.as_str()), ("0", "sk-1"), "{err}");
     let sessions = vec![session_id.clone()];
-    let open = keeper.cred_when(&mut router, is(LockState::Session { sessions }));
+    let for_first = LockState::Session { sessions };
+    let open = keeper.cred_when(&mut router, is(for_first.clone()));
     assert_eq!(why(&open), (CredCause::Grant, Some(KEEPER), 0));
+    first.runs("cred unlock");
+    let (code, out, err) = first.got();
+    assert_eq!(code, "0", "{out}{err}");
+    let only = format!("Already unlocked for session {session_id} only");
+    assert!(out.contains(&only), "{out}");
+    assert!(
+        out.contains("run `atem cred unlock` in a terminal outside a session"),
+        "{out}"
+    );
 
     let mut second = Agent::start(&rig, "second", None);
-    second.read();
-    let hint = link.open_for(&mut router, &rig, KEEPER, &[&first_id]);
-    let asked = UnlockPending::from_data(&keeper.get(&mut router, &rig, &hint)).unwrap();
-    assert!(
-        matches!(&asked.ask.by, AskedBy::Session { session_id: other } if *other != session_id),
-        "{:?}",
-        asked.ask
-    );
-    let second_id = asked.unlock_id.clone();
-    let denied = keeper.answer(&mut router, &second_id, &Custodian::deny(false));
+    second.runs("cred unlock");
+    let (asked, second_session) = asks(&mut router, &mut keeper);
+    assert_ne!(second_session, session_id);
+    let denied = keeper.answer(&mut router, &asked.unlock_id, &Custodian::deny(false));
     assert_eq!(denied, "accepted");
     let (code, out, err) = second.got();
-    assert_eq!((code.as_str(), out.as_str()), ("4", ""), "{err}");
-    second.read();
-    let (code, out, err) = second.got();
-    assert_eq!((code.as_str(), out.as_str()), ("4", ""), "{err}");
-    assert!(
-        err.contains("the owner denied an unlock for this session"),
-        "{err}"
-    );
+    assert_eq!(code, "1", "{out}{err}");
+    let started = rig.sandbox.dir.path().join("started");
+    let run = format!("cred run API_KEY -- touch {}", started.display());
+    for command in ["cred get API_KEY", &run] {
+        second.runs(command);
+        let (code, out, err) = second.got();
+        assert_eq!((code.as_str(), out.as_str()), ("4", ""), "{err}");
+        assert!(
+            err.contains("the owner denied an unlock for this session"),
+            "{err}"
+        );
+    }
+
+    let mut third = Agent::start(&rig, "third", None);
+    third.runs(&run);
+    let (asked, _) = asks(&mut router, &mut keeper);
+    assert!(!started.exists(), "nothing starts before the grant");
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+    let (code, out, err) = third.got();
+    assert_eq!((code.as_str(), out.as_str()), ("0", ""), "{err}");
+    assert!(started.exists());
+    third.end();
+    keeper.cred_when(&mut router, is(for_first));
 
     let station = rig.sandbox.config().join("station.json");
     let outside = std::process::Command::new(support::atem_bin())
@@ -834,8 +868,8 @@ fn a_sessions_read_opens_the_keys_for_it_alone() {
 }
 
 /// A host that reads its own removal in the device list locks, whatever
-/// unlocked it, then deletes its keys; `atem status`
-/// says why.
+/// unlocked it, then deletes its keys, those of its channels included;
+/// `atem status` says why.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -853,6 +887,8 @@ fn a_removed_host_deletes_its_keys() {
     }
     let cred = support::profile::CredPaths::in_dir(&rig.sandbox.config());
     assert!(cred.device_keys_sealed.exists());
+    let pairing = rig.sandbox.config().join("pairing");
+    assert!(pairing.join("host_channel_key").exists());
     let removal = Action::RemoveHost {
         host_id: HOST.into(),
     };
@@ -860,7 +896,15 @@ fn a_removed_host_deletes_its_keys() {
     let carried = rig.carry(vec![removal]);
     assert!(carried.starts_with("Committed"), "{carried}");
     support::within("the removed host's keys deleted", || {
-        !cred.device_keys_sealed.exists() && !cred.unlock_auth_key.exists()
+        !cred.device_keys_sealed.exists()
+            && !cred.unlock_auth_key.exists()
+            && !pairing.join("host_channel_key").exists()
+    });
+    // The keys values are sealed to for this host: the file stays, with
+    // their ids alone (a missing file would be answered with a new key).
+    support::within("the removed host's sealing keys erased", || {
+        let file = std::fs::read_to_string(pairing.join("host_enc_key")).unwrap_or_default();
+        !file.contains("secret")
     });
     agent_stops(&rig);
     rig.serve_until("atem status saying why", |rig| {

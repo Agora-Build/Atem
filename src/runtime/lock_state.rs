@@ -18,6 +18,9 @@
 //!
 //! Keys open for the whole host stay open over a restart of the runtime
 //! alone: the cred agent outlives it.
+//!
+//! A host that was removed also deletes what `memory::removed_host` says,
+//! until that succeeded once since the runtime started.
 use super::custody::jobs::AgentSource;
 use crate::creds::names;
 use crate::memory::cred_agent::Opening;
@@ -64,7 +67,7 @@ pub struct Facts<'a> {
     /// The committed device list.
     pub list: &'a Membership,
     pub host_id: &'a str,
-    /// The list holds this host's own `remove_host`.
+    /// This host was removed by its own `remove_host`.
     pub removed: bool,
     /// Whether a session runs.
     pub runs: &'a dyn Fn(&str) -> bool,
@@ -80,7 +83,7 @@ pub struct Passed {
     /// The keys were open and aren't now: the sessions' key proxies drop
     /// what they hold.
     pub shut: bool,
-    /// A statement, the removal or Station's refusal locked the host: no
+    /// A manager, the removal or Station's refusal locked the host: no
     /// unlock that was open goes on.
     pub ends_unlocks: bool,
 }
@@ -147,12 +150,17 @@ pub struct Holder {
     source: Arc<dyn AgentSource>,
     paths: Option<CredPaths>,
     standing: Standing,
-    /// The counter of the newest lock statement applied.
-    counter: u64,
+    /// What the last turn found in `cred/host_lock.json`.
+    kept: KeptLock,
     defaults: Vec<names::HostDefault>,
     /// No turn has finished since the runtime started.
     starting: bool,
+    /// What a removed host deletes is deleted, since the runtime started.
+    deleted: bool,
     statements: Vec<(SignedStatement, Option<Caller>)>,
+    /// Of statements judged: given once the cred agent is known to hold
+    /// what they allow.
+    answers: Vec<(Caller, Answer)>,
     wants: Wants,
     /// The turn under way, and what it was given of `wants`.
     turn: Option<(mpsc::Receiver<Turned>, Wants)>,
@@ -162,16 +170,21 @@ pub struct Holder {
 }
 
 impl Holder {
-    /// A host that starts is Locked, since `now` (the host's clock, ms).
+    /// A host that starts is Locked, since `now` (the host's clock, ms) or
+    /// by the lock it keeps.
     pub fn new(source: Arc<dyn AgentSource>, paths: Option<CredPaths>, now: u64) -> Holder {
+        let kept = paths.as_ref().map(host_lock::load).unwrap_or_default();
+        let start = || Standing::locked(CredCause::Start, now);
         Holder {
             source,
             paths,
-            standing: Standing::locked(CredCause::Start, now),
-            counter: 0,
+            standing: kept.in_force().map_or_else(start, Standing::of),
+            kept,
             defaults: Vec::new(),
             starting: true,
+            deleted: false,
             statements: Vec::new(),
+            answers: Vec::new(),
             wants: Wants::default(),
             turn: None,
             due: Instant::now(),
@@ -238,7 +251,10 @@ impl Holder {
             since: self.standing.since,
             cause: self.standing.cause,
             by: self.standing.by.clone(),
-            lock: self.counter.min(atem_client::canonical::MAX_SAFE_INTEGER),
+            lock: self
+                .kept
+                .counter()
+                .min(atem_client::canonical::MAX_SAFE_INTEGER),
             defaults,
         };
         // Defaults the reader's rules refuse (a file edited by hand, or too
@@ -263,6 +279,8 @@ impl Holder {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        // Paired again: the next removal deletes again.
+        self.deleted &= facts.removed;
         if self.turn.is_none() && facts.at >= self.due {
             self.due = facts.at + LOOK_EVERY;
             self.begin(facts);
@@ -288,8 +306,10 @@ impl Holder {
             list: (!statements.is_empty()).then(|| facts.list.clone()),
             host_id: facts.host_id.to_string(),
             statements,
+            command_since: self.kept.command_since,
             starting: self.starting,
             removed: facts.removed,
+            delete: facts.removed && !self.deleted,
             wants,
             ended,
         };
@@ -304,33 +324,46 @@ impl Holder {
     fn again(&mut self, given: Wants, why: String) {
         self.wants.refused |= given.refused;
         self.wants.forget |= given.forget;
-        if self.failed.as_ref() != Some(&why) {
-            log(&why);
-            self.failed = Some(why);
+        self.failing(Some(why));
+    }
+
+    /// What fails at the last turn, if anything.
+    fn failing(&mut self, why: Option<String>) {
+        if let Some(why) = why
+            .as_ref()
+            .filter(|why| self.failed.as_ref() != Some(*why))
+        {
+            log(why);
         }
+        self.failed = why;
     }
 
     fn finished(&mut self, turned: Turned, given: Wants, now: u64, passed: &mut Passed) {
-        passed.answers = turned.answers;
+        self.answers.extend(turned.answers);
         let found = match turned.found {
             Ok(found) => found,
             Err(why) => return self.again(given, why),
         };
-        self.failed = None;
-        passed.ends_unlocks = turned.locks || found.out;
-        let next = self.after(&found, now);
+        passed.answers = std::mem::take(&mut self.answers);
+        // Another statement than the last turn's locks this host.
+        let locks = found.kept.locked_by().is_some() && found.kept.counter() != self.kept.counter();
+        passed.ends_unlocks = locks || found.out;
+        let next = self.after(&found, locks, now);
         passed.shut = !next.is_open() && (self.standing.is_open() || found.locked);
         self.starting = false;
-        self.counter = found.kept.counter();
+        self.kept = found.kept;
         self.defaults = found.defaults;
+        self.deleted |= matches!(found.deletion, Some(Ok(())));
+        self.failing(found.deletion.and_then(Result::err));
         if next != self.standing {
             log(&line(&next));
             self.standing = next;
         }
     }
 
-    /// The state after a turn that found `found`.
-    fn after(&self, found: &Found, now: u64) -> Standing {
+    /// The state after a turn that found `found`; `locks`: a manager locked
+    /// this host since the turn before.
+    fn after(&self, found: &Found, locks: bool, now: u64) -> Standing {
         let was = &self.standing;
         if let Some(open) = &found.open {
             return Standing::open(open);
@@ -341,22 +374,17 @@ impl Holder {
                 _ => Standing::locked(CredCause::Removed, now),
             };
         }
-        let manager = found.kept.by_manager();
-        let command = found.kept.command_since;
-        if self.starting {
-            return found
-                .kept
-                .in_force()
-                .map_or_else(|| was.clone(), Standing::of);
-        }
-        // No grant opens the keys under a manager's lock: it came after.
-        if let Some(lock) = manager
-            && (was.is_open() || (was.cause != CredCause::Command && lock.since() > was.since))
+        // A lock by command stays one when a manager's app signs a
+        // statement for it.
+        if let Some(lock) = found.kept.by_manager()
+            && locks
+            && was.cause != CredCause::Command
         {
             return Standing::of(lock);
         }
+        let command = found.kept.command_since;
         if let Some(since) = command
-            && (since > was.since || (was.is_open() && since == was.since))
+            && (command != self.kept.command_since || (was.is_open() && found.locked))
         {
             return Standing::of(InForce::Command { since });
         }
@@ -393,8 +421,12 @@ struct Turn {
     list: Option<Membership>,
     host_id: String,
     statements: Vec<(SignedStatement, Option<Caller>)>,
+    /// The lock by command the last turn found.
+    command_since: Option<u64>,
     starting: bool,
     removed: bool,
+    /// What a removed host deletes is still to be deleted.
+    delete: bool,
     wants: Wants,
     /// Sessions the agent serves that ended.
     ended: BTreeSet<String>,
@@ -402,8 +434,6 @@ struct Turn {
 
 struct Turned {
     answers: Vec<(Caller, Answer)>,
-    /// A statement with `locked` set was applied.
-    locks: bool,
     found: Result<Found, String>,
 }
 
@@ -417,17 +447,16 @@ struct Found {
     session_end: bool,
     /// This host was removed, or Station refused it.
     out: bool,
+    /// What became of a removed host's deletion, when it was to be done.
+    deletion: Option<Result<(), String>>,
 }
 
 impl Turn {
     fn run(mut self) -> Turned {
         let mut kept = self.paths.as_ref().map(host_lock::load).unwrap_or_default();
         let mut answers = Vec::new();
-        let mut locks = false;
         for (signed, from) in std::mem::take(&mut self.statements) {
-            let before = kept.counter();
             let answer = self.apply(signed, &mut kept);
-            locks |= kept.counter() != before && kept.locked_by().is_some();
             match from {
                 Some(caller) => answers.push((caller, answer)),
                 None => {
@@ -439,7 +468,6 @@ impl Turn {
         }
         Turned {
             answers,
-            locks,
             found: self.look(kept),
         }
     }
@@ -504,10 +532,17 @@ impl Turn {
                 status.unlocked.then(|| status.open.unwrap_or(untold))
             }
         };
+        // Read after the agent: a grant for the whole host removes the lock
+        // by command before the agent opens the keys. One it left opens them
+        // for sessions only.
+        if let Some(paths) = &self.paths {
+            kept.command_since = host_lock::load(paths).command_since;
+        }
         if let (Some(agent), Some(held)) = (&agent, &mut open) {
             let may_not = out
                 || kept.locked_by().is_some()
-                || kept.command_since.is_some_and(|since| since >= held.since)
+                || (kept.command_since.is_some()
+                    && (held.sessions.is_none() || kept.command_since != self.command_since))
                 || (self.starting && held.sessions.is_some());
             if may_not {
                 agent.lock_and_stop().map_err(said)?;
@@ -528,25 +563,14 @@ impl Turn {
         if let (Some(agent), true, true) = (&agent, self.wants.forget, open.is_some()) {
             agent.cred_forget().map_err(said)?;
         }
-        let mut defaults = Vec::new();
-        if let Some(paths) = &self.paths {
-            let failed = |error: anyhow::Error| format!("{error:#}");
-            // A grant for the whole host ends the lock by command.
-            if let Some(held) = &open
-                && held.sessions.is_none()
-                && kept.command_since.is_some()
-            {
-                kept = host_lock::update(paths, |file| {
-                    file.command_since = file.command_since.filter(|since| *since >= held.since);
-                })
-                .map_err(failed)?;
-            }
-            if self.removed {
-                crate::memory::removed_host::delete(paths).map_err(failed)?;
-            }
-            // A file that doesn't read is `atem cred default`'s to say.
-            defaults = names::defaults(paths, &self.account).unwrap_or_default();
-        }
+        let paths = self.paths.as_ref();
+        let deletion = paths.filter(|_| self.delete).map(|paths| {
+            crate::memory::removed_host::delete(paths).map_err(|error| format!("{error:#}"))
+        });
+        // A file that doesn't read is `atem cred default`'s to say.
+        let defaults = paths
+            .and_then(|paths| names::defaults(paths, &self.account).ok())
+            .unwrap_or_default();
         Ok(Found {
             open,
             kept,
@@ -554,6 +578,7 @@ impl Turn {
             locked,
             session_end,
             out,
+            deletion,
         })
     }
 }

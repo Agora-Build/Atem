@@ -7,10 +7,10 @@ use crate::memory::trust::TrustStore;
 use crate::paths::CredPaths;
 
 /// Deletes this host's device keys, its copy of the list of names and its
-/// defaults. Nothing left to delete is no error: it runs again at every
-/// look while the list says this host was removed.
+/// defaults, and its channel key. Nothing left to delete is no error: it
+/// runs once more each time the runtime starts.
 pub fn delete(paths: &CredPaths) -> Result<()> {
-    let _lock = TrustStore::lock(&paths.trust)?;
+    let lock = TrustStore::lock(&paths.trust)?;
     let swap = &paths.device_keys_swap;
     let mut files = vec![
         paths.device_keys.clone(),
@@ -38,7 +38,10 @@ pub fn delete(paths: &CredPaths) -> Result<()> {
             _ => {}
         }
     }
-    crate::creds::names::forget(paths)
+    crate::creds::names::forget(paths)?;
+    drop(lock);
+    let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
+    crate::session_protocol::membership::forget_host_key(&pairing)
 }
 
 #[cfg(test)]
@@ -60,6 +63,7 @@ mod tests {
             "unlock_auth_key",
             "cred_names.json",
             "cred_defaults.json",
+            "../pairing/host_channel_key",
         ];
         for name in gone {
             crate::paths::write_test_file(&cred.join(name), "x");

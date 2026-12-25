@@ -5,7 +5,7 @@
 
 use super::client::RuntimeClient;
 use super::protocol::{
-    AnswerValue, AskKind, ClientMsg, OpKind, OpOptions, PrintLevel, RuntimeMsg, RuntimeStatus,
+    AnswerValue, AskKind, ClientMsg, OpKind, PrintLevel, RuntimeMsg, RuntimeStatus,
 };
 use crate::pair_verify::CodeAnswer;
 use anyhow::{Result, anyhow, bail};
@@ -80,26 +80,25 @@ fn text_answer(read: Result<String, CodeAnswer>) -> AnswerValue {
 }
 
 /// Runs `kind` in this user's runtime (started if needed), on the terminal.
-pub async fn run(kind: OpKind, options: OpOptions) -> Result<()> {
+pub async fn run(kind: OpKind) -> Result<()> {
     let client = RuntimeClient::connect_or_start()
         .await
         .map_err(|error| anyhow!("{NO_RUNTIME}: {error:#}"))?;
-    run_with(client, kind, options, &mut Terminal).await
+    run_with(client, kind, &mut Terminal).await
 }
 
 /// [`run`], printing only on stderr (`StderrTerminal`).
-pub async fn run_on_stderr(kind: OpKind, options: OpOptions) -> Result<()> {
+pub async fn run_on_stderr(kind: OpKind) -> Result<()> {
     let client = RuntimeClient::connect_or_start()
         .await
         .map_err(|error| anyhow!("{NO_RUNTIME}: {error:#}"))?;
-    run_with(client, kind, options, &mut StderrTerminal).await
+    run_with(client, kind, &mut StderrTerminal).await
 }
 
 /// Runs `kind` through `client`, shown on `ui`; the operation's result.
 pub(crate) async fn run_with(
     mut client: RuntimeClient,
     kind: OpKind,
-    options: OpOptions,
     ui: &mut impl CliUi,
 ) -> Result<()> {
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -107,7 +106,6 @@ pub(crate) async fn run_with(
         .send(&ClientMsg::AstationOp {
             request_id: request_id.clone(),
             kind,
-            options,
         })
         .await?;
     loop {

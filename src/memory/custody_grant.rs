@@ -107,7 +107,7 @@
 //! first rotation completes, as `custody::complete` decides.
 use std::collections::BTreeSet;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use atem_client::custody::unlock::{
     GrantCode, GrantRefusal, GrantWire, Judge, MAX_STATEMENT_BYTES, UnlockRequest, check_grant,
 };
@@ -683,6 +683,12 @@ pub fn finish(
         }
         result?
     };
+    if session.is_none() {
+        // The grant ends the lock by command, before the keys open: one that
+        // is kept means locked.
+        crate::memory::host_lock::update(paths, |kept| kept.command_since = None)
+            .context("this host's lock by `atem cred lock` couldn't be ended")?;
+    }
     // Done: every E of this unlock goes; for the whole host, every one's.
     match &session {
         Some(_) => unlocking.end_for(session.as_deref()),

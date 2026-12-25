@@ -583,10 +583,7 @@ fn needs_sessions(incoming: &Incoming) -> bool {
                 | ClientMsg::TaskResolve { .. }
                 | ClientMsg::Caller
                 | ClientMsg::AstationOp {
-                    options: super::protocol::OpOptions {
-                        for_credential: true,
-                        ..
-                    },
+                    kind: super::protocol::OpKind::CredUnlock,
                     ..
                 }
         ) | Incoming::Bad(DecodeError::Version(_))
@@ -1833,11 +1830,7 @@ impl Server {
                     _ => self.error(id, "No such live session", "stop"),
                 }
             }
-            ClientMsg::AstationOp {
-                request_id,
-                kind,
-                options,
-            } => self.start_op(id, request_id, kind, options),
+            ClientMsg::AstationOp { request_id, kind } => self.start_op(id, request_id, kind),
             ClientMsg::Answer {
                 request_id,
                 question_id,
@@ -2035,21 +2028,14 @@ impl Server {
 
     /// Starts an Astation operation for client `id`, or lets it wait for the
     /// unlock already open for the same session, or for the whole host.
-    fn start_op(
-        &mut self,
-        id: u64,
-        request_id: String,
-        kind: super::protocol::OpKind,
-        options: super::protocol::OpOptions,
-    ) {
-        // The unlock a credential read needs is its session's.
-        let session = if options.for_credential {
-            match self.session_or_owner(id, "astation_op") {
+    fn start_op(&mut self, id: u64, request_id: String, kind: super::protocol::OpKind) {
+        // In a session an unlock is that session's.
+        let session = match kind {
+            super::protocol::OpKind::Pair => None,
+            super::protocol::OpKind::CredUnlock => match self.session_or_owner(id, "astation_op") {
                 Ok(session) => session,
                 Err(()) => return,
-            }
-        } else {
-            None
+            },
         };
         let op = match kind {
             super::protocol::OpKind::Pair => Op::Pair,
@@ -2064,16 +2050,9 @@ impl Server {
                 machine: None,
             }),
         };
-        // After a denial a session opens no other, for the whole host
-        // neither.
-        let asks = match kind {
-            super::protocol::OpKind::Pair => None,
-            super::protocol::OpKind::CredUnlock => match self.caller(id) {
-                Caller::Session(sid) => Some(sid),
-                Caller::Owner | Caller::Unverified => None,
-            },
-        };
-        let refused = if asks.is_some_and(|sid| self.denied_unlocks.contains(sid.as_str())) {
+        // After a denial a session opens no other.
+        let denied = |sid: SessionId| self.denied_unlocks.contains(sid.as_str());
+        let refused = if session.is_some_and(denied) {
             Some(UNLOCK_DENIED_HERE)
         } else if self.op_blocked(&op) {
             Some(BUSY)

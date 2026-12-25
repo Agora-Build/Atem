@@ -6,10 +6,12 @@ use crate::runtime::host_bridge::host_work_bridge::lock_pass::{LockSource, Locks
 use atem_client::account_key::SignedStatement;
 use atem_client::session::creds::{CredCause, CredState, LockState};
 
-/// A Station that hands out `lock`, and how often it was asked.
+/// A Station that hands out `lock`, or doesn't answer, and how often it was
+/// asked.
 #[derive(Default)]
 struct KeepsLock {
     lock: std::sync::Mutex<Option<SignedStatement>>,
+    down: std::sync::atomic::AtomicBool,
     asked: std::sync::atomic::AtomicUsize,
 }
 
@@ -22,6 +24,9 @@ impl KeepsLock {
 impl LockSource for KeepsLock {
     fn newest(&self) -> Result<Option<SignedStatement>, String> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("HTTP 503".into());
+        }
         Ok(self.lock.lock().unwrap().clone())
     }
 }
@@ -37,12 +42,24 @@ fn lock_rig(
     Arc<KeepsLock>,
 ) {
     let (log, _) = pin_phone_log(rig, root);
+    let (agent, station) = open_agent(rig, root);
+    (log, agent, station)
+}
+
+/// The rig's cred agent, open for the whole host, and its Station.
+fn open_agent(
+    rig: &mut LocalRig,
+    root: &Path,
+) -> (
+    Arc<std::sync::Mutex<crate::memory::cred_agent::CredAgent>>,
+    Arc<KeepsLock>,
+) {
     let agent = custody_agent(rig, root);
     let station = Arc::new(KeepsLock::default());
     let source = crate::runtime::custody::jobs::Given(agent.clone(), None);
     let paths = crate::paths::CredPaths::in_dir(&root.join("profile"));
     rig.bridge.locks = Locks::new(Arc::new(source), station.clone(), Some(paths));
-    (log, agent, station)
+    (agent, station)
 }
 
 fn cred(rig: &LocalRig) -> CredState {
@@ -118,6 +135,92 @@ fn the_stations_statement_is_read_when_the_link_comes_up() {
     });
 }
 
+/// One that doesn't answer is asked again until it does: a lock signed while
+/// the host was away holds although the Station restarts as it comes back.
+#[test]
+fn a_station_that_does_not_answer_is_asked_for_the_statement_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let (log, agent, station) = lock_rig(&mut rig, root);
+        pass_until_state(&mut rig, LockState::Unlocked, CredCause::Grant);
+        *station.lock.lock().unwrap() = Some(log.host_lock(MAC, "host", 1, (true, true)));
+        station.down.store(true, SeqCst);
+        rig.app.astation_routed = true;
+        rig.app.astation_link_gen = 7;
+        for asked in 1..3 {
+            pass_until(&mut rig, "the pause after a failure", |rig| {
+                station.asked() == asked && rig.bridge.locks.ask.is_some()
+            });
+            let pause = rig.bridge.locks.ask.unwrap() - Instant::now();
+            assert!(pause > Duration::from_secs(20), "{pause:?}");
+            // The pause is over.
+            rig.bridge.locks.ask = Some(Instant::now());
+        }
+        station.down.store(false, SeqCst);
+        pass_until_state(&mut rig, LockState::Locked, CredCause::Manager);
+        assert!(!agent.status().unwrap().unlocked);
+        assert_eq!(rig.bridge.locks.ask, None, "it answered");
+    });
+}
+
+/// A host that was removed, and is paired again while the account's recovery
+/// is pending, isn't removed: the committed list still ends in the earlier
+/// removal, and its new `add_host` is held behind the recovery.
+#[test]
+fn a_host_paired_again_during_a_recovery_keeps_its_new_keys() {
+    use crate::session_protocol::membership::{HostPin, MembershipHost};
+    use atem_client::membership::entry::Action;
+    use atem_client::membership::{HeldTail, Membership};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let mut log = TestLog::genesis("acct", &secret("lost mac"));
+        log.add_host("host", 1, &secret("the first pairing"));
+        let host_id = "host".to_string();
+        log.append(MAC, Action::RemoveHost { host_id });
+        log.recovery_add_keyed("dev-kit", &secret("kit astation"));
+        let host_pub = ed25519_dalek::SigningKey::from_bytes(&secret("delegated host"))
+            .verifying_key()
+            .to_bytes();
+        log.add_host_pub_by("dev-kit", "host", 2, &host_pub);
+        let genesis = log.genesis_hash();
+        let list = Membership::verify_chain("acct", &genesis, &log.entries, &log.now).unwrap();
+        let (index, on) = list.deferred.expect("held behind the recovery");
+        let held = HeldTail {
+            on,
+            entries: log.entries[index..].to_vec(),
+        };
+        let pin = HostPin {
+            host_id: "host".into(),
+            host_trust_gen: 2,
+        };
+        rig.fresh_store();
+        let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
+            .paths
+            .pairing;
+        let (dir, seed) = (rig.bridge.dir.clone(), secret("delegated host"));
+        let (list, held) = (&list.membership, Some(&held));
+        MembershipHost::pin_locked(&pairing, &dir, &pin, list, held, &seed, None).unwrap();
+        rig.bridge.pairing = Some(pairing);
+        rig.reopen_list();
+        rig.bridge.pairing = None;
+        let status = rig.bridge.device_list_status().expect("a pinned list");
+        assert_eq!(status.state, "waiting");
+
+        let (agent, _) = open_agent(&mut rig, root);
+        pass_until_state(&mut rig, LockState::Unlocked, CredCause::Grant);
+        assert!(agent.status().unwrap().unlocked);
+        let profile = root.join("profile");
+        for kept in [
+            "cred/device_keys.sealed",
+            "cred/unlock_auth_key",
+            "pairing/host_channel_key",
+        ] {
+            assert!(profile.join(kept).exists(), "{kept}");
+        }
+    });
+}
+
 /// Station refusing the host's route locks it once while it does; the list
 /// it holds still names the host, so nothing is deleted.
 #[test]
@@ -155,9 +258,14 @@ fn a_host_that_reads_its_removal_deletes_its_keys() {
         pass_until_state(&mut rig, LockState::Locked, CredCause::Removed);
         assert!(rig.app.removal.is_empty());
         assert!(!agent.status().unwrap().unlocked);
-        let cred = root.join("profile/cred");
-        assert!(!cred.join("device_keys.sealed").exists());
-        assert!(!cred.join("unlock_auth_key").exists());
+        let profile = root.join("profile");
+        for gone in [
+            "cred/device_keys.sealed",
+            "cred/unlock_auth_key",
+            "pairing/host_channel_key",
+        ] {
+            assert!(!profile.join(gone).exists(), "{gone}");
+        }
     });
 }
 

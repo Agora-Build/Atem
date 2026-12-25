@@ -13,7 +13,7 @@
 //! through the runtime".
 
 use super::protocol::{AnswerValue, AskKind, OpKind, PrintLevel, RuntimeMsg};
-use crate::memory::cred_agent::{CredAgentApi, blocking, default_agent};
+use crate::memory::cred_agent::{CredAgentApi, Opening, blocking, default_agent};
 use crate::memory::custody_unlock::OwnerDenied;
 use crate::memory::unlock::shown;
 use crate::pair_verify::{CodeAnswer, VerifyFailure};
@@ -1346,13 +1346,8 @@ async fn cred_unlock_custody<U: OpUi>(
         blocking(move || agent.status()).await?
     };
     if status.serves(session_of(ask)) {
-        ui.print(
-            PrintLevel::Info,
-            &format!(
-                "Already unlocked (storage key {}).",
-                status.storage_kid.unwrap_or_default()
-            ),
-        );
+        let detail = format!("storage key {}", status.storage_kid.unwrap_or_default());
+        print_open(ui, "Already unlocked", ask, status.open.as_ref(), &detail);
         print_key_line(ui, &agent).await;
         return Ok(());
     }
@@ -1397,7 +1392,9 @@ async fn cred_unlock_custody<U: OpUi>(
         &format!(
             "Asking this host's unlock custodians ({}) to release its storage key{}…",
             custodians.all.join(", "),
-            for_session(ask)
+            session_of(ask)
+                .map(|session| format!(" for session {session}"))
+                .unwrap_or_default()
         ),
     );
     let mut path = match &custodians.link {
@@ -1431,14 +1428,12 @@ async fn cred_unlock_custody<U: OpUi>(
         .signer
         .map(|signer| format!(", released by {signer}"))
         .unwrap_or_default();
-    ui.print(
-        PrintLevel::Info,
-        &format!(
-            "✅ Unlocked{} (storage key {}{by}).",
-            for_session(ask),
-            granted.storage_kid
-        ),
-    );
+    let open = {
+        let agent = agent.clone();
+        blocking(move || agent.status()).await?.open
+    };
+    let detail = format!("storage key {}{by}", granted.storage_kid);
+    print_open(ui, "✅ Unlocked", ask, open.as_ref(), &detail);
     // K rotation v2: no `keyRequest`. The agent judged the grants kept
     // pending while it was locked; a key this host still lacks it asks the
     // managers for itself (`key_needed`).
@@ -1446,12 +1441,21 @@ async fn cred_unlock_custody<U: OpUi>(
     Ok(())
 }
 
-/// Whom an unlock is for, in its lines: nothing for the whole host.
-fn for_session(ask: &Ask) -> String {
-    session_of(ask)
-        .map(|session| format!(" for session {session}"))
-        .unwrap_or_default()
+/// The answer of an unlock: `what`, and for whom the agent's keys are `open`
+/// when that isn't the whole host, which another unlock's grant may have
+/// opened meanwhile.
+fn print_open<U: OpUi>(ui: &U, what: &str, ask: &Ask, open: Option<&Opening>, detail: &str) {
+    let only = session_of(ask).filter(|_| !open.is_some_and(|open| open.serves(None)));
+    let Some(session) = only else {
+        return ui.print(PrintLevel::Info, &format!("{what} ({detail})."));
+    };
+    let text = format!("{what} for session {session} only ({detail}).\n{WHOLE_HOST}");
+    ui.print(PrintLevel::Info, &text);
 }
+
+/// How the owner unlocks more than the one session.
+const WHOLE_HOST: &str =
+    "To unlock the whole host, run `atem cred unlock` in a terminal outside a session.";
 
 /// The line about the account key after an unlock (`key_line`), if the
 /// agent says anything (best effort).
