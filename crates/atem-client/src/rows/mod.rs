@@ -7,6 +7,7 @@
 //! | Row | Sealed (record, field) | Keyed hashes |
 //! |---|---|---|
 //! | [`fact`] | `content` (the fact's id, `content`) | `content_hash`, of the content |
+//! | [`skill`] | each path (`<scope>:<name>:<version>`, `path`), each file (the same record, `file:<the path's sealed text>`; an empty file is `""`) | `content_hash`, of the files' SHA-256 |
 //!
 //! [`scope::RowScope`] is the four scope fields every row carries.
 //!
@@ -21,6 +22,7 @@ use crate::field_seal::FieldRefusal;
 
 pub mod fact;
 pub mod scope;
+pub mod skill;
 
 /// Why a row isn't built or doesn't open.
 #[derive(Debug, Clone, PartialEq, Eq)]
