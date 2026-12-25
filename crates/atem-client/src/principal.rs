@@ -56,7 +56,7 @@ pub enum Op {
     RuleRevoke,
     /// Create a session through an explicitly approved host launch profile.
     Launch,
-    /// Enqueue directed work through an explicitly approved host route.
+    /// Enqueue directed work.
     Notify,
     /// Receive a message in the host inbox; grants no agent control.
     Message,
@@ -212,13 +212,11 @@ impl Need {
             // host work, I.4.5) are directed-work requests like the rest: the
             // channel checks `notify` before decoding and a native member
             // needs `control`; the host then checks `interrupt` for
-            // `work_interrupt`. `host_routes` (`host.routes`, agreed with
-            // Astation, #120 comment 7370905131) reads the routes a
-            // `work_enqueue` may name, under the same op.
+            // `work_interrupt`.
             (
                 "session",
                 "work_enqueue" | "work_query" | "reply_query" | "work_cancel" | "work_complete"
-                | "work_interrupt" | "work_resolve" | "host_routes",
+                | "work_interrupt" | "work_resolve",
             ) => Need::Op(Op::Notify),
             ("session", "message_publish" | "message_query" | "attachment_put") => {
                 Need::Op(Op::Message)

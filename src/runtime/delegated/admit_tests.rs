@@ -419,7 +419,7 @@ fn a_request_is_admitted_with_its_status_in_one_commit() {
         assert_eq!((tasks, inbox, statuses), (1, 0, 1));
         let task = &ad_tasks(&rig, &message)[0];
         assert_eq!(task.principal, "host:host-b");
-        assert_eq!(task.route_id, "r");
+        assert_eq!(task.route, Some(accepted_route("r")));
         assert_eq!(task.status.state, WorkState::Queued);
         assert_eq!(task.task.target.session_id, rig.sid.as_str());
         let admission = task.delegated.as_ref().expect("delegated");
@@ -1245,11 +1245,11 @@ fn ad_task_of(
     let id = phone_task(rig, &s.phone, prompt, expires_at);
     let list = rig.bridge.membership.as_ref().unwrap().membership();
     let epoch = host_sender_permits(list, "host", host_id, None).unwrap();
-    let admission = Admission::for_host(list, host_id, epoch, "rh", 1).unwrap();
+    let admission = Admission::for_host(list, host_id, epoch).unwrap();
     let store = rig.bridge.work.store.as_ref().unwrap();
     let mut r = store.work(&id).unwrap().unwrap();
     r.principal = format!("host:{host_id}");
-    r.route_id = "rh".into();
+    r.route = Some(accepted_route("rh"));
     r.delegated = Some(admission);
     store.save_work(&r).unwrap();
     id

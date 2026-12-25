@@ -1043,16 +1043,18 @@ impl HostBridge {
         let profile = self.work.config.profile(&route.profile_id)?;
         let me = self.work_host().atem_device_id;
         let epoch = host_sender_permits(list, &me, sender, None).ok()?;
-        let admission = Admission::for_host(list, sender, epoch, route_id, revision)?;
+        let admission = Admission::for_host(list, sender, epoch)?;
         let principal = host_principal(sender);
         Some(WorkRecord {
             control_gen: self.host.control_gen(&principal),
             principal,
             attachment_owner: String::new(),
-            route_id: route_id.to_owned(),
-            route_revision: revision,
-            profile_id: profile.id.clone(),
-            profile_revision: profile.revision,
+            route: Some(AcceptedRoute {
+                route_id: route_id.to_owned(),
+                route_revision: revision,
+                profile_id: profile.id.clone(),
+                profile_revision: profile.revision,
+            }),
             project,
             digest: hw::digest(&serde_json::to_vec(&(digest, &task.task_id)).ok()?),
             status: WorkStatus {
@@ -1088,10 +1090,14 @@ impl HostBridge {
         target: &wire::Target,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> bool {
-        let Some(route) = self.work.config.route(&record.route_id) else {
+        let config = &self.work.config;
+        let Some(accepted) = &record.route else {
             return false;
         };
-        let Some(profile) = self.work.config.profile(&record.profile_id) else {
+        let Some(route) = config.route(&accepted.route_id) else {
+            return false;
+        };
+        let Some(profile) = config.profile(&accepted.profile_id) else {
             return false;
         };
         self.work_host().contains(target)

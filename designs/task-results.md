@@ -1,6 +1,6 @@
-# Task bundle: results at the turn's end, the direct route, task turns in the history
+# Task bundle: results at the turn's end, task turns in the history
 
-Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Built: tasks 1 to 6 (task 1 #252, task 5 #256, task 6 #258, §3, task turns in the history, as built in §3.7; tasks 2–4 with this change). Read on main `4915bee3`; every `file:line` cites that tree.
+Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Built: tasks 1 to 4 and 6 (task 1 #252, task 6 #258, §3, task turns in the history, as built in §3.7; tasks 2–4 with this change). Read on main `4915bee3`; every `file:line` cites that tree.
 
 **Owner decisions, 2026-12-13 (#120 7676079373):**
 - A task completes at its turn's end, with the turn's final answer as its
@@ -8,9 +8,6 @@ Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken
   made one, that reply is the answer. Every task with an agent turn follows
   the rule, whoever sent it, and nobody completes a task from the sender's
   side (owner decision 2026-12-24, designs/messages-and-tasks.md §8).
-- Native members holding `control` need no route to send tasks. Routes stay
-  the consent for scoped services, host senders and local agent
-  collaboration.
 - Task turns are marked in the history (Astation's ask 2, #120 7670670254).
 
 ## 0. The choices in brief
@@ -24,7 +21,6 @@ Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken
 | Interrupted turn | `failed`, `turn interrupted`. At the deadline: `expired`, `interrupted at deadline` |
 | `awaiting_result` | Reached by a task only while an explicit reply's context is still publishing after the turn ended |
 | Features | `host.turn_results` (host work), `chat.task_turns` (session) |
-| No route for natives | One implied route, id `direct`, revision 1, listed by `host_routes` to a native holding `control` (and only it, to such a caller), matching every live session |
 | History marks | `task: {task_id, prompt}` on the chat-v1 user message of a task's prompt; chat-v1 readers ignore unknown fields, so no lenient reader is needed first |
 
 The one tension: `work.result`'s new form is no new field, but a reader
@@ -393,145 +389,6 @@ Mac and phone builds carry task 1's pin. Tasks 1 to 3, 5 and 6 aren't gated.
   | An answer over 16 KiB | `completed`, `turn done; its final answer is the reply, cut to 16 KiB` |
   | The capture wait | `submitted`, `turn ended; reading its answer` |
 
-## 2. No route for natives: the `direct` route
-
-**Built (§4 task 5).** One reading of Atem's, beside §2.3's: a live session
-whose launch record the host hasn't read yet isn't listed on `direct`, since
-`work_enqueue` refuses it (`forbidden`, as for a configured route); named,
-the reply then has no route.
-
-### 2.1 The choice
-
-`work_enqueue` keeps `route_id` and `route_revision`, so Astation's flow
-(`host_routes`, then `work_enqueue`) is unchanged. The host lists one implied
-route to a native member holding `control`: id `direct`, revision 1, whose
-sessions are every live session the host has.
-
-| Form | Against it |
-|---|---|
-| One per profile | Misses sessions outside every root and hosts without profiles, though a native can prompt them in chat; lists one session under every profile of its provider |
-| One per live session | Up to 16 routes beside the 64 a `runtime.toml` holds (`MAX_ROUTES`, `host_work.rs:48`); a route id that follows the registry; still needs a profile id it doesn't have |
-| **One, `direct`** | Needs a profile id too (below); nothing else |
-
-The reader needs an opaque `profile_id` and a label (`route_valid`,
-`host_work.rs:909-924`). A route of no profile gives `profile_id: "direct"`
-and `label: "Any session"`. Agreed with Astation, #120 7689758065 (its
-three route readers take it; the phone shows a picker only when more than
-one route is listed). Nothing in the reader changes: an SDK of today takes it.
-
-### 2.2 The wire
-
-```json
-{"kind":"routes","routes":[{"id":"direct","revision":1,"profile_id":"direct","label":"Any session",
-  "sessions":[{"session_id":"ses-abcdefghijkl","process_gen":"22222222-2222-4222-8222-222222222222"}]}]}
-```
-
-- **To a native holding `control`**, `host_routes` lists `direct` and no
-  configured route, so Astation always has one route to select (Atem's
-  reading, agreed with Astation, #120 7689758065: the phone takes the first
-route listed, so a remembered configured route falls back to `direct`).
-`work_enqueue` still takes a
-  configured route whose `principals` name the native, for tasks composed
-  before.
-- **To a service or a browser grant**, never `direct`; configured routes as
-  today. So no caller sees more than 64 routes.
-- **Named session:** `direct` with that session, if it is live at that
-  process generation; unknown, ended or another generation is `forbidden`,
-  as today (`host_work_bridge.rs:1549-1556`).
-- **`include_workspace: true`:** only sessions in a workspace, as today
-  (`WorkspaceRouteSession` requires `workspace_id`;
-  `host_work_bridge.rs:1596-1613`). A session in no workspace (launched
-  outside every root, or adopted from an older build) shows only in the
-  ordinary form. Agreed with Astation, #120 7689758065, in a simpler way
-  than asking twice: tasks don't read `workspace_id`, so Astation's
-  named-session `host_routes` drops `include_workspace`
-  (`RemoteHostWork.swift`, `MobileHostTasks.kt`). Today such a session
-  shows "No task route" on the phone.
-- **`work_enqueue`** names `route_id: "direct"`, `route_revision: 1`. Another
-  revision is `forbidden`.
-- **Messages** don't take `direct`: an agent recipient's route is looked up
-  in `runtime.toml` (`host_work_bridge.rs:3083`), so it is `forbidden`.
-- Core constant: `host_work::DIRECT_ROUTE = "direct"`.
-
-### 2.3 Consent and the checks that still apply
-
-`direct` admits a caller whose channel is a native member's
-(`ClientKind::Native`) holding `control` (`Authority::allows`,
-`principal.rs:803-806`, `819`: a native's `notify` and `prompt` come with
-`control`). A native without `control` never gets here: the channel refuses
-`notify` before decoding (host-work-v1 §2 "Ops"). Services, browser grants,
-`local` and host senders are never admitted by `direct`.
-
-What still applies, in `work_enqueue`'s order (`host_work_bridge.rs:2541-2667`):
-- the request names this host (`stale_target`);
-- an existing `task_id`: the same principal and digest return the status;
-- the target is a registered session at the task's `process_gen` whose
-  launch record the host has read (`projects.project_of`,
-  `host_work_bridge.rs:1444`), so the task's project is recorded; no
-  provider, workspace or `paths` match. As for a configured route, it need
-  not be live (`host_routes` lists only live sessions): a task for a session
-  that ended is queued and waits until it expires;
-- the expiry, then storage and the unresolved-outcome capacity (I.4.6);
-- at dispatch: readiness, unsent input, the lease, open approvals
-  (`host_work_bridge.rs:3437-3471`); a v1 sender's `control_gen`, recorded at
-  enqueue and compared;
-- the device list's state, as for any sender.
-
-The record keeps `route_id: "direct"`, `route_revision: 1`, `profile_id:
-"direct"`, `profile_revision: 1`. **No launch on message.**
-
-**One resolver.** Today each check looks up `runtime.toml` itself:
-`route_admits` (`host_work_bridge.rs:4132-4136`), `work_route_allowed_as`
-(`:1391-1424`), `work_allowed` (`:1329-1366`), `session_matches`
-(`:1437-1446`), `host_routes` (`:1538-1659`), the enqueue (`:2547`),
-`Config::route_changed_as` (`host_work.rs:808-820`) and the delegated
-session check (`delegated/dispatch.rs:612-620`). A `TaskRoute` enum
-(`Configured(&Route, &Profile)` or `Direct`), from one
-`Config::task_route(id)`, gives each its rule, so `direct` can't be missed in
-one of them.
-
-**`route changed`.** `Config::route_changed_as` reports no change for
-`direct` while the consent principal is a `member:`. A demotion is caught
-elsewhere: a v1 task fails `sender's authority changed` (`control_gen`), a
-delegated one `sender's authorization narrowed` (the start check's ops,
-`delegated/start.rs:445-448`).
-
-### 2.4 Delegated tasks and the start check
-
-- A native is delegated as today (`classify`). The admission freezes route
-  `direct`, revision 1 (`host_work_bridge.rs:1232-1271`;
-  `delegated/mod.rs:168-206`).
-- Condition 4 goes through `route_changed` (`delegated/start.rs:442-444`):
-  `direct` passes it.
-- Condition 6 (`delegated_session_blocker`, `delegated/dispatch.rs:598-639`)
-  skips the provider and route match for `direct`; the process generation,
-  the recorded project and readiness stay.
-
-### 2.5 `runtime.toml`, docs
-
-- `direct` is reserved: a route or a profile with that id is skipped when
-  the file loads, as any bad entry is (`host_work.rs`): "`[[routes]]` entry
-  1 (`direct`) skipped: the id is reserved for native members' tasks; rename
-  the route", shown on a `runtime.toml:` line of `atem status`.
-- host-work-v1 §2 "Work" (`:112-116`), §4 "Routes for a task composer"
-  (`:726-875`) and "Enqueue" (`:1011-1029`); agent-hosting §4's table
-  (`:403-410`) and §7 (`:624-660`); AGENTS.md "Host work extension".
-
-### 2.6 Compatibility, Astation, tests
-
-- An older host lists no `direct`; a `work_enqueue` naming it is `forbidden`
-  (unknown route), and the client reads `host_routes` again.
-- Astation needs no change: it selects the one route listed. It drops any
-  setup that asks the owner for `[[routes]]` for phones.
-- Tests: `host_routes_tests.rs` (`direct` to a native with `control`, never
-  to a service or a browser grant, configured routes hidden from the native,
-  a named session, a session outside every root, the workspace form);
-  `host_work.rs` config tests (the reserved id); the bridge's enqueue and
-  dispatch tests (a session of any provider, `control_gen` moved, a profile
-  edit changes nothing); delegated dispatch tests (condition 4 and 6); a
-  binary test in `tests/delegated_binary.rs` with a `runtime.toml` that has
-  no routes.
-
 ## 3. Task turns in the history
 
 ### 3.1 The wire
@@ -674,34 +531,31 @@ Atem's readings, made while building it; none changes the wire above.
 
 | # | Task | Files | Size |
 |---|---|---|---|
-| 1 | The reader takes the naming snapshot on a completed status; `TURN_RESULTS_FEATURE`, `DIRECT_ROUTE`, `revision::CHAT_TASK_TURNS`; vectors and the independent checker; publish the SDK pin | `crates/atem-client/src/session/host_work.rs`, `revision.rs`, `designs/protocol/fixtures/host-work/requests-v1.json`, `scripts/check-r9-vectors.py` | S |
+| 1 | The reader takes the naming snapshot on a completed status; `TURN_RESULTS_FEATURE`, `revision::CHAT_TASK_TURNS`; vectors and the independent checker; publish the SDK pin | `crates/atem-client/src/session/host_work.rs`, `revision.rs`, `designs/protocol/fixtures/host-work/requests-v1.json`, `scripts/check-r9-vectors.py` | S |
 | 2 | `turn_answer` (pure) | `src/chat/history.rs`, `history_tests.rs` | S |
 | 3 | `WorkRecord.user_message_id`; `Reply.turn`; `Store::complete_task` | `src/runtime/host_work.rs`, `collab_results.rs` | S |
 | 4 | The turn-end rule: `reconcile_work`'s completed branch (with the sessions, and the reload wait), interrupted and deadline outcomes, `apply_reply` and the refusal path, details | `host_work_bridge.rs` (`:3671-3766`), `collab_bridge.rs`, `delegated/dispatch.rs` (`follow_receipt`), `delegated/details.rs` | L |
-| 5 | The `direct` route: `TaskRoute`, `Config::task_route`, the reserved id, `route_changed_as`, `host_routes`, the enqueue, condition 6 | `host_work.rs`, `host_work_bridge.rs`, `delegated/dispatch.rs`, `host_routes_tests.rs` | M |
 | 6 | History marks: `ChatMessage.task`, `bytes`, `MessageBody.task`, `chat_outs`, re-marking after restore and reload, the feature | `src/chat/session.rs`, `src/chat/wire.rs`, `src/runtime/host_bridge.rs`, `broker.rs`, `session_protocol/revision.rs` | M |
-| 7 | Binary tests: a native's task over `direct` completes with its answer; interrupt fails it; a restart mid-turn | `tests/delegated_binary.rs`, `tests/support/delegated.rs` | M |
+| 7 | Binary tests: a native's task completes with its answer; interrupt fails it; a restart mid-turn | `tests/delegated_binary.rs`, `tests/support/delegated.rs` | M |
 | 8 | Documents | host-work-v1, agent-hosting, agent-chat-api, session-v1 r8 §B, AGENTS.md | M |
 
 Task 1 lands first, as its own PR, so its SDK pin can precede a host with
-task 4. Tasks 5 and 6 are independent of 4.
+task 4. Task 6 is independent of 4.
 
 **Release gate (agreed, #120 7689758065).** Task 4 stays off Astation's test
 hosts Truck and Genie and out of any CLI release until Astation says its Mac
-and phone builds carry task 1's SDK pin (§1.10, §1.11). Tasks 1 to 3, 5 and 6
+and phone builds carry task 1's SDK pin (§1.10, §1.11). Tasks 1 to 3 and 6
 aren't gated. Task 1 starts now.
 
 ## 5. Open questions and readings
 
 **Settled for the owner** (Atem's readings of standing decisions; the owner can revisit either):
-1. **The result's form: no opt-in.** The SDK pin with the reader change ships before a host of this build (§1.10, §4 task 1), and an older SDK drops its channel on the first such status. This follows the owner's standing rule that Atem and Astation update together, with no compatibility knobs. A per-request opt-in, like `include_workspace`, would keep old SDKs safe, but it would make the rule not the default on the wire.
+1. **The result's form: no opt-in.** The SDK pin with the reader change ships before a host of this build (§1.10, §4 task 1), and an older SDK drops its channel on the first such status. This follows the owner's standing rule that Atem and Astation update together, with no compatibility knobs. A per-request opt-in would keep old SDKs safe, but it would make the rule not the default on the wire.
 2. **Messages from natives keep routes.** A native's `message_publish` to an agent still needs a route's consent. The owner's decision of 2026-12-13 named tasks, and messages are the collaboration path, where routes still mean something.
 
 **Answered by Astation, #120 7689758065:** every reading marked above is
 agreed: the naming snapshot as the result, read with `reply_query`; an
 interrupted turn with an explicit reply fails; the detail texts (with the
-matched ones and the capture-wait detail added); `direct`'s `profile_id` and
-label; natives see only `direct`; the workspace form (Astation drops
-`include_workspace` from its named-session `host_routes`); the `task` object
+matched ones and the capture-wait detail added); the `task` object
 and `chat.task_turns`; marks for view-only attachments. Open: none, except
 when Astation's Mac and phone builds carry task 1's pin (the gate in §4).

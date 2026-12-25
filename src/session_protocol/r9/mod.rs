@@ -878,9 +878,6 @@ impl R9Host {
                 atem_client::session::host_work::LAUNCH_FEATURE.to_owned(),
                 atem_client::session::host_work::WORK_FEATURE.to_owned(),
                 atem_client::session::host_work::REPLY_FEATURE.to_owned(),
-                // `host_routes`, the routes a task composer may name
-                // (agreed with Astation, #120 comment 7370905131).
-                atem_client::session::host_work::ROUTES_FEATURE.to_owned(),
                 atem_client::session::messages::FEATURE.to_owned(),
                 atem_client::session::attachments::FEATURE.to_owned(),
                 // `host_launch`'s required `workspace`
@@ -2469,7 +2466,6 @@ impl R9Host {
                 data.get("op").and_then(Value::as_str),
                 Some(
                     "host_profiles"
-                        | "host_routes"
                         | "host_launch"
                         | "host_launch_query"
                         | "host_agent_options"

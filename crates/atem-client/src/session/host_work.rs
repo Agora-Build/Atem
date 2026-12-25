@@ -17,10 +17,6 @@ pub const LAUNCH_FEATURE: &str = "host.launch";
 pub const WORK_FEATURE: &str = "host.work";
 /// `reply_query`: the reply the agent working on a task submitted.
 pub const REPLY_FEATURE: &str = "host.reply";
-/// `host_routes`: the task routes a caller may use now, for a task
-/// composer (agreed with Astation, #120 comment 7370905131). A host lists it
-/// whenever hosting is on; a client asks only when it is listed.
-pub const ROUTES_FEATURE: &str = "host.routes";
 /// Agent sign-in modes and models (designs/agent-auth.md §3):
 /// `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and
 /// `host_launch`'s optional `auth` and `model`. A host lists it whenever
@@ -35,31 +31,7 @@ pub const AGENT_OPTIONS_FEATURE: &str = "host.agent_options";
 /// yet. A reader takes the naming result whatever the welcome lists
 /// ([`WorkStatus::valid`]).
 pub const TURN_RESULTS_FEATURE: &str = "host.turn_results";
-/// The implied route of a native member holding `control`
-/// (designs/task-results.md §2.2): a reserved route id, listed by
-/// `host_routes` at [`DIRECT_ROUTE_REVISION`] with [`DIRECT_ROUTE_PROFILE_ID`]
-/// and [`DIRECT_ROUTE_LABEL`], matching every live session, and named by
-/// `work_enqueue` as any route is. A route as every reader already takes it
-/// ([`RouteInfo::valid`]). Planned: no host lists it yet.
-pub const DIRECT_ROUTE: &str = "direct";
-/// The `direct` route's one revision: `work_enqueue` naming another is
-/// `forbidden`.
-pub const DIRECT_ROUTE_REVISION: u64 = 1;
-/// The `direct` route's `profile_id` in a `routes` result: it names no
-/// profile of `runtime.toml`.
-pub const DIRECT_ROUTE_PROFILE_ID: &str = "direct";
-/// The `direct` route's `label` in a `routes` result.
-pub const DIRECT_ROUTE_LABEL: &str = "Any session";
 
-/// Whether a client may ask `host_routes` for its workspace form
-/// (`include_workspace: true`, a `workspace_routes` reply; Astation's
-/// choice, #120 comment 7476817767): only when the host's welcome lists
-/// both `host.routes` and `host.workspaces`. A welcome alone never makes a
-/// client receive that form: only a request that asks for it gets it.
-pub fn workspace_routes_allowed<S: AsRef<str>>(features: &[S]) -> bool {
-    let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
-    listed(ROUTES_FEATURE) && listed(WORKSPACES_FEATURE)
-}
 /// Whether a client may send a `work_interrupt` carrying `rollback`: only
 /// when the host's welcome lists both `host.delegated` (the op's own
 /// feature) and `host.interrupt_rollback`.
@@ -74,13 +46,6 @@ pub fn launch_options_allowed<S: AsRef<str>>(features: &[S]) -> bool {
     let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
     listed(WORKSPACES_FEATURE) && listed(AGENT_OPTIONS_FEATURE)
 }
-/// The most routes one `routes` result carries (a `runtime.toml` holds at
-/// most 64).
-pub const MAX_ROUTES: usize = 64;
-/// The most sessions one route of a `routes` result lists (**Atem's
-/// reading**: a bound for the reader; a host runs at most 16 live
-/// sessions).
-pub const MAX_ROUTE_SESSIONS: usize = 64;
 /// Delegated host work (`work_interrupt`, `work_resolve`, and each
 /// attempt's own `receipt_id`; delegated host-work design I.4.5, I.6.4,
 /// plan decision 4). Planned: no host advertises it yet, so a client never
@@ -359,7 +324,7 @@ impl WorkTask {
 
     /// The size its prompt is checked at (`framing::checked_len`): the
     /// exact size of its framed text, mark and context, with the longest
-    /// first and last lines any sender, route or message gets.
+    /// first and last lines any sender or message gets.
     pub fn checked_len(&self, mark: Option<&super::mark::MarkTask>) -> usize {
         super::framing::checked_len(&self.prompt, mark, &self.context)
     }
@@ -389,32 +354,6 @@ pub enum Request {
     },
     #[serde(rename = "host_profiles")]
     Profiles { v: u8, id: String, host: HostTarget },
-    /// The task routes whose consent admits the caller now, each with its
-    /// current revision and the live sessions it matches in the caller's
-    /// scope (`host.routes`; agreed with Astation, #120 comment
-    /// 7370905131). A read under the `notify` op: it reserves and grants
-    /// nothing, and `work_enqueue` still names `route_id` and
-    /// `route_revision`. `session_id` and `process_gen` come together or
-    /// not at all: with them, only the routes that session matches at that
-    /// process generation (one the caller can't use is `forbidden`).
-    /// `include_workspace` is `true` or absent: `true` asks for the
-    /// workspace form (`workspace_routes`, each session with its
-    /// `workspace_id`), only of a host listing `host.workspaces` too
-    /// ([`workspace_routes_allowed`]; Astation's choice, #120 comment
-    /// 7476817767); `false` is refused, as `workspace_delete`'s `discard:
-    /// false` is, and absent leaves the request's bytes as they were.
-    #[serde(rename = "host_routes")]
-    HostRoutes {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        process_gen: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        include_workspace: Option<bool>,
-    },
     /// Launches an approved profile in a workspace (`host.workspaces`,
     /// designs/agent-workspaces.md §4): a recorded one, an existing
     /// directory under a root, or one to create. `workspace` is required.
@@ -519,8 +458,6 @@ pub enum Request {
         v: u8,
         id: String,
         host: HostTarget,
-        route_id: String,
-        route_revision: u64,
         task: WorkTask,
     },
     #[serde(rename = "work_query")]
@@ -691,7 +628,6 @@ impl Request {
     pub fn id(&self) -> &str {
         match self {
             Self::Profiles { id, .. }
-            | Self::HostRoutes { id, .. }
             | Self::AttachmentPut { id, .. }
             | Self::Launch { id, .. }
             | Self::AgentOptions { id, .. }
@@ -717,7 +653,6 @@ impl Request {
     pub fn host(&self) -> &HostTarget {
         match self {
             Self::Profiles { host, .. }
-            | Self::HostRoutes { host, .. }
             | Self::AttachmentPut { host, .. }
             | Self::Launch { host, .. }
             | Self::AgentOptions { host, .. }
@@ -740,18 +675,6 @@ impl Request {
         }
     }
 
-    /// Whether it is a `host_routes` asking for the workspace form
-    /// (`include_workspace: true`).
-    pub fn asks_workspace_routes(&self) -> bool {
-        matches!(
-            self,
-            Self::HostRoutes {
-                include_workspace: Some(true),
-                ..
-            }
-        )
-    }
-
     /// Whether it is a `work_interrupt` carrying `rollback`.
     pub fn asks_interrupt_rollback(&self) -> bool {
         matches!(
@@ -769,15 +692,13 @@ impl Request {
     }
 
     /// Whether a host listing `features` takes it: its [`Request::feature`]
-    /// listed, for the workspace form of `host_routes`
-    /// [`workspace_routes_allowed`] too, for a `host_launch` with `auth` or
-    /// `model` [`launch_options_allowed`], and for a `work_interrupt` with
+    /// listed, for a `host_launch` with `auth` or `model`
+    /// [`launch_options_allowed`] too, and for a `work_interrupt` with
     /// `rollback` [`interrupt_rollback_allowed`]. The one check a client
     /// makes before it seals a request.
     pub fn available_in<S: AsRef<str>>(&self, features: &[S]) -> bool {
         let feature = self.feature();
         features.iter().any(|f| f.as_ref() == feature)
-            && (!self.asks_workspace_routes() || workspace_routes_allowed(features))
             && (!self.asks_launch_options() || launch_options_allowed(features))
             && (!self.asks_interrupt_rollback() || interrupt_rollback_allowed(features))
     }
@@ -832,8 +753,6 @@ impl Request {
             super::messages::FEATURE
         } else if matches!(self, Self::ReplyQuery { .. }) {
             REPLY_FEATURE
-        } else if matches!(self, Self::HostRoutes { .. }) {
-            ROUTES_FEATURE
         } else if matches!(self, Self::WorkInterrupt { .. } | Self::WorkResolve { .. }) {
             DELEGATED_FEATURE
         } else if matches!(self, Self::AlertList { .. }) {
@@ -925,18 +844,7 @@ impl Request {
                         && *discard != Some(false)
                 }
                 Self::LaunchQuery { request_id, .. } => is_uuid_v4(request_id),
-                Self::Enqueue {
-                    route_id,
-                    route_revision,
-                    task,
-                    host,
-                    ..
-                } => {
-                    is_opaque_id(route_id)
-                        && *route_revision > 0
-                        && *route_revision <= MAX_SAFE_INTEGER
-                        && task.valid(host)
-                }
+                Self::Enqueue { task, host, .. } => task.valid(host),
                 // The owner's ops also name a host sender's selector task
                 // (§11.2, §11.5); the others a UUID v4 only.
                 Self::WorkQuery { task_id, .. } | Self::ReplyQuery { task_id, .. } => {
@@ -960,23 +868,6 @@ impl Request {
                     task_id, result, ..
                 } => is_uuid_v4(task_id) && result.valid(),
                 Self::Profiles { .. } => true,
-                // A session named by both of its ids, or none; the
-                // workspace form asked with `true` only.
-                Self::HostRoutes {
-                    session_id,
-                    process_gen,
-                    include_workspace,
-                    ..
-                } => {
-                    *include_workspace != Some(false)
-                        && match (session_id, process_gen) {
-                            (None, None) => true,
-                            (Some(session_id), Some(process_gen)) => {
-                                is_session_id(session_id) && is_uuid_v4(process_gen)
-                            }
-                            _ => false,
-                        }
-                }
                 Self::AlertList { after, .. } => after.as_deref().is_none_or(is_uuid_v4),
                 Self::Publish { host, message, .. } => {
                     message.valid() && message.recipients.iter().any(|r| &r.host == host)
@@ -1006,243 +897,11 @@ pub struct ProfileInfo {
 
 /// A label shown to people, as `runtime.toml` approves a profile's: 1-128
 /// bytes, no control character (Cc; a format character such as U+200B is
-/// no control character). The one rule for a `profiles` or `routes`
+/// no control character). The one rule for a `profiles`
 /// result's `label` and for the host's `runtime.toml`, so what a host
 /// approves is what a reader takes.
 pub fn is_label(label: &str) -> bool {
     !label.is_empty() && label.len() <= 128 && !label.chars().any(char::is_control)
-}
-
-/// A live session a route matches, as the registry names it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteSession {
-    pub session_id: String,
-    pub process_gen: String,
-}
-
-/// One route of a `routes` result (`host_routes`): its id and current
-/// revision (what `work_enqueue` names), its profile, the profile's label
-/// (a route has no display label of its own; its `labels` in
-/// `runtime.toml` are selectors for agents and are never sent), and the
-/// live sessions it matches in the caller's scope. Never its `principals`.
-/// **Atem's reading, for Astation's confirmation:** the sessions are
-/// sorted by `session_id`, each once (one process generation), at most
-/// [`MAX_ROUTE_SESSIONS`]; and a result for a `host_routes` naming a
-/// session answers it only when every route lists that session at the
-/// process generation asked ([`Response::answers`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteInfo {
-    pub id: String,
-    pub revision: u64,
-    pub profile_id: String,
-    pub label: String,
-    pub sessions: Vec<RouteSession>,
-}
-
-/// A session entry of either form of a `host_routes` reply ([`RouteSession`],
-/// [`WorkspaceRouteSession`]): the one set of checks both forms share.
-trait ListedSession {
-    fn session_id(&self) -> &str;
-    fn process_gen(&self) -> &str;
-    /// Its own fields' forms.
-    fn valid(&self) -> bool;
-}
-
-impl ListedSession for RouteSession {
-    fn session_id(&self) -> &str {
-        &self.session_id
-    }
-    fn process_gen(&self) -> &str {
-        &self.process_gen
-    }
-    fn valid(&self) -> bool {
-        is_session_id(&self.session_id) && is_uuid_v4(&self.process_gen)
-    }
-}
-
-/// A route of either form as a reader takes it: an opaque `id` and
-/// `profile_id`, a revision from 1 (a safe integer), its profile's label
-/// ([`is_label`]), at most [`MAX_ROUTE_SESSIONS`] sessions, each valid,
-/// sorted by `session_id` and each once (one process generation).
-fn route_valid<S: ListedSession>(
-    id: &str,
-    revision: u64,
-    profile_id: &str,
-    label: &str,
-    sessions: &[S],
-) -> bool {
-    is_opaque_id(id)
-        && (1..=MAX_SAFE_INTEGER).contains(&revision)
-        && is_opaque_id(profile_id)
-        && is_label(label)
-        && sessions.len() <= MAX_ROUTE_SESSIONS
-        && sessions.iter().all(S::valid)
-        && sessions
-            .windows(2)
-            .all(|pair| pair[0].session_id() < pair[1].session_id())
-}
-
-/// Whether `sessions` lists `session_id` at `process_gen`.
-fn lists_session<S: ListedSession>(sessions: &[S], session_id: &str, process_gen: &str) -> bool {
-    sessions
-        .iter()
-        .any(|s| s.session_id() == session_id && s.process_gen() == process_gen)
-}
-
-/// Whether a reply's routes (each route's sessions, either form) answer a
-/// `host_routes` as to the session it named: none named, or every route
-/// lists that session at the process generation asked (no route answers
-/// too).
-fn routes_list_asked<'a, S: ListedSession + 'a>(
-    routes: impl IntoIterator<Item = &'a [S]>,
-    session_id: &Option<String>,
-    process_gen: &Option<String>,
-) -> bool {
-    match (session_id, process_gen) {
-        (Some(session_id), Some(process_gen)) => routes
-            .into_iter()
-            .all(|sessions| lists_session(sessions, session_id, process_gen)),
-        _ => true,
-    }
-}
-
-impl RouteInfo {
-    pub fn valid(&self) -> bool {
-        route_valid(
-            &self.id,
-            self.revision,
-            &self.profile_id,
-            &self.label,
-            &self.sessions,
-        )
-    }
-
-    /// Whether it lists `session_id` at `process_gen`.
-    pub fn lists(&self, session_id: &str, process_gen: &str) -> bool {
-        lists_session(&self.sessions, session_id, process_gen)
-    }
-}
-
-/// A `routes` result as a reader takes it: at most [`MAX_ROUTES`] routes,
-/// sorted by `id` (by bytes), each once, each valid.
-pub fn routes_valid(routes: &[RouteInfo]) -> bool {
-    routes.len() <= MAX_ROUTES
-        && routes.iter().all(RouteInfo::valid)
-        && routes.windows(2).all(|pair| pair[0].id < pair[1].id)
-}
-
-/// The host's `routes` result from the routes it found: sorted by `id`,
-/// each route's sessions by `session_id`. `Err` when a reader would refuse
-/// it (more than [`MAX_ROUTES`] routes, a route twice, a session twice in
-/// a route, a field out of its form), so a host never sends one.
-pub fn routes_result(mut routes: Vec<RouteInfo>) -> Result<ResultBody, &'static str> {
-    routes.sort_by(|a, b| a.id.cmp(&b.id));
-    for route in &mut routes {
-        route.sessions.sort();
-    }
-    if routes_valid(&routes) {
-        Ok(ResultBody::Routes { routes })
-    } else {
-        Err("invalid host work result")
-    }
-}
-
-/// A live session a route matches, in the workspace form of
-/// `host_routes` (`workspace_routes`): the registry's ids and the
-/// workspace the session runs in (Astation's choice, #120 comment
-/// 7476817767). `workspace_id` is required.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceRouteSession {
-    pub session_id: String,
-    pub process_gen: String,
-    pub workspace_id: String,
-}
-
-/// One route of a `workspace_routes` result: a [`RouteInfo`]'s fields,
-/// exactly, its sessions each with its `workspace_id`
-/// ([`WorkspaceRouteSession`]). The same bounds and order as a `routes`
-/// result's.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceRouteInfo {
-    pub id: String,
-    pub revision: u64,
-    pub profile_id: String,
-    pub label: String,
-    pub sessions: Vec<WorkspaceRouteSession>,
-}
-
-impl ListedSession for WorkspaceRouteSession {
-    fn session_id(&self) -> &str {
-        &self.session_id
-    }
-    fn process_gen(&self) -> &str {
-        &self.process_gen
-    }
-    fn valid(&self) -> bool {
-        is_session_id(&self.session_id)
-            && is_uuid_v4(&self.process_gen)
-            && workspace::is_workspace_id(&self.workspace_id)
-    }
-}
-
-impl WorkspaceRouteInfo {
-    /// As [`RouteInfo::valid`] (the same shared checks), each session's
-    /// `workspace_id` of its form ([`workspace::is_workspace_id`]).
-    pub fn valid(&self) -> bool {
-        route_valid(
-            &self.id,
-            self.revision,
-            &self.profile_id,
-            &self.label,
-            &self.sessions,
-        )
-    }
-
-    /// Whether it lists `session_id` at `process_gen` (in any workspace).
-    pub fn lists(&self, session_id: &str, process_gen: &str) -> bool {
-        lists_session(&self.sessions, session_id, process_gen)
-    }
-}
-
-/// A `workspace_routes` result as a reader takes it: at most
-/// [`MAX_ROUTES`] routes, sorted by `id` (by bytes), each once, each valid;
-/// and one session in one workspace: a session (its `session_id` at its
-/// `process_gen`) listed under several routes names the same `workspace_id`
-/// under each, else the whole list is refused (**Atem's reading, for
-/// Astation**).
-pub fn workspace_routes_valid(routes: &[WorkspaceRouteInfo]) -> bool {
-    let mut workspace_of = std::collections::BTreeMap::new();
-    routes.len() <= MAX_ROUTES
-        && routes.iter().all(WorkspaceRouteInfo::valid)
-        && routes.windows(2).all(|pair| pair[0].id < pair[1].id)
-        && routes.iter().flat_map(|r| &r.sessions).all(|s| {
-            *workspace_of
-                .entry((s.session_id.as_str(), s.process_gen.as_str()))
-                .or_insert(s.workspace_id.as_str())
-                == s.workspace_id
-        })
-}
-
-/// The host's `workspace_routes` result (the answer to a `host_routes`
-/// with `include_workspace: true`) from the routes it found: sorted by
-/// `id`, each route's sessions by `session_id`. `Err` when a reader would
-/// refuse it, so a host never sends one.
-pub fn workspace_routes_result(
-    mut routes: Vec<WorkspaceRouteInfo>,
-) -> Result<ResultBody, &'static str> {
-    routes.sort_by(|a, b| a.id.cmp(&b.id));
-    for route in &mut routes {
-        route.sessions.sort();
-    }
-    if workspace_routes_valid(&routes) {
-        Ok(ResultBody::WorkspaceRoutes { routes })
-    } else {
-        Err("invalid host work result")
-    }
 }
 
 /// The host's `workspaces` result from its bounds and the workspaces it
@@ -1555,15 +1214,6 @@ pub enum ResultBody {
     Profiles {
         profiles: Vec<ProfileInfo>,
     },
-    /// `host_routes`: the routes the caller may use now ([`routes_result`]).
-    Routes {
-        routes: Vec<RouteInfo>,
-    },
-    /// `host_routes` with `include_workspace: true`: the same routes, each
-    /// session with its `workspace_id` ([`workspace_routes_result`]).
-    WorkspaceRoutes {
-        routes: Vec<WorkspaceRouteInfo>,
-    },
     /// `workspace_list`: the host's bounds and the workspaces it knows
     /// that the caller may use ([`workspaces_result`]): at most
     /// [`workspace::MAX_LIST`], the ones it used most recently, sorted by
@@ -1660,8 +1310,6 @@ impl Response {
                             && matches!(p.provider.as_str(), "claude" | "codex")
                     })
             }
-            ResultBody::Routes { routes } => routes_valid(routes),
-            ResultBody::WorkspaceRoutes { routes } => workspace_routes_valid(routes),
             ResultBody::Workspaces {
                 roots,
                 repos,
@@ -1732,37 +1380,6 @@ impl Response {
                 &message.message_id == message_id
             }
             (ResultBody::Profiles { .. }, Request::Profiles { .. }) => true,
-            // Asked for one session: every route listed is one that session
-            // matches, so each lists it, at the process generation asked.
-            // Each form answers only the request that asks for it: `routes`
-            // one without `include_workspace`, `workspace_routes` one with
-            // it.
-            (
-                ResultBody::Routes { routes },
-                Request::HostRoutes {
-                    session_id,
-                    process_gen,
-                    include_workspace: None,
-                    ..
-                },
-            ) => routes_list_asked(
-                routes.iter().map(|r| r.sessions.as_slice()),
-                session_id,
-                process_gen,
-            ),
-            (
-                ResultBody::WorkspaceRoutes { routes },
-                Request::HostRoutes {
-                    session_id,
-                    process_gen,
-                    include_workspace: Some(true),
-                    ..
-                },
-            ) => routes_list_asked(
-                routes.iter().map(|r| r.sessions.as_slice()),
-                session_id,
-                process_gen,
-            ),
             (
                 ResultBody::Launch { launch },
                 Request::Launch { request_id, .. } | Request::LaunchQuery { request_id, .. },
@@ -1776,7 +1393,7 @@ impl Response {
             ) => &report.request_id == request_id,
             // `workspace_list`: asked for one root or project, every
             // workspace listed is under that root or of that project
-            // (**Atem's reading**, as `host_routes` asked for one session).
+            // (**Atem's reading**).
             (
                 ResultBody::Workspaces { workspaces, .. },
                 Request::WorkspaceList { root, project, .. },
@@ -2002,37 +1619,6 @@ mod tests {
             ("message_select_is_local_only", false),
             ("message_select_beside_a_host_is_refused_whole", false),
             ("message_from_session_is_local_only", false),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
-        // `host_routes` (`host.routes`, agreed with Astation, #120 comment
-        // 7370905131): a session named by both of its ids or by none.
-        for (name, valid) in [
-            ("list_routes", true),
-            ("list_routes_of_a_session", true),
-            ("host_routes_session_id_needs_its_process_gen", false),
-            ("host_routes_process_gen_needs_its_session_id", false),
-            ("host_routes_ids_null", false),
-            ("host_routes_session_id_form", false),
-            ("host_routes_process_gen_must_be_uuid_v4", false),
-            ("host_routes_names_no_route", false),
-            ("host_routes_names_no_principals", false),
-            ("host_routes_process_gen_null", false),
-            ("host_routes_session_id_not_a_string", false),
-            ("host_routes_process_gen_upper_case", false),
-            // The workspace form (Astation's choice, #120 comment
-            // 7476817767): `include_workspace: true` only.
-            ("list_workspace_routes", true),
-            ("list_workspace_routes_of_a_session", true),
-            ("host_routes_include_workspace_false", false),
-            ("host_routes_include_workspace_null", false),
-            ("host_routes_include_workspace_string", false),
-            ("host_routes_include_workspace_number", false),
         ] {
             assert!(
                 cases
@@ -2302,73 +1888,6 @@ mod tests {
                 "{name}"
             );
         }
-        // Routes results (`host_routes`): sorted, bounded, the reply's exact
-        // fields, never a route's principals.
-        for (name, valid) in [
-            ("routes_empty", true),
-            ("routes_sorted_by_id", true),
-            ("routes_64", true),
-            ("route_sessions_64", true),
-            ("route_label_128_bytes", true),
-            ("routes_at_most_64", false),
-            ("routes_out_of_order", false),
-            ("routes_each_once", false),
-            ("route_revision_from_one", false),
-            ("route_revision_is_a_safe_integer", false),
-            ("route_label_null", false),
-            ("route_never_names_principals", false),
-            ("route_sessions_at_most_64", false),
-            ("route_sessions_in_order", false),
-            ("route_session_once_at_one_generation", false),
-            ("route_revision_string", false),
-            ("route_revision_negative", false),
-            ("route_revision_boolean", false),
-            ("route_label_c1_control", false),
-            ("route_label_delete", false),
-            ("route_label_format_character", true),
-            // The workspace form: the same rules, each session with its
-            // `workspace_id`; an ordinary session entry in it refused, and
-            // the reverse.
-            ("workspace_routes_empty", true),
-            ("workspace_routes_sorted_by_id", true),
-            ("workspace_routes_64", true),
-            ("workspace_route_sessions_64", true),
-            ("workspace_route_sessions_share_a_workspace", true),
-            ("workspace_routes_at_most_64", false),
-            ("workspace_route_sessions_at_most_64", false),
-            ("workspace_route_session_needs_its_workspace_id", false),
-            ("routes_with_a_workspace_session", false),
-            ("workspace_route_session_workspace_id_null", false),
-            ("workspace_route_session_workspace_id_form", false),
-            ("workspace_route_session_extra_field", false),
-            ("workspace_route_session_listed_twice", false),
-            ("workspace_route_session_twice_in_two_workspaces", false),
-            ("workspace_route_needs_its_sessions", false),
-            ("workspace_route_session_id_form", false),
-            ("workspace_route_process_gen_is_uuid_v4", false),
-            ("workspace_route_id_is_an_opaque_id", false),
-            ("workspace_route_profile_id_is_an_opaque_id", false),
-            ("workspace_route_label_null", false),
-            ("workspace_route_revision_string", false),
-            ("workspace_route_revision_negative", false),
-            ("workspace_route_revision_boolean", false),
-            ("workspace_routes_unknown_result_field", false),
-            ("workspace_routes_null", false),
-            // One session, one workspace, across routes (Atem's reading).
-            (
-                "workspace_routes_one_session_in_two_routes_one_workspace",
-                true,
-            ),
-            ("workspace_routes_one_session_in_two_workspaces", false),
-            ("workspace_routes_named_session_in_two_workspaces", false),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
         // Workspaces, browse and workspace_deleted results (`host.workspaces`):
         // bounded, sorted, each once, never `null`, exact fields.
         for (name, valid) in [
@@ -2499,9 +2018,7 @@ mod tests {
     /// known answers (host-work-v1 §11.5, "`result_id`"), and each `answers`
     /// case is a request and a result that decodes, with whether the result
     /// answers it: a reply answers its `reply_query` only with the asked
-    /// task's `result_id`, and no reply yet always does; a `routes` result
-    /// answers its `host_routes`, asked for one session only when every
-    /// route lists that session at the process generation asked.
+    /// task's `result_id`, and no reply yet always does.
     #[test]
     fn shared_host_work_fixture_answers() {
         let fixtures: Value = serde_json::from_str(include_str!(
@@ -2539,38 +2056,6 @@ mod tests {
             ("another_tasks_reply_does_not_answer_a_selector_task", false),
             ("a_reply_does_not_answer_a_work_query", false),
             ("a_work_status_does_not_answer_a_reply_query", false),
-            // `host_routes`: asked for one session, every route lists it at
-            // the process generation asked; no route answers too.
-            ("routes_answer_host_routes", true),
-            ("routes_of_a_session_list_it", true),
-            ("no_route_answers_a_session", true),
-            ("a_route_without_the_session_does_not_answer", false),
-            (
-                "a_route_with_the_session_at_another_generation_does_not_answer",
-                false,
-            ),
-            ("routes_do_not_answer_host_profiles", false),
-            ("profiles_do_not_answer_host_routes", false),
-            ("routes_with_another_re_do_not_answer", false),
-            ("routes_for_another_host_do_not_answer", false),
-            // The workspace form answers only the request that asks for it,
-            // and the ordinary form only one that doesn't.
-            ("workspace_routes_answer_their_request", true),
-            ("workspace_routes_of_a_session_list_it", true),
-            (
-                "a_workspace_route_without_the_session_does_not_answer",
-                false,
-            ),
-            ("workspace_routes_do_not_answer_ordinary_host_routes", false),
-            (
-                "empty_workspace_routes_do_not_answer_ordinary_host_routes",
-                false,
-            ),
-            ("ordinary_routes_do_not_answer_a_workspace_request", false),
-            (
-                "empty_ordinary_routes_do_not_answer_a_workspace_request",
-                false,
-            ),
             // Agent workspaces: a list asked for a root or a project lists
             // only those; a browse result its directory; a deletion its
             // request and workspace; a launch into a workspace by its
@@ -2667,8 +2152,7 @@ mod tests {
     /// `features` takes a request (`Request::available_in`, `Attached::send`'s
     /// check before it seals one): its op's feature, and each gated form's
     /// own (`work_interrupt` with `rollback` needs `host.interrupt_rollback`
-    /// beside `host.delegated`; the workspace form of `host_routes`, and a
-    /// launch with `auth` or `model`, theirs).
+    /// beside `host.delegated`; a launch with `auth` or `model`, its own).
     #[test]
     fn shared_host_work_fixture_gates() {
         let fixtures: Value = serde_json::from_str(include_str!(
@@ -4155,921 +3639,6 @@ mod tests {
     const SES_A: &str = "ses-aaaaaaaaaaaa";
     const SES_B: &str = "ses-bbbbbbbbbbbb";
     const GEN_A: &str = "22222222-2222-4222-8222-222222222222";
-    const GEN_B: &str = "33333333-3333-4333-8333-333333333333";
-
-    fn host_routes(session: Option<(&str, &str)>) -> Request {
-        Request::HostRoutes {
-            v: 1,
-            id: super::super::new_id(),
-            host: reply_host(),
-            session_id: session.map(|(s, _)| s.to_owned()),
-            process_gen: session.map(|(_, g)| g.to_owned()),
-            include_workspace: None,
-        }
-    }
-
-    fn session(session_id: &str, process_gen: &str) -> RouteSession {
-        RouteSession {
-            session_id: session_id.into(),
-            process_gen: process_gen.into(),
-        }
-    }
-
-    fn route(id: &str, sessions: Vec<RouteSession>) -> RouteInfo {
-        RouteInfo {
-            id: id.into(),
-            revision: 1,
-            profile_id: "backend".into(),
-            label: "Backend Claude".into(),
-            sessions,
-        }
-    }
-
-    /// The `host_work_result` for `request` carrying `routes` as they are,
-    /// read back (`Err` when the reader refuses it).
-    fn routes_answer(request: &Request, routes: Vec<RouteInfo>) -> Result<Response, &'static str> {
-        let json = result(
-            &super::super::new_id(),
-            request.id(),
-            request.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::Routes { routes },
-        );
-        Response::from_data(&json["data"])
-    }
-
-    /// `host_routes` is a `host.routes` request with exactly the fields of
-    /// `host_profiles`, and a session named by both of its ids or by none
-    /// (agreed with Astation, #120 comment 7370905131).
-    #[test]
-    fn host_routes_names_a_session_by_both_ids_or_none() {
-        assert_eq!(ROUTES_FEATURE, "host.routes");
-        for request in [host_routes(None), host_routes(Some((SES_A, GEN_A)))] {
-            assert_eq!(request.feature(), ROUTES_FEATURE);
-            assert!(!request.is_launch());
-            let data = request.to_json()["data"].clone();
-            assert_eq!(data["op"], "host_routes");
-            assert_eq!(Request::from_data(&data), Ok(request.clone()));
-            assert_eq!(
-                Request::decode(request.to_json().to_string().as_bytes()),
-                Ok(request)
-            );
-        }
-        let all = host_routes(None);
-        assert_eq!(
-            all.to_json()["data"],
-            json!({"v": 1, "id": all.id(), "host": reply_host(), "op": "host_routes"})
-        );
-        let one = host_routes(Some((SES_A, GEN_A)));
-        let data = one.to_json()["data"].clone();
-        assert_eq!(data["session_id"], SES_A);
-        assert_eq!(data["process_gen"], GEN_A);
-        for (what, edit) in [
-            (
-                "no process_gen",
-                (|d: &mut Value| {
-                    d.as_object_mut().unwrap().remove("process_gen");
-                }) as fn(&mut Value),
-            ),
-            ("no session_id", |d| {
-                d.as_object_mut().unwrap().remove("session_id");
-            }),
-            ("null ids", |d| {
-                d["session_id"] = Value::Null;
-                d["process_gen"] = Value::Null;
-            }),
-            ("a null process_gen", |d| d["process_gen"] = Value::Null),
-            ("an uppercase session id", |d| {
-                d["session_id"] = json!("ses-AAAAAAAAAAAA")
-            }),
-            ("a short session id", |d| {
-                d["session_id"] = json!("ses-aaaa")
-            }),
-            ("a session id that is no string", |d| {
-                d["session_id"] = json!(1)
-            }),
-            ("a UUID v5 process_gen", |d| {
-                d["process_gen"] = json!("80160896-4fcd-5e6e-adac-98bac5497321")
-            }),
-            ("an uppercase process_gen", |d| {
-                d["process_gen"] = json!("AAAAAAAA-0000-4000-8000-0000000000AB")
-            }),
-            ("a route", |d| d["route_id"] = json!("backend")),
-            ("principals", |d| {
-                d["principals"] = json!(["member:dev-phone"])
-            }),
-            ("v 2", |d| d["v"] = json!(2)),
-            ("no host", |d| {
-                d.as_object_mut().unwrap().remove("host");
-            }),
-            ("an id that is no UUID v4", |d| d["id"] = json!("routes-1")),
-        ] {
-            let mut bad = data.clone();
-            edit(&mut bad);
-            assert!(Request::from_data(&bad).is_err(), "{what}: {bad}");
-        }
-    }
-
-    /// A `routes` result reads only as the reply's shape: at most 64 routes,
-    /// sorted by `id` and each once; each route's revision a safe positive
-    /// integer, its profile's label as `host_profiles` has it, its sessions
-    /// sorted by `session_id` and each once (at most 64); nothing else (never
-    /// a route's `principals`).
-    #[test]
-    fn a_routes_result_is_sorted_bounded_and_strict() {
-        let request = host_routes(None);
-        let good = vec![
-            route(
-                "backend",
-                vec![session(SES_A, GEN_A), session(SES_B, GEN_B)],
-            ),
-            route("frontend", vec![]),
-        ];
-        let answer = routes_answer(&request, good.clone()).unwrap();
-        assert!(answer.answers(&request));
-        let wire = serde_json::to_value(&answer.result).unwrap();
-        assert_eq!(
-            wire,
-            json!({"kind": "routes", "routes": [
-                {"id": "backend", "revision": 1, "profile_id": "backend",
-                 "label": "Backend Claude", "sessions": [
-                    {"session_id": SES_A, "process_gen": GEN_A},
-                    {"session_id": SES_B, "process_gen": GEN_B}]},
-                {"id": "frontend", "revision": 1, "profile_id": "backend",
-                 "label": "Backend Claude", "sessions": []}]})
-        );
-        assert!(routes_answer(&request, vec![]).unwrap().answers(&request));
-        // 64 routes read; 65 don't.
-        let many = |n: usize| -> Vec<RouteInfo> {
-            (0..n).map(|i| route(&format!("r{i:03}"), vec![])).collect()
-        };
-        assert!(routes_answer(&request, many(MAX_ROUTES)).is_ok());
-        assert!(routes_answer(&request, many(MAX_ROUTES + 1)).is_err());
-        // 64 sessions in a route read; 65 don't.
-        let sessions = |n: usize| -> Vec<RouteSession> {
-            (0..n)
-                .map(|i| {
-                    let (high, low) = (
-                        (b'a' + (i / 26) as u8) as char,
-                        (b'a' + (i % 26) as u8) as char,
-                    );
-                    session(&format!("ses-aaaaaaaaaa{high}{low}"), GEN_A)
-                })
-                .collect()
-        };
-        assert!(routes_answer(&request, vec![route("a", sessions(MAX_ROUTE_SESSIONS))]).is_ok());
-        assert!(
-            routes_answer(&request, vec![route("a", sessions(MAX_ROUTE_SESSIONS + 1))]).is_err()
-        );
-        for (what, edit) in [
-            (
-                "routes out of order",
-                (|r: &mut Vec<RouteInfo>| r.swap(0, 1)) as fn(&mut Vec<RouteInfo>),
-            ),
-            ("a route twice", |r| r[1].id = r[0].id.clone()),
-            ("revision 0", |r| r[0].revision = 0),
-            ("an unsafe revision", |r| {
-                r[0].revision = MAX_SAFE_INTEGER + 1
-            }),
-            ("an id out of its form", |r| r[0].id = "back end".into()),
-            ("an empty id", |r| r[0].id = String::new()),
-            ("a profile id out of its form", |r| {
-                r[0].profile_id = "back end".into()
-            }),
-            ("an empty label", |r| r[0].label = String::new()),
-            ("a label over 128 bytes", |r| r[0].label = "x".repeat(129)),
-            ("a control character in a label", |r| {
-                r[0].label = "Back\nend".into()
-            }),
-            ("sessions out of order", |r| r[0].sessions.swap(0, 1)),
-            ("a session twice", |r| {
-                let first = r[0].sessions[0].clone();
-                r[0].sessions[1] = first;
-            }),
-            ("a session twice, at two generations", |r| {
-                r[0].sessions[1].session_id = SES_A.into();
-            }),
-            ("a session id out of its form", |r| {
-                r[0].sessions[0].session_id = "ses-A".into()
-            }),
-            ("a process_gen that is no UUID v4", |r| {
-                r[0].sessions[0].process_gen = "80160896-4fcd-5e6e-adac-98bac5497321".into()
-            }),
-        ] {
-            let mut bad = good.clone();
-            edit(&mut bad);
-            assert!(routes_answer(&request, bad.clone()).is_err(), "{what}");
-            assert!(!routes_valid(&bad), "{what}");
-        }
-        // A label of 128 bytes, any script, reads.
-        let mut long = good.clone();
-        long[0].label = "é".repeat(64);
-        assert!(routes_answer(&request, long).is_ok());
-        // Exact fields: nothing more, nothing less, never `null`.
-        let wire = result(
-            &super::super::new_id(),
-            request.id(),
-            request.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::Routes { routes: good },
-        );
-        assert!(Response::from_data(&wire["data"]).is_ok());
-        for (what, edit) in [
-            (
-                "a route's principals",
-                (|r: &mut Value| r["routes"][0]["principals"] = json!(["member:dev-phone"]))
-                    as fn(&mut Value),
-            ),
-            ("a route's provider", |r| {
-                r["routes"][0]["provider"] = json!("claude")
-            }),
-            ("no label", |r| {
-                r["routes"][0].as_object_mut().unwrap().remove("label");
-            }),
-            ("a null label", |r| r["routes"][0]["label"] = Value::Null),
-            ("no sessions", |r| {
-                r["routes"][0].as_object_mut().unwrap().remove("sessions");
-            }),
-            ("null sessions", |r| {
-                r["routes"][0]["sessions"] = Value::Null
-            }),
-            ("no revision", |r| {
-                r["routes"][0].as_object_mut().unwrap().remove("revision");
-            }),
-            ("a revision as text", |r| {
-                r["routes"][0]["revision"] = json!("1")
-            }),
-            // Floats aren't in the shared vectors (strict I-JSON, integers
-            // only; a binding suite's own JSON writer may print 1.0 as 1):
-            // here, as a reader gets them.
-            ("a revision as a float", |r| {
-                r["routes"][0]["revision"] = json!(1.0)
-            }),
-            ("a revision with a fraction", |r| {
-                r["routes"][0]["revision"] = json!(1.5)
-            }),
-            ("a negative revision", |r| {
-                r["routes"][0]["revision"] = json!(-1)
-            }),
-            ("a revision as a boolean", |r| {
-                r["routes"][0]["revision"] = json!(true)
-            }),
-            ("no profile_id", |r| {
-                r["routes"][0].as_object_mut().unwrap().remove("profile_id");
-            }),
-            ("a session's extra field", |r| {
-                r["routes"][0]["sessions"][0]["state"] = json!("ready")
-            }),
-            ("a session without its process_gen", |r| {
-                r["routes"][0]["sessions"][0]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("process_gen");
-            }),
-            ("a session as its id", |r| {
-                r["routes"][0]["sessions"][0] = json!(SES_A)
-            }),
-            ("no routes", |r| {
-                r.as_object_mut().unwrap().remove("routes");
-            }),
-            ("null routes", |r| r["routes"] = Value::Null),
-            ("a field beside the routes", |r| r["more"] = json!(false)),
-        ] {
-            let mut bad = wire.clone();
-            edit(&mut bad["data"]["result"]);
-            assert!(Response::from_data(&bad["data"]).is_err(), "{what}");
-        }
-    }
-
-    /// The host's builder sorts what it found (routes by `id`, each route's
-    /// sessions by `session_id`) and refuses what no reader takes.
-    #[test]
-    fn the_routes_builder_sorts_and_refuses_what_no_reader_takes() {
-        let built = routes_result(vec![
-            route("frontend", vec![]),
-            route(
-                "backend",
-                vec![session(SES_B, GEN_B), session(SES_A, GEN_A)],
-            ),
-        ])
-        .unwrap();
-        let ResultBody::Routes { routes } = &built else {
-            panic!("routes")
-        };
-        assert_eq!(
-            routes.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            ["backend", "frontend"]
-        );
-        assert_eq!(
-            routes[0].sessions,
-            [session(SES_A, GEN_A), session(SES_B, GEN_B)]
-        );
-        let request = host_routes(None);
-        let ResultBody::Routes { routes } = built else {
-            unreachable!()
-        };
-        assert!(routes_answer(&request, routes).is_ok());
-        assert_eq!(
-            routes_result(vec![]),
-            Ok(ResultBody::Routes { routes: vec![] })
-        );
-        for bad in [
-            vec![route("a", vec![]), route("a", vec![])],
-            vec![route(
-                "a",
-                vec![session(SES_A, GEN_A), session(SES_A, GEN_B)],
-            )],
-            (0..=MAX_ROUTES)
-                .map(|i| route(&format!("r{i:03}"), vec![]))
-                .collect(),
-            vec![RouteInfo {
-                label: String::new(),
-                ..route("a", vec![])
-            }],
-            vec![RouteInfo {
-                revision: 0,
-                ..route("a", vec![])
-            }],
-        ] {
-            assert_eq!(routes_result(bad), Err("invalid host work result"));
-        }
-    }
-
-    /// A `routes` result answers its `host_routes` (its `re`, its host);
-    /// asked for one session, only when every route lists that session at
-    /// the process generation asked (no route is an answer too: the session
-    /// matches none). It answers no other request, and no other result
-    /// answers a `host_routes`.
-    #[test]
-    fn routes_answer_their_request_and_list_the_session_asked() {
-        let all = host_routes(None);
-        let both = vec![
-            route(
-                "backend",
-                vec![session(SES_A, GEN_A), session(SES_B, GEN_B)],
-            ),
-            route("frontend", vec![session(SES_B, GEN_B)]),
-        ];
-        assert!(routes_answer(&all, both.clone()).unwrap().answers(&all));
-        let one = host_routes(Some((SES_B, GEN_B)));
-        assert!(routes_answer(&one, both.clone()).unwrap().answers(&one));
-        assert!(routes_answer(&one, vec![]).unwrap().answers(&one));
-        let a = host_routes(Some((SES_A, GEN_A)));
-        assert!(!routes_answer(&a, both.clone()).unwrap().answers(&a));
-        assert!(
-            routes_answer(&a, vec![both[0].clone()])
-                .unwrap()
-                .answers(&a)
-        );
-        let other_gen = host_routes(Some((SES_B, GEN_A)));
-        assert!(
-            !routes_answer(&other_gen, both.clone())
-                .unwrap()
-                .answers(&other_gen)
-        );
-        // Another request's id or host: no answer.
-        let mut answer = routes_answer(&all, both.clone()).unwrap();
-        answer.re = super::super::new_id();
-        assert!(!answer.answers(&all));
-        let mut answer = routes_answer(&all, both.clone()).unwrap();
-        answer.host.host_trust_gen += 1;
-        assert!(!answer.answers(&all));
-        // A `routes` result answers no `host_profiles`, and a `profiles`
-        // result no `host_routes`.
-        let profiles = Request::Profiles {
-            v: 1,
-            id: all.id().to_owned(),
-            host: reply_host(),
-        };
-        assert!(!routes_answer(&all, both).unwrap().answers(&profiles));
-        let json = result(
-            &super::super::new_id(),
-            all.id(),
-            all.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::Profiles { profiles: vec![] },
-        );
-        let listed = Response::from_data(&json["data"]).unwrap();
-        assert!(listed.answers(&profiles));
-        assert!(!listed.answers(&all));
-    }
-
-    // ------------------------------------- host_routes' workspace form
-
-    const WS_ONE: &str = "ws-aaaaaaaaaaaa";
-    const WS_TWO: &str = "ws-bbbbbbbbbbbb";
-
-    fn workspace_host_routes(session: Option<(&str, &str)>) -> Request {
-        let Request::HostRoutes {
-            v,
-            id,
-            host,
-            session_id,
-            process_gen,
-            ..
-        } = host_routes(session)
-        else {
-            unreachable!()
-        };
-        Request::HostRoutes {
-            v,
-            id,
-            host,
-            session_id,
-            process_gen,
-            include_workspace: Some(true),
-        }
-    }
-
-    fn workspace_session(
-        session_id: &str,
-        process_gen: &str,
-        workspace_id: &str,
-    ) -> WorkspaceRouteSession {
-        WorkspaceRouteSession {
-            session_id: session_id.into(),
-            process_gen: process_gen.into(),
-            workspace_id: workspace_id.into(),
-        }
-    }
-
-    fn workspace_route(id: &str, sessions: Vec<WorkspaceRouteSession>) -> WorkspaceRouteInfo {
-        WorkspaceRouteInfo {
-            id: id.into(),
-            revision: 1,
-            profile_id: "backend".into(),
-            label: "Backend Claude".into(),
-            sessions,
-        }
-    }
-
-    fn workspace_routes_answer(
-        request: &Request,
-        routes: Vec<WorkspaceRouteInfo>,
-    ) -> Result<Response, &'static str> {
-        let json = result(
-            &super::super::new_id(),
-            request.id(),
-            request.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::WorkspaceRoutes { routes },
-        );
-        Response::from_data(&json["data"])
-    }
-
-    /// The opt-in (Astation's choice, #120 comment 7476817767): `host_routes`
-    /// with `include_workspace: true`, still a `host.routes` request; `false`,
-    /// `null` or another type refused, as `discard: false` is; absent, the
-    /// request's bytes as before. A client sends it only to a host listing
-    /// both `host.routes` and `host.workspaces`.
-    #[test]
-    fn host_routes_asks_for_the_workspace_form_with_true_only() {
-        for request in [
-            workspace_host_routes(None),
-            workspace_host_routes(Some((SES_A, GEN_A))),
-        ] {
-            assert_eq!(request.feature(), ROUTES_FEATURE);
-            assert!(request.asks_workspace_routes());
-            let data = request.to_json()["data"].clone();
-            assert_eq!(data["include_workspace"], true);
-            assert_eq!(Request::from_data(&data), Ok(request.clone()));
-            assert_eq!(
-                Request::decode(request.to_json().to_string().as_bytes()),
-                Ok(request)
-            );
-        }
-        let plain = host_routes(None);
-        assert!(!plain.asks_workspace_routes());
-        assert!(
-            !plain.to_json()["data"]
-                .as_object()
-                .unwrap()
-                .contains_key("include_workspace")
-        );
-        let data = workspace_host_routes(None).to_json()["data"].clone();
-        for value in [
-            json!(false),
-            Value::Null,
-            json!("true"),
-            json!(1),
-            json!([true]),
-            json!({}),
-        ] {
-            let mut bad = data.clone();
-            bad["include_workspace"] = value;
-            assert!(Request::from_data(&bad).is_err(), "{bad}");
-        }
-        // Still a session by both of its ids, or none.
-        let mut half = data.clone();
-        half["session_id"] = json!(SES_A);
-        assert!(Request::from_data(&half).is_err());
-
-        // The gate: both features listed.
-        let both = [ROUTES_FEATURE, WORKSPACES_FEATURE];
-        assert!(workspace_routes_allowed(&both));
-        assert!(workspace_routes_allowed(&[
-            "host.work".to_string(),
-            WORKSPACES_FEATURE.to_string(),
-            ROUTES_FEATURE.to_string(),
-        ]));
-        for features in [
-            &[ROUTES_FEATURE][..],
-            &[WORKSPACES_FEATURE][..],
-            &[][..],
-            &["host.routes.v2", "host.workspaces"][..],
-        ] {
-            assert!(!workspace_routes_allowed(features), "{features:?}");
-        }
-        assert!(plain.available_in(&[ROUTES_FEATURE]));
-        assert!(!workspace_host_routes(None).available_in(&[ROUTES_FEATURE]));
-        assert!(workspace_host_routes(None).available_in(&both));
-        assert!(!workspace_host_routes(None).available_in(&[WORKSPACES_FEATURE]));
-    }
-
-    /// A `workspace_routes` result reads only as its shape: a `routes`
-    /// result's, each session with a `workspace_id` of its form; an
-    /// ordinary session entry in it is no result, nor a workspace session
-    /// in a `routes` result; the same bounds.
-    #[test]
-    fn a_workspace_routes_result_is_strict_and_bounded() {
-        let request = workspace_host_routes(None);
-        let good = vec![
-            workspace_route(
-                "backend",
-                vec![
-                    workspace_session(SES_A, GEN_A, WS_ONE),
-                    workspace_session(SES_B, GEN_B, WS_TWO),
-                ],
-            ),
-            workspace_route("frontend", vec![workspace_session(SES_B, GEN_B, WS_TWO)]),
-        ];
-        let answer = workspace_routes_answer(&request, good.clone()).unwrap();
-        assert!(answer.answers(&request));
-        assert_eq!(
-            serde_json::to_value(&answer.result).unwrap(),
-            json!({"kind": "workspace_routes", "routes": [
-                {"id": "backend", "revision": 1, "profile_id": "backend",
-                 "label": "Backend Claude", "sessions": [
-                    {"session_id": SES_A, "process_gen": GEN_A, "workspace_id": WS_ONE},
-                    {"session_id": SES_B, "process_gen": GEN_B, "workspace_id": WS_TWO}]},
-                {"id": "frontend", "revision": 1, "profile_id": "backend",
-                 "label": "Backend Claude", "sessions": [
-                    {"session_id": SES_B, "process_gen": GEN_B, "workspace_id": WS_TWO}]}]})
-        );
-        assert!(workspace_routes_answer(&request, vec![]).is_ok());
-        let many = |n: usize| -> Vec<WorkspaceRouteInfo> {
-            (0..n)
-                .map(|i| workspace_route(&format!("r{i:03}"), vec![]))
-                .collect()
-        };
-        assert!(workspace_routes_answer(&request, many(MAX_ROUTES)).is_ok());
-        assert!(workspace_routes_answer(&request, many(MAX_ROUTES + 1)).is_err());
-        let sessions = |n: usize| -> Vec<WorkspaceRouteSession> {
-            (0..n)
-                .map(|i| {
-                    let (high, low) = (
-                        (b'a' + (i / 26) as u8) as char,
-                        (b'a' + (i % 26) as u8) as char,
-                    );
-                    workspace_session(&format!("ses-aaaaaaaaaa{high}{low}"), GEN_A, WS_ONE)
-                })
-                .collect()
-        };
-        assert!(
-            workspace_routes_answer(
-                &request,
-                vec![workspace_route("a", sessions(MAX_ROUTE_SESSIONS))]
-            )
-            .is_ok()
-        );
-        assert!(
-            workspace_routes_answer(
-                &request,
-                vec![workspace_route("a", sessions(MAX_ROUTE_SESSIONS + 1))]
-            )
-            .is_err()
-        );
-        type Edit = fn(&mut Vec<WorkspaceRouteInfo>);
-        let cases: [(&str, Edit); 9] = [
-            ("routes out of order", |r| r.swap(0, 1)),
-            ("a route twice", |r| r[1].id = r[0].id.clone()),
-            ("sessions out of order", |r| r[0].sessions.swap(0, 1)),
-            ("a session twice", |r| {
-                let first = r[0].sessions[0].clone();
-                r[0].sessions[1] = first;
-            }),
-            ("a session id as the workspace", |r| {
-                r[0].sessions[0].workspace_id = SES_A.into()
-            }),
-            ("an uppercase workspace id", |r| {
-                r[0].sessions[0].workspace_id = "ws-AAAAAAAAAAAA".into()
-            }),
-            ("an empty workspace id", |r| {
-                r[0].sessions[0].workspace_id = String::new()
-            }),
-            // One session, one workspace, across routes.
-            ("a session in two workspaces across routes", |r| {
-                r[1].sessions[0].workspace_id = WS_ONE.into()
-            }),
-            ("a session twice in a route, in two workspaces", |r| {
-                let mut twin = r[0].sessions[1].clone();
-                twin.workspace_id = WS_ONE.into();
-                r[0].sessions.push(twin);
-            }),
-        ];
-        for (what, edit) in cases {
-            let mut bad = good.clone();
-            edit(&mut bad);
-            assert!(
-                workspace_routes_answer(&request, bad.clone()).is_err(),
-                "{what}"
-            );
-            assert!(!workspace_routes_valid(&bad), "{what}");
-        }
-        let wire = result(
-            &super::super::new_id(),
-            request.id(),
-            request.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::WorkspaceRoutes { routes: good },
-        );
-        for (what, edit) in [
-            (
-                "an ordinary session entry",
-                (|r: &mut Value| {
-                    r["routes"][0]["sessions"][0]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("workspace_id");
-                }) as fn(&mut Value),
-            ),
-            ("a null workspace id", |r| {
-                r["routes"][0]["sessions"][0]["workspace_id"] = Value::Null
-            }),
-            ("a workspace id that is no string", |r| {
-                r["routes"][0]["sessions"][0]["workspace_id"] = json!(1)
-            }),
-            ("a session's extra field", |r| {
-                r["routes"][0]["sessions"][0]["workspace_path"] = json!("atem")
-            }),
-            ("a route's principals", |r| {
-                r["routes"][0]["principals"] = json!(["member:dev-phone"])
-            }),
-            ("the ordinary kind", |r| r["kind"] = json!("routes")),
-        ] {
-            let mut bad = wire.clone();
-            edit(&mut bad["data"]["result"]);
-            assert!(Response::from_data(&bad["data"]).is_err(), "{what}");
-        }
-        // And the reverse: a workspace session in an ordinary result.
-        let ordinary = host_routes(None);
-        let mut bad = result(
-            &super::super::new_id(),
-            ordinary.id(),
-            ordinary.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::Routes {
-                routes: vec![route("backend", vec![session(SES_A, GEN_A)])],
-            },
-        );
-        bad["data"]["result"]["routes"][0]["sessions"][0]["workspace_id"] = json!(WS_ONE);
-        assert!(Response::from_data(&bad["data"]).is_err());
-    }
-
-    /// Each form answers only the request that asks for it: `routes` a
-    /// `host_routes` without `include_workspace`, `workspace_routes` one
-    /// with it; asked for one session, every route listing it at the
-    /// process generation asked, as before.
-    #[test]
-    fn each_routes_form_answers_only_its_own_request() {
-        let plain = host_routes(None);
-        let opted = workspace_host_routes(None);
-        let ordinary = vec![route("backend", vec![session(SES_A, GEN_A)])];
-        let with_workspace = vec![workspace_route(
-            "backend",
-            vec![workspace_session(SES_A, GEN_A, WS_ONE)],
-        )];
-        assert!(
-            routes_answer(&plain, ordinary.clone())
-                .unwrap()
-                .answers(&plain)
-        );
-        assert!(
-            workspace_routes_answer(&opted, with_workspace.clone())
-                .unwrap()
-                .answers(&opted)
-        );
-        // Cross-paired, with the other request's id and host: no answer.
-        let mut cross = routes_answer(&plain, ordinary.clone()).unwrap();
-        cross.re = opted.id().into();
-        assert!(!cross.answers(&opted));
-        let mut cross = workspace_routes_answer(&opted, with_workspace.clone()).unwrap();
-        cross.re = plain.id().into();
-        assert!(!cross.answers(&plain));
-        // Empty lists too.
-        let mut cross = routes_answer(&plain, vec![]).unwrap();
-        cross.re = opted.id().into();
-        assert!(!cross.answers(&opted));
-        let mut cross = workspace_routes_answer(&opted, vec![]).unwrap();
-        cross.re = plain.id().into();
-        assert!(!cross.answers(&plain));
-        // One session in two workspaces across routes: no result, whatever
-        // was asked.
-        let split = vec![
-            workspace_route("backend", vec![workspace_session(SES_A, GEN_A, WS_ONE)]),
-            workspace_route("frontend", vec![workspace_session(SES_A, GEN_A, WS_TWO)]),
-        ];
-        let named = workspace_host_routes(Some((SES_A, GEN_A)));
-        assert!(workspace_routes_answer(&opted, split.clone()).is_err());
-        assert!(workspace_routes_answer(&named, split.clone()).is_err());
-        // In the same workspace under both: it reads and answers.
-        let mut same = split;
-        same[1].sessions[0].workspace_id = WS_ONE.into();
-        assert!(
-            workspace_routes_answer(&named, same.clone())
-                .unwrap()
-                .answers(&named)
-        );
-        assert!(
-            workspace_routes_answer(&opted, same)
-                .unwrap()
-                .answers(&opted)
-        );
-        // One session: listed at the asked process generation, or no answer.
-        let one = workspace_host_routes(Some((SES_A, GEN_A)));
-        assert!(
-            workspace_routes_answer(&one, with_workspace.clone())
-                .unwrap()
-                .answers(&one)
-        );
-        assert!(workspace_routes_answer(&one, vec![]).unwrap().answers(&one));
-        let other = workspace_host_routes(Some((SES_A, GEN_B)));
-        assert!(
-            !workspace_routes_answer(&other, with_workspace.clone())
-                .unwrap()
-                .answers(&other)
-        );
-        let b = workspace_host_routes(Some((SES_B, GEN_B)));
-        assert!(
-            !workspace_routes_answer(&b, with_workspace.clone())
-                .unwrap()
-                .answers(&b)
-        );
-        // No other request is answered by it.
-        let profiles = Request::Profiles {
-            v: 1,
-            id: opted.id().to_owned(),
-            host: reply_host(),
-        };
-        assert!(
-            !workspace_routes_answer(&opted, with_workspace)
-                .unwrap()
-                .answers(&profiles)
-        );
-    }
-
-    /// The host's builder sorts the routes and their sessions and refuses
-    /// what no reader takes.
-    #[test]
-    fn the_workspace_routes_builder_sorts_and_refuses_what_no_reader_takes() {
-        let built = workspace_routes_result(vec![
-            workspace_route("frontend", vec![]),
-            workspace_route(
-                "backend",
-                vec![
-                    workspace_session(SES_B, GEN_B, WS_TWO),
-                    workspace_session(SES_A, GEN_A, WS_ONE),
-                ],
-            ),
-        ])
-        .unwrap();
-        let ResultBody::WorkspaceRoutes { routes } = &built else {
-            panic!("workspace_routes")
-        };
-        assert_eq!(routes[0].id, "backend");
-        assert_eq!(
-            routes[0].sessions,
-            [
-                workspace_session(SES_A, GEN_A, WS_ONE),
-                workspace_session(SES_B, GEN_B, WS_TWO)
-            ]
-        );
-        let request = workspace_host_routes(None);
-        let ResultBody::WorkspaceRoutes { routes } = built else {
-            unreachable!()
-        };
-        assert!(
-            workspace_routes_answer(&request, routes)
-                .unwrap()
-                .answers(&request)
-        );
-        for bad in [
-            vec![workspace_route("a", vec![]), workspace_route("a", vec![])],
-            vec![workspace_route(
-                "a",
-                vec![
-                    workspace_session(SES_A, GEN_A, WS_ONE),
-                    workspace_session(SES_A, GEN_B, WS_ONE),
-                ],
-            )],
-            vec![workspace_route(
-                "a",
-                vec![workspace_session(SES_A, GEN_A, "ws-1")],
-            )],
-            (0..=MAX_ROUTES)
-                .map(|i| workspace_route(&format!("r{i:03}"), vec![]))
-                .collect(),
-        ] {
-            assert_eq!(
-                workspace_routes_result(bad),
-                Err("invalid host work result")
-            );
-        }
-    }
-
-    /// The ordinary form is unchanged: byte-exact requests and results of
-    /// the published reader's vectors (`atem-client-sdk-23faea080378`,
-    /// `requests-v1.json` at 23faea08) read and serialize back to the same
-    /// bytes (the requests in their canonical JSON, the results as
-    /// written), and no `workspace_routes` result answers those requests.
-    #[test]
-    fn the_ordinary_routes_form_keeps_its_published_bytes() {
-        const REQUESTS: [&str; 2] = [
-            r#"{"data":{"host":{"account_id":"account","atem_device_id":"host","host_trust_gen":1},"id":"11111111-1111-4111-8111-111111111111","op":"host_routes","v":1},"type":"session"}"#,
-            r#"{"data":{"host":{"account_id":"account","atem_device_id":"host","host_trust_gen":1},"id":"11111111-1111-4111-8111-111111111111","op":"host_routes","process_gen":"66666666-6666-4666-8666-666666666666","session_id":"ses-aaaaaaaaaaaa","v":1},"type":"session"}"#,
-        ];
-        const RESULTS: [&str; 3] = [
-            r#"{"v":1,"op":"host_work_result","id":"33333333-3333-4333-8333-333333333333","re":"11111111-1111-4111-8111-111111111111","host":{"account_id":"account","atem_device_id":"host","host_trust_gen":1},"attachment_gen":"44444444-4444-4444-8444-444444444444","channel_id":"channel-1","result":{"kind":"routes","routes":[]}}"#,
-            r#"{"v":1,"op":"host_work_result","id":"33333333-3333-4333-8333-333333333333","re":"11111111-1111-4111-8111-111111111111","host":{"account_id":"account","atem_device_id":"host","host_trust_gen":1},"attachment_gen":"44444444-4444-4444-8444-444444444444","channel_id":"channel-1","result":{"kind":"routes","routes":[{"id":"backend","revision":1,"profile_id":"backend","label":"Backend Claude","sessions":[{"session_id":"ses-aaaaaaaaaaaa","process_gen":"66666666-6666-4666-8666-666666666666"},{"session_id":"ses-bbbbbbbbbbbb","process_gen":"77777777-7777-4777-8777-777777777777"}]},{"id":"frontend","revision":1,"profile_id":"backend","label":"Backend Claude","sessions":[]}]}}"#,
-            "{\"v\":1,\"op\":\"host_work_result\",\"id\":\"33333333-3333-4333-8333-333333333333\",\"re\":\"11111111-1111-4111-8111-111111111111\",\"host\":{\"account_id\":\"account\",\"atem_device_id\":\"host\",\"host_trust_gen\":1},\"attachment_gen\":\"44444444-4444-4444-8444-444444444444\",\"channel_id\":\"channel-1\",\"result\":{\"kind\":\"routes\",\"routes\":[{\"id\":\"backend\",\"revision\":1,\"profile_id\":\"backend\",\"label\":\"Back\u{200b}end\",\"sessions\":[]}]}}",
-        ];
-        let requests: Vec<Request> = REQUESTS
-            .iter()
-            .map(|text| {
-                let request = Request::decode(text.as_bytes()).unwrap();
-                assert!(!request.asks_workspace_routes());
-                assert_eq!(
-                    crate::canonical::jcs(&request.to_json()).unwrap(),
-                    *text,
-                    "the request's bytes"
-                );
-                request
-            })
-            .collect();
-        for text in RESULTS {
-            let value: Value = serde_json::from_str(text).unwrap();
-            let response = Response::from_data(&value).unwrap();
-            assert_eq!(serde_json::to_string(&response).unwrap(), text);
-            assert!(response.answers(&requests[0]), "{text}");
-            // The workspace form of the same request isn't answered by it.
-            let Request::HostRoutes { v, id, host, .. } = requests[0].clone() else {
-                unreachable!()
-            };
-            let opted = Request::HostRoutes {
-                v,
-                id,
-                host,
-                session_id: None,
-                process_gen: None,
-                include_workspace: Some(true),
-            };
-            assert!(!response.answers(&opted), "{text}");
-        }
-        // No `workspace_routes` result answers the published requests.
-        for request in &requests {
-            let ResultBody::Routes { routes } =
-                Response::from_data(&serde_json::from_str(RESULTS[1]).unwrap())
-                    .unwrap()
-                    .result
-            else {
-                unreachable!()
-            };
-            let with_workspace: Vec<WorkspaceRouteInfo> = routes
-                .into_iter()
-                .map(|r| WorkspaceRouteInfo {
-                    id: r.id,
-                    revision: r.revision,
-                    profile_id: r.profile_id,
-                    label: r.label,
-                    sessions: r
-                        .sessions
-                        .into_iter()
-                        .map(|s| workspace_session(&s.session_id, &s.process_gen, WS_ONE))
-                        .collect(),
-                })
-                .collect();
-            let response = workspace_routes_answer(request, with_workspace).unwrap();
-            assert!(!response.answers(request));
-            let response = workspace_routes_answer(request, vec![]).unwrap();
-            assert!(!response.answers(request));
-        }
-    }
 
     // ---------------------------------------------------- agent workspaces
 
@@ -5722,10 +4291,6 @@ mod tests {
     #[test]
     fn the_turn_results_constants() {
         assert_eq!(TURN_RESULTS_FEATURE, "host.turn_results");
-        assert_eq!(DIRECT_ROUTE, "direct");
-        assert_eq!(DIRECT_ROUTE_REVISION, 1);
-        assert_eq!(DIRECT_ROUTE_PROFILE_ID, "direct");
-        assert_eq!(DIRECT_ROUTE_LABEL, "Any session");
         // A feature of no op: no request is gated on it.
         let host = reply_host();
         for op in ["work_query", "work_cancel", "reply_query"] {
@@ -5874,33 +4439,6 @@ mod tests {
                 work_answer(&query, status).unwrap().answers(&query),
                 "{case}"
             );
-        }
-    }
-
-    /// The implied route (task-results §2.2) is a route as any reader
-    /// already takes it: `host_routes` lists it in a `routes` result, which
-    /// answers the request, the one session asked included.
-    #[test]
-    fn the_direct_route_reads_as_any_route() {
-        let direct = RouteInfo {
-            id: DIRECT_ROUTE.into(),
-            revision: DIRECT_ROUTE_REVISION,
-            profile_id: DIRECT_ROUTE_PROFILE_ID.into(),
-            label: DIRECT_ROUTE_LABEL.into(),
-            sessions: vec![session(SES_A, GEN_A), session(SES_B, GEN_B)],
-        };
-        assert!(direct.valid());
-        let built = routes_result(vec![direct.clone()]).unwrap();
-        assert_eq!(
-            serde_json::to_value(&built).unwrap()["routes"][0],
-            json!({"id": "direct", "revision": 1, "profile_id": "direct",
-                "label": "Any session", "sessions": [
-                    {"session_id": SES_A, "process_gen": GEN_A},
-                    {"session_id": SES_B, "process_gen": GEN_B}]})
-        );
-        for request in [host_routes(None), host_routes(Some((SES_A, GEN_A)))] {
-            let answer = routes_answer(&request, vec![direct.clone()]).unwrap();
-            assert!(answer.answers(&request));
         }
     }
 

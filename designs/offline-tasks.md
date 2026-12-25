@@ -134,8 +134,7 @@ carried by the Station, admitted when the host reconnects under the same
 checks as `work_enqueue`. This is that design.
 
 Related designs: protocol/atem-host-work-v1.md §11.5 (envelopes, the mailbox calls,
-admission); task-results.md (a task completes at its turn's end; natives use
-the implied route `direct`); task-delete.md (Delete composed from `work_cancel`, `work_interrupt` and `work_enqueue`).
+admission); task-results.md (a task completes at its turn's end); task-delete.md (Delete composed from `work_cancel`, `work_interrupt` and `work_enqueue`).
 
 ## 0. The choices in brief
 
@@ -257,7 +256,7 @@ Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
 
 | Kind | Plaintext | Host-side meaning |
 |---|---|---|
-| `task` | `{"kind":"task","host":<HostTarget>,"route_id":"…","route_revision":n,"task":<WorkTask>}` | `work_enqueue`'s fields (host-work-v1 §4 "Task", `:877-900`), read with the same readers. No `attachments` in this version |
+| `task` | `{"kind":"task","host":<HostTarget>,"task":<WorkTask>}` | `work_enqueue`'s fields (host-work-v1 §4 "Task", `:877-900`), read with the same readers. No `attachments` in this version |
 | `cancel` | `{"kind":"cancel","task_id":"<UUID v4>"}` | `work_cancel` |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), the sender holding `interrupt`; by mail it reaches only the sender's own task (§3.5), never another's as a native holding `control` may over a channel (**Atem's reading, agreed with Astation, #120 7808168877**: the agreed row read "or the owner"; the owner's decision of 2026-12-18 keeps it, §9) |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>","rollback":{"task_id":"<UUID v4>"}}` | Stop and roll back (owner decision 2026-12-15, agreed with Astation, #120 7808168877): `work_interrupt {task_id, rollback}`; the host stops the turn, then queues a rollback task of that id to the same session, behind the stopped turn (the agent does the undo). `rollback` is exactly `{task_id}`, a fresh UUID v4 other than `task_id` |
@@ -311,10 +310,10 @@ with attachments waits on the phone for a channel.
   `host_mailbox.rs:152-167`).
 - **One task, one identity, two transports.** The host dedups by `task_id`
   against its permanent records, as `work_enqueue` does: the same principal
-  and the same digest over `(host, route_id, route_revision, task)` is the
+  and the same digest over `(host, task)` is the
   same task, anything else `request_id_reused`
   (`src/runtime/host_work_bridge.rs:2552-2591`). The plaintext carries
-  exactly those four, so a mailbox copy and a channel `work_enqueue` of the
+  exactly those two, so a mailbox copy and a channel `work_enqueue` of the
   same task are one task whichever arrives first (§3.8). `host` is the
   request's `HostTarget`, `account_id`, `atem_device_id` and
   `host_trust_gen` (`crates/atem-client/src/session/host_work.rs:72-76`),
@@ -643,20 +642,16 @@ admission time:
    `control` never gets one, a closed one included; the standing came
    third in the first version, after the deadline's closed record.
 3. **The deadline:** past on `D` → a closed record, `expired` (§3.4).
-4. **The route:** `direct` (task-results.md §2) for a native holding
-   `control`, or a configured route whose `principals` name it, at the
-   revision named. Else a closed record, `failed`, `route changed`.
-5. **The target:** a session registered at the task's `process_gen` and
+4. **The target:** a session registered at the task's `process_gen` and
    `running` (`src/runtime/broker.rs:103-112`, `:528-530`), its launch project
-   known, matching the route (`work_allowed`, `host_work_bridge.rs:1329-1366`;
-   for `direct`, task-results.md §2.3). A session `exited`, `interrupted` or
+   known. A session `exited`, `interrupted` or
    `recovery_required`, or another process generation: a closed record,
    `failed`, `target session ended` (owner decision 2026-12-14). Its project still
    being read: the row waits.
-6. **Capacity:** the sender's unresolved outcomes (64), the host's (256), the
+5. **Capacity:** the sender's unresolved outcomes (64), the host's (256), the
    256 unfinished tasks, the store's records (`unresolved_capacity`,
    `host_work_bridge.rs:2648`): a closed record, `failed`, with the reason.
-7. **The record:** a delegated task (`classify`'s native,
+6. **The record:** a delegated task (`classify`'s native,
    `src/runtime/delegated/mod.rs:386-418`) with an admission record built
    from the device list (`Admission::for_native`, beside `for_host`,
    `delegated/mod.rs:168-206`, `:229`): principal `member:<id>`, principal
@@ -673,19 +668,17 @@ Admission never needs the phone: the attempts run under the host-local
 A task the host took from its mailbox, from a sender who may still read it,
 is never just dropped: it becomes a **closed record** with its task, so the
 sender's `work_query` finds it. A delegated task's queries are the sender's
-with current authority, whatever became of the route
-(`src/runtime/delegated/authority.rs:5-14`), so a record with a route the
-host no longer has still answers. No new wire: `work` statuses with these
+with current authority
+(`src/runtime/delegated/authority.rs:5-14`), so such a record answers. No new wire: `work` statuses with these
 details (display text, exact. Atem's reading, agreed with Astation, #120
 7689760742, item 6: the phone shows each `detail` as written):
 
 | State | `detail` | When |
 |---|---|---|
 | `expired` | `expired before the host took it` | its deadline passed before admission |
-| `failed` | `not admitted: route changed` | step 4 |
-| `failed` | `not admitted: target session ended` | step 5 |
-| `failed` | `not admitted: too many unresolved outcomes` | step 6 |
-| `failed` | `not admitted: the host is at capacity` | step 6, the other limits |
+| `failed` | `not admitted: target session ended` | step 4 |
+| `failed` | `not admitted: too many unresolved outcomes` | step 5 |
+| `failed` | `not admitted: the host is at capacity` | step 5, the other limits |
 | `failed` | `not admitted: <reason>` | step 6 of §1.8 refused it after the copy proved its sender's, for what a strictly read task says without contradicting its body (`attachments_not_allowed`, `invalid_task`), its task and workflow ids UUID v4s |
 
 **A closed record is built only after step 1's dedup and once step 2's
@@ -1069,7 +1062,7 @@ recipient `host_id`, `host_trust_gen` and `enc_kid`, the object id,
 roughly, as for host senders). Of the
 traffic: the phone's Station session (its Agora.Build login, address, time),
 when the host read each object (its sync and done). Never: the kind, the task
-id, the session, the route, the prompt, the context, the workflow, results.
+id, the session, the prompt, the context, the workflow, results.
 In stage 2's hint: the host, the recipient device and `hint_id`; the task's
 facts are sealed.
 
@@ -1101,8 +1094,7 @@ As Astation lists it (#120 7689760742):
 - **The phones:** the outbox (durable copy, one put in flight per host, the
   `quota` rule and the drop of §3.8, resends until the picked-up notice,
   the re-seal rule of §5, the re-send over a channel), SDK sealing and
-  signing (`SigningPurpose::NativeMail`), the cached welcome and the
-  `direct` route (offline compose from cached `host_routes`), the states of
+  signing (`SigningPurpose::NativeMail`), the cached welcome, the states of
   §4.2-4.3, and the trust notice.
 - **The host's `host_enc_key` on the device list** (Astation's): a phone
   can seal only to a key the device list holds. The pairing ceremony signs
@@ -1284,8 +1276,7 @@ host", "Natives' gate" and "Admission of natives' objects", and its
    their own standing and before their expiry, an early `interrupt`
    changes nothing, a channel enqueue that can't judge kept
    stops is `busy`; closed records are stored past the open records'
-   bound, a refused task's ignores the deadline, and a running session the
-   route doesn't reach is `target session ended`.
+   bound, and a refused task's ignores the deadline.
 5. Questions: the owed dones at a re-verify (§5's note), the phone sending
    `cancel` (never `interrupt`) for a task it hasn't seen start, and the
    refused rollback part's silence by mail.

@@ -21,15 +21,7 @@ the admitted welcome's features, then send session-family JSON through
 The core checks the exact host, channel, attachment and request correlation
 before emitting that event, a `reply_query`'s non-null reply only with the
 asked task's `result_id` (`UUIDv5(NAMESPACE_OID, "result:" + task_id)`,
-exported as `host_work_result_id`), and a `host_routes` result naming one
-session only when every route it lists carries that session at the process
-generation asked (**Atem's reading, for Astation's confirmation**, as are a
-route's sessions sorted by `session_id`, each once, at most 64; host-work-v1
-§4, "Routes for a task composer"), and of the two forms of that reply
-each only to the request that asks for it: `routes` to a `host_routes`
-without `include_workspace`, `workspace_routes` (each session with its
-`workspace_id`) to one with `"include_workspace": true` (Astation's
-choice, #120 comment 7476817767); a result that answers nothing fails
+exported as `host_work_result_id`); a result that answers nothing fails
 `on_frame` with `malformed` and closes the channel, like any unbound result
 (the app reconnects and asks again with a new id). The core also refuses to
 seal a `message_publish` whose Message has a `select` recipient: no channel
@@ -38,18 +30,13 @@ admits one (host-work-v1 §11.5). The owner's `work_query`, `reply_query`,
 its UUID v5 (host-work-v1 §11.2, "The owner's ops on a host sender's task";
 `work_cancel`, `work_complete` and the other ops naming a task keep a UUID
 v4), and a `work` result names it back, a `reply` its `result_id`; a host
-answers anyone else, and an id of no such task, as a missing task. Two
+answers anyone else, and an id of no such task, as a missing task. Four
 exports give an app the core's checks for its own use:
 `host_work_request_valid(message_json)` (the reader `send_json` applies),
 `host_work_result_answers(request_json, result_json)` (the strict reader
 and the request correlation applied to every result, a duplicate key
 refused; not the channel binding of `attachment_gen` and `channel_id`,
-which only the connection has) and
-`host_work_workspace_routes_allowed(features)` (true only when the welcome's
-features list both `host.routes` and `host.workspaces`: `send_json`
-refuses a `host_routes` with `include_workspace` otherwise, `host feature
-not available`, so a host's welcome alone never makes an app receive the
-workspace form),
+which only the connection has),
 `host_work_interrupt_rollback_allowed(features)` (true only when the
 welcome's features list both `host.delegated` and
 `host.interrupt_rollback`: `send_json` refuses a `work_interrupt` with
@@ -60,12 +47,8 @@ feature check of a request: false when the reader refuses it, else its
 op's feature listed and each gated form's own, `rollback` among them);
 the conformance suites run `requests-v1.json`'s `cases`, `gates`,
 `answers`, `reply` results (each as the answer to the owner's
-`reply_query` of the selector task), `work` results (each as the answer to
-the `work_query` of its own task), `routes` results (each as the answer
-to `host_routes`, and to `host_routes` of one session) and
-`workspace_routes` results (each as the answer to `host_routes` with
-`include_workspace`, of all sessions and of one, and never to the ordinary
-request) through them. Apps still inspect errors and each result state.
+`reply_query` of the selector task) and `work` results (each as the answer to
+the `work_query` of its own task) through them. Apps still inspect errors and each result state.
 
 A `completed` `work` status's `result` is a `memory` or `vault` snapshot,
 or the `result` snapshot naming the task's own reply (kind `result`, id
@@ -82,10 +65,8 @@ lists it yet). An SDK before this change refuses such a status and the
 connection drops the channel (Astation's pin `atem-client-sdk-600b421abbbb`
 among them), so apps move to this pin before any host sends it. Requests
 don't change: `work_complete` and `work_resolve` still carry a `memory` or
-`vault` snapshot only. The Rust core also names, for later hosts (constants,
-not exported by the bindings), the route id `direct`
-(`host_work::DIRECT_ROUTE`, revision 1, `profile_id` `direct`, label `Any
-session`: a route as every reader already takes it) and the session feature
+`vault` snapshot only. The Rust core also names (a constant, not exported by
+the bindings) the session feature
 `chat.task_turns` (`revision::CHAT_TASK_TURNS`, now in the host's feature
 lists: below).
 
@@ -94,7 +75,6 @@ lists: below).
 | `host.launch` | `host_profiles`, `host_launch_query`; `host_launch` is gated on `host.workspaces` (below), its `workspace` being required | [Host work](atem-host-work-v1.md) |
 | `host.work` | `work_enqueue`, `work_query`, `work_cancel`, `work_complete` | [Host work](atem-host-work-v1.md) |
 | `host.reply` | `reply_query` (the owner's also names a host sender's selector task, its UUID v5, as below) | [Host work](atem-host-work-v1.md#reply) |
-| `host.routes` (listed with hosting on; agreed with Astation, #120 comment 7370905131) | `host_routes` (the task routes a caller may name in `work_enqueue` now, under the `notify` op: each route's `id`, current `revision`, `profile_id`, its profile's `label` (a route has no display label of its own: its `labels` are selectors, never sent) and the live sessions it matches in the caller's scope; `session_id` with `process_gen`, both or neither, for one session's routes; a read that reserves nothing). With `host.workspaces` listed too, `"include_workspace": true` asks for the `workspace_routes` form, each session with its `workspace_id` (Astation's choice, #120 comment 7476817767; `false` refused) | [Host work](atem-host-work-v1.md#routes-for-a-task-composer-host_routes) |
 | `host.messages` | `message_publish`, `message_query` | [Host work](atem-host-work-v1.md#5-messages) |
 | `host.workspaces` (listed with hosting on; the Stage 1 wire agreed with Astation, #120 comment 7476817767) | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch` (its required `workspace`: the core sends it only with this feature listed) | [Host work §3](atem-host-work-v1.md#workspaces-hostworkspaces) |
 | `host.attachments` | `attachment_put` | [Host work](atem-host-work-v1.md#6-attachments-and-mark) |
@@ -2005,7 +1985,7 @@ list's, the object's id the core's, never the app's.
 |---|---|
 | `native_mail_recipient(log, host_id)` | `NativeRecipientInfo`: `Recipient{host, enc_kid}` (the host's newest `add_host` generation, `host` a `MailHostData`, and the current `host_enc_key`'s id: where an object to it is sealed) or `NoRecipient{reason}` (`unknown_host`, `host_removed`, `no_host_enc_key`: it can't take offline tasks; say so). Offer offline sending only to a host this names and whose last welcome listed `host.native_mail` |
 | `native_mail_standing(log, device_id, signed_seq)` | `None` when the device is an active native holding `control` at the list's head and at every head since `signed_seq` (pass the head for an object about to be signed), else the reason (`signed_at_head_ahead`, `unknown_sender`, `not_a_native`, `removed_sender`, `sender_not_active`, `signed_at_head_before_member`, `no_control`, `control_lapsed`) |
-| `native_mail_seal_task(provider, auth_key_id, log, mail, route_id, route_revision, task_json)` | a task (`task_json`: `work_enqueue`'s `task`, `{task_id, workflow_id, target, expires_at, prompt, context}`, no attachments, read strictly) on route `route_id` at `route_revision`: `NativeMailObject{id, object_json}`, the object's id (a fresh UUID v4 the core minted) and its wire JSON (canonical). `mail` is `NativeMailData{device_id, host_id, created_at, expires_at}`; the task's `target` names the host at the generation `native_mail_recipient` gives and its `expires_at` is `mail.expires_at`. The plaintext is padded with spaces so the object is over 4 KiB (so the Station's reserve for objects of at most 4 KiB stays free for a cancel or an interrupt, and a complete whose result is small; Atem's proposal, for Astation's agreement). The provider signs with `auth_key_id` (this device's `auth_key`) under purpose `NativeMail`, once; keep the object and put it again byte for byte (a resend never seals again) |
+| `native_mail_seal_task(provider, auth_key_id, log, mail, task_json)` | a task (`task_json`: `work_enqueue`'s `task`, `{task_id, workflow_id, target, expires_at, prompt, context}`, no attachments, read strictly): `NativeMailObject{id, object_json}`, the object's id (a fresh UUID v4 the core minted) and its wire JSON (canonical). `mail` is `NativeMailData{device_id, host_id, created_at, expires_at}`; the task's `target` names the host at the generation `native_mail_recipient` gives and its `expires_at` is `mail.expires_at`. The plaintext is padded with spaces so the object is over 4 KiB (so the Station's reserve for objects of at most 4 KiB stays free for a cancel or an interrupt, and a complete whose result is small; Atem's proposal, for Astation's agreement). The provider signs with `auth_key_id` (this device's `auth_key`) under purpose `NativeMail`, once; keep the object and put it again byte for byte (a resend never seals again) |
 | `native_mail_seal_stop(provider, auth_key_id, log, mail, stop)` | the same for a stop of a task this phone sent: `NativeStopData` `Cancel{task_id}`, `Interrupt{task_id, rollback_task_id}` (with `rollback_task_id`, a fresh UUID v4 other than `task_id`, stop and roll back: owner decision 2026-12-15, for Astation's agreement) or `Complete{task_id, result_json}` (a `memory` or `vault` snapshot); never padded |
 
 Both builders refuse before anything is signed, `Invalid{malformed}` with
@@ -2450,7 +2430,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (236 checks in JS, 238 in Kotlin and in Swift: the same 236
+- **Conformance** (234 checks in JS, 236 in Kotlin and in Swift: the same 234
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the three device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2474,7 +2454,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 236 and 238 above): `custody/custody-v1.json`'s
+  language, of the 234 and 236 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2489,7 +2469,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 236 and 238 above):
+  conformance checks per language, of the 234 and 236 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2502,13 +2482,13 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/project_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 236 and 238
+  core and the FFI; five conformance checks per language, of the 234 and 236
   above): `projects/project-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  fourteen conformance checks per language, of the 236 and 238 above):
+  fourteen conformance checks per language, of the 234 and 236 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 20 a scope refuses, 18 of them in Kotlin and Swift, whose scope kind
@@ -2531,7 +2511,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grant without its device (`mismatch`) and through
   `verify_cred_grant_any_device`.
 - **The host lock statement** (`tests/host_lock.rs` in the core and the
-  FFI; five conformance checks per language, of the 236 and 238 above):
+  FFI; five conformance checks per language, of the 234 and 236 above):
   `credentials/host-lock-v1.json` over `credentials/device-list-v1.json`:
   the 10 statements read strictly and the 28 the reader refuses, by
   `host_lock_parse`, the three verifiers and the builder; a manager's
@@ -2561,7 +2541,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   platform providers (`JdkKeys`, `CryptoKitKeys`), whose failed open is
   `ProviderError.OpenFailed` (§3): the same verdicts.
 - **Device-list actions** (`tests/host_actions.rs`, Rust; eight conformance
-  checks in JS, nine in Kotlin and Swift, of the 236 and 238 above): every
+  checks in JS, nine in Kotlin and Swift, of the 234 and 236 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
   (`expect`: the live projects, the removed ones, who may message whom, a
@@ -2642,7 +2622,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   (`host_features_vectors_through_the_bindings`), and its `removed`
   section through `verify_removed_host_route`
   (`removed_host_route_vectors_through_the_bindings`; one conformance
-  check per language, of the 236 and 238 above).
+  check per language, of the 234 and 236 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
   in the FFI; two conformance checks per language, of the 196 and 198
   above): `r9-vectors-push-hint`'s `task_status` hints through

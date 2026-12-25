@@ -695,17 +695,19 @@ fn ws_routes_reach_sessions_by_workspace() {
         }
         // A task's project is its session's workspace's, fixed at launch:
         // a record of another project than its session's is no task the
-        // route takes (`work_route_allowed`, which `work_enqueue` and every
+        // route takes (`work_permitted`, which `work_enqueue` and every
         // later check run).
         let host = rig.bridge.work_host();
         let mut record = WorkRecord {
             principal: "local".into(),
             attachment_owner: Sender::Local.owner(),
             control_gen: rig.bridge.host.control_gen("local"),
-            route_id: "r".into(),
-            route_revision: 1,
-            profile_id: "p".into(),
-            profile_revision: 1,
+            route: Some(AcceptedRoute {
+                route_id: "r".into(),
+                route_revision: 1,
+                profile_id: "p".into(),
+                profile_revision: 1,
+            }),
             project: "local:proj-a".into(),
             digest: hw::digest(b"ws"),
             task: hw::WorkTask {
@@ -741,9 +743,9 @@ fn ws_routes_reach_sessions_by_workspace() {
             list_stop: None,
             rollback_of: None,
         };
-        assert!(rig.bridge.work_route_allowed(&record, &Sender::Local));
+        assert!(rig.bridge.work_permitted(&record, &Sender::Local));
         record.project = "local:proj-ab".into();
-        assert!(!rig.bridge.work_route_allowed(&record, &Sender::Local));
+        assert!(!rig.bridge.work_permitted(&record, &Sender::Local));
         // A root no longer configured: none of its sessions is reached.
         rig.bridge.work.config.folders = vec![
             outside_dir
@@ -1316,14 +1318,12 @@ fn ws_target(rig: &LocalRig, sid: &SessionId) -> wire::Target {
     }
 }
 
-/// A `work_enqueue` of a task for `sid` through route `route`.
-fn ws_enqueue(rig: &LocalRig, route: &str, sid: &SessionId, prompt: &str) -> hw::Request {
+/// A `work_enqueue` of a task for `sid`.
+fn ws_enqueue(rig: &LocalRig, sid: &SessionId, prompt: &str) -> hw::Request {
     hw::Request::Enqueue {
         v: 1,
         id: uuid::Uuid::new_v4().to_string(),
         host: rig.bridge.work_host(),
-        route_id: route.into(),
-        route_revision: 1,
         task: hw::WorkTask {
             task_id: uuid::Uuid::new_v4().to_string(),
             workflow_id: uuid::Uuid::new_v4().to_string(),
@@ -1430,8 +1430,8 @@ fn ws_deliveries(body: &ResultBody) -> Vec<String> {
 /// designs/projects.md §7, host-work-v1 §5: a service scoped to `projects`
 /// reaches no session (a session belongs to no project here), so its
 /// `message_publish` to an agent recipient is refused `forbidden` for that
-/// recipient, and so is a route's notice (`host_routes` would list it no
-/// route: no live session in its scope, ruling R8's reading). Its
+/// recipient, and so is a route's notice (no live session in its scope,
+/// ruling R8's reading). Its
 /// `message_query` returns the stored receipt. The same service without
 /// `projects` reaches both.
 #[test]
@@ -1480,11 +1480,9 @@ fn ws_a_scoped_services_messages_reach_no_session() {
 
 /// The ruling on review I2: a session whose workspace's project couldn't be
 /// read (a native's launch there, ruling R10) is in no `projects` scope,
-/// and otherwise matches routes as any other session does. A native lists
-/// it with `host_routes` (on `direct`, designs/task-results.md §2.2) and
-/// reaches it with `work_enqueue` through a route naming it (its task's
-/// project `""`), and local collaboration reaches it; a service scoped to
-/// `projects` never sees or reaches it. A delegated task of project `""`
+/// and otherwise matches routes as any other session does. A native
+/// reaches it with `work_enqueue` (its task's project `""`), and local collaboration reaches it; a service scoped to
+/// `projects` never reaches it. A delegated task of project `""`
 /// is that session's.
 #[test]
 fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
@@ -1510,40 +1508,9 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
         rig.until(|r| r.sessions[&sid].is_live()).await;
         assert_eq!(rig.bridge.repos.repo_of(sid.as_str()), Some(None));
 
-        // `host_routes`: the native sees it on `direct`; the scoped service
-        // doesn't (and so isn't shown `rp` at all: ruling R8).
-        let routes_of = |rig: &mut LocalRig, a: &Authority| -> Vec<(String, Vec<String>)> {
-            let req = hw::Request::HostRoutes {
-                v: 1,
-                id: uuid::Uuid::new_v4().to_string(),
-                host: rig.bridge.work_host(),
-                session_id: None,
-                process_gen: None,
-                include_workspace: None,
-            };
-            match ws_ask(rig, a, &req).unwrap() {
-                ResultBody::Routes { routes } => routes
-                    .into_iter()
-                    .map(|r| (r.id, r.sessions.into_iter().map(|s| s.session_id).collect()))
-                    .collect(),
-                other => panic!("a routes result: {other:?}"),
-            }
-        };
-        assert!(
-            routes_of(&mut rig, &phone)
-                .iter()
-                .any(|(id, sessions)| id == "direct" && sessions.contains(&sid.to_string())),
-            "the native lists it"
-        );
-        assert!(
-            routes_of(&mut rig, &service)
-                .iter()
-                .all(|(_, sessions)| !sessions.contains(&sid.to_string())),
-            "the scoped service never sees it"
-        );
         // `work_enqueue`: the native's task is queued, with no project; the
         // scoped service's is refused.
-        let enqueue = ws_enqueue(&rig, "rp", &sid, "WS_NO_PROJECT");
+        let enqueue = ws_enqueue(&rig, &sid, "WS_NO_PROJECT");
         assert!(
             matches!(
                 ws_ask(&mut rig, &phone, &enqueue),
@@ -1564,25 +1531,11 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
             .unwrap()
             .unwrap();
         assert_eq!(record.project, "");
-        let theirs = ws_enqueue(&rig, "rp", &sid, "WS_NO_PROJECT_SCOPED");
+        let theirs = ws_enqueue(&rig, &sid, "WS_NO_PROJECT_SCOPED");
         assert_eq!(
             ws_ask(&mut rig, &service, &theirs).unwrap_err(),
             "forbidden".into()
         );
-        // On `direct` too, with no project.
-        let direct = ws_enqueue(&rig, "direct", &sid, "WS_NO_PROJECT_DIRECT");
-        assert!(
-            matches!(
-                ws_ask(&mut rig, &phone, &direct),
-                Ok(ResultBody::Work { .. })
-            ),
-            "the native reaches it on direct"
-        );
-        let hw::Request::Enqueue { task: queued, .. } = &direct else {
-            unreachable!()
-        };
-        let stored = rig.bridge.work.store.as_ref().unwrap();
-        assert_eq!(stored.work(&queued.task_id).unwrap().unwrap().project, "");
         // Local collaboration's candidates (route `r`, `local`'s).
         assert!(
             rig.bridge
@@ -1611,8 +1564,6 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
                 device_id: "dev-phone".into(),
             },
             feed: None,
-            route_id: "rp".into(),
-            route_revision: 1,
             ops_at_admission: vec![],
             scope_at_admission: serde_json::Value::Null,
             grant_expires_at: None,
@@ -1620,48 +1571,6 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
             mailbox: None,
         });
         assert_ne!(blocker(&mut rig, &record), unavailable);
-    });
-}
-
-/// Messages don't take `direct` (designs/task-results.md §2.2; §5 item 2,
-/// messages keep routes): an agent recipient's route is `runtime.toml`'s,
-/// so a native's `message_publish` naming `direct` is refused `forbidden`
-/// for that recipient, and so is a route notice naming it; one through a
-/// route that names the native is a task.
-#[test]
-fn ws_messages_dont_take_direct() {
-    use atem_client::session::messages::Destination;
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        ws_configure(
-            &mut rig,
-            "[[routes]]\nid = \"rp\"\nrevision = 1\nprofile_id = \"p\"\n\
-             principals = [\"member:dev-phone\"]\n",
-        );
-        let phone = ws_phone();
-        let sid = rig.sid.clone();
-        rig.until(|r| r.bridge.repos.repo_of(sid.as_str()).is_some())
-            .await;
-        let agent = |rig: &LocalRig, route: &str| Destination::Agent {
-            route_id: route.into(),
-            route_revision: 1,
-            target: ws_target(rig, &sid),
-        };
-        for (destination, delivery) in [
-            (agent(&rig, "rp"), "work"),
-            (agent(&rig, "direct"), "refused:forbidden"),
-            (
-                Destination::Project {
-                    route_id: "direct".into(),
-                    route_revision: 1,
-                },
-                "refused:forbidden",
-            ),
-        ] {
-            let message = ws_publish(&rig, "member:dev-phone", vec![destination]);
-            let published = ws_ask(&mut rig, &phone, &message).unwrap();
-            assert_eq!(ws_deliveries(&published), [delivery]);
-        }
     });
 }
 

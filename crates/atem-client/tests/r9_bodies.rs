@@ -427,17 +427,6 @@ fn one_authority_check_per_request() {
         need("session", json!({"op": "reply_query"})),
         Need::Op(Op::Notify)
     );
-    // The routes a `work_enqueue` may name are read under its op
-    // (`host.routes`, agreed with Astation, #120 comment 7370905131): a
-    // native member needs `control`, a service or browser `notify`.
-    assert_eq!(
-        need("session", json!({"op": "host_routes"})),
-        need("session", json!({"op": "work_enqueue"}))
-    );
-    assert_eq!(
-        need("session", json!({"op": "host_routes"})),
-        Need::Op(Op::Notify)
-    );
     // Agent workspaces (`host.workspaces`, designs/agent-workspaces.md §4):
     // listing, browsing and launching into one need what launching needs (a
     // native member `control`, a service or browser `launch`); deleting one

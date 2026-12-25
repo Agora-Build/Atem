@@ -534,15 +534,12 @@ impl HostBridge {
     }
 
     /// Condition 6 (design I.4.3): the session is live, with chat, `ready`,
-    /// no draft, no lease held, no approval open, and is one the task's
-    /// route reaches (its process, its profile's provider, a workspace the
-    /// route covers, and the launch project the task was admitted with:
-    /// `""` matches a session recorded with none, ruling R10, only for a
+    /// no draft, no lease held, no approval open, and is the one the
+    /// task was admitted to (its process and its launch project: `""` matches a session recorded with none, ruling R10, only for a
     /// task admitted under no `projects` scope; a scoped sender's task
-    /// never reaches such a session). A `direct` task's route reaches any
-    /// session (designs/task-results.md §2.4): no provider or workspace
-    /// match, its process and recorded project still compared. What it
-    /// waits for, if it waits (host-work v1's texts).
+    /// never reaches such a session). A message's task also needs its
+    /// route to reach it (its profile's provider, a workspace the route
+    /// covers). What it waits for, if it waits (host-work v1's texts).
     pub(super) fn delegated_session_blocker(
         &self,
         r: &WorkRecord,
@@ -557,17 +554,15 @@ impl HostBridge {
         // `runtime.toml` no longer holds leaves the session unavailable
         // here (the start check's condition 4 refuses a changed route or
         // profile on its own, before this).
-        let reaches = match self.work.config.task_route(&r.route_id) {
-            Some(TaskRoute::Configured(route, _)) => {
-                self.work
-                    .config
-                    .profile(&r.profile_id)
-                    .is_some_and(|p| s.provider == p.provider)
-                    && self.session_in_route(s, route)
-            }
-            Some(TaskRoute::Direct) => true,
-            None => false,
-        };
+        let reaches = r.route.as_ref().is_none_or(|accepted| {
+            let config = &self.work.config;
+            config
+                .profile(&accepted.profile_id)
+                .is_some_and(|p| s.provider == p.provider)
+                && config
+                    .route(&accepted.route_id)
+                    .is_some_and(|route| self.session_in_route(s, route))
+        });
         if s.process_gen != r.task.target.process_gen
             || !reaches
             || !self.session_project_is(sid, &r.project)

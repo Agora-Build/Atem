@@ -1,7 +1,7 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json), the host-work request, result_id, answers, reply
-// result, routes result and workspace result vectors
+// result and workspace result vectors
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
@@ -3184,7 +3184,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(canon(got), canon(want), label)
             }
             let t = o(try JSONSerialization.jsonObject(with: utf8(natSealed("task"))))
-            let task = try nativeMailSealTask(provider: phone, authKeyId: "dev-phone/auth", log: try natList(natB), mail: natMail("task"), routeId: s(t["route_id"]), routeRevision: u(t["route_revision"]), taskJson: js(t["task"]!))
+            let task = try nativeMailSealTask(provider: phone, authKeyId: "dev-phone/auth", log: try natList(natB), mail: natMail("task"), taskJson: js(t["task"]!))
             try sameBody(task, "task")
             if Data(task.objectJson.utf8).count <= 4096 { throw Failure(description: "a task over 4 KiB") }
             try eq(try opened(task), .open(plainJson: try unpadded(natSealed("task")), sender: "member:dev-phone"))
@@ -3196,7 +3196,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(try opened(stop), .open(plainJson: text, sender: "member:dev-phone"), label)
             }
             let d = o(try JSONSerialization.jsonObject(with: utf8(natSealed("task_desk"))))
-            let desk = try nativeMailSealTask(provider: phone, authKeyId: "dev-desk/auth", log: try natList(natB), mail: natMail("task_desk"), routeId: s(d["route_id"]), routeRevision: u(d["route_revision"]), taskJson: js(d["task"]!))
+            let desk = try nativeMailSealTask(provider: phone, authKeyId: "dev-desk/auth", log: try natList(natB), mail: natMail("task_desk"), taskJson: js(d["task"]!))
             guard case let .open(_, sender) = try opened(desk) else { throw Failure(description: "dev-desk's task doesn't open") }
             try eq(sender, "member:dev-desk")
             // Every signature a routine NativeMail one, its body shown.
@@ -4025,7 +4025,7 @@ final class ConformanceTests: XCTestCase {
                 let text = c["raw"] != nil ? s(c["raw"]) : js(o(c["message"]))
                 try eq(hostWorkRequestValid(messageJson: text), c["valid"] as! Bool, s(c["name"]))
             }
-            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "list_workspace_routes", "list_workspace_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"] {
+            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"] {
                 try eq(cases.contains { s($0["name"]) == name && ($0["valid"] as! Bool) }, true, name)
             }
             // A launch without its workspace isn't sealed any more
@@ -4035,7 +4035,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 90)
+            try eq(answers.count, 65)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -4182,44 +4182,6 @@ final class ConformanceTests: XCTestCase {
             }
         }
 
-        // Every routes result of the vectors (results; host_routes, agreed
-        // with Astation, #120 comment 7370905131) through
-        // hostWorkResultAnswers, as the answer to host_routes (list_routes,
-        // whose id and host every result names): it answers exactly when it
-        // is valid; asked for one session (list_routes_of_a_session), a valid
-        // result answers only when every route lists that session at the
-        // process generation asked.
-        check("host work: routes results read as the core reads them (host_routes)") {
-            func named(_ name: String) throws -> [String: Any] {
-                guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
-                    throw Failure(description: "\(name) missing")
-                }
-                return o(c["message"])
-            }
-            let all = try named("list_routes")
-            let one = try named("list_routes_of_a_session")
-            try eq(hostWorkRequestValid(messageJson: js(all)), true, "list_routes")
-            try eq(hostWorkRequestValid(messageJson: js(one)), true, "list_routes_of_a_session")
-            let asked = o(one["data"])
-            let routes = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "routes" }
-            try eq(routes.count, 36)
-            var listed = 0
-            for c in routes {
-                let valid = c["valid"] as! Bool
-                let result = o(c["result"])
-                try eq(hostWorkResultAnswers(requestJson: js(all), resultJson: js(result)), valid, s(c["name"]))
-                if !valid { continue }
-                let listsIt = a(o(result["result"])["routes"]).map(o).allSatisfy { route in
-                    a(route["sessions"]).map(o).contains {
-                        s($0["session_id"]) == s(asked["session_id"]) && s($0["process_gen"]) == s(asked["process_gen"])
-                    }
-                }
-                if listsIt { listed += 1 }
-                try eq(hostWorkResultAnswers(requestJson: js(one), resultJson: js(result)), listsIt, "\(s(c["name"])): asked for one session")
-            }
-            try eq(listed > 0, true, "a result listing the session")
-        }
-
         // Every workspaces, browse, workspace_deleted, launch and
         // launch_report result of the vectors (results; host.workspaces,
         // host.agent_options) through hostWorkResultAnswers, as the answer to
@@ -4259,75 +4221,6 @@ final class ConformanceTests: XCTestCase {
             try eq(refused, [["oauth", "refused"], ["credentials", "refused"], ["none", "refused"], ["env", "refused"]], "settings_args")
         }
 
-        // host_routes' workspace form (include_workspace: true; Astation's
-        // choice, #120 comment 7476817767): every workspace_routes result
-        // through hostWorkResultAnswers as the answer to
-        // list_workspace_routes (whose id and host every result names)
-        // answers exactly when it is valid, and one naming a session only
-        // when every route lists it; no valid result of either form answers
-        // the other form's request; hostWorkWorkspaceRoutesAllowed holds
-        // only with both host.routes and host.workspaces listed.
-        check("host work: workspace routes results read as the core reads them (include_workspace)") {
-            func named(_ name: String) throws -> [String: Any] {
-                guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
-                    throw Failure(description: "\(name) missing")
-                }
-                return o(c["message"])
-            }
-            let opted = try named("list_workspace_routes")
-            let plain = try named("list_routes")
-            let one = try named("list_workspace_routes_of_a_session")
-            try eq(hostWorkRequestValid(messageJson: js(opted)), true, "list_workspace_routes")
-            try eq(hostWorkRequestValid(messageJson: js(one)), true, "list_workspace_routes_of_a_session")
-            let off = try named("host_routes_include_workspace_false")
-            try eq(hostWorkRequestValid(messageJson: js(off)), false, "include_workspace false")
-            let asked = o(one["data"])
-            let routes = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "workspace_routes" }
-            try eq(routes.count, 46)
-            var listed = 0
-            for c in routes {
-                let valid = c["valid"] as! Bool
-                let result = o(c["result"])
-                try eq(hostWorkResultAnswers(requestJson: js(opted), resultJson: js(result)), valid, s(c["name"]))
-                try eq(hostWorkResultAnswers(requestJson: js(plain), resultJson: js(result)), false, "\(s(c["name"])): the ordinary request")
-                if !valid { continue }
-                let listsIt = a(o(result["result"])["routes"]).map(o).allSatisfy { route in
-                    a(route["sessions"]).map(o).contains {
-                        s($0["session_id"]) == s(asked["session_id"]) && s($0["process_gen"]) == s(asked["process_gen"])
-                    }
-                }
-                if listsIt { listed += 1 }
-                try eq(hostWorkResultAnswers(requestJson: js(one), resultJson: js(result)), listsIt, "\(s(c["name"])): asked for one session")
-            }
-            try eq(listed > 0, true, "a result listing the session")
-            // One session runs in one workspace: in two workspaces across
-            // routes, the whole list is refused, for every request; in one,
-            // it answers both.
-            func resultText(_ name: String) throws -> String {
-                guard let c = routes.first(where: { s($0["name"]) == name }) else {
-                    throw Failure(description: "\(name) missing")
-                }
-                return js(o(c["result"]))
-            }
-            for name in ["workspace_routes_one_session_in_two_workspaces", "workspace_routes_named_session_in_two_workspaces"] {
-                let split = try resultText(name)
-                for request in [opted, one] {
-                    try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: split), false, name)
-                }
-            }
-            let same = try resultText("workspace_routes_one_session_in_two_routes_one_workspace")
-            for request in [opted, one] {
-                try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: same), true, "one workspace")
-            }
-            for c in a(requests["results"]).map(o) where s(o(o(c["result"])["result"])["kind"]) == "routes" && (c["valid"] as! Bool) {
-                try eq(hostWorkResultAnswers(requestJson: js(opted), resultJson: js(o(c["result"]))), false, "\(s(c["name"])): the workspace request")
-            }
-            try eq(hostWorkWorkspaceRoutesAllowed(features: ["host.routes", "host.workspaces"]), true, "both features")
-            try eq(hostWorkWorkspaceRoutesAllowed(features: ["host.routes"]), false, "host.routes alone")
-            try eq(hostWorkWorkspaceRoutesAllowed(features: ["host.workspaces"]), false, "host.workspaces alone")
-            try eq(hostWorkWorkspaceRoutesAllowed(features: []), false, "none")
-        }
-
         // work_interrupt's rollback (host.interrupt_rollback; owner decision
         // 2026-12-15, for Astation's agreement) and every gate case: whether
         // a host whose welcome lists `features` takes the named request, as
@@ -4348,7 +4241,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(try named(name)["valid"] as! Bool, false, name)
             }
             let gates = a(requests["gates"]).map(o)
-            try eq(gates.count, 14)
+            try eq(gates.count, 11)
             for g in gates {
                 let features = a(g["features"]).map { s($0) }
                 let message = o(try named(s(g["request"]))["message"])
@@ -6757,7 +6650,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 238)
+        XCTAssertEqual(passed, 236)
     }
 }
 

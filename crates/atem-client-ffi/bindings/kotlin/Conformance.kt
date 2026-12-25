@@ -1,7 +1,7 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json), the host-work request, result_id, answers, reply
-// result, routes result and workspace result vectors
+// result and workspace result vectors
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
@@ -2691,7 +2691,7 @@ fun main(args: Array<String>) {
             eq(got, want, label)
         }
         val t = Json.parse(natObject.getValue("task")["sealed"]["plaintext"].s())
-        val task = nativeMailSealTask(phone, "dev-phone/auth", natList(natB), natMail("task"), t["route_id"].s(), t["route_revision"].l().toULong(), Json.write(t["task"]))
+        val task = nativeMailSealTask(phone, "dev-phone/auth", natList(natB), natMail("task"), Json.write(t["task"]))
         sameBody(task, "task")
         check(utf8(task.objectJson).size > 4096) { "a task over 4 KiB" }
         eq(opened(task), NativeVerdictInfo.Open(unpadded(natObject.getValue("task")["sealed"]["plaintext"].s()), "member:dev-phone"))
@@ -2703,7 +2703,7 @@ fun main(args: Array<String>) {
             eq(opened(stop), NativeVerdictInfo.Open(text, "member:dev-phone"), label)
         }
         val d = Json.parse(natObject.getValue("task_desk")["sealed"]["plaintext"].s())
-        val deskTask = nativeMailSealTask(phone, "dev-desk/auth", natList(natB), natMail("task_desk"), d["route_id"].s(), d["route_revision"].l().toULong(), Json.write(d["task"]))
+        val deskTask = nativeMailSealTask(phone, "dev-desk/auth", natList(natB), natMail("task_desk"), Json.write(d["task"]))
         eq((opened(deskTask) as NativeVerdictInfo.Open).sender, "member:dev-desk")
         // Every signature a routine NativeMail one, its body shown.
         eq(phone.requests.size, 6)
@@ -3433,7 +3433,7 @@ fun main(args: Array<String>) {
             val text = if (c.obj().containsKey("raw")) c["raw"].s() else Json.write(c["message"])
             eq(hostWorkRequestValid(text), c["valid"] as Boolean, c["name"].s())
         }
-        for (name in listOf("work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "list_workspace_routes", "list_workspace_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model")) {
+        for (name in listOf("work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model")) {
             eq(cases.any { it["name"] == name && it["valid"] == true }, true, name)
         }
         // A launch without its workspace isn't sealed any more (host.workspaces).
@@ -3442,7 +3442,7 @@ fun main(args: Array<String>) {
         }
         eq(hostWorkRequestValid("not json"), false)
         val answers = requests["answers"].arr()
-        eq(answers.size, 90)
+        eq(answers.size, 65)
         for (c in answers) {
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
         }
@@ -3562,36 +3562,6 @@ fun main(args: Array<String>) {
         }
     }
 
-    // Every routes result of the vectors (results; host_routes, agreed with
-    // Astation, #120 comment 7370905131) through hostWorkResultAnswers, as
-    // the answer to host_routes (list_routes, whose id and host every result
-    // names): it answers exactly when it is valid; asked for one session
-    // (list_routes_of_a_session), a valid result answers only when every
-    // route lists that session at the process generation asked.
-    check("host work: routes results read as the core reads them (host_routes)") {
-        fun named(name: String) = requests["cases"].arr().first { it["name"] == name }["message"]
-        val all = named("list_routes")
-        val one = named("list_routes_of_a_session")
-        eq(hostWorkRequestValid(Json.write(all)), true, "list_routes")
-        eq(hostWorkRequestValid(Json.write(one)), true, "list_routes_of_a_session")
-        val routes = requests["results"].arr().filter { it["result"]["result"]["kind"] == "routes" }
-        eq(routes.size, 36)
-        var listed = 0
-        for (c in routes) {
-            val valid = c["valid"] as Boolean
-            eq(hostWorkResultAnswers(Json.write(all), Json.write(c["result"])), valid, c["name"].s())
-            if (!valid) continue
-            val listsIt = c["result"]["result"]["routes"].arr().all { r ->
-                r["sessions"].arr().any {
-                    it["session_id"] == one["data"]["session_id"] && it["process_gen"] == one["data"]["process_gen"]
-                }
-            }
-            if (listsIt) listed++
-            eq(hostWorkResultAnswers(Json.write(one), Json.write(c["result"])), listsIt, "${c["name"].s()}: asked for one session")
-        }
-        eq(listed > 0, true, "a result listing the session")
-    }
-
     // Every workspaces, browse, workspace_deleted, launch and launch_report
     // result of the vectors (results; host.workspaces, host.agent_options)
     // through hostWorkResultAnswers, as the answer to its request
@@ -3629,58 +3599,6 @@ fun main(args: Array<String>) {
         )
     }
 
-    // host_routes' workspace form (include_workspace: true; Astation's
-    // choice, #120 comment 7476817767): every workspace_routes result through
-    // hostWorkResultAnswers as the answer to list_workspace_routes (whose id
-    // and host every result names) answers exactly when it is valid, and one
-    // naming a session only when every route lists it; no valid result of
-    // either form answers the other form's request;
-    // hostWorkWorkspaceRoutesAllowed holds only with both host.routes and
-    // host.workspaces listed.
-    check("host work: workspace routes results read as the core reads them (include_workspace)") {
-        fun named(name: String) = requests["cases"].arr().first { it["name"] == name }["message"]
-        val opted = named("list_workspace_routes")
-        val plain = named("list_routes")
-        val one = named("list_workspace_routes_of_a_session")
-        eq(hostWorkRequestValid(Json.write(opted)), true, "list_workspace_routes")
-        eq(hostWorkRequestValid(Json.write(one)), true, "list_workspace_routes_of_a_session")
-        eq(hostWorkRequestValid(Json.write(named("host_routes_include_workspace_false"))), false, "include_workspace false")
-        val routes = requests["results"].arr().filter { it["result"]["result"]["kind"] == "workspace_routes" }
-        eq(routes.size, 46)
-        var listed = 0
-        for (c in routes) {
-            val valid = c["valid"] as Boolean
-            eq(hostWorkResultAnswers(Json.write(opted), Json.write(c["result"])), valid, c["name"].s())
-            eq(hostWorkResultAnswers(Json.write(plain), Json.write(c["result"])), false, "${c["name"].s()}: the ordinary request")
-            if (!valid) continue
-            val listsIt = c["result"]["result"]["routes"].arr().all { r ->
-                r["sessions"].arr().any {
-                    it["session_id"] == one["data"]["session_id"] && it["process_gen"] == one["data"]["process_gen"]
-                }
-            }
-            if (listsIt) listed++
-            eq(hostWorkResultAnswers(Json.write(one), Json.write(c["result"])), listsIt, "${c["name"].s()}: asked for one session")
-        }
-        eq(listed > 0, true, "a result listing the session")
-        // One session runs in one workspace: in two workspaces across
-        // routes, the whole list is refused, for every request; in one, it
-        // answers both.
-        fun result(name: String) = Json.write(routes.first { it["name"] == name }["result"])
-        for (name in listOf("workspace_routes_one_session_in_two_workspaces", "workspace_routes_named_session_in_two_workspaces")) {
-            for (request in listOf(opted, one)) eq(hostWorkResultAnswers(Json.write(request), result(name)), false, name)
-        }
-        for (request in listOf(opted, one)) {
-            eq(hostWorkResultAnswers(Json.write(request), result("workspace_routes_one_session_in_two_routes_one_workspace")), true, "one workspace")
-        }
-        for (c in requests["results"].arr().filter { it["result"]["result"]["kind"] == "routes" && it["valid"] == true }) {
-            eq(hostWorkResultAnswers(Json.write(opted), Json.write(c["result"])), false, "${c["name"].s()}: the workspace request")
-        }
-        eq(hostWorkWorkspaceRoutesAllowed(listOf("host.routes", "host.workspaces")), true, "both features")
-        eq(hostWorkWorkspaceRoutesAllowed(listOf("host.routes")), false, "host.routes alone")
-        eq(hostWorkWorkspaceRoutesAllowed(listOf("host.workspaces")), false, "host.workspaces alone")
-        eq(hostWorkWorkspaceRoutesAllowed(listOf()), false, "none")
-    }
-
     // work_interrupt's rollback (host.interrupt_rollback; owner decision
     // 2026-12-15, for Astation's agreement) and every gate case: whether a
     // host whose welcome lists `features` takes the named request, as
@@ -3696,7 +3614,7 @@ fun main(args: Array<String>) {
             eq(named(name)["valid"], false, name)
         }
         val gates = requests["gates"].arr()
-        eq(gates.size, 14)
+        eq(gates.size, 11)
         for (g in gates) {
             val features = g["features"].arr().map { it.s() }
             eq(hostWorkRequestAvailable(Json.write(named(g["request"].s())["message"]), features), g["available"] as Boolean, g["name"].s())

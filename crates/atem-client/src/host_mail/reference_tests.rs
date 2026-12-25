@@ -1475,8 +1475,6 @@ fn large(id: u64) -> SignedObject {
             attachments: vec![],
         },
         host,
-        route_id: "direct".into(),
-        route_revision: 1,
     };
     seal_native_envelope_with_ikm(
         &native_keys(),

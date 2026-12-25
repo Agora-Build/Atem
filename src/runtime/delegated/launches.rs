@@ -118,8 +118,7 @@ impl HostBridge {
         expires_at: u64,
         permit: &Arc<AtomicBool>,
     ) -> Result<Option<(StartLaunch, SpawnGuard, PreSpawnCheck)>, &'static str> {
-        // A launch has no route: the profile stands for it.
-        let Some(admission) = self.admission(a, "", 0)? else {
+        let Some(admission) = self.admission(a)? else {
             return Ok(None);
         };
         let launch = StartLaunch {
