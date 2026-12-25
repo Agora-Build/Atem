@@ -120,7 +120,7 @@ An agent or a person in a terminal can add facts, skills and vaults. They are sa
 - `--scope project` on a host in no project is refused: `This host isn't in a project. Add it in Astation › Settings › Projects, or use --scope host.`
 - `--scope project` where no single project matches is refused with the addresses of the host's projects, to pick one with `--project`.
 - `--scope repo` in a folder with no Git remote is refused. Such a folder has no repo key.
-- What Claude saves by itself: its `project` and `reference` notes get the `repo` scope. Its `user` and `feedback` notes get the default scope.
+- What Claude saves by itself: its `project` and `reference` notes get the `repo` scope. Its `user` and `feedback` notes get the default scope of the folder they were written in.
 
 **Who saved it.** A fact and a skill version carry `source_machine`, the `atem_id` of the host that saved it, and `source_agent`. A vault carries `created_by`, and each entry `writer_id`. An app writes its device id, with `source_agent: "astation"`.
 
