@@ -135,7 +135,7 @@ fn a_held_host_fetches_no_repos_document() {
 /// One carriage brings host B's removal and, after it, an entry this
 /// build doesn't know. The host commits the removal and holds at the
 /// other; host-work's next pass applies the removal to B's tasks (its
-/// unstarted task is cancelled, the applied `seq` reaches the removal).
+/// task is Cancelled, the applied `seq` reaches the removal).
 #[test]
 fn a_held_host_applies_the_entries_it_committed_before_the_hold() {
     local_test(async |root| {
@@ -145,7 +145,7 @@ fn a_held_host_applies_the_entries_it_committed_before_the_hold() {
         let mut s = host_senders_host(&mut rig, root, &os);
         hs_phone_running(&mut rig, &s, "NU_RUNNING", start).await;
         let queued = host_task(&mut rig, &s, "NU_QUEUED", start + HOUR);
-        blocked(&mut rig, &queued, BEHIND).await;
+        waits(&mut rig, &queued, "agent working").await;
         let before = applied(&rig);
         hold_host_work(&mut rig);
         let removal = s.log.append(MAC, hs_remove_host());
@@ -175,7 +175,7 @@ fn a_held_host_applies_the_entries_it_committed_before_the_hold() {
         assert_eq!(applied(&rig), before, "the commit alone writes nothing");
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), at);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Removed));
+        assert_eq!(said(&rig, &queued), "cancelled (sender removed)");
     });
 }
 
@@ -188,11 +188,8 @@ fn a_held_host_refuses_a_send_to_another_host() {
         let os = ManualOs::at(host_now().wall_ms);
         let host = sp_host(&mut rig, root, &os);
         let id = sp_send(&mut rig, "build/host-b").unwrap();
-        assert_eq!(
-            sp_rows(&rig, &id),
-            [("host-b".into(), "ready".into(), None)]
-        );
-        let stored = |rig: &LocalRig| (rows(rig, "outbox"), rows(rig, "remote_deliveries"));
+        assert_eq!(sent_state(&rig, &id), "sent");
+        let stored = |rig: &LocalRig| (rows(rig, "outbox"), rows(rig, "mail_outbox"));
         let before = stored(&rig);
         nu_hold(&mut rig, &host.s.log);
         for to in ["build/host-b", "build"] {
@@ -237,9 +234,6 @@ fn a_held_host_puts_nothing_it_accepted_before_the_hold() {
         let texts = sent.texts();
         assert!(texts.is_empty(), "nothing on the link: {texts:?}");
         assert_eq!(sp_engine(&rig, &id).1, "queued");
-        assert_eq!(
-            sp_rows(&rig, &id),
-            [("host-b".into(), "ready".into(), None)]
-        );
+        assert_eq!(sent_state(&rig, &id), "sent");
     });
 }

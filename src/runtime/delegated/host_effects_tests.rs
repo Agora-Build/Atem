@@ -71,7 +71,7 @@ fn host_task_for(
         session: None,
     };
     r.task.target = Target::new(rig.bridge.work_host(), aim).unwrap();
-    store.save_work(&r).unwrap();
+    store.save_work(&mut r).unwrap();
     id
 }
 
@@ -164,25 +164,6 @@ fn hs_remove_host() -> ListAction {
     }
 }
 
-/// The one interrupt intent `task` has, for the device-list entry at
-/// `seq` (`IntentReason::Revoke`, the entry's `seq` in decimal).
-fn intent_of_entry(rig: &LocalRig, task: &str, seq: u64) {
-    use crate::runtime::delegated::intents::IntentReason;
-    let stored = intents(rig, task);
-    let [intent] = stored.as_slice() else {
-        panic!("one intent: {stored:?}");
-    };
-    assert_eq!(
-        (intent.attempt_id.as_str(), &intent.reason),
-        (
-            stored_record(rig, task).status.receipt_id.as_str(),
-            &IntentReason::Revoke {
-                revocation: seq.to_string()
-            }
-        )
-    );
-}
-
 /// Host-work's applied device-list `seq`.
 fn applied(rig: &LocalRig) -> u64 {
     let genesis = rig
@@ -223,12 +204,12 @@ fn several_agents_end_a_task_that_would_wait() {
         let mut ids = [one.to_string(), other.to_string()];
         ids.sort();
         let several = format!("several agents match: {}", ids.join(", "));
-        assert_eq!(settled(&rig, &task), (WorkState::Cancelled, several));
+        assert_eq!(said(&rig, &task), format!("cancelled ({several})"));
         let task = send(&mut rig);
         let device_id = "dev-phone".into();
         sign_and_carry(&mut rig, &mut s, ListAction::Remove { device_id });
         passes(&mut rig, 1);
-        assert_eq!(settled(&rig, &task), outcome(Event::Removed));
+        assert_eq!(said(&rig, &task), "cancelled (sender removed)");
     });
 }
 
@@ -248,7 +229,7 @@ fn a_restart_before_the_start_keeps_the_agent() {
         let req = build_enqueue(&rig, None, "KEPT_AGENT", start + HOUR);
         as_phone(&mut rig, &s.phone, &req).unwrap();
         let task = enqueued(&req);
-        blocked(&mut rig, &task, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        waits(&mut rig, &task, "host not ready").await;
         let other = start_session(&mut rig, root, &root.join("project")).await;
         rig.joins(&other).await;
         restart(&mut rig, root, &os, false, false);
@@ -264,12 +245,12 @@ fn a_restart_before_the_start_keeps_the_agent() {
 /// designs/projects.md §6: `remove_host` of B, applied while B's tasks are
 /// queued, waiting `accepted` and executing. Host-work's own pass (its
 /// scheduling held, so nothing else acts) cancels the queued one, `sender
-/// revoked`, in the transaction that moves its applied `seq` to the entry,
-/// and writes an interrupt intent for the executing one (reason `revoke`,
-/// the entry's `seq`); the one waiting `accepted` is withdrawn after the
-/// commit and cancelled from that; the turn is interrupted once with host
-/// authority and reads `turn interrupted`. A re-add (a new epoch) doesn't
-/// bring the cancelled tasks back.
+/// removed`, in the transaction that moves its applied `seq` to the entry,
+/// and writes an intent for the other two; the one waiting `accepted` is
+/// withdrawn after the commit and cancelled from that; the turn is
+/// interrupted once with host authority, and its task Cancelled for the
+/// same reason. A re-add (a new epoch) doesn't bring the cancelled tasks
+/// back.
 #[test]
 fn a_remove_host_cancels_unstarted_tasks_and_interrupts_running_turns() {
     use crate::session_protocol::membership::r9log::secret;
@@ -282,7 +263,7 @@ fn a_remove_host_cancels_unstarted_tasks_and_interrupts_running_turns() {
         let queued = host_task(&mut rig, &s, "HS_REMOVE_QUEUED", start + HOUR);
         let accepted = host_task(&mut rig, &s, "HS_REMOVE_ACCEPTED", start + HOUR);
         for task in [&queued, &accepted] {
-            blocked(&mut rig, task, BEHIND).await;
+            waits(&mut rig, task, "agent working").await;
         }
         let attempt = attempt_behind_the_turn(&mut rig, &accepted, "HS_REMOVE_ACCEPTED");
         let before = applied(&rig);
@@ -292,11 +273,12 @@ fn a_remove_host_cancels_unstarted_tasks_and_interrupts_running_turns() {
         assert_eq!(applied(&rig), before, "the commit alone writes nothing");
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), removal);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Removed));
-        assert!(intents(&rig, &queued).is_empty());
-        intent_of_entry(&rig, &running, removal);
+        assert_eq!(said(&rig, &queued), "cancelled (sender removed)");
+        assert!(intent(&rig, &queued).is_none());
+        assert_eq!(intent(&rig, &running), Some(false));
+        assert_eq!(said(&rig, &running), "working");
         ticks(&mut rig, 1);
-        assert_eq!(settled(&rig, &accepted), outcome(Event::Removed));
+        assert_eq!(said(&rig, &accepted), "cancelled (sender removed)");
         let receipt = rig
             .bridge
             .host
@@ -304,10 +286,7 @@ fn a_remove_host_cancels_unstarted_tasks_and_interrupts_running_turns() {
             .unwrap();
         assert_eq!(
             (receipt.state, receipt.detail.as_deref()),
-            (
-                wire::ReceiptState::Rejected,
-                Some(details::WITHDRAWN_BY_THE_HOST)
-            )
+            (wire::ReceiptState::Rejected, Some(DETAIL_WITHDRAWN_BY_HOST))
         );
         // A re-add: a new epoch, nothing comes back.
         s.log.add_host("host-b", 2, &secret("host b again"));
@@ -315,7 +294,7 @@ fn a_remove_host_cancels_unstarted_tasks_and_interrupts_running_turns() {
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
         for task in [&queued, &accepted] {
-            assert_eq!(settled(&rig, task), outcome(Event::Removed));
+            assert_eq!(said(&rig, task), "cancelled (sender removed)");
         }
         rig.bridge.work.scheduled = Instant::now();
         passes(&mut rig, 2);
@@ -324,21 +303,21 @@ fn a_remove_host_cancels_unstarted_tasks_and_interrupts_running_turns() {
         passes(&mut rig, 3);
         assert_eq!(escs(&rig), 1, "once per turn");
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| settled(r, &running).0 != WorkState::Submitted)
+        rig.until(|r| said(r, &running) == "cancelled (sender removed)")
             .await;
         let text = input(&rig);
         assert!(!text.contains("HS_REMOVE_QUEUED") && !text.contains("HS_REMOVE_ACCEPTED"));
     });
 }
 
-/// designs/projects.md §6: B leaving `build` fails B's unstarted task
-/// (`sender's authorization narrowed`), interrupts its running turn (an
-/// intent for the entry's `seq`) and leaves its completed task alone; B
-/// back in the project changes nothing for what failed, and a task
-/// admitted then is covered; `messaging` turned off fails that one the
-/// same way, and the project's removal the one after it.
+/// designs/messages-and-tasks.md §10: B leaving `build` cancels B's unstarted
+/// task (`sender left the project`), interrupts its running turn (which
+/// cancels that task for the same reason) and leaves its completed task
+/// alone; B back in the project changes nothing for what ended, and a task
+/// admitted then is covered; `messaging` turned off cancels that one
+/// (`messaging off`), and so does the project's removal the one after it.
 #[test]
-fn leaving_the_project_fails_unstarted_tasks_and_interrupts_running_turns() {
+fn leaving_the_project_cancels_every_unfinished_task_of_its_sender() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -348,31 +327,30 @@ fn leaving_the_project_fails_unstarted_tasks_and_interrupts_running_turns() {
         complete(&mut rig, &done).await;
         let running = host_running(&mut rig, &s, "HS_LEFT_RUNNING", start).await;
         let queued = host_task(&mut rig, &s, "HS_LEFT_QUEUED", start + HOUR);
-        blocked(&mut rig, &queued, BEHIND).await;
+        waits(&mut rig, &queued, "agent working").await;
         hold_host_work(&mut rig);
         sign_and_carry(&mut rig, &mut s, hs_left());
-        let left = s.log.log.head().seq;
         ticks(&mut rig, 1);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
-        assert_eq!(settled(&rig, &done).0, WorkState::Completed);
-        assert!(intents(&rig, &done).is_empty());
-        intent_of_entry(&rig, &running, left);
-        // Back in the project: what failed stays failed, a new task is
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &done), "completed");
+        assert!(intent(&rig, &done).is_none());
+        assert_eq!(intent(&rig, &running), Some(false));
+        // Back in the project: what ended stays ended, a new task is
         // covered.
         sign_and_carry(&mut rig, &mut s, hs_joined());
         let next = host_task(&mut rig, &s, "HS_LEFT_NEXT", start + HOUR);
         ticks(&mut rig, 1);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
-        assert_eq!(settled(&rig, &next).0, WorkState::Queued);
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
+        assert_eq!(said(&rig, &next), "delivered");
         sign_and_carry(&mut rig, &mut s, hs_muted());
         ticks(&mut rig, 1);
-        assert_eq!(settled(&rig, &next), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &next), "cancelled (messaging off)");
         sign_and_carry(&mut rig, &mut s, hs_joined());
         let last = host_task(&mut rig, &s, "HS_LEFT_LAST", start + HOUR);
         sign_and_carry(&mut rig, &mut s, hs_removed());
         ticks(&mut rig, 1);
-        assert_eq!(settled(&rig, &last), outcome(Event::Narrowed));
-        assert_eq!(settled(&rig, &done).0, WorkState::Completed);
+        assert_eq!(said(&rig, &last), "cancelled (messaging off)");
+        assert_eq!(said(&rig, &done), "completed");
         assert_eq!(applied(&rig), s.log.log.head().seq);
         // The running turn is interrupted once.
         rig.bridge.work.scheduled = Instant::now();
@@ -382,7 +360,7 @@ fn leaving_the_project_fails_unstarted_tasks_and_interrupts_running_turns() {
         passes(&mut rig, 3);
         assert_eq!(escs(&rig), 1, "once per turn");
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| settled(r, &running).0 != WorkState::Submitted)
+        rig.until(|r| said(r, &running) == "cancelled (sender left the project)")
             .await;
     });
 }
@@ -390,7 +368,7 @@ fn leaving_the_project_fails_unstarted_tasks_and_interrupts_running_turns() {
 /// designs/messages-and-tasks.md §10: a task this host sent to an address on
 /// itself follows the rule another host's does, also while it runs. A project
 /// entry that keeps `messaging` on and this host in it changes nothing;
-/// `messaging` off fails the task not started and interrupts the running turn.
+/// `messaging` off cancels both, the running turn interrupted.
 #[test]
 fn messaging_off_stops_this_hosts_own_tasks() {
     local_test(async |root| {
@@ -410,23 +388,22 @@ fn messaging_off_stops_this_hosts_own_tasks() {
             sent.unwrap()
         });
         turn_journaled(&mut rig, &running, "OWN_RUNNING").await;
-        blocked(&mut rig, &queued, BEHIND).await;
+        waits(&mut rig, &queued, "agent working").await;
         hold_host_work(&mut rig);
         sign_and_carry(&mut rig, &mut s, hs_renamed_without_b());
         ticks(&mut rig, 1);
-        assert_eq!(settled(&rig, &queued).0, WorkState::Blocked);
-        assert!(intents(&rig, &running).is_empty());
+        assert_eq!(said(&rig, &queued), "delivered (agent working)");
+        assert!(intent(&rig, &running).is_none());
         sign_and_carry(&mut rig, &mut s, hs_muted());
         ticks(&mut rig, 1);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
-        intent_of_entry(&rig, &running, s.log.log.head().seq);
+        assert_eq!(said(&rig, &queued), "cancelled (messaging off)");
+        assert_eq!(intent(&rig, &running), Some(false));
         rig.bridge.work.scheduled = Instant::now();
         passes(&mut rig, 2);
         escs_delivered(&mut rig, 1).await;
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| settled(r, &running).0 == WorkState::Failed)
+        rig.until(|r| said(r, &running) == "cancelled (messaging off)")
             .await;
-        assert_eq!(settled(&rig, &running).1, "turn interrupted");
     });
 }
 
@@ -443,7 +420,7 @@ fn a_new_key_changes_nothing() {
         let mut s = host_senders_host(&mut rig, root, &os);
         let running = hs_phone_running(&mut rig, &s, "HS_NEW_KEY_RUNNING", start).await;
         let queued = host_task(&mut rig, &s, "HS_NEW_KEY_QUEUED", start + HOUR);
-        blocked(&mut rig, &queued, BEHIND).await;
+        waits(&mut rig, &queued, "agent working").await;
         let epoch = s.log.log.host_membership_epoch("host-b").unwrap();
         s.log.add_host("host-b", 2, &secret("host b re-verified"));
         carry_newest(&mut rig, &s);
@@ -459,7 +436,7 @@ fn a_new_key_changes_nothing() {
         );
         complete(&mut rig, &running).await;
         rig.until(|r| input(r).contains("HS_NEW_KEY_QUEUED")).await;
-        assert!(intents(&rig, &queued).is_empty());
+        assert!(intent(&rig, &queued).is_none());
     });
 }
 
@@ -478,16 +455,16 @@ fn a_crash_between_an_entry_and_its_effects_is_replayed_at_the_start() {
         let mut s = host_senders_host(&mut rig, root, &os);
         let running = host_running(&mut rig, &s, "HS_CRASH_RUNNING", start).await;
         let queued = host_task(&mut rig, &s, "HS_CRASH_QUEUED", start + HOUR);
-        blocked(&mut rig, &queued, BEHIND).await;
+        waits(&mut rig, &queued, "agent working").await;
         let before = applied(&rig);
         // Committed in the device list; no pass of host-work's runs.
         sign_and_carry(&mut rig, &mut s, hs_remove_host());
         assert_eq!(applied(&rig), before);
-        assert!(intents(&rig, &running).is_empty());
+        assert!(intent(&rig, &running).is_none());
         let steps = restart(&mut rig, root, &os, false, true);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Removed));
-        assert_eq!(intents(&rig, &running).len(), 1);
+        assert_eq!(said(&rig, &queued), "cancelled (sender removed)");
+        assert_eq!(rows(&rig, "intents"), 1);
         let carried = steps.iter().find_map(|step| match step {
             RecoveryStep::PendingIntents(tasks) => Some(tasks.clone()),
             _ => None,
@@ -497,17 +474,12 @@ fn a_crash_between_an_entry_and_its_effects_is_replayed_at_the_start() {
         let store = rig.bridge.work.store.as_ref().unwrap();
         let list = rig.bridge.membership.as_ref().unwrap().membership();
         let tx = store.immediate().unwrap();
-        let again = host_senders::list_effects(store, &tx, list, "host", before).unwrap();
+        let projects = rig.bridge.start_view();
+        let projects = projects.projects();
+        host_senders::list_effects(store, &tx, list, &projects, before).unwrap();
         tx.commit().unwrap();
-        assert!(
-            again.iter().all(|f| !matches!(
-                f,
-                crate::runtime::delegated::effects::Followup::Intents { .. }
-            )),
-            "{again:?}"
-        );
-        assert_eq!(intents(&rig, &running).len(), 1);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Removed));
+        assert_eq!(rows(&rig, "intents"), 1);
+        assert_eq!(said(&rig, &queued), "cancelled (sender removed)");
     });
 }
 
@@ -530,15 +502,16 @@ fn the_effects_and_the_applied_seq_commit_together() {
             let store = rig.bridge.work.store.as_ref().unwrap();
             let list = rig.bridge.membership.as_ref().unwrap().membership();
             let tx = store.immediate().unwrap();
-            host_senders::list_effects(store, &tx, list, "host", before).unwrap();
+            let view = rig.bridge.start_view();
+            host_senders::list_effects(store, &tx, list, &view.projects(), before).unwrap();
             host_senders::set_applied_seq(&tx, &genesis, list.head().seq).unwrap();
             drop(tx);
         }
         assert_eq!(applied(&rig), before);
-        assert_ne!(settled(&rig, &queued), outcome(Event::Removed));
+        assert_ne!(said(&rig, &queued), "cancelled (sender removed)");
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Removed));
+        assert_eq!(said(&rig, &queued), "cancelled (sender removed)");
     });
 }
 
@@ -591,11 +564,11 @@ fn a_pass_with_the_list_unmoved_reads_no_applied_seq() {
 /// The owner's decision (2026-11-22; host-work-v1 §11.6): project entries
 /// are judged per entry, each on the device list as of its `seq`. B
 /// leaving `build` and joining it again, reaching host-work's pass
-/// together, fail B's queued task at the first entry, `sender's
-/// authorization narrowed`, and it stays failed: neither the second entry
-/// nor a later one revives it, and it never runs.
+/// together, cancel B's queued task at the first entry, `sender left the
+/// project`, and it stays so: neither the second entry nor a later one
+/// revives it, and it never runs.
 #[test]
-fn leaving_and_joining_again_in_one_catch_up_fails_the_task() {
+fn leaving_and_joining_again_in_one_catch_up_ends_the_task() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -608,22 +581,22 @@ fn leaving_and_joining_again_in_one_catch_up_fails_the_task() {
         sign_and_carry(&mut rig, &mut s, hs_joined());
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
         sign_and_carry(&mut rig, &mut s, hs_renamed());
         ticks(&mut rig, 1);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
         rig.bridge.work.scheduled = Instant::now();
         passes(&mut rig, 3);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
         assert!(!input(&rig).contains("HS_RESTORED_QUEUED"));
     });
 }
 
-/// As [`leaving_and_joining_again_in_one_catch_up_fails_the_task`], for
+/// As [`leaving_and_joining_again_in_one_catch_up_ends_the_task`], for
 /// `messaging` turned off and on again, and for a `project_remove`, whose
 /// project another one of both hosts doesn't stand in for.
 #[test]
-fn messaging_off_and_on_or_a_removal_and_a_new_project_fail_the_task() {
+fn messaging_off_and_on_or_a_removal_and_a_new_project_end_the_task() {
     type Change = fn(&mut HostSenders, &mut LocalRig);
     let cases: [(&str, &str, Change); 2] = [
         ("messaging off, then on", "build", |s, rig| {
@@ -648,12 +621,12 @@ fn messaging_off_and_on_or_a_removal_and_a_new_project_fail_the_task() {
             change(&mut s, &mut rig);
             ticks(&mut rig, 1);
             assert_eq!(applied(&rig), s.log.log.head().seq, "{what}");
-            assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed), "{what}");
+            assert_eq!(said(&rig, &queued), "cancelled (messaging off)", "{what}");
             // Covered again at the head: a task admitted now starts.
             let next = host_task_for(&mut rig, &s, covers, "HS_RESET_NEXT", start + HOUR);
             ticks(&mut rig, 1);
-            assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed), "{what}");
-            assert_eq!(settled(&rig, &next).0, WorkState::Queued, "{what}");
+            assert_eq!(said(&rig, &queued), "cancelled (messaging off)", "{what}");
+            assert_eq!(said(&rig, &next), "delivered", "{what}");
         });
     }
 }
@@ -674,12 +647,12 @@ fn an_entry_that_still_lets_the_sender_message_stops_nothing() {
         sign_and_carry(&mut rig, &mut s, hs_renamed());
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(settled(&rig, &queued).0, WorkState::Queued, "a rename");
+        assert_eq!(said(&rig, &queued), "delivered", "a rename");
         s.log.set_project("docs", &["host", "host-b"], true);
         carry_newest(&mut rig, &s);
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(settled(&rig, &queued).0, WorkState::Queued, "another one");
+        assert_eq!(said(&rig, &queued), "delivered", "another one");
         rig.bridge.work.scheduled = Instant::now();
         rig.until(|r| input(r).contains("HS_STILL_COVERED")).await;
     });
@@ -705,7 +678,7 @@ fn a_task_admitted_after_the_entries_is_not_judged_on_them() {
         let after = host_task(&mut rig, &s, "HS_ADMITTED_AFTER", start + HOUR);
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(settled(&rig, &after).0, WorkState::Queued);
+        assert_eq!(said(&rig, &after), "delivered");
         rig.bridge.work.scheduled = Instant::now();
         rig.until(|r| input(r).contains("HS_ADMITTED_AFTER")).await;
     });
@@ -715,10 +688,10 @@ fn a_task_admitted_after_the_entries_is_not_judged_on_them() {
 /// decision, 2026-11-22: no start may cross a missing stop): once B left
 /// `build` and joined it again, the start check (`may_start`,
 /// which the dispatch and the session host's check at `executing` both
-/// ask; the latter in `the_effects_gates_withdrawal_at_executing_is_not_counted`)
-/// holds B's task, `device list update pending`, until host-work's pass
-/// wrote their effects, which fail it; the committed head alone, which
-/// covers it again, never lets it start.
+/// ask; the latter in `an_attempt_the_effects_gate_withdraws_runs_later`)
+/// holds B's task, `host not ready`, until host-work's pass wrote their
+/// effects, which end it; the committed head alone, which covers it again,
+/// never lets it start.
 #[test]
 fn no_start_crosses_an_entry_whose_effects_arent_written() {
     use crate::runtime::delegated::start::{StartTask, may_start};
@@ -740,9 +713,9 @@ fn no_start_crosses_an_entry_whose_effects_arent_written() {
         assert_eq!(check(&rig), Ok(()));
         sign_and_carry(&mut rig, &mut s, hs_left());
         sign_and_carry(&mut rig, &mut s, hs_joined());
-        assert_eq!(check(&rig), Err(Event::EffectsPending));
+        assert_eq!(check(&rig), Err(Reason::HostNotReady));
         ticks(&mut rig, 1);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
         // Written: a task admitted now starts.
         let next = host_task(&mut rig, &s, "HS_AFTER_CROSSING", start + HOUR);
         let task = StartTask::of(&stored_record(&rig, &next));
@@ -754,7 +727,7 @@ fn no_start_crosses_an_entry_whose_effects_arent_written() {
 /// Per entry, a live attempt is withdrawn: B's task whose attempt waits
 /// `accepted` behind the phone's turn, reached by B leaving `build` (its
 /// joining again follows in the same catch-up), is withdrawn after the
-/// commit and fails from that; the phone's turn goes on.
+/// commit and cancelled from that; the phone's turn goes on.
 #[test]
 fn a_live_attempt_is_withdrawn_when_its_sender_leaves_the_project() {
     local_test(async |root| {
@@ -764,7 +737,7 @@ fn a_live_attempt_is_withdrawn_when_its_sender_leaves_the_project() {
         let mut s = host_senders_host(&mut rig, root, &os);
         let running = hs_phone_running(&mut rig, &s, "HS_LIVE_RUNNING", start).await;
         let accepted = host_task(&mut rig, &s, "HS_LIVE_ACCEPTED", start + HOUR);
-        blocked(&mut rig, &accepted, BEHIND).await;
+        waits(&mut rig, &accepted, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &accepted, "HS_LIVE_ACCEPTED");
         hold_host_work(&mut rig);
         sign_and_carry(&mut rig, &mut s, hs_left());
@@ -772,7 +745,7 @@ fn a_live_attempt_is_withdrawn_when_its_sender_leaves_the_project() {
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
         ticks(&mut rig, 1);
-        assert_eq!(settled(&rig, &accepted), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &accepted), "cancelled (sender left the project)");
         let receipt = rig
             .bridge
             .host
@@ -780,17 +753,14 @@ fn a_live_attempt_is_withdrawn_when_its_sender_leaves_the_project() {
             .unwrap();
         assert_eq!(
             (receipt.state, receipt.detail.as_deref()),
-            (
-                wire::ReceiptState::Rejected,
-                Some(details::WITHDRAWN_BY_THE_HOST)
-            )
+            (wire::ReceiptState::Rejected, Some(DETAIL_WITHDRAWN_BY_HOST))
         );
-        assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
-        assert!(intents(&rig, &running).is_empty());
+        assert!(stored(&rig, &running).in_turn());
+        assert!(intent(&rig, &running).is_none());
         rig.bridge.work.scheduled = Instant::now();
         complete(&mut rig, &running).await;
         passes(&mut rig, 3);
-        assert_eq!(settled(&rig, &accepted), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &accepted), "cancelled (sender left the project)");
         assert!(!input(&rig).contains("HS_LIVE_ACCEPTED"));
         assert_eq!(escs(&rig), 0);
     });
@@ -798,16 +768,16 @@ fn a_live_attempt_is_withdrawn_when_its_sender_leaves_the_project() {
 
 /// B leaving the project and B's removal in one catch-up, in both orders
 /// (the owner's decision, 2026-11-22): a task's first stop, in `seq`
-/// order, is its outcome. B's queued task and its task whose attempt waits
+/// order, is its reason. B's queued task and its task whose attempt waits
 /// `accepted` (withdrawn after the commit, settled from that) take the
 /// first entry's; the phone's turn goes on.
 #[test]
 fn leaving_and_a_removal_in_one_catch_up_the_first_stop_wins() {
-    let cases: [(&str, bool, Event); 2] = [
-        ("leaving first", true, Event::Narrowed),
-        ("the removal first", false, Event::Removed),
+    let cases = [
+        ("leaving first", true, "cancelled (sender left the project)"),
+        ("the removal first", false, "cancelled (sender removed)"),
     ];
-    for (what, leaving_first, event) in cases {
+    for (what, leaving_first, ended) in cases {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let start = host_now().wall_ms;
@@ -817,7 +787,7 @@ fn leaving_and_a_removal_in_one_catch_up_the_first_stop_wins() {
             let queued = host_task(&mut rig, &s, "HS_BOTH_QUEUED", start + HOUR);
             let accepted = host_task(&mut rig, &s, "HS_BOTH_ACCEPTED", start + HOUR);
             for task in [&queued, &accepted] {
-                blocked(&mut rig, task, BEHIND).await;
+                waits(&mut rig, task, "agent working").await;
             }
             let attempt = attempt_behind_the_turn(&mut rig, &accepted, "HS_BOTH_ACCEPTED");
             hold_host_work(&mut rig);
@@ -831,9 +801,9 @@ fn leaving_and_a_removal_in_one_catch_up_the_first_stop_wins() {
             }
             ticks(&mut rig, 1);
             assert_eq!(applied(&rig), s.log.log.head().seq, "{what}");
-            assert_eq!(settled(&rig, &queued), outcome(event), "{what}");
+            assert_eq!(said(&rig, &queued), ended, "{what}");
             ticks(&mut rig, 1);
-            assert_eq!(settled(&rig, &accepted), outcome(event), "{what}");
+            assert_eq!(said(&rig, &accepted), ended, "{what}");
             let receipt = rig
                 .bridge
                 .host
@@ -841,13 +811,10 @@ fn leaving_and_a_removal_in_one_catch_up_the_first_stop_wins() {
                 .unwrap();
             assert_eq!(
                 (receipt.state, receipt.detail.as_deref()),
-                (
-                    wire::ReceiptState::Rejected,
-                    Some(details::WITHDRAWN_BY_THE_HOST)
-                ),
+                (wire::ReceiptState::Rejected, Some(DETAIL_WITHDRAWN_BY_HOST)),
                 "{what}"
             );
-            assert_eq!(settled(&rig, &running).0, WorkState::Submitted, "{what}");
+            assert!(stored(&rig, &running).in_turn(), "{what}");
         });
     }
 }
@@ -884,28 +851,26 @@ fn a_catch_up_of_project_entries_reads_the_active_tasks_once() {
             let store = rig.bridge.work.store.as_ref().unwrap();
             let list = rig.bridge.membership.as_ref().unwrap().membership();
             let tx = store.immediate().unwrap();
-            host_senders::list_effects(store, &tx, list, "host", before).unwrap();
+            let view = rig.bridge.start_view();
+            host_senders::list_effects(store, &tx, list, &view.projects(), before).unwrap();
             tx.commit().unwrap();
         }
         rig.bridge.work.store.as_mut().unwrap().db.trace(None);
         let reads = HS_TRACED.with(|t| {
             t.borrow()
                 .iter()
-                .filter(|sql| {
-                    sql.contains("SELECT id,record FROM work WHERE state IN")
-                        && !sql.contains("json_extract")
-                })
+                .filter(|sql| sql.contains("status IN ('delivered','consumed','working','paused')"))
                 .count()
         });
         assert_eq!(reads, 1);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
     });
 }
 
 /// "Crash safety", per entry: B leaving `build` and joining it again
 /// committed in the device list, the runtime killed before host-work wrote
 /// their effects. The next start replays them from host-work's applied
-/// `seq`, entry by entry, before the recovery: B's queued task fails at
+/// `seq`, entry by entry, before the recovery: B's queued task ends at
 /// the first. Applied again from the same `seq`, nothing is written to it
 /// and nothing is asked; a later entry doesn't revive it.
 #[test]
@@ -924,7 +889,7 @@ fn leaving_and_joining_again_replayed_after_a_crash_stop_the_task_once() {
         assert_eq!(applied(&rig), before);
         let steps = restart(&mut rig, root, &os, false, true);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
         assert!(
             !reconciled_at_recovery(&steps, &queued),
             "settled by the replay, before the recovery"
@@ -942,7 +907,9 @@ fn leaving_and_joining_again_replayed_after_a_crash_stop_the_task_once() {
             let store = rig.bridge.work.store.as_ref().unwrap();
             let list = rig.bridge.membership.as_ref().unwrap().membership();
             let tx = store.immediate().unwrap();
-            let again = host_senders::list_effects(store, &tx, list, "host", before).unwrap();
+            let view = rig.bridge.start_view();
+            let again =
+                host_senders::list_effects(store, &tx, list, &view.projects(), before).unwrap();
             tx.commit().unwrap();
             again
         };
@@ -963,14 +930,14 @@ fn leaving_and_joining_again_replayed_after_a_crash_stop_the_task_once() {
         sign_and_carry(&mut rig, &mut s, hs_renamed());
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &queued), "cancelled (sender left the project)");
     });
 }
 
 /// The recovery step a task was settled in, if any (its `Reconcile` list).
 fn reconciled_at_recovery(steps: &[RecoveryStep], task: &str) -> bool {
     steps.iter().any(|step| match step {
-        RecoveryStep::Reconcile(tasks) => tasks.iter().any(|t| t.task_id == task),
+        RecoveryStep::Reconcile(tasks) => tasks.iter().any(|(id, _)| id == task),
         _ => false,
     })
 }
@@ -983,14 +950,14 @@ fn reconciled_at_recovery(steps: &[RecoveryStep], task: &str) -> bool {
 /// the tasks settled already).
 #[test]
 fn every_entry_kind_is_replayed_after_a_crash() {
-    type Case = (&'static str, fn() -> ListAction, Event);
+    type Case = (&'static str, fn() -> ListAction, &'static str);
     let cases: [Case; 4] = [
-        ("leaving the project", hs_left, Event::Narrowed),
-        ("messaging off", hs_muted, Event::Narrowed),
-        ("the project's removal", hs_removed, Event::Narrowed),
-        ("a removal", hs_remove_host, Event::Removed),
+        ("leaving", hs_left, "cancelled (sender left the project)"),
+        ("messaging off", hs_muted, "cancelled (messaging off)"),
+        ("its removal", hs_removed, "cancelled (messaging off)"),
+        ("a removal", hs_remove_host, "cancelled (sender removed)"),
     ];
-    for (what, change, event) in cases {
+    for (what, change, ended) in cases {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let start = host_now().wall_ms;
@@ -1004,7 +971,7 @@ fn every_entry_kind_is_replayed_after_a_crash() {
             assert_eq!(applied(&rig), before, "{what}");
             let steps = restart(&mut rig, root, &os, false, true);
             assert_eq!(applied(&rig), s.log.log.head().seq, "{what}");
-            assert_eq!(settled(&rig, &queued), outcome(event), "{what}");
+            assert_eq!(said(&rig, &queued), ended, "{what}");
             assert!(
                 !reconciled_at_recovery(&steps, &queued),
                 "{what}: settled by the replay, before the recovery"
@@ -1036,10 +1003,10 @@ fn a_replay_leaves_tasks_admitted_after_a_re_add() {
         let after_re_add = host_task(&mut rig, &s, "HS_AFTER_RE_ADD", start + HOUR);
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(settled(&rig, &after_re_add).0, WorkState::Queued);
-        assert!(intents(&rig, &after_re_add).is_empty());
+        assert_eq!(said(&rig, &after_re_add), "delivered");
+        assert!(intent(&rig, &after_re_add).is_none());
         // The earlier one, admitted before the removal, is cancelled.
-        assert_eq!(settled(&rig, &before_removal), outcome(Event::Removed));
+        assert_eq!(said(&rig, &before_removal), "cancelled (sender removed)");
         // Host-work's scheduling back: the task admitted after the re-add
         // runs.
         rig.bridge.work.scheduled = Instant::now();
@@ -1070,7 +1037,7 @@ fn another_lists_applied_seq_is_a_fault() {
         hold_host_work(&mut rig);
         ticks(&mut rig, 1);
         assert!(rig.bridge.work.error, "a receipt-database fault");
-        assert_ne!(settled(&rig, &queued), outcome(Event::Removed));
+        assert_ne!(said(&rig, &queued), "cancelled (sender removed)");
         let genesis = s.log.log.genesis_hash();
         assert!(
             host_senders::applied_seq(&rig.bridge.work.store.as_ref().unwrap().db, &genesis)
@@ -1101,19 +1068,19 @@ enum HsLoss {
 /// effects, the applied `seq` at the head, and then the runtime is killed,
 /// its session journal halts, or its receipt database fails, before the
 /// withdrawal. The stop was written with the effects
-/// (`WorkRecord::list_stop`: the first stopping entry's event and `seq`),
+/// (`WorkRecord::ending`: the first stopping entry's reason, and an intent),
 /// so after the restart the recovery settles the task with it, though the
 /// head covers it again (or shows the later removal), and its prompt never
 /// reaches the agent.
 #[test]
 fn a_live_attempts_stop_survives_what_comes_after_the_commit() {
-    let cases: [(HsLoss, bool, Event); 4] = [
-        (HsLoss::Crash, false, Event::Narrowed),
-        (HsLoss::HaltedJournal, false, Event::Narrowed),
-        (HsLoss::StoreFault, false, Event::Narrowed),
-        (HsLoss::Crash, true, Event::Narrowed),
+    let cases = [
+        (HsLoss::Crash, false),
+        (HsLoss::HaltedJournal, false),
+        (HsLoss::StoreFault, false),
+        (HsLoss::Crash, true),
     ];
-    for (loss, removal, event) in cases {
+    for (loss, removal) in cases {
         local_test(async |root| {
             let what = format!("{loss:?}, removal after: {removal}");
             let mut rig = LocalRig::new(root).await;
@@ -1122,7 +1089,7 @@ fn a_live_attempts_stop_survives_what_comes_after_the_commit() {
             let mut s = host_senders_host(&mut rig, root, &os);
             let running = hs_phone_running(&mut rig, &s, "HS_H1_RUNNING", start).await;
             let accepted = host_task(&mut rig, &s, "HS_H1_ACCEPTED", start + HOUR);
-            blocked(&mut rig, &accepted, BEHIND).await;
+            waits(&mut rig, &accepted, "agent working").await;
             attempt_behind_the_turn(&mut rig, &accepted, "HS_H1_ACCEPTED");
             hold_host_work(&mut rig);
             sign_and_carry(&mut rig, &mut s, hs_left());
@@ -1152,8 +1119,8 @@ fn a_live_attempts_stop_survives_what_comes_after_the_commit() {
             assert!(
                 rig.bridge.work.followups.iter().any(|f| matches!(
                     f,
-                    crate::runtime::delegated::effects::Followup::Withdraw {
-                        then: Event::Narrowed,
+                    crate::runtime::delegated::effects::Followup::Stop {
+                        reason: Reason::SenderLeftTheProject,
                         ..
                     }
                 )),
@@ -1168,12 +1135,16 @@ fn a_live_attempts_stop_survives_what_comes_after_the_commit() {
                     ticks(&mut rig, 2);
                 }
             }
-            assert_ne!(settled(&rig, &accepted), outcome(event), "{what}: not yet");
+            assert!(!stored(&rig, &accepted).finished(), "{what}: not yet");
             restart(&mut rig, root, &os, false, true);
             rig.bridge.start_view().gates.open_own_station(ORIGIN);
             complete(&mut rig, &running).await;
             passes(&mut rig, 5);
-            assert_eq!(settled(&rig, &accepted), outcome(event), "{what}");
+            assert_eq!(
+                said(&rig, &accepted),
+                "cancelled (sender left the project)",
+                "{what}"
+            );
             assert!(!input(&rig).contains("HS_H1_ACCEPTED"), "{what}: never ran");
         });
     }
@@ -1183,7 +1154,7 @@ fn a_live_attempts_stop_survives_what_comes_after_the_commit() {
 /// check refuses the task with it first, whatever the head says, here
 /// with host-work's effects written and the head covering the task again.
 #[test]
-fn the_start_check_refuses_a_task_its_list_stop_names() {
+fn the_start_check_refuses_a_task_an_entry_stopped() {
     use crate::runtime::delegated::start::{StartTask, may_start};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -1192,7 +1163,7 @@ fn the_start_check_refuses_a_task_its_list_stop_names() {
         let mut s = host_senders_host(&mut rig, root, &os);
         let running = hs_phone_running(&mut rig, &s, "HS_H1_TURN", start).await;
         let accepted = host_task(&mut rig, &s, "HS_H1_CHECK", start + HOUR);
-        blocked(&mut rig, &accepted, BEHIND).await;
+        waits(&mut rig, &accepted, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &accepted, "HS_H1_CHECK");
         hold_host_work(&mut rig);
         sign_and_carry(&mut rig, &mut s, hs_left());
@@ -1204,14 +1175,17 @@ fn the_start_check_refuses_a_task_its_list_stop_names() {
             let view = rig.bridge.start_view();
             assert_eq!(
                 may_start(&view, &task, view.now_d_ms),
-                Err(Event::Narrowed),
+                Err(Reason::SenderLeftTheProject),
                 "the record's stop, first"
             );
             // The attempt registered before the stop: the view's copy says
             // so too, so the session host's check at `executing` refuses it.
             let live = view.live_task(&attempt).unwrap().clone();
-            assert_eq!(live.list_stop, Some(Event::Narrowed));
-            assert_eq!(may_start(&view, &live, view.now_d_ms), Err(Event::Narrowed));
+            assert_eq!(live.ending, Some(Reason::SenderLeftTheProject));
+            assert_eq!(
+                may_start(&view, &live, view.now_d_ms),
+                Err(Reason::SenderLeftTheProject)
+            );
         }
         // The withdrawal asked after the commit lost: the dispatch settles
         // the task from the record's stop all the same.
@@ -1219,7 +1193,7 @@ fn the_start_check_refuses_a_task_its_list_stop_names() {
         rig.bridge.work.scheduled = Instant::now();
         complete(&mut rig, &running).await;
         passes(&mut rig, 3);
-        assert_eq!(settled(&rig, &accepted), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &accepted), "cancelled (sender left the project)");
         assert_eq!(attempts(&rig, &accepted)[0].0, attempt);
         assert!(!input(&rig).contains("HS_H1_CHECK"), "never ran");
     });
@@ -1227,12 +1201,10 @@ fn the_start_check_refuses_a_task_its_list_stop_names() {
 
 /// Review L1: an entry committed earlier in the tick than host-work's pass
 /// (the start view's applied `seq` behind its head) makes the start check
-/// wait (`Event::EffectsPending`, `device list update pending`); an
-/// attempt that reaches `executing` meanwhile is withdrawn, and that
-/// withdrawal isn't counted toward the attempt limit (design I.6.4, as a
-/// hold's): the task waits, then runs once the effects are written.
+/// wait (`host not ready`); an attempt that reaches `executing` meanwhile is
+/// withdrawn: the task waits, then runs once the effects are written.
 #[test]
-fn the_effects_gates_withdrawal_at_executing_is_not_counted() {
+fn an_attempt_the_effects_gate_withdraws_runs_later() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -1240,7 +1212,7 @@ fn the_effects_gates_withdrawal_at_executing_is_not_counted() {
         let s = host_senders_host(&mut rig, root, &os);
         let running = hs_phone_running(&mut rig, &s, "HS_L1_RUNNING", start).await;
         let accepted = host_task(&mut rig, &s, "HS_L1_ACCEPTED", start + HOUR);
-        blocked(&mut rig, &accepted, BEHIND).await;
+        waits(&mut rig, &accepted, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &accepted, "HS_L1_ACCEPTED");
         let (genesis, head) = (s.log.log.genesis_hash(), s.log.log.head().seq);
         rig.bridge.start_view().host_applied = Some((genesis, head - 1));
@@ -1253,11 +1225,9 @@ fn the_effects_gates_withdrawal_at_executing_is_not_counted() {
         .await;
         assert_eq!(
             attempts(&rig, &accepted)[0],
-            (attempt, Some("withdrawn".to_string()), false),
-            "withdrawn, not counted"
+            (attempt, Some("withdrawn".to_string()))
         );
-        rig.until(|r| settled(r, &accepted) == outcome(Event::EffectsPending))
-            .await;
+        waits(&mut rig, &accepted, "host not ready").await;
         rig.bridge.start_view().host_applied = Some((genesis, head));
         rig.until(|r| input(r).contains("HS_L1_ACCEPTED")).await;
     });

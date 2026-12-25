@@ -1,5 +1,4 @@
-// `work_interrupt` in the bridge (feature `host.delegated`; design I.4.5;
-// host-work-v1 §11.2; session-v1 R9.14 item 5; step 4's Decision 15): the
+// `work_interrupt` in the bridge (design I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5; step 4's Decision 15): the
 // rig's host with a pinned device list, the phone's and the bot's delegated
 // tasks on the fake agent (which ignores an Esc: the tests end its turns),
 // and the delegated clock on a manual OS. Included beside the dispatch's,
@@ -9,32 +8,19 @@
 /// The bot's ops with `interrupt`.
 const BOT_OPS_INTERRUPT: [&str; 6] = ["interrupt", "message", "notify", "prompt", "stop", "view"];
 
-/// `who`'s `work_interrupt` of `task` answers `not running`: the task's
-/// status as stored, that detail in this one result only. Nothing is
-/// stored (the record, and what `work_query` reads, keep their detail).
+/// `who`'s `work_interrupt` of `task` does nothing: the answer is the task's
+/// status as it is, and nothing is stored.
 fn not_running(rig: &mut LocalRig, who: &Authority, task: &str) {
-    let before = stored_record(rig, task).status;
-    let got = status(ask(rig, who, Q::Interrupt(task)));
-    assert_eq!(got.detail, details::NOT_RUNNING);
-    assert_eq!(
-        WorkStatus {
-            detail: before.detail.clone(),
-            ..got
-        },
-        before,
-        "the status as it is"
-    );
-    assert_eq!(stored_record(rig, task).status, before, "nothing stored");
-    assert_eq!(status(ask(rig, who, Q::Query(task))), before);
+    let before = stored(rig, task);
+    assert_eq!(status(ask(rig, who, Q::Interrupt(task))), before);
+    assert_eq!(stored(rig, task), before, "nothing stored");
 }
 
 /// Design I.4.5, host-work-v1 §11.2: the task's sender, holding `interrupt`
 /// in its current grant (a bot whose scope lists it), interrupts its task's
-/// running turn. The result is a `work` result with the task's status, and
-/// the Esc is written at once on the host's authority, once (it is no
+/// running turn. The answer is the task's status, and the Esc is written at once on the host's authority, once (it is no
 /// submission: no receipt of its own, and no intent: a one-shot request).
-/// The turn ends interrupted, and the task fails with it (a `work_enqueue`
-/// task, designs/task-results.md §1.4).
+/// The turn ends interrupted, and the task is Paused, `interrupted`.
 #[test]
 fn work_interrupt_by_the_sender_with_interrupt() {
     local_test(async |root| {
@@ -44,8 +30,8 @@ fn work_interrupt_by_the_sender_with_interrupt() {
         let s = with_bot_ops(&mut rig, root, &os, start + 3 * HOUR, &BOT_OPS_INTERRUPT);
         let task = bot_task(&mut rig, &s, "SENDER_INTERRUPT", start + HOUR);
         turn_journaled(&mut rig, &task, "SENDER_INTERRUPT").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
-        let before = stored_record(&rig, &task).status;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
+        let before = stored(&rig, &task);
         assert_eq!(status(ask(&mut rig, &s.bot, Q::Interrupt(&task))), before);
         assert!(pending_write(&rig, &attempt).is_some(), "written at once");
         settle(&mut rig).await;
@@ -53,14 +39,10 @@ fn work_interrupt_by_the_sender_with_interrupt() {
         passes(&mut rig, 5);
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1, "one-shot: nothing repeats it");
-        assert!(intents(&rig, &task).is_empty(), "no intent");
+        assert!(intent(&rig, &task).is_none(), "no intent");
         turn_interrupted(&mut rig, &task).await;
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::Failed)
+        rig.until(|r| said(r, &task) == "paused (interrupted)")
             .await;
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Failed, TURN_INTERRUPTED.into())
-        );
         assert_eq!(escs(&rig), 1);
         assert_eq!(input(&rig).matches("SENDER_INTERRUPT").count(), 1);
     });
@@ -81,8 +63,8 @@ fn work_interrupt_by_the_owner() {
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let task = bot_task(&mut rig, &s, "OWNER_INTERRUPT", start + HOUR);
         turn_journaled(&mut rig, &task, "OWNER_INTERRUPT").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
-        let before = stored_record(&rig, &task).status;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
+        let before = stored(&rig, &task);
         assert_eq!(ask(&mut rig, &s.viewer, Q::Interrupt(&task)), forbidden());
         assert_eq!(pending_write(&rig, &attempt), None);
         assert_eq!(status(ask(&mut rig, &s.mac, Q::Interrupt(&task))), before);
@@ -93,27 +75,21 @@ fn work_interrupt_by_the_owner() {
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
         turn_interrupted(&mut rig, &task).await;
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::Failed)
+        rig.until(|r| said(r, &task) == "paused (interrupted)")
             .await;
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Failed, TURN_INTERRUPTED.into())
-        );
         assert_eq!(escs(&rig), 1);
     });
 }
 
 /// Host-work-v1 §11.2: when the task's turn isn't the session's current
-/// turn, nothing happens, and the result is the task's status as it is
-/// with `detail` `not running`, in that one result only: the record keeps
-/// its detail, and `work_query` reads it. Nothing is written, withdrawn or
-/// recorded. So for a task queued behind another's turn; its attempt
-/// waiting `accepted` there (not executing); a turn the start's
-/// reconciliation hasn't rebound yet after a restart (its adopted chat not
-/// arrived: still reconciling, which says nothing of the turn); and a task
-/// whose turn ended.
+/// turn, nothing happens, and the answer is the task's status as it is.
+/// Nothing is written, withdrawn or recorded. So for a task queued behind
+/// another's turn; its attempt waiting `accepted` there (not executing); a
+/// turn the start's reconciliation hasn't rebound yet after a restart (its
+/// adopted chat not arrived: still reconciling, which says nothing of the
+/// turn); and a task whose turn ended.
 #[test]
-fn not_running_detail_is_not_stored() {
+fn a_work_interrupt_of_a_turn_that_isnt_current_does_nothing() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -122,12 +98,7 @@ fn not_running_detail_is_not_stored() {
         let running = phone_task(&mut rig, &phone, "NOT_RUNNING_TURN", start + 3 * HOUR);
         turn_journaled(&mut rig, &running, "NOT_RUNNING_TURN").await;
         let waiting = phone_task(&mut rig, &phone, "NOT_RUNNING_WAITING", start + 3 * HOUR);
-        blocked(
-            &mut rig,
-            &waiting,
-            "waiting for an earlier task on this session",
-        )
-        .await;
+        waits(&mut rig, &waiting, "agent working").await;
         not_running(&mut rig, &phone, &waiting);
         // Its attempt waits `accepted` behind the turn: not executing.
         let attempt = attempt_behind_the_turn(&mut rig, &waiting, "NOT_RUNNING_WAITING");
@@ -141,12 +112,12 @@ fn not_running_detail_is_not_stored() {
             wire::ReceiptState::Accepted,
             "not withdrawn"
         );
-        assert_eq!(attempts(&rig, &waiting), [(attempt.clone(), None, true)]);
+        assert_eq!(attempts(&rig, &waiting), [(attempt.clone(), None)]);
         // A restart; the adopted worker's chat hasn't reached the new
         // broker yet: the running turn is still being reconciled.
         rig.sessions.get_mut(&rig.sid).unwrap().chat_synced = false;
         restart(&mut rig, root, &os, false, true);
-        let turn = stored_record(&rig, &running).status.receipt_id;
+        let turn = stored_record(&rig, &running).attempt_id.clone().unwrap();
         assert!(rig.bridge.host_work_reconciling(&turn));
         not_running(&mut rig, &phone, &running);
         settle(&mut rig).await;
@@ -154,7 +125,7 @@ fn not_running_detail_is_not_stored() {
         // The chat arrives and the turn is rebound: now it is interrupted.
         rig.sessions.get_mut(&rig.sid).unwrap().chat_synced = true;
         rig.until(|r| !r.bridge.host_work_reconciling(&turn)).await;
-        let before = stored_record(&rig, &running).status;
+        let before = stored(&rig, &running);
         assert_eq!(
             status(ask(&mut rig, &phone, Q::Interrupt(&running))),
             before
@@ -166,17 +137,14 @@ fn not_running_detail_is_not_stored() {
         not_running(&mut rig, &phone, &running);
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1);
-        assert!(intents(&rig, &running).is_empty());
-        assert!(intents(&rig, &waiting).is_empty());
+        assert!(intent(&rig, &running).is_none());
+        assert!(intent(&rig, &waiting).is_none());
     });
 }
 
-/// Host-work-v1 §11.2: the result is the task's status as it stood when
-/// the interrupt was accepted, before the interrupt is written (`submitted`,
-/// in the agent's turn, its current attempt's `receipt_id`); the turn's end
-/// shows in later queries (`failed`, `turn interrupted`: a `work_enqueue`
-/// task, designs/task-results.md §1.4), and the same request then answers
-/// that status, `not running`.
+/// Host-work-v1 §11.2: the answer is the task's status as it stood when
+/// the interrupt was accepted (Working); the turn's end shows in later
+/// queries (Paused, `interrupted`), and the same request then does nothing.
 #[test]
 fn the_result_is_the_status_before_the_interrupt() {
     local_test(async |root| {
@@ -185,38 +153,16 @@ fn the_result_is_the_status_before_the_interrupt() {
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let task = phone_task(&mut rig, &phone, "BEFORE_INTERRUPT", start + HOUR);
-        turn_journaled(&mut rig, &task, "BEFORE_INTERRUPT").await;
-        rig.until(|r| {
-            let s = stored_record(r, &task).status;
-            s.state == WorkState::Submitted && s.detail == collab_bridge::IN_TURN
-        })
-        .await;
-        let before = stored_record(&rig, &task).status;
-        let got = status(ask(&mut rig, &phone, Q::Interrupt(&task)));
-        assert_eq!(got, before);
-        assert_eq!(
-            (got.state, got.detail.as_str()),
-            (WorkState::Submitted, collab_bridge::IN_TURN)
-        );
-        assert_eq!(
-            got.receipt_id,
-            attempts(&rig, &task)[0].0,
-            "its current attempt"
-        );
+        rig.until(|r| said(r, &task) == "working").await;
+        let before = stored(&rig, &task);
+        assert_eq!(status(ask(&mut rig, &phone, Q::Interrupt(&task))), before);
         turn_interrupted(&mut rig, &task).await;
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::Failed)
+        rig.until(|r| said(r, &task) == "paused (interrupted)")
             .await;
         let after = status(ask(&mut rig, &phone, Q::Query(&task)));
-        assert_eq!(
-            (after.state, after.detail.as_str()),
-            (WorkState::Failed, TURN_INTERRUPTED)
-        );
-        let again = status(ask(&mut rig, &phone, Q::Interrupt(&task)));
-        assert_eq!(
-            (again.state, again.detail.as_str()),
-            (WorkState::Failed, details::NOT_RUNNING)
-        );
-        assert_eq!(settled(&rig, &task).1, TURN_INTERRUPTED);
+        assert_eq!(after, stored(&rig, &task));
+        assert_eq!(after.n, before.n + 1);
+        not_running(&mut rig, &phone, &task);
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
     });
@@ -236,19 +182,15 @@ fn a_sender_without_interrupt_is_forbidden() {
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let task = bot_task(&mut rig, &s, "NO_INTERRUPT", start + HOUR);
         turn_journaled(&mut rig, &task, "NO_INTERRUPT").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         assert_eq!(ask(&mut rig, &s.bot, Q::Interrupt(&task)), forbidden());
         assert_eq!(pending_write(&rig, &attempt), None);
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 0);
+        assert!(ask(&mut rig, &s.bot, Q::Query(&task)).is_ok(), "its sender");
         assert_eq!(
-            status(ask(&mut rig, &s.bot, Q::Query(&task))).task_id,
-            task,
-            "its sender still"
-        );
-        assert_eq!(
-            status(ask(&mut rig, &s.mac, Q::Interrupt(&task))).state,
-            WorkState::Submitted
+            status(ask(&mut rig, &s.mac, Q::Interrupt(&task))).to_string(),
+            "working"
         );
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
@@ -259,9 +201,8 @@ fn a_sender_without_interrupt_is_forbidden() {
 /// deadline intent of the same attempt share this run's record of the
 /// turn's interrupt, so a turn gets one Esc, whichever comes first.
 /// - **The request first**, the intent pending and not carried out yet:
-///   while the request's write waits for the worker's answer the intent's
-///   passes only revoke, and once it is reported written the intent counts
-///   it as delivered.
+///   while the request's write waits for the worker's answer, and once it is
+///   reported written, the intent's passes only revoke.
 /// - **The intent's delivery first** (the next task's turn, at its own
 ///   deadline): the request writes nothing, and its result is still the
 ///   task's status (the turn is the session's current turn).
@@ -274,13 +215,13 @@ fn a_pending_intent_and_work_interrupt_give_one_esc() {
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let first = running_until_deadline(&mut rig, &phone, "ONE_ESC_FIRST", start).await;
         let next = phone_task(&mut rig, &phone, "ONE_ESC_NEXT", start + 20 * MIN);
-        let attempt = stored_record(&rig, &first).status.receipt_id;
+        let attempt = stored_record(&rig, &first).attempt_id.clone().unwrap();
         hold_host_work(&mut rig);
         os.pass(10 * MIN);
-        commit_intent(&rig, &first, IntentReason::Deadline);
+        commit_expiry(&rig, &first);
         assert_eq!(
-            status(ask(&mut rig, &phone, Q::Interrupt(&first))).state,
-            WorkState::Submitted
+            status(ask(&mut rig, &phone, Q::Interrupt(&first))).to_string(),
+            "working"
         );
         assert!(pending_write(&rig, &attempt).is_some());
         for _ in 0..10 {
@@ -294,26 +235,19 @@ fn a_pending_intent_and_work_interrupt_give_one_esc() {
         }
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1, "one Esc per turn");
-        let pending = intents(&rig, &first);
-        assert_eq!(pending.len(), 1, "{pending:?}");
-        assert_eq!(pending[0].done_ms, None, "pending while the turn runs");
+        assert_eq!(intent(&rig, &first), Some(false), "while the turn runs");
         // The first turn ends; the next task's turn runs.
         turn_interrupted(&mut rig, &first).await;
-        rig.until(|r| intents(r, &first)[0].done_ms.is_some()).await;
+        rig.until(|r| intent(r, &first) == Some(true)).await;
         turn_journaled(&mut rig, &next, "ONE_ESC_NEXT").await;
-        let next_attempt = stored_record(&rig, &next).status.receipt_id;
+        let next_attempt = stored_record(&rig, &next).attempt_id.clone().unwrap();
         os.pass(10 * MIN);
         passes(&mut rig, 1);
-        rig.until(|r| {
-            intents(r, &next)
-                .first()
-                .is_some_and(|i| i.delivered_turn.is_some())
-        })
-        .await;
+        rig.until(|r| had_its_esc(r, &next)).await;
         rig.until(|r| escs(r) == 2).await;
         assert_eq!(
-            status(ask(&mut rig, &phone, Q::Interrupt(&next))).state,
-            WorkState::Submitted
+            status(ask(&mut rig, &phone, Q::Interrupt(&next))).to_string(),
+            "working"
         );
         assert_eq!(pending_write(&rig, &next_attempt), None, "nothing written");
         for _ in 0..5 {
@@ -325,60 +259,13 @@ fn a_pending_intent_and_work_interrupt_give_one_esc() {
         hold_host_work(&mut rig);
         turn_interrupted(&mut rig, &next).await;
         passes(&mut rig, 1);
-        assert_eq!(
-            settled(&rig, &next),
-            (WorkState::Expired, details::INTERRUPTED_AT_DEADLINE.into()),
-            "the deadline's Esc ended it"
-        );
-    });
-}
-
-/// Task 26 review M1, notes for Task 27: a turn that `work_interrupt`'s Esc
-/// ended reads `turn interrupted`, never `interrupted at deadline`, even
-/// with the deadline's intent pending for it (the request's write counted
-/// as that intent's delivery, so no second Esc, and stored on it as the
-/// request's, ruling T27a: the turn isn't the deadline's). The task fails
-/// with it (a `work_enqueue` task, designs/task-results.md §1.4), and stays
-/// so past its deadline.
-#[test]
-fn a_turn_ended_by_work_interrupt_reads_turn_interrupted() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let (phone, _) = delegated(&mut rig, root, &os, true);
-        let task = running_until_deadline(&mut rig, &phone, "REQUEST_ENDED", start).await;
-        hold_host_work(&mut rig);
-        os.pass(10 * MIN);
-        commit_intent(&rig, &task, IntentReason::Deadline);
-        status(ask(&mut rig, &phone, Q::Interrupt(&task)));
-        // Reported written while host-work's scheduling is held; the turn
-        // ends interrupted.
-        settle(&mut rig).await;
-        turn_interrupted(&mut rig, &task).await;
-        passes(&mut rig, 1);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Failed, TURN_INTERRUPTED.into())
-        );
-        let all = intents(&rig, &task);
-        assert!(all[0].done_ms.is_some(), "the turn ended: {all:?}");
-        // Ruling T27a: stored on the intent, as the request's delivery.
-        assert!(all[0].delivered_turn.is_some(), "{all:?}");
-        assert!(all[0].delivered_by_request, "not the deadline's Esc");
-        passes(&mut rig, 1);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Failed, TURN_INTERRUPTED.into())
-        );
-        settle(&mut rig).await;
-        rig.until(|r| escs(r) == 1).await;
+        assert_eq!(said(&rig, &next), "cancelled (expired)");
     });
 }
 
 /// With the session journal halted the turn can't be interrupted (nothing
 /// passes the write boundary until the restart, which settles the attempt):
-/// `busy`, never `not running` (the turn may well be the current one), and
+/// `busy`, never a status (the turn may well be the current one), and
 /// nothing written.
 #[test]
 fn a_halted_journal_is_busy() {
@@ -389,7 +276,7 @@ fn a_halted_journal_is_busy() {
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let task = phone_task(&mut rig, &phone, "HALTED_TURN", start + HOUR);
         turn_journaled(&mut rig, &task, "HALTED_TURN").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         rig.bridge.host.journal_mut().fail_append_of(1, false);
         let effects = rig.bridge.host.fence_principal("service:other", 0);
         rig.bridge.exec(
@@ -400,10 +287,10 @@ fn a_halted_journal_is_busy() {
             },
         );
         assert!(rig.bridge.host.journal_halted());
-        let before = stored_record(&rig, &task).status;
+        let before = stored(&rig, &task);
         assert_eq!(ask(&mut rig, &phone, Q::Interrupt(&task)), busy());
         assert_eq!(pending_write(&rig, &attempt), None);
-        assert_eq!(stored_record(&rig, &task).status, before);
+        assert_eq!(stored(&rig, &task), before);
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 0);
     });
@@ -423,7 +310,7 @@ fn a_receipt_database_fault_makes_work_interrupt_busy() {
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let task = phone_task(&mut rig, &phone, "FAULT_TURN", start + HOUR);
         turn_journaled(&mut rig, &task, "FAULT_TURN").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         rig.bridge.work_fail();
         assert_eq!(ask(&mut rig, &phone, Q::Interrupt(&task)), busy());
         assert_eq!(pending_write(&rig, &attempt), None);
@@ -435,9 +322,8 @@ fn a_receipt_database_fault_makes_work_interrupt_busy() {
 /// Ruling T27a, case 1: `work_interrupt`'s Esc reaches the turn before any
 /// intent exists; the deadline then comes while the same turn still runs
 /// (the agent hasn't stopped), and its intent writes nothing: the turn had
-/// its interrupt (this run's record, kept with no intent). One Esc. The
-/// turn the request ended reads `turn interrupted`: its task fails, and
-/// stays so past its deadline (designs/task-results.md §1.4).
+/// its interrupt (this run's record, kept with no intent). One Esc. That turn
+/// ended past the task's expiry, so the task is Cancelled, `expired`.
 #[test]
 fn a_request_then_the_deadline_in_one_turn_give_one_esc() {
     local_test(async |root| {
@@ -446,12 +332,12 @@ fn a_request_then_the_deadline_in_one_turn_give_one_esc() {
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let task = running_until_deadline(&mut rig, &phone, "REQUEST_THEN_DEADLINE", start).await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         assert_eq!(
-            status(ask(&mut rig, &phone, Q::Interrupt(&task))).state,
-            WorkState::Submitted
+            status(ask(&mut rig, &phone, Q::Interrupt(&task))).to_string(),
+            "working"
         );
-        assert!(intents(&rig, &task).is_empty(), "no intent yet");
+        assert!(intent(&rig, &task).is_none(), "no intent yet");
         // Reported written, and taken in by a pass.
         settle(&mut rig).await;
         passes(&mut rig, 2);
@@ -463,21 +349,11 @@ fn a_request_then_the_deadline_in_one_turn_give_one_esc() {
         }
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1, "one Esc per turn");
-        let pending = intents(&rig, &task);
-        assert_eq!(pending.len(), 1, "the deadline's: {pending:?}");
-        assert_eq!(pending[0].done_ms, None, "pending while the turn runs");
+        assert_eq!(intent(&rig, &task), Some(false), "while the turn runs");
         hold_host_work(&mut rig);
         turn_interrupted(&mut rig, &task).await;
         passes(&mut rig, 1);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Failed, TURN_INTERRUPTED.into())
-        );
-        passes(&mut rig, 1);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Failed, TURN_INTERRUPTED.into())
-        );
+        assert_eq!(said(&rig, &task), "cancelled (expired)");
         assert_eq!(escs(&rig), 1);
     });
 }
@@ -485,8 +361,7 @@ fn a_request_then_the_deadline_in_one_turn_give_one_esc() {
 /// Ruling T27a, case 2: repeated `work_interrupt`s of one turn, with no
 /// intent, write one Esc. Every later request, while the first's write is
 /// in flight and after it was reported written, writes nothing and
-/// answers the task's status as it is (its own detail, not `not running`:
-/// the turn is current). The record goes with the attempt's turn: the
+/// answers the task's status as it is. The record goes with the attempt's turn: the
 /// session's next task's turn gets its own Esc.
 #[test]
 fn repeated_work_interrupts_of_one_turn_give_one_esc() {
@@ -498,8 +373,8 @@ fn repeated_work_interrupts_of_one_turn_give_one_esc() {
         let task = phone_task(&mut rig, &phone, "REPEATED_INTERRUPT", start + HOUR);
         let next = phone_task(&mut rig, &phone, "REPEATED_NEXT", start + HOUR);
         turn_journaled(&mut rig, &task, "REPEATED_INTERRUPT").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
-        let before = stored_record(&rig, &task).status;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
+        let before = stored(&rig, &task);
         assert_eq!(status(ask(&mut rig, &phone, Q::Interrupt(&task))), before);
         let seq = pending_write(&rig, &attempt).expect("written");
         assert_eq!(status(ask(&mut rig, &phone, Q::Interrupt(&task))), before);
@@ -507,25 +382,19 @@ fn repeated_work_interrupts_of_one_turn_give_one_esc() {
         settle(&mut rig).await;
         passes(&mut rig, 2);
         for _ in 0..3 {
-            let now = stored_record(&rig, &task).status;
-            assert_eq!(
-                status(ask(&mut rig, &phone, Q::Interrupt(&task))),
-                now,
-                "the status as it is"
-            );
-            assert_ne!(now.detail, details::NOT_RUNNING);
+            assert_eq!(status(ask(&mut rig, &phone, Q::Interrupt(&task))), before);
             assert_eq!(pending_write(&rig, &attempt), None, "nothing written");
             passes(&mut rig, 1);
         }
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
-        assert!(intents(&rig, &task).is_empty());
+        assert!(intent(&rig, &task).is_none());
         // The turn ends; the next task's turn is another.
         turn_interrupted(&mut rig, &task).await;
         turn_journaled(&mut rig, &next, "REPEATED_NEXT").await;
         assert_eq!(
-            status(ask(&mut rig, &phone, Q::Interrupt(&next))).state,
-            WorkState::Submitted
+            status(ask(&mut rig, &phone, Q::Interrupt(&next))).to_string(),
+            "working"
         );
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 2).await;
@@ -550,7 +419,7 @@ fn a_retry_after_a_write_that_wrote_nothing_is_written() {
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let task = phone_task(&mut rig, &phone, "RETRY_CONSUMED", start + HOUR);
         turn_journaled(&mut rig, &task, "RETRY_CONSUMED").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         status(ask(&mut rig, &phone, Q::Interrupt(&task)));
         let seq = pending_write(&rig, &attempt).expect("written");
         // The worker's answer, replaced by `consumed` (no pass runs).
@@ -586,8 +455,8 @@ fn a_retry_after_a_write_that_wrote_nothing_is_written() {
         }
         assert!(pending_write(&rig, &attempt).is_none());
         assert_eq!(
-            status(ask(&mut rig, &phone, Q::Interrupt(&task))).state,
-            WorkState::Submitted
+            status(ask(&mut rig, &phone, Q::Interrupt(&task))).to_string(),
+            "working"
         );
         assert!(
             pending_write(&rig, &attempt).is_some(),
@@ -621,9 +490,8 @@ fn task_count(rig: &LocalRig) -> usize {
 /// rollback task of that id is stored for the same session, its sender the
 /// requester (the phone, a native member holding `control`), delegated, `rollback_of` naming the task, its stored prompt only
 /// Atem's instruction, its deadline the longest a `work_enqueue` may ask;
-/// with it, a durable stop intent for the attempt (its delivery the
-/// request's). It runs after the stopped turn: once that turn ends
-/// interrupted, its prompt is written, Atem's line naming the task, then
+/// with it, a durable stop intent for the attempt. It runs after the stopped turn: once that turn ends
+/// interrupted (the task Paused, `interrupted`), its prompt is written, Atem's line naming the task, then
 /// the task's own prompt as a counted `request` block.
 #[test]
 fn a_running_task_interrupted_with_rollback_gets_its_rollback_after_the_turn() {
@@ -635,8 +503,8 @@ fn a_running_task_interrupted_with_rollback_gets_its_rollback_after_the_turn() {
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let task = phone_task(&mut rig, &phone, "ROLLBACK_RUNNING", start + HOUR);
         turn_journaled(&mut rig, &task, "ROLLBACK_RUNNING").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
-        let before = stored_record(&rig, &task).status;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
+        let before = stored(&rig, &task);
         let rb = rollback_id();
         assert_eq!(
             status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb))),
@@ -654,18 +522,11 @@ fn a_running_task_interrupted_with_rollback_gets_its_rollback_after_the_turn() {
         assert_eq!(r.rollback_of.clone().unwrap().task_id, task);
         assert!(r.task.expires_at >= start + hw::MAX_LIFETIME_MS);
         assert!(r.task.expires_at <= host_now().wall_ms + hw::MAX_LIFETIME_MS);
-        assert!(!r.status.state.terminal());
-        let stops = intents(&rig, &task);
-        assert_eq!(stops.len(), 1, "{stops:?}");
-        assert_eq!(
-            (&stops[0].attempt_id, &stops[0].reason),
-            (&attempt, &IntentReason::Stop)
-        );
+        assert_eq!(said(&rig, &rb), "delivered");
+        assert_eq!(intent(&rig, &task), Some(false));
         // Its own status reads as any task's.
-        assert_eq!(
-            status(ask(&mut rig, &phone, Q::Query(&rb))).task_id,
-            rb.as_str()
-        );
+        let rolling = status(ask(&mut rig, &phone, Q::Query(&rb)));
+        assert_eq!(rolling, stored(&rig, &rb));
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
         // Behind the stopped turn: nothing of it yet.
@@ -681,19 +542,15 @@ fn a_running_task_interrupted_with_rollback_gets_its_rollback_after_the_turn() {
         assert!(written[undo..].contains("begin request ("));
         assert_eq!(written.matches("ROLLBACK_RUNNING").count(), 2, "{written}");
         assert_eq!(escs(&rig), 1);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Failed, TURN_INTERRUPTED.into())
-        );
-        rig.until(|r| intents(r, &task)[0].done_ms.is_some()).await;
-        assert!(intents(&rig, &task)[0].delivered_by_request);
+        assert_eq!(said(&rig, &task), "paused (interrupted)");
+        rig.until(|r| intent(r, &task) == Some(true)).await;
     });
 }
 
 /// Idempotent: the same request again (the same task, rollback id and
 /// requester, a fresh exchange id) is a plain `work_interrupt`: no second
 /// task, no second write while the turn had its Esc, and the task's
-/// current status (`not running` once the turn ended). Another request
+/// current status. Another request
 /// naming that id (another task's interrupt, or a `work_enqueue` of it) is
 /// `request_id_reused`, nothing written; and so is another requester's
 /// (the owner Mac's) same request.
@@ -707,7 +564,7 @@ fn the_same_rollback_request_is_answered_again_and_its_id_is_kept() {
         let task = phone_task(&mut rig, &s.phone, "ROLLBACK_AGAIN", start + HOUR);
         let other = phone_task(&mut rig, &s.phone, "ROLLBACK_OTHER", start + HOUR);
         turn_journaled(&mut rig, &task, "ROLLBACK_AGAIN").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         let rb = rollback_id();
         let first = status(ask(&mut rig, &s.phone, Q::InterruptRollback(&task, &rb)));
         let tasks = task_count(&rig);
@@ -739,15 +596,11 @@ fn the_same_rollback_request_is_answered_again_and_its_id_is_kept() {
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
         turn_interrupted(&mut rig, &task).await;
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::Failed)
+        rig.until(|r| said(r, &task) == "paused (interrupted)")
             .await;
-        // The turn ended: the current status, `not running`, nothing
-        // written.
+        // The turn ended: the current status, nothing written.
         let now = status(ask(&mut rig, &s.phone, Q::InterruptRollback(&task, &rb)));
-        assert_eq!(
-            (now.state, now.detail.as_str()),
-            (WorkState::Failed, details::NOT_RUNNING)
-        );
+        assert_eq!(now, stored(&rig, &task));
         assert_eq!(task_count(&rig), tasks);
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1);
@@ -755,7 +608,7 @@ fn the_same_rollback_request_is_answered_again_and_its_id_is_kept() {
 }
 
 /// A task that started and ended (a done task can't be stopped): no Esc,
-/// the answer `not running` as without `rollback`, and the rollback task
+/// the answer its status as without `rollback`, and the rollback task
 /// queued the same way, its prompt written once the session is ready.
 #[test]
 fn a_task_that_ended_gets_its_rollback_without_an_esc() {
@@ -770,13 +623,10 @@ fn a_task_that_ended_gets_its_rollback_without_an_esc() {
         complete(&mut rig, &task).await;
         let rb = rollback_id();
         let got = status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
-        assert_eq!(
-            (got.state, got.detail.as_str()),
-            (WorkState::Completed, details::NOT_RUNNING)
-        );
+        assert_eq!(got.to_string(), "completed");
         let r = rollback_record(&rig, &rb).expect("queued");
         assert_eq!(r.rollback_of.unwrap().task_id, task);
-        assert!(intents(&rig, &task).is_empty(), "nothing to stop");
+        assert!(intent(&rig, &task).is_none(), "nothing to stop");
         let line = framing::rollback_line(&task, true);
         turn_journaled(&mut rig, &rb, &line).await;
         settle(&mut rig).await;
@@ -787,7 +637,7 @@ fn a_task_that_ended_gets_its_rollback_without_an_esc() {
 
 /// A task that never started (queued behind another's turn, then its
 /// attempt waiting `accepted` there): nothing happens and no rollback task
-/// is stored (`not running`, as without `rollback`); the client cancels it
+/// is stored (its status, as without `rollback`); the client cancels it
 /// with `work_cancel`. Its rollback id names no task.
 #[test]
 fn a_task_that_never_started_gets_no_rollback() {
@@ -799,20 +649,15 @@ fn a_task_that_never_started_gets_no_rollback() {
         let running = phone_task(&mut rig, &phone, "NEVER_TURN", start + 3 * HOUR);
         turn_journaled(&mut rig, &running, "NEVER_TURN").await;
         let waiting = phone_task(&mut rig, &phone, "NEVER_WAITING", start + 3 * HOUR);
-        blocked(
-            &mut rig,
-            &waiting,
-            "waiting for an earlier task on this session",
-        )
-        .await;
+        waits(&mut rig, &waiting, "agent working").await;
         let tasks = task_count(&rig);
         let rb = rollback_id();
         let got = status(ask(&mut rig, &phone, Q::InterruptRollback(&waiting, &rb)));
-        assert_eq!(got.detail, details::NOT_RUNNING);
+        assert_eq!(got, stored(&rig, &waiting));
         assert!(rollback_record(&rig, &rb).is_none());
         attempt_behind_the_turn(&mut rig, &waiting, "NEVER_WAITING");
         let got = status(ask(&mut rig, &phone, Q::InterruptRollback(&waiting, &rb)));
-        assert_eq!(got.detail, details::NOT_RUNNING);
+        assert_eq!(got, stored(&rig, &waiting));
         assert!(rollback_record(&rig, &rb).is_none());
         assert_eq!(task_count(&rig), tasks);
         assert_eq!(ask(&mut rig, &phone, Q::Query(&rb)), forbidden());
@@ -842,7 +687,7 @@ fn a_rollback_of_a_task_whose_prompt_was_dropped_names_only_the_task() {
         let store = rig.bridge.work.store.as_ref().unwrap();
         let mut of = store.work(&task).unwrap().unwrap();
         of.task.prompt.clear();
-        store.save_work(&of).unwrap();
+        store.save_work(&mut of).unwrap();
         rig.bridge.work.scheduled = Instant::now();
         let line = framing::rollback_line(&task, false);
         turn_journaled(&mut rig, &rb, &line).await;
@@ -911,7 +756,7 @@ fn a_rollback_is_refused_whole_when_it_cant_be_queued() {
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let task = phone_task(&mut rig, &phone, "ROLLBACK_REFUSED", start + HOUR);
         turn_journaled(&mut rig, &task, "ROLLBACK_REFUSED").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         let rb = rollback_id();
         // The journal halted.
         rig.bridge.host.journal_mut().fail_append_of(1, false);
@@ -947,8 +792,8 @@ fn rollback_refused(code: &'static str, why: &str) -> Result<ResultBody, HostWor
 /// Review H1: the request reaches the turn in the window where its
 /// attempt executes but the chat doesn't show the turn yet (its prompt
 /// just pasted). No Esc can go then; the rollback task is stored with a
-/// durable stop intent, and the answer is what a plain `work_interrupt`
-/// answers (`not running`). A retry then is a plain `work_interrupt`: no
+/// durable stop intent, and the answer is the task's status, as a plain
+/// `work_interrupt` answers. A retry then is a plain `work_interrupt`: no
 /// second task, nothing written. Once the turn shows, the intent delivers
 /// the Esc, once; a retry then writes nothing (the turn had its Esc); the
 /// turn ends interrupted and the rollback runs.
@@ -962,26 +807,18 @@ fn a_rollback_in_the_not_shown_window_stops_the_turn_once_it_shows() {
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let task = phone_task(&mut rig, &phone, "NOT_SHOWN", start + HOUR);
         turn_journaled(&mut rig, &task, "NOT_SHOWN").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         // The chat shows no turn running (as before it took the prompt).
         rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = false;
         let rb = rollback_id();
         let got = status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
-        assert_eq!(
-            (got.state, got.detail.as_str()),
-            (WorkState::Submitted, details::NOT_RUNNING)
-        );
+        assert_eq!(got, stored(&rig, &task));
         assert_eq!(pending_write(&rig, &attempt), None, "no Esc yet");
         assert!(rollback_record(&rig, &rb).is_some());
-        let stops = intents(&rig, &task);
-        assert_eq!(stops.len(), 1, "{stops:?}");
-        assert_eq!(
-            (&stops[0].reason, stops[0].done_ms),
-            (&IntentReason::Stop, None)
-        );
+        assert_eq!(intent(&rig, &task), Some(false));
         let tasks = task_count(&rig);
         let again = status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
-        assert_eq!(again.detail, details::NOT_RUNNING);
+        assert_eq!(again, got);
         assert_eq!(task_count(&rig), tasks, "no second task");
         assert_eq!(pending_write(&rig, &attempt), None);
         // The turn shows: the intent delivers its Esc.
@@ -990,17 +827,14 @@ fn a_rollback_in_the_not_shown_window_stops_the_turn_once_it_shows() {
         settle(&mut rig).await;
         passes(&mut rig, 2);
         let now = status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
-        assert_eq!(now.state, WorkState::Submitted, "the turn runs: its status");
+        assert_eq!(now.to_string(), "working", "the turn runs");
         assert_eq!(pending_write(&rig, &attempt), None, "it had its Esc");
         assert_eq!(task_count(&rig), tasks);
         turn_interrupted(&mut rig, &task).await;
         turn_journaled(&mut rig, &rb, &framing::rollback_line(&task, true)).await;
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Failed, TURN_INTERRUPTED.into())
-        );
+        assert_eq!(said(&rig, &task), "paused (interrupted)");
     });
 }
 
@@ -1021,13 +855,13 @@ fn a_rollback_while_the_turn_is_rebound_stops_it_after_the_restart() {
         turn_journaled(&mut rig, &task, "REBOUND").await;
         rig.sessions.get_mut(&rig.sid).unwrap().chat_synced = false;
         restart(&mut rig, root, &os, false, true);
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         assert!(rig.bridge.host_work_reconciling(&attempt));
         let rb = rollback_id();
         let got = status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
-        assert_eq!(got.detail, details::NOT_RUNNING);
+        assert_eq!(got, stored(&rig, &task));
         assert!(rollback_record(&rig, &rb).is_some());
-        assert_eq!(intents(&rig, &task)[0].reason, IntentReason::Stop);
+        assert_eq!(intent(&rig, &task), Some(false));
         assert_eq!(pending_write(&rig, &attempt), None);
         passes(&mut rig, 3);
         settle(&mut rig).await;
@@ -1060,7 +894,7 @@ fn a_rollback_task_runs_next_on_its_session() {
         let s = phone_task(&mut rig, &phone, "ORDER_S", start + 3 * HOUR);
         turn_journaled(&mut rig, &s, "ORDER_S").await;
         let b = phone_task(&mut rig, &phone, "ORDER_B", start + 3 * HOUR);
-        blocked(&mut rig, &b, "waiting for an earlier task on this session").await;
+        waits(&mut rig, &b, "agent working").await;
         let rb = rollback_id();
         status(ask(&mut rig, &phone, Q::InterruptRollback(&s, &rb)));
         rig.until(|r| escs(r) == 1).await;
@@ -1068,11 +902,7 @@ fn a_rollback_task_runs_next_on_its_session() {
         let line = framing::rollback_line(&s, true);
         turn_journaled(&mut rig, &rb, &line).await;
         assert!(!input(&rig).contains("ORDER_B"), "B waits behind R");
-        assert_eq!(
-            stored_record(&rig, &b).status.state,
-            WorkState::Blocked,
-            "B waits"
-        );
+        assert_eq!(said(&rig, &b), "delivered (agent working)");
         complete(&mut rig, &rb).await;
         rig.until(|r| input(r).contains("ORDER_B")).await;
         let written = input(&rig);
@@ -1104,10 +934,7 @@ fn a_rollback_task_cant_be_rolled_back() {
         );
         assert!(rollback_record(&rig, &rb2).is_none());
         assert_eq!(task_count(&rig), tasks);
-        assert_eq!(
-            status(ask(&mut rig, &phone, Q::Interrupt(&rb))).task_id,
-            rb.as_str()
-        );
+        assert!(ask(&mut rig, &phone, Q::Interrupt(&rb)).is_ok());
     });
 }
 
@@ -1125,8 +952,8 @@ fn the_owner_rolls_back_a_bots_task() {
         turn_journaled(&mut rig, &task, "OWNER_ROLLBACK").await;
         let rb = rollback_id();
         assert_eq!(
-            status(ask(&mut rig, &s.mac, Q::InterruptRollback(&task, &rb))).state,
-            WorkState::Submitted
+            status(ask(&mut rig, &s.mac, Q::InterruptRollback(&task, &rb))).to_string(),
+            "working"
         );
         let r = rollback_record(&rig, &rb).expect("stored");
         assert_eq!(r.principal, s.mac.name());
@@ -1152,8 +979,8 @@ fn a_browsers_rollback_task_ends_with_its_grant() {
         turn_journaled(&mut rig, &task, "BROWSER_ROLLBACK").await;
         let rb = rollback_id();
         assert_eq!(
-            status(ask(&mut rig, &browser, Q::InterruptRollback(&task, &rb))).state,
-            WorkState::Submitted
+            status(ask(&mut rig, &browser, Q::InterruptRollback(&task, &rb))).to_string(),
+            "working"
         );
         let r = rollback_record(&rig, &rb).expect("the rollback task stored");
         assert_eq!(r.principal, browser.name());
@@ -1168,8 +995,8 @@ fn a_browsers_rollback_task_ends_with_its_grant() {
 
 /// The task's sender holding `interrupt` but no longer `prompt` (its grant
 /// narrowed after it enqueued): it no longer has authority over the task,
-/// so the request is `forbidden` as without `rollback`, nothing written or
-/// stored.
+/// so the request is `forbidden` as without `rollback`, nothing of it
+/// written or stored. The narrowing itself stops the task's turn, once.
 #[test]
 fn a_sender_without_prompt_is_refused() {
     use atem_client::membership::ServiceScope;
@@ -1195,7 +1022,7 @@ fn a_sender_without_prompt_is_refused() {
                 device_id: "svc-bot".into(),
             },
         );
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         let rb = rollback_id();
         assert_eq!(
             ask(&mut rig, &bot, Q::InterruptRollback(&task, &rb)),
@@ -1204,14 +1031,15 @@ fn a_sender_without_prompt_is_refused() {
         assert_eq!(pending_write(&rig, &attempt), None);
         assert!(rollback_record(&rig, &rb).is_none());
         settle(&mut rig).await;
-        assert_eq!(escs(&rig), 0);
+        rig.until(|r| escs(r) == 1).await;
+        assert_eq!(rows(&rig, "intents"), 1);
     });
 }
 
 /// Refused whole for its rollback task, with no Esc and the detail
 /// `rollback task refused: <why>` (the client then sends the stop alone):
-/// the sender's unresolved outcomes at their limit; the session's process
-/// generation changed.
+/// the unfinished tasks at their bound; the session's process generation
+/// changed.
 #[test]
 fn a_rollback_refused_for_its_task_says_so_and_sends_no_esc() {
     local_test(async |root| {
@@ -1221,18 +1049,23 @@ fn a_rollback_refused_for_its_task_says_so_and_sends_no_esc() {
         let s = with_bot_ops(&mut rig, root, &os, start + 3 * HOUR, &BOT_OPS_INTERRUPT);
         let task = bot_task(&mut rig, &s, "REFUSED_ROLLBACK", start + 3 * HOUR);
         turn_journaled(&mut rig, &task, "REFUSED_ROLLBACK").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         let rb = rollback_id();
-        // The bot's unresolved outcomes at their limit (64).
-        let template = stored_record(&rig, &task);
-        let unknown = unknown_outcomes(&rig, &template, BOT, 64);
+        // 256 unfinished tasks with this one (their bound).
+        let others: Vec<String> = (1..crate::runtime::host_work::MAX_QUEUED)
+            .map(|_| insert_task(&rig, Status::Delivered, start + HOUR))
+            .collect();
         assert_eq!(
             ask(&mut rig, &s.bot, Q::InterruptRollback(&task, &rb)),
-            rollback_refused("busy", details::TOO_MANY_UNRESOLVED_OUTCOMES)
+            rollback_refused("busy", "the task queue is full")
         );
         assert_eq!(pending_write(&rig, &attempt), None);
-        for id in &unknown {
-            end_alert(&rig, id);
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        for id in &others {
+            store
+                .db
+                .execute("DELETE FROM work WHERE id=?1", [id])
+                .unwrap();
         }
         // The session runs another process now.
         let process_gen = rig.sessions[&rig.sid].process_gen.clone();
@@ -1248,8 +1081,8 @@ fn a_rollback_refused_for_its_task_says_so_and_sends_no_esc() {
         assert_eq!(escs(&rig), 0);
         // Asked again with nothing refusing it: served.
         assert_eq!(
-            status(ask(&mut rig, &s.bot, Q::InterruptRollback(&task, &rb))).state,
-            WorkState::Submitted
+            status(ask(&mut rig, &s.bot, Q::InterruptRollback(&task, &rb))).to_string(),
+            "working"
         );
         assert!(rollback_record(&rig, &rb).is_some());
     });
@@ -1271,7 +1104,7 @@ fn a_task_gets_one_rollback_task() {
         // A running task, tapped twice.
         let task = phone_task(&mut rig, &phone, "ONE_ROLLBACK", start + HOUR);
         turn_journaled(&mut rig, &task, "ONE_ROLLBACK").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         let (r1, r2) = (rollback_id(), rollback_id());
         status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &r1)));
         let seq = pending_write(&rig, &attempt).expect("the Esc");
@@ -1285,8 +1118,8 @@ fn a_task_gets_one_rollback_task() {
         assert_eq!(task_count(&rig), tasks);
         // The first request again: a retry.
         assert_eq!(
-            status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &r1))).state,
-            WorkState::Submitted
+            status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &r1))).to_string(),
+            "working"
         );
         assert_eq!(task_count(&rig), tasks);
         settle(&mut rig).await;

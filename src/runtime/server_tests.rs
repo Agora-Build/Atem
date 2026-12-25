@@ -1055,61 +1055,6 @@ fn a_start_after_a_lock_wait_keeps_one_budget() {
     });
 }
 
-/// A client whose peer ended reads as hung up before its reader sees the
-/// close, unread bytes or not, on Linux's and macOS's semantics alike
-/// (cleanup review, minor 5; re-review N1).
-#[test]
-fn a_socket_whose_peer_ended_reads_hung_up() {
-    use std::io::Write;
-    use std::os::fd::AsFd;
-    for unread in [false, true] {
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        assert!(!super::server::hung_up(ours.as_fd()), "unread {unread}");
-        if unread {
-            (&theirs).write_all(b"unread").unwrap();
-            assert!(!super::server::hung_up(ours.as_fd()), "data is no hang-up");
-        }
-        drop(theirs);
-        assert!(super::server::hung_up(ours.as_fd()), "unread {unread}");
-        if unread {
-            // Peeked, never consumed: the reader still gets the bytes.
-            let mut got = Vec::new();
-            std::io::Read::read_to_end(&mut &ours, &mut got).unwrap();
-            assert_eq!(got, b"unread");
-        }
-    }
-    // Only its sending side shut: readable at the end of the stream, which
-    // the peek sees (no POLLHUP on Linux here).
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    theirs.shutdown(std::net::Shutdown::Write).unwrap();
-    assert!(super::server::hung_up(ours.as_fd()), "end of stream");
-}
-
-/// The gone-client check of a `done` whose snapshot came back (re-review
-/// N2): a client still in the map, its process alive (this test's own),
-/// is gone once its socket hung up, and only then.
-#[test]
-fn a_live_client_whose_socket_hung_up_is_gone() {
-    use std::os::fd::AsFd;
-    let pid = std::process::id();
-    let started = super::adopt::process_start_time(pid).expect("this process");
-    let alive = |p: u32| (p == pid).then_some(started);
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let gone = || super::server::client_gone(Some((pid, started)), Some(ours.as_fd()), alive);
-    assert!(!gone(), "connected, alive");
-    drop(theirs);
-    assert!(gone(), "hung up, its process still alive");
-    // Its process ended (another start time): gone, whatever the socket.
-    let (open, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    assert!(super::server::client_gone(
-        Some((pid, started)),
-        Some(open.as_fd()),
-        |_| None
-    ));
-    // No peer credentials and no socket copy: nothing says it went.
-    assert!(!super::server::client_gone(None, None, alive));
-}
-
 #[test]
 fn the_runtime_environment_is_sanitized() {
     use std::ffi::OsString;

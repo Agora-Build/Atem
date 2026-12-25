@@ -364,7 +364,7 @@ impl HostBridge {
 
     /// A reply's publication was refused for good, for `detail`; a corrected
     /// one may replace it while the task takes a reply.
-    fn collab_reply_refused(&self, task_id: &str, detail: &str) -> Result<()> {
+    pub(super) fn collab_reply_refused(&self, task_id: &str, detail: &str) -> Result<()> {
         results::refuse(&self.work.store.as_ref().unwrap().db, task_id, detail)
     }
 
@@ -930,7 +930,7 @@ impl HostBridge {
             .db
             .prepare(
                 "SELECT id FROM outbox
-                WHERE publishing AND json_extract(record,'$.expires_at')<=?1",
+                WHERE publishing=1 AND json_extract(record,'$.expires_at')<=?1",
             )?
             .query_map([now], |r| r.get(0))?
             .collect::<std::result::Result<_, _>>()?;

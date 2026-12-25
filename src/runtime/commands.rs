@@ -404,57 +404,55 @@ mod tests {
     use super::*;
 
     /// An item to `host-b`, as `atem message status` gets it.
-    fn item(state: &str, detail: &str) -> super::super::collab::ItemView {
+    fn item(status: &str, reason: Option<&str>) -> super::super::collab::ItemView {
         super::super::collab::ItemView {
             task_id: "t-1".into(),
             workflow_id: "w-1".into(),
             host_id: "host-b".into(),
             session_id: None,
-            state: state.into(),
-            detail: detail.into(),
+            status: status.into(),
+            reason: reason.map(Into::into),
             reply: None,
-            cancels: vec![],
         }
     }
 
-    /// `atem message status`: the item with its state, its host (and its
-    /// session once one is known), its reply (a dropped text says so) with
-    /// what became of it, and the cancels sent for it.
+    /// `atem message status`: the item with its status and reason, its host
+    /// (and its session once one is known) and its answer (a dropped text
+    /// says so), with why it isn't submitted.
     #[test]
-    fn status_shows_an_item_its_reply_and_its_cancels() {
-        use super::super::collab::{CancelView, ReplyView};
-        let mut view = item("ready", "waiting for the Station");
+    fn status_shows_an_item_and_its_answer() {
+        use super::super::collab::ReplyView;
+        let mut view = item("relayed", Some("host-b is offline"));
         assert_eq!(
             status_lines(view.clone()),
             [
-                "t-1  ready  waiting for the Station",
+                "t-1  relayed (host-b is offline)",
                 "  workflow w-1",
                 "  host host-b",
             ]
         );
+        (view.status, view.reason) = ("completed".into(), None);
         view.session_id = Some("ses-aaaaaaaaaaaa".into());
         view.reply = Some(ReplyView {
             result_id: "res-1".into(),
-            state: ReplyState::Submitted,
-            detail: "result not delivered: sender revoked".into(),
+            state: ReplyState::Refused,
+            detail: "context changed".into(),
             text: "done there".into(),
             context: vec![],
             dropped: false,
         });
-        view.cancels = vec![CancelView {
-            state: "refused".into(),
-            detail: "refused by the host (busy)".into(),
-        }];
         assert_eq!(
-            status_lines(view.clone())[2..],
+            status_lines(view.clone()),
             [
+                "t-1  completed",
+                "  workflow w-1",
                 "  host host-b  ses-aaaaaaaaaaaa",
-                "  reply res-1 (submitted): done there",
-                "    result not delivered: sender revoked",
-                "  cancel  refused  refused by the host (busy)",
+                "  reply res-1 (refused): done there",
+                "    context changed",
             ]
         );
         let reply = view.reply.as_mut().unwrap();
+        reply.state = ReplyState::Submitted;
         reply.text.clear();
         reply.dropped = true;
         assert_eq!(
@@ -507,38 +505,30 @@ mod tests {
         );
     }
 
-    /// Review L4: `atem message cancel` of a task on another host says
-    /// what became of the cancel, never "sent" when nothing was.
+    /// `atem message cancel` prints the item as the cancel left it: one that
+    /// isn't finished yet takes effect later (its turn's end, its host's
+    /// receipt).
     #[test]
-    fn a_cancel_of_a_task_on_another_host_says_what_became_of_it() {
-        use super::super::protocol::{RemoteStop, StopOutcome};
-        let said = |outcome| {
-            cancel_said(&RemoteStop {
-                host: "host-b".into(),
-                outcome,
-            })
-        };
+    fn a_cancel_says_what_became_of_the_item() {
+        let cancelled = item("cancelled", Some("by sender"));
+        assert_eq!(cancel_said(&cancelled), "t-1: cancelled (by sender)");
         assert_eq!(
-            said(StopOutcome::Sent),
-            "cancel sent to host host-b; `atem message status` shows its effect"
+            cancel_said(&item("working", None)),
+            "t-1: cancel asked; working until it takes effect"
         );
         assert_eq!(
-            said(StopOutcome::Pending),
-            "an earlier cancel for it is still on its way to host host-b; nothing new sent"
-        );
-        assert_eq!(
-            said(StopOutcome::Done),
-            "already cancelled on host host-b; nothing sent"
+            cancel_said(&item("relayed", Some("host-b is offline"))),
+            "t-1: cancel asked; relayed (host-b is offline) until it takes effect"
         );
     }
 
-    /// Review L6: text another host sent (its status's detail, its reply)
+    /// Review L6: text another host sent (its answer)
     /// reaches the owner's terminal with its control characters escaped
     /// (C0, DEL and C1), never as terminal sequences; newlines and tabs in
     /// a reply stay.
     #[test]
     fn another_hosts_text_is_printed_with_its_controls_escaped() {
-        let mut view = item("awaiting_result", "on B \u{1b}[2J\u{7f}\u{9b}31m");
+        let mut view = item("completed", None);
         view.reply = Some(super::super::collab::ReplyView {
             result_id: "res-1".into(),
             state: ReplyState::Submitted,
@@ -548,10 +538,6 @@ mod tests {
             dropped: false,
         });
         let lines = status_lines(view);
-        assert_eq!(
-            lines[0],
-            "t-1  awaiting_result  on B \\u{1b}[2J\\u{7f}\\u{9b}31m"
-        );
         assert_eq!(
             lines[3],
             "  reply res-1 (submitted): line one\n\tline \\u{1b}]0;title\\u{7}two"

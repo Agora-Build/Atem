@@ -649,7 +649,7 @@ fn a_full_native_inbox_leaves_the_object_on_the_station_until_room_frees() {
     let third = phone.cancel();
     assert_eq!(
         decided(b.put_with(&phone, &cx, &third.to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: true }
     );
     let observed = read_in(&b.store, NATIVE, &phone.identity()).unwrap();
     assert!(observed.skipped && observed.skipped_inbox);
@@ -721,7 +721,7 @@ fn native_resets_dones_and_pruning() {
 
 /// §3.4 with a full inbox (review M5): a refused task a closed record is
 /// made of needs its inbox row, so with no room it is left on the Station
-/// (no row, no claim, no refusal, no done) and holds the native part; once
+/// (no row, no claim, no refusal, no done), holding no gate; once
 /// room frees the re-read keeps it as a `closed` row, claimed.
 #[test]
 fn a_refused_task_with_no_room_is_left_on_the_station() {
@@ -739,13 +739,13 @@ fn a_refused_task_with_no_room_is_left_on_the_station() {
     let raw = phone.seal_raw(&fields, &phone.task_plain(&fields, "").to_bytes().unwrap());
     assert_eq!(
         decided(b.put_with(&phone, &cx, &raw.to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: false }
     );
     assert_eq!(b.count("native_mailbox_claims"), 1, "unclaimed");
     assert_eq!(b.count("native_mailbox_refused"), 0);
     assert_eq!(b.owed(&phone), [1]);
     let observed = read_in(&b.store, NATIVE, &phone.identity()).unwrap();
-    assert!(observed.skipped && observed.skipped_inbox);
+    assert!(observed.skipped && !observed.skipped_inbox);
     // Admission takes the cancel: the rewind, then the re-read.
     b.store
         .db

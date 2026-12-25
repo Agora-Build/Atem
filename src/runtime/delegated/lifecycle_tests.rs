@@ -9,6 +9,7 @@
 
 use crate::runtime::delegated::FeedRef;
 use crate::runtime::delegated::gate::Gates;
+use crate::session_protocol::host::{DETAIL_WITHDRAWN_AT_RECOVERY, DETAIL_WITHDRAWN_BY_HOST};
 use atem_client::canonical::StrictValue;
 use atem_client::membership::ServiceScope;
 
@@ -143,7 +144,7 @@ enum Q<'a> {
     Query(&'a str),
     Reply(&'a str),
     Cancel(&'a str),
-    /// `work_interrupt` (`host.delegated`, host-work-v1 §11.2).
+    /// `work_interrupt` (host-work-v1 §11.2).
     Interrupt(&'a str),
     /// `work_interrupt` of a task with a rollback task of this id
     /// (`host.interrupt_rollback`; owner decision 2026-12-15).
@@ -154,40 +155,42 @@ impl Q<'_> {
     fn request(&self, host: HostTarget) -> hw::Request {
         let id = uuid::Uuid::new_v4().to_string();
         match *self {
-            Q::Query(task) => hw::Request::WorkQuery {
+            Q::Query(task) => hw::Request::Item(items::Request::WorkQuery {
                 v: 1,
                 id,
                 host,
                 task_id: task.into(),
-            },
+            }),
             Q::Reply(task) => hw::Request::ReplyQuery {
                 v: 1,
                 id,
                 host,
                 task_id: task.into(),
             },
-            Q::Cancel(task) => hw::Request::Cancel {
+            Q::Cancel(task) => hw::Request::Item(items::Request::WorkCancel {
                 v: 1,
                 id,
                 host,
                 task_id: task.into(),
-            },
-            Q::Interrupt(task) => hw::Request::WorkInterrupt {
+            }),
+            Q::Interrupt(task) => hw::Request::Item(items::Request::WorkInterrupt {
                 v: 1,
                 id,
                 host,
                 task_id: task.into(),
                 rollback: None,
-            },
-            Q::InterruptRollback(task, rollback) => hw::Request::WorkInterrupt {
-                v: 1,
-                id,
-                host,
-                task_id: task.into(),
-                rollback: Some(hw::Rollback {
-                    task_id: rollback.into(),
-                }),
-            },
+            }),
+            Q::InterruptRollback(task, rollback) => {
+                hw::Request::Item(items::Request::WorkInterrupt {
+                    v: 1,
+                    id,
+                    host,
+                    task_id: task.into(),
+                    rollback: Some(hw::Rollback {
+                        task_id: rollback.into(),
+                    }),
+                })
+            }
         }
     }
 }
@@ -229,12 +232,9 @@ fn busy() -> Result<ResultBody, HostWorkError> {
     })
 }
 
-/// The status a `work` result carries.
-fn status(reply: Result<ResultBody, HostWorkError>) -> WorkStatus {
-    match reply {
-        Ok(ResultBody::Work { work }) => work,
-        other => panic!("a work result: {other:?}"),
-    }
+/// The status of the item a request was answered with.
+fn status(reply: Result<ResultBody, HostWorkError>) -> host_work::State {
+    item_state(&reply.expect("an item"))
 }
 
 /// The text of the reply a `reply_query` result carries.
@@ -313,9 +313,8 @@ async fn run(rig: &mut LocalRig, task: &str, prompt: &str) {
 
 /// The task's prompt is written, its agent replies `text` in its turn, that
 /// reply's context still publishing (its next try far off), and the turn
-/// ends: `awaiting_result`, `reply received; publishing its context`, the
-/// one way a task awaits its result (designs/task-results.md §1.5). Its
-/// reply reads with `reply_query`; published, it completes the task.
+/// ends: Working, its agent free. Its reply reads with `reply_query`;
+/// published, it completes the task.
 async fn run_awaiting(rig: &mut LocalRig, task: &str, prompt: &str, text: &str) {
     rig.until(|r| input(r).contains(prompt)).await;
     end_awaiting(rig, task, text).await;
@@ -340,28 +339,19 @@ async fn end_awaiting(rig: &mut LocalRig, task: &str, text: &str) {
         )
         .unwrap();
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    rig.until(|r| stored_record(r, task).status.state == WorkState::AwaitingResult)
-        .await;
-}
-
-/// `task` waits `blocked` with `detail`.
-async fn blocked(rig: &mut LocalRig, task: &str, detail: &str) {
     rig.until(|r| {
-        let s = stored_record(r, task).status;
-        s.state == WorkState::Blocked && s.detail == detail
+        let receipt = r.bridge.task_receipt(&stored_record(r, task));
+        receipt.is_some_and(|rc| rc.state == wire::ReceiptState::Completed)
     })
     .await;
+    passes(rig, 1);
+    assert_eq!(said(rig, task), "working");
 }
 
-/// `task`'s state and detail as stored.
-fn settled(rig: &LocalRig, task: &str) -> (WorkState, String) {
-    let s = stored_record(rig, task).status;
-    (s.state, s.detail)
-}
-
-fn outcome(event: Event) -> (WorkState, String) {
-    let (state, detail) = event.outcome();
-    (state, detail.to_string())
+/// `task` waits, Delivered with `reason`.
+async fn waits(rig: &mut LocalRig, task: &str, reason: &str) {
+    let status = format!("delivered ({reason})");
+    rig.until(|r| said(r, task) == status).await;
 }
 
 /// A new attempt of `task` is made, committed and submitted as the
@@ -371,11 +361,8 @@ fn outcome(event: Event) -> (WorkState, String) {
 fn attempt_behind_the_turn(rig: &mut LocalRig, task: &str, prompt: &str) -> String {
     let store = rig.bridge.work.store.as_ref().unwrap();
     let tx = store.immediate().unwrap();
-    let attempt = store.new_attempt(&tx, task).unwrap();
     let mut record = store.work(task).unwrap().unwrap();
-    record.status.state = WorkState::Submitting;
-    record.status.detail = "dispatch intent persisted".into();
-    store.save_work(&record).unwrap();
+    let attempt = store.new_attempt(&tx, &mut record).unwrap();
     tx.commit().unwrap();
     rig.bridge.start_view().register(
         &attempt.attempt_id,
@@ -417,12 +404,12 @@ fn attempt_behind_the_turn(rig: &mut LocalRig, task: &str, prompt: &str) -> Stri
 }
 
 /// VII.A test 2, design I.2 and I.3.3 ("Grant or integration expires"): the
-/// bot's grant expires on the delegated clock with one task awaiting its result
-/// and another waiting (behind a closed gate). Neither fails: the awaiting one
-/// still awaits its result, and the waiting one runs after the expiry, before
+/// bot's grant expires on the delegated clock with one task Working (its
+/// reply's context publishing) and another waiting (behind a closed gate).
+/// Neither ends: the first stays Working, and the waiting one runs after the expiry, before
 /// its deadline. Nothing ran twice, and the expiry issued no control record.
 #[test]
-fn expiry_neither_fails_nor_stops_accepted_tasks() {
+fn a_grants_expiry_neither_ends_nor_stops_accepted_tasks() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -432,24 +419,17 @@ fn expiry_neither_fails_nor_stops_accepted_tasks() {
         run_awaiting(&mut rig, &first, "EXPIRY_FIRST", "EXPIRY_REPLY").await;
         rig.bridge.start_view().gates = Gates::default();
         let second = bot_task(&mut rig, &s, "EXPIRY_SECOND", start + 3 * HOUR);
-        blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        waits(&mut rig, &second, "host not ready").await;
         // The grant expires: `D` passes it.
         os.pass(HOUR + 1_000);
         passes(&mut rig, 5);
-        let (state, detail) = settled(&rig, &first);
-        assert_eq!(state, WorkState::AwaitingResult, "{detail}");
-        assert_eq!(
-            settled(&rig, &second),
-            (
-                WorkState::Blocked,
-                details::REVOCATIONS_NOT_YET_CHECKED.into()
-            )
-        );
+        assert_eq!(said(&rig, &first), "working");
+        assert_eq!(said(&rig, &second), "delivered (host not ready)");
         // Its gate opens: it runs, past the grant's expiry.
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
         run(&mut rig, &second, "EXPIRY_SECOND").await;
         passes(&mut rig, 3);
-        assert_eq!(settled(&rig, &first).0, WorkState::AwaitingResult);
+        assert_eq!(said(&rig, &first), "working");
         let text = input(&rig);
         assert_eq!(text.matches("EXPIRY_FIRST").count(), 1);
         assert_eq!(text.matches("EXPIRY_SECOND").count(), 1);
@@ -478,8 +458,8 @@ fn queries_refused_after_expiry_readable_after_renewal() {
         run_awaiting(&mut rig, &task, "RENEWAL_PROMPT", "RENEWAL_REPLY").await;
         let bot = s.bot.clone();
         assert_eq!(
-            status(ask(&mut rig, &bot, Q::Query(&task))).state,
-            WorkState::AwaitingResult
+            status(ask(&mut rig, &bot, Q::Query(&task))).to_string(),
+            "working"
         );
         assert_eq!(
             reply_text(ask(&mut rig, &bot, Q::Reply(&task))),
@@ -505,8 +485,8 @@ fn queries_refused_after_expiry_readable_after_renewal() {
             "the renewal fenced"
         );
         assert_eq!(
-            status(ask(&mut rig, &bot, Q::Query(&task))).state,
-            WorkState::AwaitingResult
+            status(ask(&mut rig, &bot, Q::Query(&task))).to_string(),
+            "working"
         );
         assert_eq!(
             reply_text(ask(&mut rig, &bot, Q::Reply(&task))),
@@ -518,7 +498,7 @@ fn queries_refused_after_expiry_readable_after_renewal() {
 
 /// Design I.4.5 ("A changed `control_gen` no longer forbids these calls"),
 /// I.3.3: the phone's principal is fenced (its control generation moves
-/// on). Its tasks are neither failed nor hidden: the one awaiting its result
+/// on). Its tasks are neither ended nor hidden: the started one
 /// and its reply stay readable, the waiting one runs.
 #[test]
 fn control_gen_change_doesnt_forbid_reads() {
@@ -532,7 +512,7 @@ fn control_gen_change_doesnt_forbid_reads() {
         run_awaiting(&mut rig, &first, "GEN_FIRST", "GEN_REPLY").await;
         rig.bridge.start_view().gates = Gates::default();
         let second = phone_task(&mut rig, &phone, "GEN_SECOND", start + HOUR);
-        blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        waits(&mut rig, &second, "host not ready").await;
         let effects = rig.bridge.host.fence_principal(PHONE, 0);
         rig.bridge.exec(
             effects,
@@ -542,11 +522,11 @@ fn control_gen_change_doesnt_forbid_reads() {
             },
         );
         passes(&mut rig, 3);
-        assert_eq!(settled(&rig, &first).0, WorkState::AwaitingResult);
-        assert_eq!(settled(&rig, &second).0, WorkState::Blocked);
+        assert_eq!(said(&rig, &first), "working");
+        assert_eq!(said(&rig, &second), "delivered (host not ready)");
         assert_eq!(
-            status(ask(&mut rig, &phone, Q::Query(&first))).state,
-            WorkState::AwaitingResult
+            status(ask(&mut rig, &phone, Q::Query(&first))).to_string(),
+            "working"
         );
         assert_eq!(
             reply_text(ask(&mut rig, &phone, Q::Reply(&first))),
@@ -555,20 +535,19 @@ fn control_gen_change_doesnt_forbid_reads() {
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
         run(&mut rig, &second, "GEN_SECOND").await;
         assert_eq!(
-            status(ask(&mut rig, &phone, Q::Query(&second))).state,
-            WorkState::Completed
+            status(ask(&mut rig, &phone, Q::Query(&second))).to_string(),
+            "completed"
         );
     });
 }
 
-/// VII.A test 8, design I.3.3 ("Narrowing"): a narrowing that still covers
-/// the session changes nothing; one that leaves it out fails only the
-/// bot's unstarted task there (`sender's authorization narrowed`, the
-/// dispatch's own text). Its task awaiting a result is kept, readable by
+/// VII.A test 8, designs/messages-and-tasks.md §10: a narrowing that still
+/// covers the session changes nothing; one that leaves it out ends the bot's
+/// unfinished tasks there, `sender removed`, a started one too, readable by
 /// the owner but no longer by the bot (outside its new grant); another
 /// sender's task on the session runs.
 #[test]
-fn narrowing_fails_only_uncovered_unstarted_tasks() {
+fn narrowing_ends_only_what_it_no_longer_covers() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -581,8 +560,8 @@ fn narrowing_fails_only_uncovered_unstarted_tasks() {
         let bot = s.bot.clone();
         let phone = s.phone.clone();
         let phones = phone_task(&mut rig, &phone, "NARROW_PHONE", start + HOUR);
-        blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
-        blocked(&mut rig, &phones, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        waits(&mut rig, &second, "host not ready").await;
+        waits(&mut rig, &phones, "host not ready").await;
         let sid = rig.sid.to_string();
         let scope = |sessions: &[&str]| {
             ServiceScope::new(["host"])
@@ -595,34 +574,27 @@ fn narrowing_fails_only_uncovered_unstarted_tasks() {
             .narrow_service("svc-bot", &scope(&[sid.as_str(), OTHER_SESSION]), None);
         carry(&mut rig, &s.log, kept);
         passes(&mut rig, 5);
+        assert_eq!(said(&rig, &second), "delivered (host not ready)");
         assert_eq!(
-            settled(&rig, &second),
-            (
-                WorkState::Blocked,
-                details::REVOCATIONS_NOT_YET_CHECKED.into()
-            )
-        );
-        assert_eq!(
-            status(ask(&mut rig, &bot, Q::Query(&first))).state,
-            WorkState::AwaitingResult
+            status(ask(&mut rig, &bot, Q::Query(&first))).to_string(),
+            "working"
         );
         // The session left out.
         let out = s
             .log
             .narrow_service("svc-bot", &scope(&[OTHER_SESSION]), None);
         carry(&mut rig, &s.log, out);
-        rig.until(|r| settled(r, &second).0 == WorkState::Failed)
-            .await;
-        assert_eq!(settled(&rig, &second), outcome(Event::Narrowed));
-        assert_eq!(settled(&rig, &second).1, details::AUTHORIZATION_NARROWED);
-        assert_eq!(settled(&rig, &first).0, WorkState::AwaitingResult);
+        for task in [&second, &first] {
+            rig.until(|r| said(r, task) == "cancelled (sender removed)")
+                .await;
+        }
         assert_eq!(ask(&mut rig, &bot, Q::Query(&first)), forbidden());
         let mac = s.mac.clone();
         assert_eq!(
-            status(ask(&mut rig, &mac, Q::Query(&first))).state,
-            WorkState::AwaitingResult
+            status(ask(&mut rig, &mac, Q::Query(&first))),
+            stored(&rig, &first)
         );
-        assert_eq!(settled(&rig, &phones).0, WorkState::Blocked);
+        assert_eq!(said(&rig, &phones), "delivered (host not ready)");
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
         run(&mut rig, &phones, "NARROW_PHONE").await;
         assert!(!input(&rig).contains("NARROW_SECOND"));
@@ -640,7 +612,6 @@ fn narrowing_fails_only_uncovered_unstarted_tasks() {
 fn a_task_with_no_agent_is_judged_by_its_address() {
     use atem_client::channel::Principal;
     const OPS: [&str; 4] = ["interrupt", "notify", "prompt", "view"];
-    const NO_AGENT: &str = "no agent running";
     for (scope, session) in [
         (BotScope::Projects, None),
         (BotScope::Sessions, Some(OTHER_SESSION)),
@@ -654,26 +625,23 @@ fn a_task_with_no_agent_is_judged_by_its_address() {
             let [first, second] = ["NO_AGENT_FIRST", "NO_AGENT_SECOND"].map(|prompt| {
                 let req = build_enqueue(&rig, session, prompt, start + HOUR);
                 let sent = status(ask_req(&mut rig, &bot, &req));
-                assert_eq!(sent.state, WorkState::Queued);
+                assert_eq!((sent.to_string().as_str(), sent.n), ("delivered", 1));
                 req
             });
             let task = enqueued(&first);
-            blocked(&mut rig, &task, NO_AGENT).await;
-            let waits = (WorkState::Blocked, NO_AGENT.to_string());
-            let again = status(ask_req(&mut rig, &bot, &first));
-            assert_eq!((again.state, again.detail), waits);
-            let queried = status(ask(&mut rig, &bot, Q::Query(&task)));
-            assert_eq!((queried.state, queried.detail), waits);
+            waits(&mut rig, &task, "no agent running").await;
+            let waiting = stored(&rig, &task);
+            assert_eq!(status(ask_req(&mut rig, &bot, &first)), waiting);
+            assert_eq!(status(ask(&mut rig, &bot, Q::Query(&task))), waiting);
             assert_eq!(
                 ask(&mut rig, &bot, Q::Reply(&task)),
                 Ok(ResultBody::Reply { reply: None })
             );
-            let interrupted = status(ask(&mut rig, &bot, Q::Interrupt(&task)));
-            assert_eq!(interrupted.state, WorkState::Blocked);
+            assert_eq!(status(ask(&mut rig, &bot, Q::Interrupt(&task))), waiting);
             let cancelled = status(ask(&mut rig, &bot, Q::Cancel(&task)));
-            assert_eq!(cancelled.state, WorkState::Cancelled);
-            let queried = status(ask(&mut rig, &bot, Q::Query(&task)));
-            assert_eq!(queried.state, WorkState::Cancelled);
+            assert_eq!(cancelled.to_string(), "cancelled (by sender)");
+            assert_eq!(cancelled.n, waiting.n + 1);
+            assert_eq!(status(ask(&mut rig, &bot, Q::Query(&task))), cancelled);
             // Its grant covers the rig's session alone.
             let scope = ServiceScope::new(["host"])
                 .sessions(Some([rig.sid.as_str()]))
@@ -687,7 +655,7 @@ fn a_task_with_no_agent_is_judged_by_its_address() {
                 },
             );
             let task = enqueued(&second);
-            assert_eq!(settled(&rig, &task), waits);
+            assert_eq!(said(&rig, &task), "delivered (no agent running)");
             assert_eq!(ask_req(&mut rig, &bot, &second), forbidden());
             for q in [
                 Q::Query(&task),
@@ -700,15 +668,15 @@ fn a_task_with_no_agent_is_judged_by_its_address() {
             let new = build_enqueue(&rig, session, "NO_AGENT_THIRD", start + HOUR);
             assert_eq!(ask_req(&mut rig, &bot, &new), forbidden());
             passes(&mut rig, 1);
-            assert_eq!(settled(&rig, &task), outcome(Event::Narrowed));
+            assert_eq!(said(&rig, &task), "cancelled (sender removed)");
         });
     }
 }
 
 /// VII.A test 8 ("A widening or a pure renewal changes nothing"), design
 /// I.3.3: a widening and then a renewal of the bot's grant (each moving its
-/// control generation) fail none of its tasks and hide none: the one
-/// awaiting its result stays readable, the waiting one runs.
+/// control generation) end none of its tasks and hide none: the started
+/// one stays readable, the waiting one runs.
 #[test]
 fn widening_and_renewal_change_nothing() {
     local_test(async |root| {
@@ -720,7 +688,7 @@ fn widening_and_renewal_change_nothing() {
         run_awaiting(&mut rig, &first, "WIDEN_FIRST", "WIDEN_REPLY").await;
         rig.bridge.start_view().gates = Gates::default();
         let second = bot_task(&mut rig, &s, "WIDEN_SECOND", start + HOUR);
-        blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        waits(&mut rig, &second, "host not ready").await;
         let bot = s.bot.clone();
         let fenced_at = rig.bridge.host.control_gen(BOT);
         let wider = ServiceScope::new(["host"])
@@ -735,36 +703,29 @@ fn widening_and_renewal_change_nothing() {
             "each one fenced"
         );
         passes(&mut rig, 5);
+        assert_eq!(said(&rig, &second), "delivered (host not ready)");
         assert_eq!(
-            settled(&rig, &second),
-            (
-                WorkState::Blocked,
-                details::REVOCATIONS_NOT_YET_CHECKED.into()
-            )
-        );
-        assert_eq!(
-            status(ask(&mut rig, &bot, Q::Query(&first))).state,
-            WorkState::AwaitingResult
+            status(ask(&mut rig, &bot, Q::Query(&first))).to_string(),
+            "working"
         );
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
         run(&mut rig, &second, "WIDEN_SECOND").await;
         assert_eq!(
-            status(ask(&mut rig, &bot, Q::Query(&second))).state,
-            WorkState::Completed
+            status(ask(&mut rig, &bot, Q::Query(&second))).to_string(),
+            "completed"
         );
     });
 }
 
-/// Design I.3.3 ("R9 removal of the sender"), I.5.5, VII.A test 6: the
-/// phone removed from the device list, its unstarted tasks are cancelled,
-/// `sender revoked` (the dispatch's own text): a queued one, and one whose
-/// attempt waits `accepted` behind the running turn, which is withdrawn in
-/// the session host first (`withdrawn by the host`), never written. The
-/// running turn goes on, and its task completes at its end
-/// (designs/task-results.md §1.4). The removed phone reads nothing; the
-/// owner (the Mac) reads its tasks.
+/// designs/messages-and-tasks.md §10, design I.5.5, VII.A test 6: the phone
+/// removed from the device list, every unfinished task of its is Cancelled,
+/// `sender removed`: a queued one, and one whose attempt waits `accepted`
+/// behind the running turn, which is withdrawn in the session host first
+/// (`withdrawn by the host`), never written; and the running one, its turn
+/// interrupted once, when that turn has stopped. The removed phone reads
+/// nothing; the owner (the Mac) reads its tasks.
 #[test]
-fn removal_cancels_unstarted_sender_revoked() {
+fn removal_ends_every_unfinished_task_of_the_sender() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -772,60 +733,43 @@ fn removal_cancels_unstarted_sender_revoked() {
         let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let phone = s.phone.clone();
         let running = phone_task(&mut rig, &phone, "REMOVAL_RUNNING", start + HOUR);
-        rig.until(|r| input(r).contains("REMOVAL_RUNNING")).await;
+        turn_journaled(&mut rig, &running, "REMOVAL_RUNNING").await;
         let waiting = phone_task(&mut rig, &phone, "REMOVAL_WAITING", start + HOUR);
-        blocked(
-            &mut rig,
-            &waiting,
-            "waiting for an earlier task on this session",
-        )
-        .await;
+        waits(&mut rig, &waiting, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &waiting, "REMOVAL_WAITING");
         let queued = phone_task(&mut rig, &phone, "REMOVAL_QUEUED", start + HOUR);
-        blocked(
-            &mut rig,
-            &queued,
-            "waiting for an earlier task on this session",
-        )
-        .await;
+        waits(&mut rig, &queued, "agent working").await;
         let removal = s.log.remove("dev-phone");
         carry(&mut rig, &s.log, removal);
         // While the turn still runs.
-        rig.until(|r| {
-            settled(r, &waiting).0 == WorkState::Cancelled
-                && settled(r, &queued).0 == WorkState::Cancelled
-        })
-        .await;
-        assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
         for task in [&waiting, &queued] {
-            assert_eq!(settled(&rig, task), outcome(Event::Removed));
-            assert_eq!(settled(&rig, task).1, details::SENDER_REVOKED);
+            rig.until(|r| said(r, task) == "cancelled (sender removed)")
+                .await;
         }
+        assert_eq!(said(&rig, &running), "working");
         let receipt = rig.bridge.host.attempt_receipt(&attempt, &waiting).unwrap();
         assert_eq!(
             (receipt.state, receipt.detail.as_deref()),
-            (
-                wire::ReceiptState::Rejected,
-                Some(details::WITHDRAWN_BY_THE_HOST)
-            )
+            (wire::ReceiptState::Rejected, Some(DETAIL_WITHDRAWN_BY_HOST))
         );
         assert_eq!(
             attempts(&rig, &waiting),
-            [(attempt.clone(), Some("withdrawn".into()), true)]
+            [(attempt.clone(), Some("withdrawn".into()))]
         );
         assert!(!rig.bridge.start_view().is_live(&attempt));
-        complete(&mut rig, &running).await;
+        escs_delivered(&mut rig, 1).await;
+        turn_interrupted(&mut rig, &running).await;
+        rig.until(|r| said(r, &running) == "cancelled (sender removed)")
+            .await;
         passes(&mut rig, 5);
-        assert_eq!(settled(&rig, &running).0, WorkState::Completed);
         let text = input(&rig);
         assert!(!text.contains("REMOVAL_WAITING") && !text.contains("REMOVAL_QUEUED"));
+        assert_eq!(escs(&rig), 1);
         assert_eq!(ask(&mut rig, &phone, Q::Query(&running)), forbidden());
         let mac = s.mac.clone();
-        for (task, state) in [
-            (&running, WorkState::Completed),
-            (&waiting, WorkState::Cancelled),
-        ] {
-            assert_eq!(status(ask(&mut rig, &mac, Q::Query(task))).state, state);
+        for task in [&running, &waiting] {
+            let read = status(ask(&mut rig, &mac, Q::Query(task)));
+            assert_eq!(read, stored(&rig, task));
         }
     });
 }
@@ -834,8 +778,8 @@ fn removal_cancels_unstarted_sender_revoked() {
 /// `accepted`"), design I.5.5: with the bot's turn running, another attempt
 /// of its waits `accepted` behind it. The bot's grant is narrowed off the
 /// session: the attempt is withdrawn (`withdrawn by the host`) and its task
-/// fails with the dispatch's own detail, while the turn runs; the running
-/// task goes on and completes at its end (designs/task-results.md §1.4).
+/// Cancelled, `sender removed`, while the turn still runs; that turn is
+/// interrupted, and its task ends with it.
 #[test]
 fn an_attempt_waiting_accepted_settles_from_its_withdrawal() {
     local_test(async |root| {
@@ -844,26 +788,17 @@ fn an_attempt_waiting_accepted_settles_from_its_withdrawal() {
         let os = ManualOs::at(start);
         let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let running = bot_task(&mut rig, &s, "WAITING_RUNNING", start + HOUR);
-        rig.until(|r| input(r).contains("WAITING_RUNNING")).await;
+        turn_journaled(&mut rig, &running, "WAITING_RUNNING").await;
         let narrowed = bot_task(&mut rig, &s, "WAITING_NARROWED", start + HOUR);
-        blocked(
-            &mut rig,
-            &narrowed,
-            "waiting for an earlier task on this session",
-        )
-        .await;
+        waits(&mut rig, &narrowed, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &narrowed, "WAITING_NARROWED");
         passes(&mut rig, 3);
-        assert_eq!(
-            settled(&rig, &narrowed).0,
-            WorkState::Submitted,
-            "still live"
-        );
+        assert_eq!(said(&rig, &narrowed), "delivered (agent working)");
+        assert!(rig.bridge.start_view().is_live(&attempt));
         narrowed_off(&mut rig, &mut s);
-        rig.until(|r| settled(r, &narrowed).0 == WorkState::Failed)
+        rig.until(|r| said(r, &narrowed) == "cancelled (sender removed)")
             .await;
-        assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
-        assert_eq!(settled(&rig, &narrowed), outcome(Event::Narrowed));
+        assert_eq!(said(&rig, &running), "working");
         let receipt = rig
             .bridge
             .host
@@ -871,18 +806,16 @@ fn an_attempt_waiting_accepted_settles_from_its_withdrawal() {
             .unwrap();
         assert_eq!(
             (receipt.state, receipt.detail.as_deref()),
-            (
-                wire::ReceiptState::Rejected,
-                Some(details::WITHDRAWN_BY_THE_HOST)
-            )
+            (wire::ReceiptState::Rejected, Some(DETAIL_WITHDRAWN_BY_HOST))
         );
         assert_eq!(
             attempts(&rig, &narrowed),
-            [(attempt.clone(), Some("withdrawn".into()), true)]
+            [(attempt.clone(), Some("withdrawn".into()))]
         );
-        complete(&mut rig, &running).await;
-        passes(&mut rig, 5);
-        assert_eq!(settled(&rig, &running).0, WorkState::Completed);
+        escs_delivered(&mut rig, 1).await;
+        turn_interrupted(&mut rig, &running).await;
+        rig.until(|r| said(r, &running) == "cancelled (sender removed)")
+            .await;
         assert!(!input(&rig).contains("WAITING_NARROWED"));
     });
 }
@@ -896,12 +829,12 @@ fn narrowed_off(rig: &mut LocalRig, s: &mut Senders) {
     carry(rig, &s.log, out);
 }
 
-/// Step 4's Decision 15, design I.4.5 ("The owner"): a native member
-/// holding `control` at the head reads any task, another sender's or this
-/// host's own, and its reply, but doesn't cancel it. A native without
-/// `control` reads nothing of another sender's.
+/// Step 4's Decision 15, designs/messages-and-tasks.md §4.2: a native member
+/// holding `control` at the head (the owner) reads any task, another sender's
+/// or this host's own, and its reply, and cancels it: Cancelled, `by owner`. A
+/// native without `control` does neither with another sender's.
 #[test]
-fn owner_reads_any_task() {
+fn the_owner_reads_and_cancels_any_task() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -921,27 +854,40 @@ fn owner_reads_any_task() {
         let own = own.task_id;
         for owner in [&phone, &mac] {
             assert_eq!(
-                status(ask(&mut rig, owner, Q::Query(&task))).state,
-                WorkState::AwaitingResult
+                status(ask(&mut rig, owner, Q::Query(&task))).to_string(),
+                "working"
             );
             assert_eq!(
                 reply_text(ask(&mut rig, owner, Q::Reply(&task))),
                 "OWNER_REPLY"
             );
-            assert_eq!(ask(&mut rig, owner, Q::Cancel(&task)), forbidden());
-            assert_eq!(status(ask(&mut rig, owner, Q::Query(&own))).task_id, own);
-            assert_eq!(ask(&mut rig, owner, Q::Cancel(&own)), forbidden());
+            assert_eq!(
+                status(ask(&mut rig, owner, Q::Query(&own))),
+                stored(&rig, &own)
+            );
         }
-        assert_eq!(ask(&mut rig, &viewer, Q::Query(&task)), forbidden());
+        for q in [Q::Query(&task), Q::Cancel(&task)] {
+            assert_eq!(ask(&mut rig, &viewer, q), forbidden());
+        }
         // Its sender reads its own, and none of another's.
         assert!(ask(&mut rig, &bot, Q::Query(&task)).is_ok());
-        assert_eq!(ask(&mut rig, &bot, Q::Query(&own)), forbidden());
+        for q in [Q::Query(&own), Q::Cancel(&own)] {
+            assert_eq!(ask(&mut rig, &bot, q), forbidden());
+        }
+        // One that waits is Cancelled at once; one whose turn is over, only
+        // its reply's context publishing, at the next pass.
+        let cancelled = status(ask(&mut rig, &phone, Q::Cancel(&own)));
+        assert_eq!(cancelled.to_string(), "cancelled (by owner)");
+        status(ask(&mut rig, &mac, Q::Cancel(&task)));
+        rig.until(|r| said(r, &task) == "cancelled (by owner)")
+            .await;
+        assert_eq!(escs(&rig), 0, "its turn was over");
     });
 }
 
 /// Design I.3.3 ("Revocation"): once a `revoke` record applies to the bot
-/// (as the feeds will apply one), its waiting task is cancelled (`sender
-/// revoked`) and the one awaiting its result is kept; neither it nor its
+/// (as the feeds will apply one), its waiting task is Cancelled, `sender
+/// removed`, and the started one goes on; neither it nor its
 /// reply is readable by the bot any more, and both are by the owner.
 #[test]
 fn revoked_senders_reply_readable_by_the_owner_not_the_sender() {
@@ -954,17 +900,16 @@ fn revoked_senders_reply_readable_by_the_owner_not_the_sender() {
         run_awaiting(&mut rig, &first, "REVOKED_FIRST", "REVOKED_REPLY").await;
         rig.bridge.start_view().gates = Gates::default();
         let second = bot_task(&mut rig, &s, "REVOKED_SECOND", start + HOUR);
-        blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        waits(&mut rig, &second, "host not ready").await;
         rig.bridge
             .start_view()
             .standings
             .get_mut(BOT)
             .unwrap()
             .revoked = Some("rec-1".into());
-        rig.until(|r| settled(r, &second).0 == WorkState::Cancelled)
+        rig.until(|r| said(r, &second) == "cancelled (sender removed)")
             .await;
-        assert_eq!(settled(&rig, &second), outcome(Event::Revoked));
-        assert_eq!(settled(&rig, &first).0, WorkState::AwaitingResult);
+        assert_eq!(said(&rig, &first), "working");
         let (bot, phone) = (s.bot.clone(), s.phone.clone());
         for q in [Q::Query(&first), Q::Reply(&first), Q::Query(&second)] {
             assert_eq!(ask(&mut rig, &bot, q), forbidden());
@@ -974,69 +919,75 @@ fn revoked_senders_reply_readable_by_the_owner_not_the_sender() {
             "REVOKED_REPLY"
         );
         assert_eq!(
-            status(ask(&mut rig, &phone, Q::Query(&second))).detail,
-            details::SENDER_REVOKED
+            status(ask(&mut rig, &phone, Q::Query(&second))),
+            stored(&rig, &second)
         );
     });
 }
 
-/// Design I.4.5, I.5.5 ("A task with a live attempt"), task 19's review:
-/// the phone cancels a task whose attempt waits `accepted` behind the
-/// running turn: the attempt is withdrawn in the session host first
-/// (`withdrawn by the host`) and forgotten by the start check, the task is
-/// `cancelled`, and its prompt is never written. A cancel of the running
-/// task is `busy`, and it goes on; a repeated cancel returns the status.
+/// designs/messages-and-tasks.md §10: the phone cancels a task whose attempt
+/// waits `accepted` behind the running turn: the attempt is withdrawn in the
+/// session host first (`withdrawn by the host`) and forgotten by the start
+/// check, the task is Cancelled, `by sender`, and its prompt is never written.
+/// A cancel of the running task interrupts its turn, once however often it is
+/// asked; the task is Working until that turn has stopped, then Cancelled. A
+/// repeated cancel returns the status.
 #[test]
-fn a_cancel_withdraws_a_live_attempt_first() {
+fn a_cancel_stops_what_runs_first() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let running = phone_task(&mut rig, &phone, "CANCEL_RUNNING", start + HOUR);
-        rig.until(|r| input(r).contains("CANCEL_RUNNING")).await;
+        turn_journaled(&mut rig, &running, "CANCEL_RUNNING").await;
         let waiting = phone_task(&mut rig, &phone, "CANCEL_WAITING", start + HOUR);
-        blocked(
-            &mut rig,
-            &waiting,
-            "waiting for an earlier task on this session",
-        )
-        .await;
+        waits(&mut rig, &waiting, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &waiting, "CANCEL_WAITING");
-        assert_eq!(ask(&mut rig, &phone, Q::Cancel(&running)), busy());
         let cancelled = status(ask(&mut rig, &phone, Q::Cancel(&waiting)));
-        assert_eq!(cancelled.state, WorkState::Cancelled);
-        assert_eq!(cancelled.detail, "cancelled before submission");
+        assert_eq!(cancelled.to_string(), "cancelled (by sender)");
         let receipt = rig.bridge.host.attempt_receipt(&attempt, &waiting).unwrap();
         assert_eq!(
             (receipt.state, receipt.detail.as_deref()),
-            (
-                wire::ReceiptState::Rejected,
-                Some(details::WITHDRAWN_BY_THE_HOST)
-            )
+            (wire::ReceiptState::Rejected, Some(DETAIL_WITHDRAWN_BY_HOST))
         );
         assert_eq!(
             attempts(&rig, &waiting),
-            [(attempt.clone(), Some("withdrawn".into()), true)]
+            [(attempt.clone(), Some("withdrawn".into()))]
         );
         assert!(!rig.bridge.start_view().is_live(&attempt));
         assert_eq!(
             status(ask(&mut rig, &phone, Q::Cancel(&waiting))),
             cancelled
         );
-        complete(&mut rig, &running).await;
+        let working = stored(&rig, &running);
+        assert_eq!(working.to_string(), "working");
+        for _ in 0..2 {
+            assert_eq!(
+                status(ask(&mut rig, &phone, Q::Cancel(&running))),
+                working,
+                "until the turn has stopped"
+            );
+        }
+        escs_delivered(&mut rig, 1).await;
+        turn_interrupted(&mut rig, &running).await;
+        rig.until(|r| said(r, &running) == "cancelled (by sender)")
+            .await;
+        assert_eq!(stored(&rig, &running).n, working.n + 1);
         passes(&mut rig, 5);
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 1);
         assert!(!input(&rig).contains("CANCEL_WAITING"));
-        assert_eq!(settled(&rig, &waiting).0, WorkState::Cancelled);
+        assert_eq!(stored(&rig, &waiting), cancelled);
     });
 }
 
 /// Design I.4.5, I.5.6: with the session journal halted the withdrawal
 /// can't be confirmed, so a cancel of a task whose attempt waits `accepted`
-/// is `busy` and changes nothing: never a cancelled task with a live
-/// attempt.
+/// is kept, and the answer is its status unchanged: never a Cancelled task
+/// with a live attempt. The restart withdraws the attempt, and the task ends.
 #[test]
-fn a_cancel_that_cant_withdraw_leaves_the_task_and_its_attempt() {
+fn a_cancel_that_cant_withdraw_waits_for_the_restart() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -1045,12 +996,7 @@ fn a_cancel_that_cant_withdraw_leaves_the_task_and_its_attempt() {
         phone_task(&mut rig, &phone, "HALT_RUNNING", start + HOUR);
         rig.until(|r| input(r).contains("HALT_RUNNING")).await;
         let waiting = phone_task(&mut rig, &phone, "HALT_WAITING", start + HOUR);
-        blocked(
-            &mut rig,
-            &waiting,
-            "waiting for an earlier task on this session",
-        )
-        .await;
+        waits(&mut rig, &waiting, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &waiting, "HALT_WAITING");
         rig.bridge.host.journal_mut().fail_append_of(1, false);
         let effects = rig.bridge.host.fence_principal("service:other", 0);
@@ -1062,11 +1008,10 @@ fn a_cancel_that_cant_withdraw_leaves_the_task_and_its_attempt() {
             },
         );
         assert!(rig.bridge.host.journal_halted());
-        let before = settled(&rig, &waiting);
-        assert_eq!(ask(&mut rig, &phone, Q::Cancel(&waiting)), busy());
-        assert_eq!(settled(&rig, &waiting), before);
-        assert_ne!(before.0, WorkState::Cancelled);
-        assert_eq!(attempts(&rig, &waiting), [(attempt.clone(), None, true)]);
+        let before = stored(&rig, &waiting);
+        assert_eq!(status(ask(&mut rig, &phone, Q::Cancel(&waiting))), before);
+        assert_eq!(before.status, Status::Delivered);
+        assert_eq!(attempts(&rig, &waiting), [(attempt.clone(), None)]);
         assert_eq!(
             rig.bridge
                 .host
@@ -1075,14 +1020,20 @@ fn a_cancel_that_cant_withdraw_leaves_the_task_and_its_attempt() {
                 .state,
             wire::ReceiptState::Accepted
         );
+        restart(&mut rig, root, &os, false, true);
+        assert_eq!(said(&rig, &waiting), "cancelled (by sender)");
+        assert_eq!(
+            attempts(&rig, &waiting),
+            [(attempt.clone(), Some("withdrawn".into()))]
+        );
+        assert!(!input(&rig).contains("HALT_WAITING"));
     });
 }
 
 /// Task 19's review ("Guard `end_attempt`"): an attempt ending after its
-/// task settled (a cancel, an event) ends, and the task keeps its stored
-/// terminal state.
+/// task finished ends, and the task keeps its stored status.
 #[test]
-fn end_attempt_keeps_a_terminal_stored_state() {
+fn end_attempt_keeps_a_finished_status() {
     use crate::runtime::delegated::attempts::AttemptEnd;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -1092,46 +1043,44 @@ fn end_attempt_keeps_a_terminal_stored_state() {
         let a = {
             let store = rig.bridge.work.store.as_ref().unwrap();
             let tx = store.immediate().unwrap();
-            let a = store.new_attempt(&tx, &task).unwrap();
+            let a = store
+                .new_attempt(&tx, &mut stored_record(&rig, &task))
+                .unwrap();
             tx.commit().unwrap();
             a
         };
         let mut record = stored_record(&rig, &task);
-        record.status.state = WorkState::Cancelled;
-        record.status.detail = "cancelled before submission".into();
+        record.state.set(Reason::BySender);
         rig.bridge
             .work
             .store
             .as_ref()
             .unwrap()
-            .save_work(&record)
+            .save_work(&mut record)
             .unwrap();
         rig.bridge
             .end_attempt(
                 &mut record,
                 &a,
                 AttemptEnd::NotAdmitted,
-                (WorkState::Queued, "waiting for a ready agent"),
+                Some(Reason::AgentNotReady),
             )
             .unwrap();
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Cancelled, "cancelled before submission".into())
-        );
-        assert_eq!(record.status.state, WorkState::Cancelled);
+        assert_eq!(said(&rig, &task), "cancelled (by sender)");
+        assert_eq!(record.state, stored(&rig, &task));
         assert_eq!(
             attempts(&rig, &task),
-            [(a.attempt_id.clone(), Some("not_admitted".into()), true)]
+            [(a.attempt_id.clone(), Some("not_admitted".into()))]
         );
     });
 }
 
 /// Task 20 review m1, design I.5.6: the withdrawal's own write fails (the
-/// journal halts in it), so it can't be confirmed: the cancel is `busy`, the
-/// task and its live attempt are as they were, and the request is on the
-/// refusal list, so the restart rejects it.
+/// journal halts in it), so it can't be confirmed: the cancel is kept, its
+/// answer the task's status unchanged, its live attempt as it was, and the
+/// request is on the refusal list, so the restart rejects it.
 #[test]
-fn a_cancel_whose_withdrawal_halts_the_journal_is_busy() {
+fn a_cancel_whose_withdrawal_halts_the_journal_is_kept() {
     use crate::session_protocol::journal::Journal as _;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -1141,22 +1090,16 @@ fn a_cancel_whose_withdrawal_halts_the_journal_is_busy() {
         phone_task(&mut rig, &phone, "WITHDRAWAL_RUNNING", start + HOUR);
         rig.until(|r| input(r).contains("WITHDRAWAL_RUNNING")).await;
         let waiting = phone_task(&mut rig, &phone, "WITHDRAWAL_WAITING", start + HOUR);
-        blocked(
-            &mut rig,
-            &waiting,
-            "waiting for an earlier task on this session",
-        )
-        .await;
+        waits(&mut rig, &waiting, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &waiting, "WITHDRAWAL_WAITING");
-        let before = settled(&rig, &waiting);
+        let before = stored(&rig, &waiting);
         assert!(!rig.bridge.host.journal_halted());
         // The next journal write, the withdrawal's `rejected`, fails.
         rig.bridge.host.journal_mut().fail_append_of(1, false);
-        assert_eq!(ask(&mut rig, &phone, Q::Cancel(&waiting)), busy());
+        assert_eq!(status(ask(&mut rig, &phone, Q::Cancel(&waiting))), before);
         assert!(rig.bridge.host.journal_halted());
-        assert_eq!(settled(&rig, &waiting), before);
-        assert_ne!(before.0, WorkState::Cancelled);
-        assert_eq!(attempts(&rig, &waiting), [(attempt.clone(), None, true)]);
+        assert_eq!(before.status, Status::Delivered);
+        assert_eq!(attempts(&rig, &waiting), [(attempt.clone(), None)]);
         let listed = rig.bridge.host.journal().refusals().unwrap();
         assert!(listed.iter().any(|r| r.request_id == attempt), "{listed:?}");
     });
@@ -1220,9 +1163,9 @@ async fn session_in(rig: &mut LocalRig, address: &str) {
 /// designs/projects.md §3, §4, §7: the bot's `work_enqueue` is taken on a
 /// session of its project and refused on another's. The owner then changes
 /// the project's repos: until the new document is read the waiting task
-/// waits, `device list update pending`, and starts once the document has
+/// waits, `host not ready`, and starts once the document has
 /// the session's repo; a second one, waiting while the document read lacks
-/// it, fails narrowed.
+/// it, is Cancelled, `sender removed`.
 #[test]
 fn a_projects_scoped_bots_task_waits_for_the_projects_document() {
     local_test(async |root| {
@@ -1250,10 +1193,11 @@ fn a_projects_scoped_bots_task_waits_for_the_projects_document() {
         // opens before the new one is served.
         rig.bridge.start_view().gates = Gates::default();
         let first = bot_task(&mut rig, &s, "DOCUMENT_WAIT", start + HOUR);
-        blocked(&mut rig, &first, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        waits(&mut rig, &first, "host not ready").await;
         let two = build_repos(&mut rig, &mut s, "build", &[BUILD_REPO, "github.com/a/b"]);
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
-        blocked(&mut rig, &first, details::DEVICE_LIST_UPDATE_PENDING).await;
+        passes(&mut rig, 3);
+        assert_eq!(said(&rig, &first), "delivered (host not ready)");
         assert!(attempts(&rig, &first).is_empty());
         // Served, and read again as the list moves.
         station.serve(&two);
@@ -1264,16 +1208,16 @@ fn a_projects_scoped_bots_task_waits_for_the_projects_document() {
         // The project really loses the repo.
         rig.bridge.start_view().gates = Gates::default();
         let second = bot_task(&mut rig, &s, "DOCUMENT_LOST", start + HOUR);
-        blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        waits(&mut rig, &second, "host not ready").await;
         let none = build_repos(&mut rig, &mut s, "build", &["github.com/a/b"]);
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
-        blocked(&mut rig, &second, details::DEVICE_LIST_UPDATE_PENDING).await;
+        passes(&mut rig, 3);
+        assert_eq!(said(&rig, &second), "delivered (host not ready)");
         station.serve(&none);
         let moved = s.log.add_native("dev-three", &["view"]);
         carry(&mut rig, &s.log, moved);
-        rig.until(|r| settled(r, &second).0 == WorkState::Failed)
+        rig.until(|r| said(r, &second) == "cancelled (sender removed)")
             .await;
-        assert_eq!(settled(&rig, &second), outcome(Event::Narrowed));
     });
 }
 
@@ -1313,12 +1257,12 @@ fn a_task_keeps_the_project_its_session_named() {
     });
 }
 
-/// Design I.3.3 ("Narrowing"): the bot's grant re-issued with `projects`
-/// no longer covers its tasks (their session belongs to no project): its
-/// task awaiting a result is `forbidden` to it, the owner reads it, and its
-/// unstarted task fails `sender's authorization narrowed`.
+/// designs/messages-and-tasks.md §10: the bot's grant re-issued with
+/// `projects` no longer covers its tasks (their session belongs to no
+/// project): both end, `sender removed`; the bot may ask about neither, and
+/// the owner reads them.
 #[test]
-fn a_grant_narrowed_to_projects_is_forbidden() {
+fn a_grant_narrowed_to_projects_ends_its_tasks() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -1328,7 +1272,7 @@ fn a_grant_narrowed_to_projects_is_forbidden() {
         run_awaiting(&mut rig, &first, "PROJECTS_FIRST", "PROJECTS_FIRST_REPLY").await;
         rig.bridge.start_view().gates = Gates::default();
         let second = bot_task(&mut rig, &s, "PROJECTS_SECOND", start + HOUR);
-        blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        waits(&mut rig, &second, "host not ready").await;
         let project = s.log.set_project("build", &["host"], false);
         let entry = s.log.entries.last().unwrap().object().to_json();
         carry(&mut rig, &s.log, entry);
@@ -1340,17 +1284,17 @@ fn a_grant_narrowed_to_projects_is_forbidden() {
             start + 3 * HOUR,
         );
         carry(&mut rig, &s.log, out);
-        rig.until(|r| settled(r, &second).0 == WorkState::Failed)
-            .await;
-        assert_eq!(settled(&rig, &second), outcome(Event::Narrowed));
-        assert_eq!(settled(&rig, &first).0, WorkState::AwaitingResult);
+        for task in [&first, &second] {
+            rig.until(|r| said(r, task) == "cancelled (sender removed)")
+                .await;
+        }
         let (bot, mac) = (s.bot.clone(), s.mac.clone());
         for q in [Q::Query(&first), Q::Reply(&first)] {
             assert_eq!(ask(&mut rig, &bot, q), forbidden());
         }
         assert_eq!(
-            status(ask(&mut rig, &mac, Q::Query(&first))).state,
-            WorkState::AwaitingResult
+            status(ask(&mut rig, &mac, Q::Query(&first))),
+            stored(&rig, &first)
         );
     });
 }

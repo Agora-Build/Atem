@@ -81,7 +81,7 @@ pub enum Event {
     EffectsPending,
     /// The session journal halted, the device list usable.
     Halted,
-    /// The deadline passed on the delegated clock.
+    /// Its expiry passed on the delegated clock.
     Expired,
 }
 
@@ -213,7 +213,7 @@ pub struct StartView {
     pub standings: BTreeMap<String, SenderStanding>,
     /// The stored control state couldn't be read (`Feeds::Damaged`): no
     /// sender's revocations can be checked, so no task but `local`'s
-    /// starts, `revocations not yet checked`, a native's caught-up channel
+    /// starts, `host not ready`, a native's caught-up channel
     /// included (fail closed, never an empty state in its place).
     pub controls_damaged: bool,
     /// The revoked browser grants as the r9 engine keeps them
@@ -370,7 +370,7 @@ impl StartView {
 /// 3. the grant narrowed (3): `sender removed`; the project of an address
 ///    this host sent to on itself, gone or without `messaging`: §6's
 ///    project reasons;
-/// 4. the deadline passed: `expired`;
+/// 4. its expiry passed: `expired`;
 /// 5. the sender held (2): `sender on hold`; the journal halted (2a), a
 ///    control state that doesn't read (5), a deferred entry or the list
 ///    held at an unknown action (2), the gate closed (5) for its Station's

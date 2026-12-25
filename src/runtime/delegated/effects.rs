@@ -62,8 +62,8 @@ pub enum Followup {
         then: Reason,
     },
     /// Attempt `attempt_id`'s task ends for the Cancelled `reason`, its
-    /// intent written ([`Store::stop_task`]): the start check is told, and
-    /// the intents are carried out at once.
+    /// intent written ([`Store::stop_task`]): the start check is told at
+    /// once (`HostBridge::follow_up`), and the intents are carried out.
     Stop { attempt_id: String, reason: Reason },
     /// `principal` was revoked: session-v1's §H fence, once, whether or not
     /// it has attachments (its `control_gen` raised, each attachment it has
@@ -137,4 +137,87 @@ fn wait_or_end(
         store.save_work(&mut r)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::delegated::{Admission, DelegatedSender};
+    use crate::runtime::host_work::WorkRecord;
+    use atem_client::session::host_work::HostTarget;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The statements this thread ran on a traced store.
+        static TRACED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn traced(sql: &str) {
+        TRACED.with(|t| t.borrow_mut().push(sql.to_string()));
+    }
+
+    /// `principal`'s task, Delivered: its id.
+    fn task_of(store: &Store, principal: &str) -> String {
+        let device_id = principal.split_once(':').unwrap().1.to_string();
+        let r = WorkRecord::for_test(Admission {
+            principal: principal.into(),
+            principal_key: "ab".repeat(32),
+            sender: DelegatedSender::Service { device_id },
+            ops_at_admission: vec!["notify".into(), "prompt".into()],
+            scope_at_admission: serde_json::Value::Null,
+            grant_expires_at: None,
+            device_list_seq: 3,
+            mailbox: None,
+        });
+        store.enqueue(&r).unwrap();
+        r.task.task_id
+    }
+
+    /// Review m4: a record's actions read only its principal's tasks
+    /// (filtered in SQL, not parsed and dropped); another principal's task
+    /// is left as it was.
+    #[test]
+    fn a_records_actions_read_only_their_principals_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .bind(&HostTarget {
+                account_id: "acct".into(),
+                atem_device_id: "host".into(),
+                host_trust_gen: 1,
+            })
+            .unwrap();
+        let mine = task_of(&store, "service:svc-bot");
+        let other = task_of(&store, "service:svc-other");
+        store.db.trace(Some(traced));
+        TRACED.with(|t| t.borrow_mut().clear());
+        let actions = [
+            HostAction::Revoke("service:svc-bot".into()),
+            HostAction::Interrupt {
+                principal: "service:svc-bot".into(),
+                revocation: "rec-1".into(),
+            },
+        ];
+        let tx = store.immediate().unwrap();
+        let followups = act(&store, &tx, &actions).unwrap();
+        tx.commit().unwrap();
+        let reads: Vec<String> = TRACED.with(|t| {
+            t.borrow()
+                .iter()
+                .filter(|sql| sql.contains("status IN ('delivered',"))
+                .cloned()
+                .collect()
+        });
+        assert_eq!(reads.len(), 2, "one an action: {reads:?}");
+        assert!(reads.iter().all(|sql| sql.contains("service:svc-bot")));
+        assert_eq!(
+            followups,
+            [Followup::Fence {
+                principal: "service:svc-bot".into()
+            }]
+        );
+        let state = |id: &str| store.work(id).unwrap().unwrap().state.to_string();
+        assert_eq!(state(&mine), "cancelled (sender removed)");
+        assert_eq!(state(&other), "delivered");
+    }
 }

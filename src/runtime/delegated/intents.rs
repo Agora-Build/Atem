@@ -258,6 +258,12 @@ impl Runs {
         self.writing.contains_key(attempt_id) || self.delivered.contains_key(attempt_id)
     }
 
+    /// Whether `attempt_id`'s last interrupt was reported written.
+    #[cfg(test)]
+    pub fn reached(&self, attempt_id: &str) -> bool {
+        self.delivered.contains_key(attempt_id)
+    }
+
     /// Drops what is recorded for attempts that no longer execute
     /// (`executing(task, attempt)` false), so the record stays bounded by
     /// the turns that run.

@@ -310,7 +310,7 @@ pub(super) fn check_send(
     let in_flight = |field: &str, value: &str| -> Result<u32> {
         Ok(tx.query_row(
             &format!(
-                "SELECT count(*) FROM outbox WHERE publishing
+                "SELECT count(*) FROM outbox WHERE publishing=1
                 AND json_extract(record,'$.{field}')=?1"
             ),
             [value],
@@ -542,7 +542,7 @@ pub(super) fn accepted(tx: &Transaction<'_>, sent: &Sent, own: bool) -> Result<(
 pub(super) fn context_due(store: &Store, now: u64) -> Result<Vec<(Sent, u32)>> {
     let mut q = store.db.prepare(
         "SELECT record,attempts FROM outbox
-        WHERE publishing AND next_try_ms<=?1 ORDER BY created_ms LIMIT 16",
+        WHERE publishing=1 AND next_try_ms<=?1 ORDER BY created_ms LIMIT 16",
     )?;
     q.query_map([now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
         .map(|r| {
@@ -812,7 +812,7 @@ mod tests {
             store
                 .db
                 .execute(
-                    "INSERT INTO outbox VALUES(?1,'{}','accepted','',0,0,0)",
+                    "INSERT INTO outbox(id,record,at_ms,publishing,created_ms) VALUES(?1,'{}',0,0,0)",
                     [id],
                 )
                 .unwrap();
@@ -910,36 +910,35 @@ mod tests {
             per_hour: 3,
             per_workflow: 3,
         };
-        let row = |id: &str, from: &str, workflow: &str, state: &str| {
+        let row = |id: &str, from: &str, workflow: &str, publishing: bool| {
             let record = serde_json::json!({"workflow_id": workflow,
                 "origin": {"target": {"session_id": from}}});
             store
                 .db
                 .execute(
-                    "INSERT INTO outbox(id,record,state,detail,next_try_ms,created_ms)
-                    VALUES(?1,?2,?3,'',0,0)",
-                    params![id, record.to_string(), state],
+                    "INSERT INTO outbox(id,record,status,at_ms,publishing,created_ms)
+                    VALUES(?1,?2,'sent',0,?3,0)",
+                    params![id, record.to_string(), publishing],
                 )
                 .unwrap();
         };
-        row("m1", "session", "flow-a", "publishing");
-        row("m2", "session", "flow-b", "publishing");
-        row("m3", "other", "flow-a", "publishing");
-        // A refused row and an accepted one (the counters hold it) are not in
+        row("m1", "session", "flow-a", true);
+        row("m2", "session", "flow-b", true);
+        row("m3", "other", "flow-a", true);
+        // One no longer publishing (the counters hold it, if it went) is not in
         // flight.
-        row("m5", "session", "flow-a", "refused");
-        row("m6", "session", "flow-a", "accepted");
+        row("m5", "session", "flow-a", false);
         check_send(&store, &config, "session", "flow-c", 1_000).unwrap();
         check_send(&store, &config, "session", "flow-a", 1_000).unwrap();
         check_send(&store, &config, "other", "flow-a", 1_000).unwrap();
-        row("m7", "session", "flow-c", "publishing");
+        row("m7", "session", "flow-c", true);
         assert_eq!(
             check_send(&store, &config, "session", "flow-z", 1_000)
                 .unwrap_err()
                 .to_string(),
             "limit: 3 items per hour"
         );
-        row("m8", "another", "flow-a", "publishing");
+        row("m8", "another", "flow-a", true);
         assert_eq!(
             check_send(&store, &config, "other", "flow-a", 1_000)
                 .unwrap_err()
@@ -991,7 +990,6 @@ mod tests {
                 from.map(str::to_string),
                 task,
                 String::new(),
-                "",
             )
         }
     }

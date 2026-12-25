@@ -87,7 +87,7 @@ impl HostBridge {
         })();
         match done {
             Ok((applied, followups)) => {
-                self.work.followups.extend(followups);
+                self.follow_up(followups);
                 self.work.host_applied = Some(key);
                 let mut view = self.start_view();
                 // Host senders' tasks start once it reaches

@@ -176,8 +176,8 @@ impl HostBridge {
 
     /// `task_id`'s prompt became the user message `message_id` of `sid`'s
     /// process `process_gen`: stored with the task once (where its turn is
-    /// found again, `Store::task_turns`), whatever state it is in (one of
-    /// unknown outcome the work pass no longer reads). A store that can't
+    /// found again, `Store::task_turns`), whatever its status (one Paused
+    /// with its turn over the work pass no longer reads). A store that can't
     /// be read or written leaves it to the work pass (a runtime.log line).
     fn store_user_message(&self, task_id: &str, sid: &str, process_gen: &str, message_id: &str) {
         let Some(store) = self.work.store.as_ref() else {

@@ -283,11 +283,9 @@ impl HostBridge {
             self.mail_observe();
             self.publish_mail_gate();
         }
-        // What a cancel stops, once the commit that decided it is durable:
-        // the start check refuses the attempt from now on (the record's
-        // `ending` covers a restart).
+        // What a cancel stops, once the commit that decided it is durable.
         if !followups.is_empty() {
-            self.work.followups.extend(followups);
+            self.follow_up(followups);
             self.effects_pass(cx);
         }
     }

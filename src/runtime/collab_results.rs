@@ -675,34 +675,6 @@ mod tests {
         assert!(!load(&store.db, row.task_id()).unwrap().unwrap().reply.turn);
     }
 
-    /// An expired task takes no new reply, so a reply refused because the
-    /// task expired before its context was published invites none; any
-    /// other refusal does.
-    #[test]
-    fn a_reply_refused_for_its_expired_task_invites_no_correction() {
-        let (_dir, store) = store();
-        let row = ResultRow::new(reply("late", vec![vault(1)]), 100);
-        submit_now(&store, &row).unwrap();
-        refuse(&store.db, row.task_id(), EXPIRED).unwrap();
-        assert_eq!(
-            load(&store.db, row.task_id())
-                .unwrap()
-                .unwrap()
-                .task_detail(),
-            "reply refused (expired before context publication)"
-        );
-        let (_dir, store) = self::store();
-        submit_now(&store, &row).unwrap();
-        refuse(&store.db, row.task_id(), "context changed").unwrap();
-        assert_eq!(
-            load(&store.db, row.task_id())
-                .unwrap()
-                .unwrap()
-                .task_detail(),
-            "reply refused (context changed); a corrected reply replaces it"
-        );
-    }
-
     /// The result reaches the sending agent as data, with no closing line:
     /// its task ended with its turn. Its lines are framed (delegated
     /// host-work design III.2).
@@ -727,7 +699,6 @@ mod tests {
             None,
             carrier,
             String::new(),
-            "",
         );
         let tag = Tag::parse("7QK2-M9XD-4TPA").unwrap();
         let p = tag.prefix();
@@ -770,7 +741,7 @@ mod tests {
         store
             .db
             .execute(
-                "INSERT INTO work(id,record,state) VALUES(?1,?2,'awaiting_result')",
+                "INSERT INTO work(id,record,status,n,at_ms) VALUES(?1,?2,'working',1,0)",
                 params![
                     row.task_id(),
                     serde_json::json!({ "principal": principal }).to_string()
@@ -810,30 +781,6 @@ mod tests {
         sent_by(&store, &remote, "service:svc-work");
         submit_now(&store, &remote).unwrap();
         assert_eq!(publishing_due(&store.db, 100, false).unwrap().len(), 1);
-    }
-
-    /// A grant lasts until its deadline and while its task goes on: a
-    /// restart in the task's turn leaves its outcome unknown and the grant
-    /// live, so the agent's reply still reaches its sender.
-    #[test]
-    fn a_grant_ends_with_its_tasks_cancel_failure_or_expiry() {
-        let g = ReturnGrant {
-            task_id: uuid::Uuid::new_v4().to_string(),
-            workflow_id: uuid::Uuid::new_v4().to_string(),
-            origin: Origin {
-                target: target("ses-aaaaaaaaaaaa"),
-                control_gen: 1,
-            },
-            expires_at: 10_000,
-            sender_gone: false,
-        };
-        for state in [WorkState::AwaitingResult, WorkState::OutcomeUnknown] {
-            assert!(g.live(100, state));
-            assert!(!g.live(g.expires_at, state));
-        }
-        for state in [WorkState::Cancelled, WorkState::Expired, WorkState::Failed] {
-            assert!(!g.live(100, state));
-        }
     }
 
     fn target(session: &str) -> wire::Target {

@@ -14,7 +14,7 @@
 //! the credential ops (an older one is exit 1), and unlocked. Locked or not
 //! running, `get` asks for an unlock only from a terminal outside any agent
 //! session (stdin and stdout terminals, and the runtime's check that no
-//! agent is in the caller's process ancestry, the one `atem task` gets);
+//! agent is in the caller's process ancestry);
 //! anywhere else it exits 4 at once, asking nothing. `list`, `default` and
 //! the launch mode never ask: the first two show the list of names as this
 //! host last read it.

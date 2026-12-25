@@ -27,12 +27,14 @@ pub(crate) const TABLES: &str = "
         WHERE work_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS remote_answers_expiry ON remote_answers(expires_at);";
 
-/// The items this host sent to `sender` (its host at its generation) since
-/// `since_ms`: what a receipt from it may be about.
+/// The items a receipt from `sender` (a host at its generation) may be about:
+/// those this host sent it that aren't finished (one Paused with its turn
+/// over is not, long past its expiry), and those sent since `since_ms`.
 pub fn candidates(db: &Connection, sender: &HostRef, since_ms: u64) -> Result<Vec<ExpectedResult>> {
     let mut q = db.prepare(
-        "SELECT id FROM outbox WHERE created_ms>=?3 AND NOT publishing
-        AND json_extract(record, '$.host_id')=?1
+        "SELECT id FROM outbox WHERE (created_ms>=?3
+            OR status IN ('sent','relayed','delivered','consumed','working','paused'))
+        AND NOT publishing AND json_extract(record, '$.host_id')=?1
         AND json_extract(record, '$.host_trust_gen')=?2 ORDER BY created_ms",
     )?;
     let rows = q.query_map(
@@ -47,8 +49,8 @@ pub fn candidates(db: &Connection, sender: &HostRef, since_ms: u64) -> Result<Ve
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// How far back a receipt's item may have been sent: an item lives at most
-/// 24 h, and a receipt made at its end 24 h more.
+/// How far back a finished item may have been sent for a receipt of it still
+/// to count: it lives at most 24 h, and a receipt made at its end 24 h more.
 pub const CANDIDATES_SINCE_MS: u64 = 2 * MAX_LIFETIME_MS;
 
 /// The receipts the mailbox kept for this host's check, oldest first, at

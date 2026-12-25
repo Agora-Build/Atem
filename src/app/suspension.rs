@@ -209,8 +209,8 @@ impl App {
     }
 
     /// The Station's `service_suspended` notice on the open relay or
-    /// routed link: recorded with its link, for the broker's Station link
-    /// (`host.delegated`); the link is dropped [`DROP_AFTER`] later if the
+    /// routed link: recorded with its link, for the broker's Station link;
+    /// the link is dropped [`DROP_AFTER`] later if the
     /// Station hasn't closed it, and reconnects after [`RETRY_AFTER`]. One
     /// on Astation's local link, which carries no Station message, is
     /// ignored.

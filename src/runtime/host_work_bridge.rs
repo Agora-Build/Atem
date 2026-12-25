@@ -38,7 +38,7 @@ pub(super) const STORE_RETRY: Duration = Duration::from_secs(60);
 /// are pruned (counters also at each counted send).
 const CLEANUP_EVERY: Duration = Duration::from_secs(60);
 
-/// A task completed at its turn's end (designs/task-results.md §1.4,
+/// A task completed at its turn's end (host-work-v1 §4,
 /// [`HostBridge::reconcile`]): its record goes with its answer, the reply
 /// to store (none: the turn had none), in one transaction
 /// ([`HostBridge::save_turn_end`]).
@@ -2137,7 +2137,7 @@ impl HostBridge {
     /// tag from attachments without `control`, and the session's terminal
     /// frames are held from them until the prompt's turn ends, after a
     /// restart too (`prompt_tags`). A failed write records nothing (the task
-    /// waits with the detail, the error logged once by the caller), so an
+    /// waits, `agent not ready`, the error logged by the caller), so an
     /// attempt that can't be made leaves no tag or pause behind; the next one
     /// draws a fresh tag.
     fn record_prompt_pause(
@@ -2276,13 +2276,14 @@ impl HostBridge {
     }
 
     /// A task's turn ended, its prompt's receipt `completed`
-    /// (designs/messages-and-tasks.md §8, designs/task-results.md §1.4),
+    /// (designs/messages-and-tasks.md §8, host-work-v1 §4),
     /// whoever sent it. Interrupted, it didn't finish the task: Cancelled
     /// when what stopped it says so ([`WorkRecord::turn_over`]), else Paused.
     /// Done, its explicit reply is its answer once submitted (Working until
     /// its context is published), else its turn's final answer, read from
-    /// `sessions` (§1.3), replacing a reply refused for good; Working while
-    /// its session's history settles, unless what ends the task applies.
+    /// `sessions` (`history::turn_answer`), replacing a reply refused for
+    /// good; Working while its session's history settles, unless what ends
+    /// the task applies.
     /// Whatever its explicit reply, an interrupted turn's stays readable. A
     /// result's delivery is Completed at its turn's end, nothing captured.
     fn task_turn_end(
@@ -2538,10 +2539,7 @@ mod local_tests {
         include!("delegated/lifecycle_tests.rs");
         include!("delegated/recovery_tests.rs");
         include!("delegated/feed_pass_tests.rs");
-        include!("delegated/alerts_tests.rs");
         include!("delegated/task_hints_tests.rs");
-        include!("delegated/resolve_tests.rs");
-        include!("delegated/owner_tests.rs");
         include!("delegated/intents_tests.rs");
         include!("delegated/work_interrupt_tests.rs");
         include!("delegated/launch_tests.rs");
@@ -2555,13 +2553,12 @@ mod local_tests {
         include!("delegated/host_key_tests.rs");
         include!("delegated/send_pass_tests.rs");
         include!("delegated/admit_tests.rs");
-        include!("delegated/owner_ops_tests.rs");
         include!("delegated/results_tests.rs");
         include!("delegated/remote_stops_tests.rs");
         include!("delegated/needs_update_tests.rs");
-        // Results at the turn's end (designs/task-results.md §1.12), on the
+        // Results at the turn's end (designs/task-results.md §1), on the
         // helpers above.
-        include!("turn_results_tests.rs");
+        include!("delegated/turn_end_tests.rs");
     }
     /// Unlock custody's plumbing (#234, the custody plan's row 7), beside
     /// the rig.
@@ -2976,12 +2973,12 @@ provider = "claude"
             }
         }
 
-        /// Each open task's state and detail.
-        fn open_statuses(&self) -> Vec<(WorkState, String)> {
+        /// Each open task's status, with its reason.
+        fn open_statuses(&self) -> Vec<String> {
             let open = self.bridge.work.store.as_ref().unwrap().open_tasks();
             open.unwrap()
                 .into_iter()
-                .map(|r| (r.status.state, r.status.detail))
+                .map(|r| r.state.to_string())
                 .collect()
         }
 
@@ -3028,7 +3025,7 @@ provider = "claude"
             }
         }
 
-        /// `task` as `local`'s, queued, from a session that isn't there.
+        /// `task` as `local`'s, just taken, from a session that isn't there.
         fn record(&self, task: &WorkTask) -> WorkRecord {
             let mut record = WorkRecord::new(
                 Admission::for_local(0),
@@ -3036,7 +3033,6 @@ provider = "claude"
                 Some(SessionId::new().to_string()),
                 task.clone(),
                 hw::digest(task.task_id.as_bytes()),
-                "waiting for a ready agent",
             );
             if let Some(agent) = record.agent.clone() {
                 self.bridge.record_agent(&mut record, agent);
@@ -3153,10 +3149,10 @@ provider = "claude"
             })
             .await;
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
+            rig.until(|r| r.work(&sent).state.status == Status::Completed)
                 .await;
             let work = rig.work(&sent);
-            let receipt = rig.bridge.host.receipt(&work.status.receipt_id).unwrap();
+            let receipt = rig.bridge.host.receipt(&work.attempt_id.unwrap()).unwrap();
             assert_eq!(receipt.state, wire::ReceiptState::Completed);
             assert_eq!(receipt.sender.as_deref(), Some("host:host"));
             assert_eq!(
@@ -3210,12 +3206,8 @@ provider = "claude"
                 Some(att.as_str())
             );
             rig.enqueue(&sent);
-            rig.until(|r| r.work(&sent).status.state == WorkState::Blocked)
+            rig.until(|r| r.work(&sent).state.to_string() == "delivered (agent not ready)")
                 .await;
-            assert_eq!(
-                rig.work(&sent).status.detail,
-                "waiting for controller to release the lease"
-            );
             assert_eq!(
                 rig.bridge.host.lease_holder(rig.sid.as_str()),
                 Some(att.as_str())
@@ -3235,8 +3227,7 @@ provider = "claude"
                     sessions: &mut rig.sessions,
                 },
             );
-            rig.until(|r| r.work(&sent).status.state == WorkState::Submitted)
-                .await;
+            rig.until(|r| r.work(&sent).state.in_turn()).await;
             assert_eq!(
                 rig.bridge.host.lease_holder(rig.sid.as_str()),
                 rig.bridge.host_work_attachment(),
@@ -3327,7 +3318,6 @@ provider = "claude"
                 workflow_id: sent.workflow_id.clone(),
                 origin,
                 expires_at: sent.expires_at,
-                sender_gone: false,
             },
         )
         .unwrap();
@@ -3375,7 +3365,7 @@ provider = "claude"
             assert_eq!(writes(&rig, "return_grants"), 1);
             assert_eq!(reply(&mut rig, &task, "done", &[]).map(|_| ()), Ok(()));
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
+            rig.until(|r| r.work(&sent).state.status == Status::Completed)
                 .await;
             idle(&mut rig, 300).await;
             let written =
@@ -3386,56 +3376,48 @@ provider = "claude"
             // Nothing changes: nothing is written, pass after pass.
             idle(&mut rig, 800).await;
             assert_eq!(written(&rig), before);
-            let done = rig.work(&sent).status;
-            assert_eq!(
-                (done.state, done.detail.as_str()),
-                (
-                    WorkState::Completed,
-                    crate::runtime::turn_results::REPLY_IS_THE_RESULT
-                )
-            );
+            assert_eq!(rig.work(&sent).state.to_string(), "completed");
         });
     }
 
     /// A task of this host's own (`local`) to the rig's session, written as
-    /// it is in `state` with a receipt no host has; its id.
-    fn insert_task(rig: &LocalRig, state: WorkState, expires_at: u64) -> String {
+    /// it is in `status`, its prompt's receipt one no host has; its id.
+    fn insert_task(rig: &LocalRig, status: Status, expires_at: u64) -> String {
         let mut record = rig.record(&WorkTask {
             expires_at,
             ..rig.task()
         });
-        record.status.state = state;
+        record.state.enter(status);
         insert_record(rig, &record);
         record.task.task_id
     }
 
     /// `record` as it is, in the rig's store.
     fn insert_record(rig: &LocalRig, record: &WorkRecord) {
-        let state = serde_json::to_value(record.status.state).unwrap();
         let store = rig.bridge.work.store.as_ref().unwrap();
         store
             .db
             .execute(
-                "INSERT INTO work(id,record,state) VALUES(?1,?2,?3)",
+                "INSERT INTO work(id,record,status,reason,n,at_ms) VALUES(?1,?2,?3,?4,?5,?6)",
                 rusqlite::params![
                     record.task.task_id,
                     serde_json::to_string(record).unwrap(),
-                    state.as_str().unwrap()
+                    record.state.status.as_str(),
+                    record.state.reason.as_ref().map(Reason::as_text),
+                    record.state.n,
+                    record.state.at,
                 ],
             )
             .unwrap();
     }
 
-    fn stored(rig: &LocalRig, id: &str) -> WorkStatus {
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .work(id)
-            .unwrap()
-            .unwrap()
-            .status
+    fn stored(rig: &LocalRig, id: &str) -> host_work::State {
+        stored_record(rig, id).state
+    }
+
+    /// The task `id`'s status, with its reason in brackets.
+    fn said(rig: &LocalRig, id: &str) -> String {
+        stored(rig, id).to_string()
     }
 
     /// A remote controller (`service:holder`) attached with `control`; its
@@ -3461,15 +3443,15 @@ provider = "claude"
     }
 
     /// Two local tasks of the rig's session: one completed at its turn's
-    /// end under a return grant, one blocked behind a remote controller's
+    /// end under a return grant, one waiting behind a remote controller's
     /// lease.
-    async fn completed_and_blocked(rig: &mut LocalRig) -> (WorkTask, WorkTask) {
+    async fn completed_and_waiting(rig: &mut LocalRig) -> (WorkTask, WorkTask) {
         let done = rig.task();
         rig.enqueue(&done);
         grant(rig, &done);
         rig.until(|r| r.work(&done).turn_id.is_some()).await;
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| r.work(&done).status.state == WorkState::Completed)
+        rig.until(|r| r.work(&done).state.status == Status::Completed)
             .await;
         let att = controller(rig);
         let queued = rig.task();
@@ -3488,32 +3470,28 @@ provider = "claude"
             },
         );
         rig.enqueue(&queued);
-        rig.until(|r| r.work(&queued).status.state == WorkState::Blocked)
+        rig.until(|r| r.work(&queued).state.to_string() == "delivered (agent not ready)")
             .await;
         (done, queued)
     }
 
     /// A device-list write fault (§R9.3) holds the list, fences every
     /// remote principal and `local` in memory, and halts the session
-    /// journal: `local`'s unsettled tasks that are not in a turn fail
-    /// ("sender's authority changed"); a completed one is as it was.
+    /// journal: `local`'s waiting tasks wait on, `host not ready`, and a
+    /// completed one is as it was.
     #[test]
-    fn a_device_list_fault_fails_local_tasks() {
+    fn a_device_list_fault_pauses_local_tasks() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let (done, queued) = completed_and_blocked(&mut rig).await;
-            let completed = rig.work(&done).status;
+            let (done, queued) = completed_and_waiting(&mut rig).await;
+            let completed = rig.work(&done).state;
             device_list_fault(&mut rig);
-            rig.until(|r| r.work(&queued).status.state == WorkState::Failed)
+            rig.until(|r| r.work(&queued).state.to_string() == "delivered (host not ready)")
                 .await;
-            assert_eq!(
-                rig.work(&queued).status.detail,
-                "sender's authority changed"
-            );
             // The completed one is as it was (local work is paused while
             // the list is held: its return grant is looked at no more).
             idle(&mut rig, 300).await;
-            assert_eq!(rig.work(&done).status, completed);
+            assert_eq!(rig.work(&done).state, completed);
         });
     }
 
@@ -3604,19 +3582,18 @@ provider = "claude"
 
     /// A device-list write fault while a completed task's answer waits to
     /// be delivered: the task completed at its turn's end, the delivery of
-    /// its answer queued behind the sender's own running turn. The fault
-    /// fails the delivery as it fails any queued `local` task ("sender's
-    /// authority changed"), so the answer is never pasted into the sender:
-    /// not while the list is held, and not after the restart that ends the
-    /// halt (the list reconciled), with the sender ready and taking local
-    /// prompts again. The return grant, `consumed` when the delivery was
-    /// queued, stays `consumed` through both: the fault fenced `local` in
-    /// memory only (the journal halted first), so the restart brings back
-    /// the control generation the grant was made under, and a consumed
-    /// grant permits no second delivery. The completed task is as it was,
-    /// its answer kept as its reply.
+    /// its answer queued behind the sender's own running turn. The delivery
+    /// waits as any `local` task does (`host not ready`): the answer isn't
+    /// pasted into the sender while the list is held, and is, once, after the
+    /// restart that ends the halt (the list reconciled), once the sender is
+    /// ready. The return grant, `consumed` when the delivery was queued, stays
+    /// `consumed` through both: the fault fenced `local` in memory only (the
+    /// journal halted first), so the restart brings back the control
+    /// generation the grant was made under, and a consumed grant permits no
+    /// second delivery. The completed task is as it was, its answer kept as
+    /// its reply.
     #[test]
-    fn a_device_list_fault_fails_a_completed_tasks_queued_delivery() {
+    fn a_device_list_fault_holds_a_completed_tasks_delivery_until_the_restart() {
         const ANSWER: &str = "THE_ANSWER_OF_THE_TASK";
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
@@ -3653,13 +3630,8 @@ provider = "claude"
                 format!(r#"[{{"type":"text","text":"{ANSWER}"}}]"#),
             )
             .unwrap();
-            rig.until(|r| stored(r, &task).state == WorkState::Completed)
-                .await;
+            rig.until(|r| said(r, &task) == "completed").await;
             let completed = stored(&rig, &task);
-            assert_eq!(
-                completed.detail,
-                crate::runtime::turn_results::ANSWER_IS_THE_REPLY
-            );
             // Its delivery is queued behind the sender's own turn, the
             // grant's one delivery used.
             let reply_row = |r: &LocalRig| {
@@ -3669,12 +3641,10 @@ provider = "claude"
             };
             rig.until(|r| reply_row(r).work_id.is_some()).await;
             let delivery = reply_row(&rig).work_id.unwrap();
-            let delivery_is = |r: &LocalRig, state: WorkState| stored(r, &delivery).state == state;
-            // What the sender's agent was given: never the answer, nor
-            // Atem's line that names the task whose result follows.
+            // How often the sender's agent was given the answer.
             let pasted = |r: &LocalRig| {
                 let input = std::fs::read_to_string(r.fake.join("input")).unwrap_or_default();
-                input.contains(ANSWER) || input.contains(&task)
+                input.matches(ANSWER).count()
             };
             // The grants looked at now, every one of them (as when what
             // they depend on changed): whether they had their look.
@@ -3689,39 +3659,19 @@ provider = "claude"
                     )
                     .unwrap()
             };
-            // When the grant is looked at next (none: only when its task is
-            // written, as once it ended).
-            let grant_due = |r: &LocalRig| -> Option<u64> {
-                let store = r.bridge.work.store.as_ref().unwrap();
-                store
-                    .db
-                    .query_row(
-                        "SELECT due_ms FROM grant_dues WHERE task_id=?1",
-                        [&task],
-                        |row| row.get(0),
-                    )
-                    .ok()
-            };
-            rig.until(|r| delivery_is(r, WorkState::Blocked)).await;
-            assert_eq!(
-                stored(&rig, &delivery).detail,
-                "agent is busy, unavailable or readiness is unknown"
-            );
+            rig.until(|r| said(r, &delivery) == "delivered (agent working)")
+                .await;
             assert_eq!(grant_state(&rig, &task), "consumed");
             let kept = reply_row(&rig);
             assert_eq!(kept.reply.text, ANSWER);
             assert_eq!(kept.work_id.as_deref(), Some(delivery.as_str()));
-            let deadline = results::grant(rig.bridge.work.store.as_ref().unwrap(), &task)
-                .unwrap()
-                .unwrap()
-                .expires_at;
 
-            // The fault: the queued delivery fails as any queued `local`
-            // task does; the grant is as it was (no grant is looked at
-            // while the list is held), and so are the task and its reply.
+            // The fault: the delivery waits as any `local` task does; the
+            // grant is as it was (no grant is looked at while the list is
+            // held), and so are the task and its reply.
             device_list_fault(&mut rig);
-            rig.until(|r| delivery_is(r, WorkState::Failed)).await;
-            assert_eq!(stored(&rig, &delivery).detail, "sender's authority changed");
+            rig.until(|r| said(r, &delivery) == "delivered (host not ready)")
+                .await;
             idle(&mut rig, 300).await;
             assert_ne!(
                 rig.bridge.host.control_gen("local"),
@@ -3731,40 +3681,19 @@ provider = "claude"
             assert!(!grants_looked_at(&mut rig), "local work is paused");
             assert_eq!(grant_state(&rig, &task), "consumed");
             assert_eq!(stored(&rig, &task), completed);
-            assert!(!pasted(&rig));
+            assert_eq!(pasted(&rig), 0);
 
             // The restart, the list reconciled: local work resumes under
             // the control generation the grant was made under.
             restart_reconciled(&mut rig);
             rig.until(|r| !r.bridge.local_attachment().is_empty()).await;
             assert_eq!(rig.bridge.host.control_gen("local"), granted_under);
-            // The sender's own turn ends: it is ready, and takes a local
-            // task's prompt again.
+            // The sender's own turn ends: it is ready, and gets the answer.
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.sessions[&r.sid].chat.status().state == ChatState::Ready)
-                .await;
-            let mut next = rig.task();
-            next.prompt = "AFTER_THE_RESTART".into();
-            rig.enqueue(&next);
-            rig.until(|r| {
-                std::fs::read_to_string(r.fake.join("input"))
-                    .unwrap_or_default()
-                    .contains("AFTER_THE_RESTART")
-            })
-            .await;
-            idle(&mut rig, 500).await;
-            // The grant, looked at again, is live again (its sender runs,
-            // under the generation it was made at): it stays consumed, its
-            // one delivery used, next looked at by its deadline.
+            rig.until(|r| pasted(r) == 1).await;
+            // The grants looked at again: this one stays consumed, its one
+            // delivery used.
             assert!(grants_looked_at(&mut rig));
-            assert_eq!(grant_state(&rig, &task), "consumed");
-            assert_eq!(grant_due(&rig), Some(deadline));
-            idle(&mut rig, 300).await;
-            // The answer was never among the sender's prompts: its
-            // delivery stays failed and no other is queued.
-            assert!(!pasted(&rig));
-            assert!(delivery_is(&rig, WorkState::Failed));
-            assert_eq!(stored(&rig, &delivery).detail, "sender's authority changed");
             assert_eq!(grant_state(&rig, &task), "consumed");
             let kept = reply_row(&rig);
             assert_eq!(kept.reply.text, ANSWER);
@@ -3782,7 +3711,7 @@ provider = "claude"
     fn a_halted_session_journal_pauses_local_tasks() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let (done, queued) = completed_and_blocked(&mut rig).await;
+            let (done, queued) = completed_and_waiting(&mut rig).await;
             let accepted = rig.bridge.host.control_gen("local");
             rig.bridge.host.journal_mut().fail_append_of(1, false);
             let effects = rig.bridge.host.fence_principal("service:other", 0);
@@ -3800,8 +3729,11 @@ provider = "claude"
                 accepted,
                 "fenced in memory"
             );
-            assert_eq!(rig.work(&done).status.state, WorkState::Completed);
-            assert!(!rig.work(&queued).status.state.terminal());
+            assert_eq!(rig.work(&done).state.to_string(), "completed");
+            assert_eq!(
+                rig.work(&queued).state.to_string(),
+                "delivered (host not ready)"
+            );
             // The durable control state, read as the restart reads it.
             let text = std::fs::read_to_string(root.join("runtime/journal/principals")).unwrap();
             let file: Value =
@@ -3813,45 +3745,31 @@ provider = "claude"
         });
     }
 
-    /// A submitted task whose receipt the session host no longer has is of
-    /// unknown outcome, and stops holding its session at its deadline: the
-    /// next task runs, and it stays unresolved.
+    /// A running task whose receipt the session host no longer has: how its
+    /// turn ended isn't known, so it is Paused, `needs a decision`, and its
+    /// agent is free at once: the next task runs. Its expiry ends it no more.
     #[test]
-    fn a_submitted_task_whose_receipt_is_gone_ends() {
+    fn a_running_task_whose_receipt_is_gone_needs_a_decision() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let deadline = host_now().wall_ms + 1_500;
-            let lost = insert_task(&rig, WorkState::Submitted, deadline);
-            rig.until(|r| stored(r, &lost).state == WorkState::OutcomeUnknown)
+            let lost = insert_task(&rig, Status::Consumed, deadline);
+            rig.until(|r| said(r, &lost) == "paused (needs a decision)")
                 .await;
-            assert_eq!(stored(&rig, &lost).detail, details::OUTCOME_NOT_ESTABLISHED);
             let next = rig.task();
             rig.enqueue(&next);
-            rig.until(|r| {
-                r.work(&next).status.detail == "waiting for an earlier task on this session"
-            })
-            .await;
-            rig.until(|r| {
-                std::fs::read_to_string(r.fake.join("input"))
-                    .unwrap_or_default()
-                    .contains("COLLAB_TEST_PROMPT")
-            })
-            .await;
-            let lost = stored(&rig, &lost);
-            assert_eq!(
-                (lost.state, lost.detail.as_str()),
-                (
-                    WorkState::OutcomeUnknown,
-                    details::DEADLINE_PASSED_OUTCOME_UNKNOWN
-                )
-            );
+            rig.until(|r| r.work(&next).state.in_turn()).await;
+            rig.until(|_| host_now().wall_ms > deadline).await;
+            idle(&mut rig, 300).await;
+            assert_eq!(said(&rig, &lost), "paused (needs a decision)");
+            assert_eq!(rig.bridge.tasks_status().unwrap().undecided, 1);
         });
     }
 
     /// A send accepted while its context was still publishing goes on when
-    /// its session ends meanwhile: its tasks are made and run, with their
-    /// return grants ended from the start, and the task completes at its
-    /// turn's end (its answer kept, never delivered).
+    /// its session ends meanwhile: its tasks are made and run, their return
+    /// grants ended at their first look, and the task completes at its turn's
+    /// end (its answer kept, never delivered).
     #[test]
     fn a_context_send_whose_session_ended_still_makes_its_tasks() {
         local_test(async |root| {
@@ -3864,8 +3782,7 @@ provider = "claude"
             origin.target.session_id = SessionId::new().to_string();
             origin.target.process_gen = uuid::Uuid::new_v4().to_string();
             let id = publishing(&rig, origin);
-            rig.until(|r| outbox_detail(r, &id) == "relay unreachable; publication will retry")
-                .await;
+            rig.until(|r| publication_tries(r, &id) > 0).await;
             let (tx, rx) = tokio::sync::oneshot::channel();
             tx.send(Ok(vec![snapshot("the published context")]))
                 .unwrap();
@@ -3875,7 +3792,7 @@ provider = "claude"
                 store.work(&id).unwrap().is_some()
             })
             .await;
-            assert_eq!(grant_state(&rig, &id), "ended", "ended from the start");
+            rig.until(|r| grant_state(r, &id) == "ended").await;
             rig.until(|r| {
                 std::fs::read_to_string(r.fake.join("input"))
                     .unwrap_or_default()
@@ -3883,8 +3800,7 @@ provider = "claude"
             })
             .await;
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| stored(r, &id).state == WorkState::Completed)
-                .await;
+            rig.until(|r| said(r, &id) == "completed").await;
             let store = rig.bridge.work.store.as_ref().unwrap();
             let answer = results::load(&store.db, &id)
                 .unwrap()
@@ -3898,8 +3814,8 @@ provider = "claude"
     }
 
     /// A send whose context was still publishing when `local` lost the
-    /// authority it was accepted under makes no task: its publication is
-    /// refused ("sender's authority changed").
+    /// authority it was accepted under makes no task: it is Cancelled,
+    /// `sender removed`.
     #[test]
     fn a_context_send_under_a_changed_authority_is_refused() {
         local_test(async |root| {
@@ -3907,7 +3823,7 @@ provider = "claude"
             let mut origin = origin_of(&rig);
             origin.control_gen -= 1;
             let id = publishing(&rig, origin);
-            rig.until(|r| outbox_detail(r, &id) == "sender's authority changed")
+            rig.until(|r| sent_state(r, &id) == "cancelled (sender removed)")
                 .await;
             assert_eq!(rows(&rig, "work"), 0);
         });
@@ -3923,7 +3839,7 @@ provider = "claude"
         }];
         let store = rig.bridge.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction().unwrap();
-        crate::runtime::collab::record(&tx, &sent, "publishing", "").unwrap();
+        crate::runtime::collab::record(&tx, &sent, true).unwrap();
         tx.commit().unwrap();
         sent.task_id
     }
@@ -3949,28 +3865,24 @@ provider = "claude"
     }
 
     /// The work pass drops, about once a minute, the payloads of what
-    /// settled a day past its deadline and keeps the record; a task still
-    /// in its turn keeps its payload whatever its deadline.
+    /// finished a day past its deadline and keeps the record; a task that
+    /// waits for a decision keeps its payload whatever its deadline.
     #[test]
     fn the_work_pass_drops_the_payloads_of_settled_records_past_the_retention() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let old = host_now().wall_ms - crate::runtime::host_work::PAYLOAD_RETENTION_MS - 1;
-            // A task in its turn, its deadline (as stored) a day past.
-            let running = rig.task();
-            rig.enqueue(&running);
-            rig.until(|r| r.work(&running).turn_id.is_some()).await;
-            let store = rig.bridge.work.store.as_ref().unwrap();
-            store
-                .db
-                .execute(
-                    "UPDATE work SET record=json_set(record,'$.task.expires_at',?2) WHERE id=?1",
-                    rusqlite::params![running.task_id, old],
-                )
-                .unwrap();
-            // A completed one, as old.
-            let id = insert_task(&rig, WorkState::Completed, old);
-            let ids = [id, running.task_id.clone()];
+            // Both with a deadline a day past.
+            let mut paused = rig.record(&WorkTask {
+                expires_at: old,
+                ..rig.task()
+            });
+            paused.state.set(Reason::Interrupted);
+            insert_record(&rig, &paused);
+            let ids = [
+                insert_task(&rig, Status::Completed, old),
+                paused.task.task_id,
+            ];
             let prompt = |rig: &LocalRig, id: &str| {
                 rig.bridge
                     .work
@@ -3990,73 +3902,43 @@ provider = "claude"
             );
             rig.bridge.work.cleanup = Instant::now();
             idle(&mut rig, 300).await;
-            assert_eq!(prompt(&rig, &ids[0]), "", "settled and past the retention");
-            assert!(!prompt(&rig, &ids[1]).is_empty(), "still in its turn");
+            assert_eq!(prompt(&rig, &ids[0]), "", "finished, past the retention");
+            assert!(!prompt(&rig, &ids[1]).is_empty(), "undecided");
         });
     }
 
-    /// `work_interrupt`, `work_resolve` and `alert_list` as a channel hands
-    /// them to the bridge.
-    fn delegated_requests(host: &HostTarget) -> [hw::Request; 3] {
-        let id = || uuid::Uuid::new_v4().to_string();
-        [
-            hw::Request::WorkInterrupt {
-                v: 1,
-                id: id(),
-                host: host.clone(),
-                task_id: id(),
-                rollback: None,
-            },
-            hw::Request::WorkResolve {
-                v: 1,
-                id: id(),
-                host: host.clone(),
-                task_id: id(),
-                resolution: hw::Resolution::Failed {
-                    detail: "agent exited".into(),
-                },
-            },
-            hw::Request::AlertList {
-                v: 1,
-                id: id(),
-                host: host.clone(),
-                after: None,
-            },
-        ]
-    }
-
-    /// The bridge hands `host.delegated`'s ops to their handlers, after the checks every
-    /// request has (the host triple, the caller's authority):
-    /// `work_interrupt` (Task 27) and `work_resolve` answer a delegated
-    /// task's sender or owner only, so `local` is `forbidden` (their own
-    /// tests are in `delegated/work_interrupt_tests.rs` and
-    /// `delegated/resolve_tests.rs`). `alert_list`, of a feature no welcome
-    /// lists, is `busy`.
+    /// The bridge hands `work_interrupt` to its handler after the checks
+    /// every request has (the host triple, the caller's authority): it
+    /// answers a task's sender or owner only, so `local` is `forbidden` (its
+    /// own tests are in `delegated/work_interrupt_tests.rs`).
     #[test]
-    fn delegated_ops_are_handed_to_delegated() {
+    fn work_interrupt_comes_after_every_requests_checks() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let local = rig.bridge.local_attachment().to_string();
-            let host = rig.bridge.work_host();
-            let ask = |rig: &mut LocalRig, request: &hw::Request| {
+            let ask = |rig: &mut LocalRig, host: &HostTarget| {
+                let id = || uuid::Uuid::new_v4().to_string();
+                let request = hw::Request::Item(items::Request::WorkInterrupt {
+                    v: 1,
+                    id: id(),
+                    host: host.clone(),
+                    task_id: id(),
+                    rollback: None,
+                });
                 rig.bridge.work_request(
                     &local,
-                    request,
+                    &request,
                     &mut Cx {
                         client: &rig.app.astation_client,
                         sessions: &mut rig.sessions,
                     },
                 )
             };
-            let [interrupt, resolve, alerts] = delegated_requests(&host);
-            assert_eq!(ask(&mut rig, &interrupt), Err("forbidden".into()), "local");
-            assert_eq!(ask(&mut rig, &resolve), Err("forbidden".into()), "local");
-            assert_eq!(ask(&mut rig, &alerts), Err("busy".into()));
-            // The checks every request has come first.
+            let host = rig.bridge.work_host();
+            assert_eq!(ask(&mut rig, &host), Err("forbidden".into()), "local");
             let mut other = host.clone();
             other.host_trust_gen += 1;
-            let [stale, ..] = delegated_requests(&other);
-            assert_eq!(ask(&mut rig, &stale), Err("stale_target".into()));
+            assert_eq!(ask(&mut rig, &other), Err("stale_target".into()));
         });
     }
 
@@ -4129,6 +4011,45 @@ provider = "claude"
         )
     }
 
+    /// The status of the item a request was answered with.
+    fn item_state(reply: &ResultBody) -> host_work::State {
+        let ResultBody::Item { item } = reply else {
+            panic!("an item: {reply:?}");
+        };
+        host_work::State {
+            status: item.status(),
+            reason: item.reason().cloned(),
+            n: item.n(),
+            at: item.at(),
+        }
+    }
+
+    /// [`item_state`], its reason in brackets, and its `n`.
+    fn answered(reply: &ResultBody) -> String {
+        let state = item_state(reply);
+        format!("{state} n {}", state.n)
+    }
+
+    /// A request about the task `task_id`.
+    fn query(rig: &LocalRig, task_id: &str) -> hw::Request {
+        hw::Request::Item(items::Request::WorkQuery {
+            v: 1,
+            id: uuid::Uuid::new_v4().to_string(),
+            host: rig.bridge.work_host(),
+            task_id: task_id.into(),
+        })
+    }
+
+    /// The cancel of the task `task_id`.
+    fn cancel(rig: &LocalRig, task_id: &str) -> hw::Request {
+        hw::Request::Item(items::Request::WorkCancel {
+            v: 1,
+            id: uuid::Uuid::new_v4().to_string(),
+            host: rig.bridge.work_host(),
+            task_id: task_id.into(),
+        })
+    }
+
     fn enqueued(req: &hw::Request) -> String {
         match req {
             hw::Request::Enqueue { task, .. } => task.task_id.clone(),
@@ -4140,10 +4061,9 @@ provider = "claude"
     /// admission record with the task, durable before the reply (another
     /// connection reads it then): the sender, its key, the target,
     /// the ops and scope it held, no grant expiry (a native's authority doesn't
-    /// expire) and the device list's seq. The reply is `work`, `queued`. With
-    /// no gate open (no feeds, no channel of the phone's) the task waits
-    /// `blocked`, `revocations not yet checked`, and its admission doesn't
-    /// change.
+    /// expire) and the device list's seq. The reply is the item, Delivered with
+    /// `n` 1. With no gate open (no feeds, no channel of the phone's) the task
+    /// waits, `host not ready`, and its admission doesn't change.
     #[test]
     fn admission_record_freezes_target_grant_and_list_seq() {
         use crate::runtime::delegated::DelegatedSender;
@@ -4183,12 +4103,7 @@ provider = "claude"
             };
             assert_eq!(record.task.target, task.target);
             assert_eq!(record.agent, Some(rig.agent()));
-            let ResultBody::Work { work } = reply else {
-                panic!("a work result: {reply:?}");
-            };
-            assert_eq!(work.state, WorkState::Queued);
-            assert_eq!(work.detail, "waiting for a ready agent");
-            assert_eq!(work, record.status);
+            assert_eq!(answered(&reply), "delivered n 1");
 
             // A retry is the recorded task, its admission as it was.
             let mut retry = req.clone();
@@ -4196,13 +4111,12 @@ provider = "claude"
                 *id = uuid::Uuid::new_v4().to_string();
             }
             assert!(as_phone(&mut rig, &phone, &retry).is_ok());
-            rig.until(|r| {
-                stored_record(r, &task_id).status.detail == details::REVOCATIONS_NOT_YET_CHECKED
-            })
-            .await;
+            rig.until(|r| said(r, &task_id) == "delivered (host not ready)")
+                .await;
             idle(&mut rig, 300).await;
             let after = stored_record(&rig, &task_id);
-            assert_eq!(after.status.state, WorkState::Blocked);
+            assert_eq!(after.state.to_string(), "delivered (host not ready)");
+            assert_eq!(after.state.n, 2, "one change, one step");
             assert_eq!(after.delegated, admission);
             assert!(
                 !std::fs::read_to_string(rig.fake.join("input"))
@@ -4212,63 +4126,9 @@ provider = "claude"
         });
     }
 
-    /// Design I.6.4: a task's `receipt_id` is its current attempt's id: the
-    /// id fixed at enqueue until its first attempt, then the latest
-    /// attempt's, ended or not.
-    #[test]
-    fn work_query_shows_the_current_attempt_id() {
-        use crate::runtime::delegated::attempts::AttemptEnd;
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            let (_, phone) = pin_phone(&mut rig, root);
-            let req = phone_enqueue(&rig, "DELEGATED_TASK_PROMPT");
-            let task_id = enqueued(&req);
-            let ResultBody::Work { work } = as_phone(&mut rig, &phone, &req).unwrap() else {
-                panic!("a work result");
-            };
-            let host = rig.bridge.work_host();
-            let query = |rig: &mut LocalRig, task_id: &str| {
-                let req = hw::Request::WorkQuery {
-                    v: 1,
-                    id: uuid::Uuid::new_v4().to_string(),
-                    host: host.clone(),
-                    task_id: task_id.into(),
-                };
-                match as_phone(rig, &phone, &req).unwrap() {
-                    ResultBody::Work { work } => work,
-                    other => panic!("a work result: {other:?}"),
-                }
-            };
-            assert_eq!(query(&mut rig, &task_id).receipt_id, work.receipt_id);
-            let attempt = |rig: &LocalRig| {
-                let store = rig.bridge.work.store.as_ref().unwrap();
-                let tx = store.immediate().unwrap();
-                let a = store.new_attempt(&tx, &task_id).unwrap();
-                tx.commit().unwrap();
-                a
-            };
-            let first = attempt(&rig);
-            let seen = query(&mut rig, &task_id);
-            assert_eq!(seen.receipt_id, first.attempt_id);
-            assert_eq!(seen.state, WorkState::Queued);
-            {
-                let store = rig.bridge.work.store.as_ref().unwrap();
-                let tx = store.immediate().unwrap();
-                store
-                    .end_attempt(&tx, &task_id, &first.attempt_id, AttemptEnd::NotAdmitted)
-                    .unwrap();
-                tx.commit().unwrap();
-            }
-            assert_eq!(query(&mut rig, &task_id).receipt_id, first.attempt_id);
-            let second = attempt(&rig);
-            assert_ne!(second.attempt_id, first.attempt_id);
-            assert_eq!(query(&mut rig, &task_id).receipt_id, second.attempt_id);
-        });
-    }
-
     /// A retry of a request whose payload was dropped is answered from its
     /// record by its digest, as before the drop: the same `work_enqueue` gets
-    /// the receipt recorded, another content `request_id_reused`.
+    /// the item as recorded, another content `request_id_reused`.
     #[test]
     fn a_retry_after_its_payload_was_dropped_is_deduplicated_by_its_digest() {
         local_test(async |root| {
@@ -4283,15 +4143,11 @@ provider = "claude"
                 task: task.clone(),
             };
             assert!(as_phone(&mut rig, &phone, &enqueue(&task)).is_ok());
-            // It settles before it is dispatched.
-            let cancel = hw::Request::Cancel {
-                v: 1,
-                id: uuid::Uuid::new_v4().to_string(),
-                host: host.clone(),
-                task_id: task.task_id.clone(),
-            };
+            // It is finished before it is dispatched.
+            let cancel = cancel(&rig, &task.task_id);
             assert!(as_phone(&mut rig, &phone, &cancel).is_ok());
             let recorded = as_phone(&mut rig, &phone, &enqueue(&task)).unwrap();
+            assert_eq!(answered(&recorded), "cancelled (by sender) n 2");
             let store = rig.bridge.work.store.as_ref().unwrap();
             let dropped = store
                 .drop_payloads(task.expires_at + crate::runtime::host_work::PAYLOAD_RETENTION_MS)
@@ -4309,10 +4165,10 @@ provider = "claude"
     }
 
     /// A submitted reply that can't be carried to its sender (here its text
-    /// was damaged after it was checked) uses up its one delivery with a
-    /// trace in status, never silently.
+    /// was damaged after it was checked) uses up its one delivery; the reply
+    /// stays readable (`atem message status`).
     #[test]
-    fn an_undeliverable_result_leaves_a_trace() {
+    fn an_undeliverable_result_uses_up_its_grant() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             // The rig's session sends to itself.
@@ -4333,13 +4189,13 @@ provider = "claude"
                     rusqlite::params![id, "bell \u{7}"],
                 )
                 .unwrap();
+            std::fs::write(rig.fake.join("complete"), "").unwrap();
             rig.until(|r| grant_state(r, &id) != "open").await;
-            let trace = "result could not be delivered: context has control characters";
-            rig.until(|r| r.work(&sent).status.detail == trace).await;
+            assert_eq!(said(&rig, &id), "completed");
             let row = results::load(&rig.bridge.work.store.as_ref().unwrap().db, &id)
                 .unwrap()
                 .unwrap();
-            assert_eq!(row.detail, trace);
+            assert_eq!(row.state, results::ReplyState::Submitted);
             assert!(row.work_id.is_none(), "nothing was queued");
             assert_eq!(grant_state(&rig, &id), "consumed");
         });
@@ -4463,19 +4319,14 @@ provider = "claude"
                 ),
             ] {
                 sent.context = vec![snapshot(&text)];
-                let error = rig
-                    .bridge
-                    .collab_accept(&sent, false, &rig.sessions)
-                    .unwrap_err();
+                let error = rig.bridge.collab_accept(&sent, false).unwrap_err();
                 assert_eq!(error.to_string(), problem);
                 assert_eq!(rows(&rig, "counters"), 0, "{problem}");
                 assert_eq!(rows(&rig, "outbox"), 0, "{problem}");
             }
             // The same task without the problem is accepted, and counts once.
             sent.context = vec![snapshot("fits")];
-            rig.bridge
-                .collab_accept(&sent, false, &rig.sessions)
-                .unwrap();
+            rig.bridge.collab_accept(&sent, false).unwrap();
             assert_eq!(counted(&rig, &format!("send:{}", sent.workflow_id)), 1);
             assert_eq!(counted(&rig, &format!("hour:{}", rig.sid)), 1);
             assert_eq!(rows(&rig, "outbox"), 1);
@@ -4617,8 +4468,7 @@ provider = "claude"
             let mut rig = LocalRig::new(root).await;
             let first = rig.task();
             rig.enqueue(&first);
-            rig.until(|r| r.work(&first).status.state == WorkState::Submitted)
-                .await;
+            rig.until(|r| r.work(&first).state.in_turn()).await;
             let mut second = rig.task();
             second.prompt = "QUEUED_BEHIND_THE_FIRST".into();
             rig.enqueue(&second);
@@ -4626,7 +4476,7 @@ provider = "claude"
             std::fs::write(rig.fake.join("complete"), "").unwrap();
             // The queued one waits: nothing is dispatched without a list.
             idle(&mut rig, 500).await;
-            assert!(!rig.work(&second).status.state.terminal());
+            assert_eq!(rig.work(&second).state.status, Status::Delivered);
             assert_eq!(
                 send(&mut rig, send_request("build/host")).unwrap_err(),
                 "collaboration unavailable: collaboration needs a pinned device list: \
@@ -4665,12 +4515,24 @@ provider = "claude"
         }
     }
 
-    fn outbox_detail(rig: &LocalRig, id: &str) -> String {
+    /// How often the publication of the sent item `id`'s context failed.
+    fn publication_tries(rig: &LocalRig, id: &str) -> u32 {
         let store = rig.bridge.work.store.as_ref().unwrap();
         store
             .db
-            .query_row("SELECT detail FROM outbox WHERE id=?1", [id], |r| r.get(0))
+            .query_row("SELECT attempts FROM outbox WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
             .unwrap()
+    }
+
+    /// What this host recorded of the item `id` it sent.
+    fn sent_state(rig: &LocalRig, id: &str) -> String {
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        let row = crate::runtime::collab::sent(&store.db, id).unwrap();
+        row.unwrap()
+            .state
+            .map_or("its task's".into(), |s| s.to_string())
     }
 
     /// Another Claude session in `cwd`, added to the rig's sessions as the
@@ -4729,11 +4591,9 @@ provider = "claude"
         TRACED.lock().unwrap().push(sql.to_string());
     }
 
-    /// Every statement a start (recovery, the reconcile of unknown
-    /// outcomes), the 100 ms passes, the payload pass, a send (one no agent
-    /// matches yet, one that finds its agent) and a reply run on the work
-    /// store
-    /// reads the tables that keep closed records only through an index
+    /// Every statement a start (its recovery), the 100 ms passes, the payload
+    /// pass, a send (one no agent matches yet, one that finds its agent) and a
+    /// reply run on the work store reads the tables that keep closed records only through an index
     /// that leaves them out: no plan scans one, and beside 3000 closed
     /// records no statement takes more VM steps than beside 1000.
     #[test]
@@ -4790,14 +4650,13 @@ provider = "claude"
             // What each of those runs is among them.
             for seen in [
                 "CROSS JOIN launches l",
-                "FROM return_grants g",
+                "FROM return_grants WHERE state='open'",
+                "FROM return_grants WHERE task_id=",
                 "FROM grant_dues WHERE due_ms",
-                "CROSS JOIN work w ON w.id=g.task_id WHERE g.task_id=",
-                "FROM work_waits WHERE due_ms",
-                "FROM work_waits WHERE session_id",
                 "SELECT id FROM outbox WHERE id>=",
                 "FROM outbox WHERE id=",
-                "WHERE state='publishing' AND next_try_ms<=",
+                "FROM outbox\n        WHERE publishing=1 AND next_try_ms<=",
+                "WHERE r.state='publishing' AND r.next_try_ms<=",
                 "CROSS JOIN work w ON w.id=o.id WHERE o.kind='work' ORDER BY",
             ] {
                 assert!(
@@ -4901,10 +4760,10 @@ provider = "claude"
         }
     }
 
-    /// `n` tasks of the rig's session awaiting their result, each with a
-    /// prompt of `prompt` bytes and an open return grant from that session
+    /// `n` tasks of the rig's session Paused with their turn over, each with
+    /// a prompt of `prompt` bytes and an open return grant from that session
     /// (as `collab_accept` records them), an hour before their deadline.
-    fn add_awaiting(rig: &LocalRig, n: usize, prompt: usize) {
+    fn add_paused(rig: &LocalRig, n: usize, prompt: usize) {
         let origin = origin_of(rig);
         let store = rig.bridge.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction().unwrap();
@@ -4914,8 +4773,7 @@ provider = "claude"
                 prompt: "x".repeat(prompt),
                 ..rig.task()
             });
-            record.status.state = WorkState::AwaitingResult;
-            record.status.detail = "reply received; publishing its context".into();
+            record.state.set(Reason::Interrupted);
             record.turn_id = Some("turn-0".into());
             insert_record(rig, &record);
             results::save_grant(
@@ -4925,7 +4783,6 @@ provider = "claude"
                     workflow_id: record.task.workflow_id,
                     origin: origin.clone(),
                     expires_at: record.task.expires_at,
-                    sender_gone: false,
                 },
             )
             .unwrap();
@@ -4946,18 +4803,16 @@ provider = "claude"
         (STEPS.with(std::cell::Cell::get), started.elapsed())
     }
 
-    fn awaiting(rig: &LocalRig) -> i64 {
+    fn paused(rig: &LocalRig) -> i64 {
         rig.bridge
             .work
             .store
             .as_ref()
             .unwrap()
             .db
-            .query_row(
-                "SELECT count(*) FROM work WHERE state='awaiting_result'",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT count(*) FROM work WHERE status='paused'", [], |r| {
+                r.get(0)
+            })
             .unwrap()
     }
 
@@ -4987,12 +4842,12 @@ provider = "claude"
     }
 
     /// Spec section 17, "Scaling": a 100 ms pass where nothing relevant
-    /// changed reads no task awaiting its result and no return grant: beside
+    /// changed reads no task that waits for a decision and no return grant: beside
     /// 4,000 of them (4 KiB prompts) it runs exactly the VM steps it runs
     /// beside 500. A changed input (here: none recorded yet) makes every
     /// grant due, looked at 256 a pass.
     #[test]
-    fn a_pass_where_nothing_changed_does_the_same_work_beside_thousands_of_awaiting_tasks() {
+    fn a_pass_where_nothing_changed_does_the_same_work_beside_thousands_of_paused_tasks() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             // The payload pass (once a minute) is not this pass.
@@ -5002,14 +4857,14 @@ provider = "claude"
             delegated_tests::fresh_manual_clock(&mut rig, &os);
             rig.bridge.work.clock_due = Instant::now() + Duration::from_secs(3600);
             count_store_steps(&rig);
-            add_awaiting(&rig, 500, 4096);
+            add_paused(&rig, 500, 4096);
             drain(&mut rig);
             let fewer: Vec<u64> = (0..3).map(|_| one_pass(&mut rig).0).collect();
-            add_awaiting(&rig, 3500, 4096);
+            add_paused(&rig, 3500, 4096);
             assert!(drain(&mut rig) >= 3500 / 256, "new grants, 256 a pass");
             let more: Vec<u64> = (0..3).map(|_| one_pass(&mut rig).0).collect();
             assert_eq!(fewer, more);
-            assert_eq!(awaiting(&rig), 4000);
+            assert_eq!(paused(&rig), 4000);
             rig.bridge.work.inputs = None;
             let (recheck, _) = one_pass(&mut rig);
             assert!(
@@ -5018,22 +4873,22 @@ provider = "claude"
             );
             assert!(drain(&mut rig) >= 4000 / 256 - 1);
             assert_eq!(one_pass(&mut rig).0, more[0]);
-            assert_eq!(awaiting(&rig), 4000);
+            assert_eq!(paused(&rig), 4000);
         });
     }
 
-    /// Timings of a pass beside 4,096 tasks awaiting their result, with 4 KiB
+    /// Timings of a pass beside 4,096 tasks waiting for a decision, with 4 KiB
     /// and 30 KiB prompts (each with an open return grant). Run in release:
     /// `cargo test --release --bin atem -- --ignored --nocapture pass_timings`.
     #[test]
     #[ignore = "a timing report, not a check"]
-    fn pass_timings_beside_awaiting_tasks() {
+    fn pass_timings_beside_paused_tasks() {
         for prompt in [4 * 1024, 30 * 1024] {
             local_test(async |root| {
                 let mut rig = LocalRig::new(root).await;
                 rig.bridge.work.cleanup = Instant::now() + Duration::from_secs(3600);
                 count_store_steps(&rig);
-                add_awaiting(&rig, 4096, prompt);
+                add_paused(&rig, 4096, prompt);
                 drain(&mut rig);
                 let mut times: Vec<Duration> = (0..21).map(|_| one_pass(&mut rig).1).collect();
                 times.sort();
@@ -5048,7 +4903,7 @@ provider = "claude"
                     draining.push(took);
                 }
                 eprintln!(
-                    "4096 awaiting tasks, {} KiB prompts: pass median {:?}, max {:?}; after an input change {:?}, then {} passes of at most {:?}",
+                    "4096 paused tasks, {} KiB prompts: pass median {:?}, max {:?}; after an input change {:?}, then {} passes of at most {:?}",
                     prompt / 1024,
                     times[10],
                     times[20],
@@ -5062,21 +4917,20 @@ provider = "claude"
 
     /// Records closed long ago, numbered `n` (`closed-<n>`), in every table
     /// that keeps them: settled tasks (of `sessions` in turn), ended grants,
-    /// replies, accepted, refused and expired sends, and launches. None is
-    /// open (`open_records`).
+    /// replies, sends to other hosts, and launches. None is open
+    /// (`open_records`).
     fn add_closed_records(db: &rusqlite::Connection, n: std::ops::Range<usize>, sessions: &[&str]) {
         let tx = db.unchecked_transaction().unwrap();
         for i in n {
             let id = format!("closed-{i}");
-            let settled = ["completed", "failed", "cancelled", "expired"][i % 4];
-            let sent = ["accepted", "refused", "expired"][i % 3];
+            let finished = ["completed", "cancelled"][i % 2];
             let replied = ["submitted", "refused"][i % 2];
             let session = sessions[i % sessions.len()];
             for (sql, state) in [
                 (
-                    "INSERT INTO work(id,record,state)
-                    VALUES(?1,json_object('agent',json_object('session_id',?3)),?2)",
-                    settled,
+                    "INSERT INTO work(id,record,status,n,at_ms)
+                    VALUES(?1,json_object('agent',json_object('session_id',?3)),?2,1,0)",
+                    finished,
                 ),
                 (
                     "INSERT INTO return_grants(task_id,record,state) VALUES(?1,'{}',?2)",
@@ -5088,9 +4942,9 @@ provider = "claude"
                     replied,
                 ),
                 (
-                    "INSERT INTO outbox(id,record,state,detail,next_try_ms,created_ms)
-                    VALUES(?1,'{}',?2,'',0,0)",
-                    sent,
+                    "INSERT INTO outbox(id,record,status,n,at_ms,publishing,created_ms)
+                    VALUES(?1,'{}',?2,1,0,0,0)",
+                    finished,
                 ),
                 ("INSERT INTO launches(id,record) VALUES(?1,?2)", "{}"),
             ] {
@@ -5107,49 +4961,14 @@ provider = "claude"
         tx.commit().unwrap();
     }
 
-    /// A return grant records that its sender is gone only for an early end,
-    /// its task going on: a grant whose task was cancelled doesn't, its
-    /// sender gone or not.
-    #[test]
-    fn a_grant_records_why_it_ended_only_when_it_ended_early() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            let (cancelled, waiting) = (
-                queued_with_grant_of_a_gone_sender(&rig),
-                queued_with_grant_of_a_gone_sender(&rig),
-            );
-            // Sent from here, as `atem message cancel` needs it.
-            sent_from_here(&rig, &cancelled);
-            rig.bridge.collab_cancel(None, &cancelled).unwrap();
-            idle(&mut rig, 300).await;
-            let gone = |id: &str| {
-                assert_eq!(grant_state(&rig, id), "ended");
-                let store = rig.bridge.work.store.as_ref().unwrap();
-                results::grant(store, id).unwrap().unwrap().sender_gone
-            };
-            assert!(!gone(&cancelled));
-            assert!(gone(&waiting));
-        });
-    }
-
-    /// A queued task of the rig's session under the open grant of a session
-    /// that isn't there; its id.
-    fn queued_with_grant_of_a_gone_sender(rig: &LocalRig) -> String {
-        let task = rig.task();
-        rig.enqueue(&task);
-        let mut origin = origin_of(rig);
-        origin.target.session_id = SessionId::new().to_string();
-        grant_from(rig, &task, origin);
-        task.task_id
-    }
-
     /// The task `id` as one sent from here, by the rig's session.
     fn sent_from_here(rig: &LocalRig, id: &str) {
         let mut sent = addressed(rig, Some(origin_of(rig)));
         sent.task_id = id.into();
         let store = rig.bridge.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction().unwrap();
-        crate::runtime::collab::record(&tx, &sent, "accepted", "").unwrap();
+        crate::runtime::collab::record(&tx, &sent, false).unwrap();
+        crate::runtime::collab::accepted(&tx, &sent, true).unwrap();
         tx.commit().unwrap();
     }
 
@@ -5166,7 +4985,7 @@ provider = "claude"
             let task = sent.task_id.clone();
             let first = reply(&mut rig, &task, "the answer", &[]).unwrap();
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
+            rig.until(|r| r.work(&sent).state.status == Status::Completed)
                 .await;
             let retries = |rig: &mut LocalRig| {
                 ["the answer", "another answer"].map(|text| reply(rig, &task, text, &[]))
@@ -5225,8 +5044,8 @@ provider = "claude"
             .unwrap()
     }
 
-    /// `atem message cancel` ends the task's return grant in the same
-    /// transaction, needs the store as a reply or a completion does
+    /// `atem message cancel` ends the task, and its return grant at its next
+    /// look; it needs the store as a reply does
     /// (`collab_store_ready`: refused during a receipt-database fault), and
     /// a write that fails stops hosting until a restart (`work_fail`).
     #[test]
@@ -5236,8 +5055,9 @@ provider = "claude"
             let id = queued_with_grant(&rig);
             rig.bridge.collab_cancel(None, &id).unwrap();
             let task = stored_record(&rig, &id);
-            assert_eq!(task.status.state, WorkState::Cancelled);
-            assert_eq!(grant_state(&rig, &id), "ended", "no pass needed");
+            // The terminal didn't send it.
+            assert_eq!(task.state.to_string(), "cancelled (by owner)");
+            rig.until(|r| grant_state(r, &id) == "ended").await;
 
             let id = queued_with_grant(&rig);
             rig.bridge.work.error = true;
@@ -5246,7 +5066,7 @@ provider = "claude"
                 refused.contains("agent hosting records are unavailable"),
                 "{refused}"
             );
-            assert_eq!(stored_record(&rig, &id).status.state, WorkState::Queued);
+            assert_eq!(said(&rig, &id), "delivered");
             assert_eq!(grant_state(&rig, &id), "open");
             rig.bridge.work.error = false;
 
@@ -5267,11 +5087,10 @@ provider = "claude"
         });
     }
 
-    /// A task whose record can't be read stops no pass and no hosting: a
-    /// waiting one (not JSON, so `work_waits` has no deadline for it) and a
-    /// queued one (an earlier build's, with no admission record) are settled
-    /// once, failed with "record unreadable", their return grants ended, and
-    /// the queue goes on: a local task behind them is dispatched.
+    /// A task whose record can't be read stops no pass and no hosting: one
+    /// that isn't JSON and one with no admission record are Cancelled once,
+    /// `not accepted`, their return grants ended, and the queue goes on: a
+    /// local task behind them is dispatched.
     #[test]
     fn a_task_whose_record_cant_be_read_stops_no_pass() {
         local_test(async |root| {
@@ -5280,7 +5099,7 @@ provider = "claude"
             let queued = queued_with_grant(&rig);
             let db = &rig.bridge.work.store.as_ref().unwrap().db;
             db.execute(
-                "UPDATE work SET state='awaiting_result',record='{not json' WHERE id=?1",
+                "UPDATE work SET status='working',record='{not json' WHERE id=?1",
                 [&waiting],
             )
             .unwrap();
@@ -5289,21 +5108,16 @@ provider = "claude"
                 [&queued],
             )
             .unwrap();
-            let behind = insert_task(&rig, WorkState::Queued, host_now().wall_ms + 60_000);
-            let state = |r: &LocalRig, id: &str| -> String {
-                r.bridge
-                    .work
-                    .store
-                    .as_ref()
-                    .unwrap()
-                    .db
-                    .query_row("SELECT state FROM work WHERE id=?1", [id], |r| r.get(0))
-                    .unwrap()
-            };
-            rig.until(|r| state(r, &behind) == "submitted").await;
+            let behind = insert_task(&rig, Status::Delivered, host_now().wall_ms + 60_000);
+            rig.until(|r| stored(r, &behind).in_turn()).await;
             assert!(!rig.bridge.work.error, "hosting goes on");
             for id in [&waiting, &queued] {
-                assert_eq!(state(&rig, id), "failed");
+                let state = rig.bridge.work.store.as_ref().unwrap().db.query_row(
+                    "SELECT status,reason,n,at_ms FROM work WHERE id=?1",
+                    [id],
+                    |r| host_work::State::read(r, 0),
+                );
+                assert_eq!(state.unwrap().to_string(), "cancelled (not accepted)");
                 assert_eq!(grant_state(&rig, id), "ended");
             }
         });

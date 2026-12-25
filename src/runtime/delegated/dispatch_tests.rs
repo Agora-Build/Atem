@@ -5,8 +5,6 @@
 // local tests (`include!`), beside the rig they share.
 
 use crate::runtime::delegated::SenderStanding;
-use crate::runtime::delegated::attempts::MAX_ATTEMPTS;
-use crate::runtime::delegated::start::Event;
 use crate::runtime::host_clock::os::{OsReading, Synced};
 use crate::session_protocol::membership::r9log::{MAC, TestLog, auth};
 use crate::session_protocol::r9::envelope::{self, Event as Envelope9, Transport};
@@ -103,13 +101,13 @@ fn passes(rig: &mut LocalRig, n: usize) {
     }
 }
 
-/// The task's attempts: (id, end, counted), in order.
-fn attempts(rig: &LocalRig, task_id: &str) -> Vec<(String, Option<String>, bool)> {
+/// The task's attempts: (id, end), in order.
+fn attempts(rig: &LocalRig, task_id: &str) -> Vec<(String, Option<String>)> {
     let db = &rig.bridge.work.store.as_ref().unwrap().db;
     let mut q = db
-        .prepare(r#"SELECT attempt_id,"end",counted FROM attempts WHERE task_id=?1 ORDER BY n"#)
+        .prepare(r#"SELECT attempt_id,"end" FROM attempts WHERE task_id=?1 ORDER BY rowid"#)
         .unwrap();
-    q.query_map([task_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    q.query_map([task_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
         .map(Result::unwrap)
         .collect()
@@ -119,8 +117,7 @@ fn attempts(rig: &LocalRig, task_id: &str) -> Vec<(String, Option<String>, bool)
 /// (designs/messages-and-tasks.md §8).
 async fn complete(rig: &mut LocalRig, task: &str) {
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    rig.until(|r| stored_record(r, task).status.state == WorkState::Completed)
-        .await;
+    rig.until(|r| said(r, task) == "completed").await;
 }
 
 /// A local task (stage 1) on the rig's session, run to its turn's end, and
@@ -132,7 +129,7 @@ async fn local_task_runs(rig: &mut LocalRig, text: &str) {
     rig.enqueue(&sent);
     rig.until(|r| input(r).contains(text)).await;
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
+    rig.until(|r| r.work(&sent).state.status == Status::Completed)
         .await;
     rig.bridge
         .local_input(
@@ -147,7 +144,7 @@ async fn local_task_runs(rig: &mut LocalRig, text: &str) {
 /// Design I.4.2, session-v1 R9.14 items 1 to 3: a delegated task is
 /// submitted under the session host's `host-work` principal, on its
 /// internal attachment (which takes the lease with the prompt), as a fresh
-/// attempt whose id is the task's `receipt_id` now; the receipt carries the
+/// attempt, whose id the task's record names; the receipt carries the
 /// task and the sender; the chat's acceptance journals the turn (the normal
 /// dispatch), and the task follows the receipt to its turn's end (`completed`). The
 /// attempt ended `started`: never submitted again.
@@ -159,14 +156,12 @@ fn delegated_task_dispatches_under_host_work_with_provenance() {
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let req = phone_enqueue(&rig, "DELEGATED_TASK_PROMPT");
         let task = enqueued(&req);
-        let ResultBody::Work { work } = as_phone(&mut rig, &phone, &req).unwrap() else {
-            panic!("a work result");
-        };
+        let answer = as_phone(&mut rig, &phone, &req).unwrap();
+        assert_eq!(answered(&answer), "delivered n 1");
         rig.until(|r| input(r).contains("DELEGATED_TASK_PROMPT"))
             .await;
         let record = stored_record(&rig, &task);
-        let attempt = record.status.receipt_id.clone();
-        assert_ne!(attempt, work.receipt_id, "an attempt's own id");
+        let attempt = record.attempt_id.clone().unwrap();
         assert!(wire::is_uuid_v4(&attempt));
         let receipt = rig
             .bridge
@@ -197,7 +192,7 @@ fn delegated_task_dispatches_under_host_work_with_provenance() {
         );
         assert_eq!(
             attempts(&rig, &task),
-            [(attempt.clone(), Some("started".into()), true)]
+            [(attempt.clone(), Some("started".into()))]
         );
         passes(&mut rig, 3);
         assert_eq!(input(&rig).matches("DELEGATED_TASK_PROMPT").count(), 1);
@@ -221,10 +216,7 @@ fn sender_offline_task_runs() {
         let first = enqueue(&mut rig, &phone, "OFFLINE_FIRST");
         let second = enqueue(&mut rig, &phone, "OFFLINE_SECOND");
         rig.until(|r| input(r).contains("OFFLINE_FIRST")).await;
-        assert_eq!(
-            stored_record(&rig, &second).status.detail,
-            "waiting for an earlier task on this session"
-        );
+        assert_eq!(said(&rig, &second), "delivered (agent working)");
         complete(&mut rig, &first).await;
         rig.until(|r| input(r).contains("OFFLINE_SECOND")).await;
         complete(&mut rig, &second).await;
@@ -234,9 +226,8 @@ fn sender_offline_task_runs() {
 }
 
 /// Condition 2a (design I.4.3): a halted session journal alone (the
-/// device list usable) leaves a delegated task `blocked` until the
-/// restart, `journal halted; restart Atem`; it is never failed, and no
-/// attempt is made.
+/// device list usable) leaves a task waiting until the restart, `host not
+/// ready`; it is never ended, and no attempt is made.
 #[test]
 fn a_halted_journal_alone_blocks() {
     local_test(async |root| {
@@ -255,36 +246,25 @@ fn a_halted_journal_alone_blocks() {
         assert!(rig.bridge.host.journal_halted());
         let task = enqueue(&mut rig, &phone, "HALTED_PROMPT");
         passes(&mut rig, 5);
-        let record = stored_record(&rig, &task);
-        assert_eq!(
-            record.status.state,
-            WorkState::Blocked,
-            "{}",
-            record.status.detail
-        );
-        assert_eq!(record.status.detail, details::JOURNAL_HALTED);
+        assert_eq!(said(&rig, &task), "delivered (host not ready)");
         assert!(attempts(&rig, &task).is_empty());
         assert!(!input(&rig).contains("HALTED_PROMPT"));
     });
 }
 
 /// §11.6 ("Waiting doesn't hold the session"), VII.A test 5: a delegated
-/// task blocked for a closed gate, a hold or a deferred device-list entry
+/// task that waits for a closed gate, a hold or a deferred device-list entry
 /// lets later tasks of other senders, a local one here, run on its session;
 /// once nothing stops it, it runs.
 #[test]
-fn paused_gate_and_deferred_blocked_tasks_dont_hold_the_session() {
+fn a_task_that_waits_on_its_sender_or_the_host_doesnt_hold_the_session() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let (phone, _) = delegated(&mut rig, root, &os, false);
         let task = enqueue(&mut rig, &phone, "WAITING_DELEGATED");
-        let blocked = |rig: &LocalRig, detail: &str| {
-            let r = stored_record(rig, &task);
-            r.status.state == WorkState::Blocked && r.status.detail == detail
-        };
         // The gate closed (no feed, no channel of the phone).
-        rig.until(|r| blocked(r, details::REVOCATIONS_NOT_YET_CHECKED))
+        rig.until(|r| said(r, &task) == "delivered (host not ready)")
             .await;
         local_task_runs(&mut rig, "LOCAL_PAST_THE_GATE").await;
         // Held (a `hold` record, as the feeds will apply one).
@@ -296,7 +276,8 @@ fn paused_gate_and_deferred_blocked_tasks_dont_hold_the_session() {
                 ..SenderStanding::default()
             },
         );
-        rig.until(|r| blocked(r, details::PAUSED)).await;
+        rig.until(|r| said(r, &task) == "delivered (sender on hold)")
+            .await;
         local_task_runs(&mut rig, "LOCAL_PAST_THE_HOLD").await;
         // A deferred device-list entry (its own test carries a real one).
         rig.bridge.start_view().standings.clear();
@@ -306,7 +287,7 @@ fn paused_gate_and_deferred_blocked_tasks_dont_hold_the_session() {
                 until_ms: u64::MAX,
                 on: None,
             });
-        rig.until(|r| blocked(r, details::DEVICE_LIST_UPDATE_PENDING))
+        rig.until(|r| said(r, &task) == "delivered (host not ready)")
             .await;
         local_task_runs(&mut rig, "LOCAL_PAST_THE_DEFERRAL").await;
         assert!(attempts(&rig, &task).is_empty(), "never attempted");
@@ -319,7 +300,7 @@ fn paused_gate_and_deferred_blocked_tasks_dont_hold_the_session() {
 
 /// §11.6 ("One sender's tasks keep their order"): while the phone's first
 /// task waits without holding the session (its gate closed), the phone's
-/// later task waits behind it with the same detail and a local task passes
+/// later task waits behind it with the same reason and a local task passes
 /// both; once the gate opens, the first runs, then the second.
 #[test]
 fn one_senders_tasks_keep_their_order() {
@@ -332,17 +313,14 @@ fn one_senders_tasks_keep_their_order() {
         rig.until(|r| {
             [&first, &second]
                 .iter()
-                .all(|t| stored_record(r, t).status.detail == details::REVOCATIONS_NOT_YET_CHECKED)
+                .all(|t| said(r, t) == "delivered (host not ready)")
         })
         .await;
         local_task_runs(&mut rig, "LOCAL_PAST_BOTH").await;
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
         rig.until(|r| input(r).contains("ORDER_FIRST")).await;
         assert!(!input(&rig).contains("ORDER_SECOND"));
-        assert_eq!(
-            stored_record(&rig, &second).status.detail,
-            "waiting for an earlier task on this session"
-        );
+        assert_eq!(said(&rig, &second), "delivered (agent working)");
         complete(&mut rig, &first).await;
         rig.until(|r| input(r).contains("ORDER_SECOND")).await;
         let text = input(&rig);
@@ -481,8 +459,8 @@ fn channel(
 /// VII.A test 20, design I.5.8 ("Native senders"): with no Station gate
 /// open (this version's: no feeds), the phone's task runs once the phone
 /// holds a channel whose `hello` carriage brought the host up to its own
-/// head; with that channel closed, its next task waits (`revocations not
-/// yet checked`, the session free), and runs again once it reconnects.
+/// head; with that channel closed, its next task waits (`host not ready`,
+/// the session free), and runs again once it reconnects.
 #[test]
 fn native_passes_the_gate_with_a_caught_up_channel() {
     local_test(async |root| {
@@ -491,10 +469,8 @@ fn native_passes_the_gate_with_a_caught_up_channel() {
         let (phone, log) = delegated(&mut rig, root, &os, false);
         r9_link_up(&mut rig);
         let first = enqueue(&mut rig, &phone, "CAUGHT_UP_FIRST");
-        rig.until(|r| {
-            stored_record(r, &first).status.detail == details::REVOCATIONS_NOT_YET_CHECKED
-        })
-        .await;
+        rig.until(|r| said(r, &first) == "delivered (host not ready)")
+            .await;
         let _channel = channel(&mut rig, &log, "ph-1", "dev-phone");
         assert!(
             rig.bridge.r9.native_caught_up(
@@ -512,10 +488,8 @@ fn native_passes_the_gate_with_a_caught_up_channel() {
         // The channel closes: the gate with it.
         envelope_in(&mut rig, &envelope::close("ph-1", None));
         let second = enqueue(&mut rig, &phone, "CAUGHT_UP_SECOND");
-        rig.until(|r| {
-            stored_record(r, &second).status.detail == details::REVOCATIONS_NOT_YET_CHECKED
-        })
-        .await;
+        rig.until(|r| said(r, &second) == "delivered (host not ready)")
+            .await;
         local_task_runs(&mut rig, "LOCAL_WHILE_THE_GATE_IS_CLOSED").await;
         assert!(attempts(&rig, &second).is_empty());
         let _again = channel(&mut rig, &log, "ph-2", "dev-phone");
@@ -527,7 +501,7 @@ fn native_passes_the_gate_with_a_caught_up_channel() {
 /// designs/offline-tasks.md §3.7 in the dispatch: with a native mailbox
 /// announced on the live link and not read to its head, the phone's
 /// caught-up channel no longer opens its gate alone: its channel-sent task
-/// waits `waiting for the Station's mailbox`, never attempted, and a local
+/// waits, `host not ready`, never attempted, and a local
 /// task passes it (it doesn't hold the session); once the native mailbox
 /// is read to its head, it runs.
 #[test]
@@ -540,12 +514,8 @@ fn a_natives_channel_task_waits_for_the_stations_mailbox() {
         station_tells_native(&mut rig, Some((NM_MAILBOX, 0)));
         let _channel = channel(&mut rig, &log, "ph-1", "dev-phone");
         let task = enqueue(&mut rig, &phone, "MAILBOX_WAITS");
-        rig.until(|r| {
-            let status = stored_record(r, &task).status;
-            status.state == WorkState::Blocked
-                && status.detail == details::WAITING_FOR_THE_STATIONS_MAILBOX
-        })
-        .await;
+        rig.until(|r| said(r, &task) == "delivered (host not ready)")
+            .await;
         local_task_runs(&mut rig, "LOCAL_PAST_THE_MAILBOX").await;
         assert!(attempts(&rig, &task).is_empty(), "never attempted");
         assert!(!input(&rig).contains("MAILBOX_WAITS"));
@@ -557,12 +527,11 @@ fn a_natives_channel_task_waits_for_the_stations_mailbox() {
     });
 }
 
-/// designs/offline-tasks.md §3.7: an attempt the start check withdraws for
-/// the native mailbox's part counts toward the attempt limit, as one for a
-/// closed gate does (design I.6.4); the task waits again, and runs once
-/// nothing holds it.
+/// designs/offline-tasks.md §3.7: an attempt the start check refuses since
+/// the native mailbox's part closed is withdrawn with no effect; the task
+/// waits again, and runs with a fresh one once nothing holds it.
 #[test]
-fn a_withdrawal_for_the_stations_mailbox_is_counted() {
+fn an_attempt_withdrawn_for_the_stations_mailbox_is_made_again() {
     use crate::runtime::delegated::gate::NativeMail;
     use crate::runtime::delegated::start::StartTask;
     local_test(async |root| {
@@ -580,7 +549,9 @@ fn a_withdrawal_for_the_stations_mailbox_is_counted() {
         let a = {
             let store = rig.bridge.work.store.as_ref().unwrap();
             let tx = store.immediate().unwrap();
-            let a = store.new_attempt(&tx, &task).unwrap();
+            let a = store
+                .new_attempt(&tx, &mut stored_record(&rig, &task))
+                .unwrap();
             tx.commit().unwrap();
             a
         };
@@ -619,15 +590,15 @@ fn a_withdrawal_for_the_stations_mailbox_is_counted() {
         );
         assert_eq!(
             rig.bridge.start_view().refused(&a.attempt_id),
-            Some(Event::MailboxClosed)
+            Some(Reason::HostNotReady)
         );
         // The next passes read the part again (no Station link: nothing to
-        // wait for): the withdrawal counted, the task runs.
+        // wait for): the task runs.
         rig.until(|r| input(r).contains("WITHDRAWN_FOR_THE_MAILBOX"))
             .await;
         assert_eq!(
             attempts(&rig, &task)[0],
-            (a.attempt_id.clone(), Some("withdrawn".into()), true)
+            (a.attempt_id.clone(), Some("withdrawn".into()))
         );
         complete(&mut rig, &task).await;
     });
@@ -648,20 +619,13 @@ fn native_part(rig: &LocalRig) -> super::delegated_mail_pass::NativePart {
     rig.bridge.native_mail_gate().part
 }
 
-/// The phone's task `task` waits `waiting for the Station's mailbox`,
-/// never attempted, never run.
+/// The phone's task `task` waits, `host not ready`, never attempted, never
+/// run.
 async fn waits_for_the_mailbox(rig: &mut LocalRig, task: &str, prompt: &str) {
-    rig.until(|r| {
-        let status = stored_record(r, task).status;
-        status.state == WorkState::Blocked
-            && status.detail == details::WAITING_FOR_THE_STATIONS_MAILBOX
-    })
-    .await;
+    rig.until(|r| said(r, task) == "delivered (host not ready)")
+        .await;
     passes(rig, 2);
-    assert_eq!(
-        stored_record(rig, task).status.detail,
-        details::WAITING_FOR_THE_STATIONS_MAILBOX
-    );
+    assert_eq!(said(rig, task), "delivered (host not ready)");
     assert!(attempts(rig, task).is_empty(), "never attempted");
     assert!(!input(rig).contains(prompt));
 }
@@ -670,8 +634,7 @@ async fn waits_for_the_mailbox(rig: &mut LocalRig, task: &str, prompt: &str) {
 /// link again over its open socket (no
 /// Station link, its channels served), the Station is still on the socket
 /// and a native mailbox may hold a stop: not known, so a native's task
-/// behind its caught-up channel waits `waiting for the Station's mailbox`,
-/// and after it on the same socket until the Station's `heads` read the
+/// behind its caught-up channel waits, `host not ready`, and after it on the same socket until the Station's `heads` read the
 /// native mailbox again; then it runs.
 async fn re_authentication_holds_a_caught_up_native(root: &Path) {
     use super::delegated_mail_pass::NativePart;
@@ -718,7 +681,7 @@ fn re_authentication_of_the_relay_link_holds_a_caught_up_native() {
 /// announcement (host-work-v1 §11.5 rule 6), so the
 /// Station's `heads` after it lack the native mailbox while the Station
 /// still holds it. They are never read as a drop: a native's task behind
-/// its caught-up channel waits `waiting for the Station's mailbox` however
+/// its caught-up channel waits, `host not ready`, however
 /// many come, until this host's next announcement and `heads` carrying the
 /// native mailbox read to its head; then it runs.
 #[test]
@@ -775,8 +738,7 @@ fn a_fresh_proof_with_no_announcement_keeps_natives_waiting() {
 /// mailbox; the proof's ok, this host's next announcement and the
 /// Station's association `heads` (it hasn't read the announcement yet)
 /// all come before the next pass. Only the association `heads` is after
-/// the announcement: a native's task waits `waiting for the Station's
-/// mailbox` (the stop still on the Station, unread), never "none", until
+/// the announcement: a native's task waits, `host not ready` (the stop still on the Station, unread), never "none", until
 /// the Station's `heads` on taking the announcement.
 #[test]
 fn a_store_heads_read_while_retired_never_counts_after_the_next_announcement() {
@@ -841,8 +803,8 @@ fn a_store_heads_read_while_retired_never_counts_after_the_next_announcement() {
 
 /// The re-review's R4 (the review's M4): the start view closes the
 /// native part until the bridge reads it, and the bridge reads it closed
-/// with no Station link object (before the first link sync): a native's task waits `waiting for
-/// the Station's mailbox`, its Station's gate open, never attempted.
+/// with no Station link object (before the first link sync): a native's
+/// task waits, `host not ready`, its Station's gate open, never attempted.
 #[test]
 fn before_any_link_sync_a_natives_task_waits_for_the_mailbox() {
     use super::delegated_mail_pass::NativePart;
@@ -872,13 +834,9 @@ fn before_any_link_sync_a_natives_task_waits_for_the_mailbox() {
                     },
                 )
                 .unwrap();
-            let status = stored_record(rig, &task).status;
-            (status.state, status.detail)
+            said(rig, &task)
         };
-        let waiting = (
-            WorkState::Blocked,
-            details::WAITING_FOR_THE_STATIONS_MAILBOX.to_string(),
-        );
+        let waiting = "delivered (host not ready)";
         // The start view's default.
         rig.bridge
             .start_view()
@@ -897,8 +855,8 @@ fn before_any_link_sync_a_natives_task_waits_for_the_mailbox() {
 
 /// VII.A test 15, design I.4.3 ("Deferred entries"): the phone's channel
 /// carries a pending `recovery_add` and an entry its subject signed, which
-/// this host defers: every unstarted delegated remote task waits (`device
-/// list update pending`) without holding its session, and a local task
+/// this host defers: every unstarted remote task waits (`host not ready`)
+/// without holding its session, and a local task
 /// runs. Another manager's approval, carried the same way, ends the wait,
 /// and the delegated task runs.
 #[test]
@@ -937,7 +895,7 @@ fn a_deferred_carriage_blocks_every_delegated_remote_task_not_local() {
             rig.bridge.start_view().list.as_ref().unwrap().deferred,
             stop
         );
-        rig.until(|r| stored_record(r, &task).status.detail == details::DEVICE_LIST_UPDATE_PENDING)
+        rig.until(|r| said(r, &task) == "delivered (host not ready)")
             .await;
         // Kept on disk, beside `membership_applied`.
         assert!(root.join("runtime/journal/membership_deferred").is_file());
@@ -973,10 +931,8 @@ fn deadlines_use_the_delegated_clock() {
         let os = ManualOs::at(host_now().wall_ms - 3_600_000);
         let (phone, _) = delegated(&mut rig, root, &os, false);
         let task = enqueue(&mut rig, &phone, "DEADLINE_PROMPT");
-        rig.until(|r| {
-            stored_record(r, &task).status.detail == details::REVOCATIONS_NOT_YET_CHECKED
-        })
-        .await;
+        rig.until(|r| said(r, &task) == "delivered (host not ready)")
+            .await;
         // Its deadline 10 s ahead on `D`, long past on the wall clock.
         let deadline = os.0.lock().unwrap().wall_ms + 10_000;
         assert!(host_now().wall_ms > deadline);
@@ -987,18 +943,13 @@ fn deadlines_use_the_delegated_clock() {
             .store
             .as_ref()
             .unwrap()
-            .save_work(&record)
+            .save_work(&mut record)
             .unwrap();
         passes(&mut rig, 3);
-        assert_eq!(stored_record(&rig, &task).status.state, WorkState::Blocked);
+        assert_eq!(said(&rig, &task), "delivered (host not ready)");
         // `D` reaches it.
         os.pass(10_000);
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::Expired)
-            .await;
-        assert_eq!(
-            stored_record(&rig, &task).status.detail,
-            "expired before submission"
-        );
+        rig.until(|r| said(r, &task) == "cancelled (expired)").await;
         assert!(attempts(&rig, &task).is_empty());
         // `D` two hours on, an hour ahead of the wall clock: a task whose
         // deadline is a minute ahead on the wall clock expires at once.
@@ -1006,7 +957,7 @@ fn deadlines_use_the_delegated_clock() {
         let ahead = enqueue(&mut rig, &phone, "DEADLINE_AHEAD");
         let expires_at = stored_record(&rig, &ahead).task.expires_at;
         assert!(expires_at > host_now().wall_ms);
-        rig.until(|r| stored_record(r, &ahead).status.state == WorkState::Expired)
+        rig.until(|r| said(r, &ahead) == "cancelled (expired)")
             .await;
         // The start check reads the same reading (the pass's `D`).
         assert!(
@@ -1018,15 +969,13 @@ fn deadlines_use_the_delegated_clock() {
     });
 }
 
-/// Design I.6.4, I.4.3: an attempt the start check withdraws for a hold
-/// isn't counted, one withdrawn for another event is; the task takes the
-/// event's state, which beats `too many attempts` (here a revocation's
-/// `cancelled` on the eighth counted end). The attempts are made and
-/// submitted as the dispatch makes them, the view changing in between, as
-/// a record applied there would.
+/// Design I.6.4, I.4.3: an attempt withdrawn at its start leaves its task
+/// what the start check refused it for: a hold's waits, `sender on hold`; a
+/// revocation's is Cancelled, `sender removed`. The attempts are made and
+/// submitted as the dispatch makes them, the view changing in between, as a
+/// record applied there would.
 #[test]
 fn withdrawals_at_the_start_settle_from_the_event() {
-    use crate::runtime::delegated::attempts::AttemptEnd;
     use crate::runtime::delegated::start::StartTask;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -1045,7 +994,9 @@ fn withdrawals_at_the_start_settle_from_the_event() {
         let attempt = |rig: &LocalRig, task: &str| {
             let store = rig.bridge.work.store.as_ref().unwrap();
             let tx = store.immediate().unwrap();
-            let a = store.new_attempt(&tx, task).unwrap();
+            let a = store
+                .new_attempt(&tx, &mut stored_record(rig, task))
+                .unwrap();
             tx.commit().unwrap();
             a
         };
@@ -1091,19 +1042,19 @@ fn withdrawals_at_the_start_settle_from_the_event() {
         submit(&mut rig, &held, &h);
         assert_eq!(
             rig.bridge.start_view().refused(&h.attempt_id),
-            Some(Event::Held)
+            Some(Reason::SenderOnHold)
         );
-        // Seven counted no-effect ends of the other task, then a revocation
-        // between the dispatch of its eighth and the start.
-        for _ in 0..MAX_ATTEMPTS - 1 {
-            let a = attempt(&rig, &revoked);
-            let store = rig.bridge.work.store.as_ref().unwrap();
-            let tx = store.immediate().unwrap();
-            store
-                .end_attempt(&tx, &revoked, &a.attempt_id, AttemptEnd::NotAdmitted)
-                .unwrap();
-            tx.commit().unwrap();
-        }
+        passes(&mut rig, 1);
+        assert_eq!(said(&rig, &held), "delivered (sender on hold)");
+        assert_eq!(
+            attempts(&rig, &held),
+            [(h.attempt_id.clone(), Some("withdrawn".into()))]
+        );
+        // The hold released, then a revocation between the dispatch of the
+        // other task and its start.
+        rig.bridge.start_view().standings.clear();
+        rig.bridge.renew_host_work_leases();
+        let last = attempt(&rig, &revoked);
         rig.bridge.start_view().standings.insert(
             PHONE.into(),
             SenderStanding {
@@ -1111,37 +1062,20 @@ fn withdrawals_at_the_start_settle_from_the_event() {
                 ..SenderStanding::default()
             },
         );
-        // The lease the held attempt took is given back, as the pass does
-        // once host-work has no request open there.
-        rig.bridge.renew_host_work_leases();
-        let last = attempt(&rig, &revoked);
         submit(&mut rig, &revoked, &last);
         assert_eq!(
             rig.bridge.start_view().refused(&last.attempt_id),
-            Some(Event::Revoked)
+            Some(Reason::SenderRemoved)
         );
-        rig.until(|r| stored_record(r, &revoked).status.state == WorkState::Cancelled)
+        rig.until(|r| said(r, &revoked) == "cancelled (sender removed)")
             .await;
         assert_eq!(
-            stored_record(&rig, &revoked).status.detail,
-            details::SENDER_REVOKED
+            attempts(&rig, &revoked),
+            [(last.attempt_id.clone(), Some("withdrawn".into()))]
         );
-        let ends = attempts(&rig, &revoked);
-        assert_eq!(ends.len(), MAX_ATTEMPTS as usize);
-        assert_eq!(
-            ends.last().unwrap(),
-            &(last.attempt_id.clone(), Some("withdrawn".into()), true)
-        );
-        // The hold's withdrawal: not counted (that task is cancelled now
-        // too, by the revocation, before any other attempt).
-        assert_eq!(
-            attempts(&rig, &held),
-            [(h.attempt_id.clone(), Some("withdrawn".into()), false)]
-        );
-        assert_eq!(
-            stored_record(&rig, &held).status.state,
-            WorkState::Cancelled
-        );
+        // The held one too, which never got another attempt.
+        assert_eq!(said(&rig, &held), "cancelled (sender removed)");
+        assert_eq!(attempts(&rig, &held).len(), 1);
         let text = input(&rig);
         assert!(!text.contains("HELD_PROMPT") && !text.contains("REVOKED_PROMPT"));
     });
@@ -1178,8 +1112,8 @@ fn the_start_views_reading_follows_the_clock_with_hosting_off() {
 }
 
 /// Task 19 review M4: a journal that halted earlier in the same pass (the
-/// view still says it didn't) makes no attempt: the task is `blocked`,
-/// `journal halted; restart Atem`, and no counted attempt is spent.
+/// view still says it didn't) makes no attempt: the task waits, `host not
+/// ready`.
 #[test]
 fn a_journal_halted_in_the_pass_makes_no_attempt() {
     local_test(async |root| {
@@ -1224,11 +1158,7 @@ fn a_journal_halted_in_the_pass_makes_no_attempt() {
                 },
             )
             .unwrap();
-        let record = stored_record(&rig, &task);
-        assert_eq!(
-            (record.status.state, record.status.detail.as_str()),
-            (WorkState::Blocked, details::JOURNAL_HALTED)
-        );
+        assert_eq!(said(&rig, &task), "delivered (host not ready)");
         assert!(attempts(&rig, &task).is_empty());
     });
 }
@@ -1263,7 +1193,7 @@ fn a_model_switch_going_holds_a_delegated_task() {
             };
             rig.bridge.delegated_session_blocker(&record, &cx)
         };
-        assert_eq!(blocker(&mut rig), Some("terminal has unsent input"));
+        assert_eq!(blocker(&mut rig), Some(Reason::AgentNotReady));
         passes(&mut rig, 2);
         assert!(!input(&rig).contains("HELD_BY_A_SWITCH"));
     });
@@ -1298,7 +1228,7 @@ fn a_delegated_task_runs_in_any_session() {
             rig.bridge.delegated_session_blocker(record, &cx)
         };
         assert_eq!(blocker(&mut rig, &record), None);
-        let unavailable = Some("target session unavailable");
+        let unavailable = Some(Reason::NoAgentRunning);
         let mut other = record.clone();
         other.agent.as_mut().unwrap().process_gen = uuid::Uuid::new_v4().to_string();
         assert_eq!(blocker(&mut rig, &other), unavailable);

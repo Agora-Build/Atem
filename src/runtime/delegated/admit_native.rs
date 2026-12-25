@@ -765,7 +765,7 @@ impl HostBridge {
     /// a refusal's line.
     fn native_after(&mut self, after: After, cx: &mut Cx) {
         if !after.followups.is_empty() {
-            self.work.followups.extend(after.followups);
+            self.follow_up(after.followups);
             self.effects_pass(cx);
         }
         if let Some(plan) = &after.interrupt

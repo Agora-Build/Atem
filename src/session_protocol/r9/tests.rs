@@ -892,13 +892,12 @@ fn welcome_names_the_display_name_to_native_members() {
 /// The host carries the project entries and a host encryption key
 /// (designs/projects.md §2) and advertises nothing for them: a
 /// welcome after the host carried them lists the features it listed before,
-/// none of `host.delegated`, `host.alerts` or `host.senders` with hosting
-/// off, and nobody is
+/// not `host.senders` with hosting off, and nobody is
 /// fenced (a host principal has no attachments; the host-work effects come
 /// in step 4, design II.3.1 "Crash safety").
 #[test]
 fn welcome_features_unchanged() {
-    const NEVER: [&str; 3] = ["host.delegated", "host.alerts", "host.senders"];
+    use atem_client::session::host_work::SENDERS_FEATURE;
     let mut rig = Rig::new();
     rig.link_up();
     rig.connect("ch-phone", phone());
@@ -910,9 +909,7 @@ fn welcome_features_unchanged() {
     let r8 = crate::session_protocol::revision::FEATURES;
     assert_eq!(&before[..r8.len()], r8);
     assert!(before.iter().any(|f| f == "membership.carry"));
-    for feature in NEVER {
-        assert!(!before.iter().any(|f| f == feature), "{feature}");
-    }
+    assert!(!before.iter().any(|f| f == SENDERS_FEATURE));
     assert_eq!(welcome(&mut rig, "ch-bot").features, before);
     // The Mac connects with the new entries in its hello.
     let host_head = rig.log.log.head();
@@ -941,9 +938,6 @@ fn welcome_features_unchanged() {
     assert_eq!(after.head, client_log.head());
     assert_eq!(rig.m.as_ref().unwrap().head(), client_log.head());
     assert_eq!(after.features, before);
-    for feature in NEVER {
-        assert!(!after.features.iter().any(|f| f == feature), "{feature}");
-    }
     // Nobody was fenced: the phone and the bot are attached as before.
     assert_eq!(rig.engine.status().attachments, 3);
     assert_eq!(rig.rt.host.welcomed_attachments(), 3);
@@ -4199,104 +4193,72 @@ fn the_pairing_copy_is_never_lowered_by_a_running_engine() {
     );
 }
 
-/// `work_interrupt` and `work_resolve` (delegated host-work design I.4.5,
-/// plan Task 17) are host-work ops of `host.delegated`, and `alert_list`
-/// (I.4.6, plan Task 18) of `host.alerts`; no host advertises either feature
-/// in step 3: refused as any host-work op of a feature the host doesn't list
-/// is (`busy`, host-work-v1 §1 and §7, here with the feature named), after
-/// the channel's own authority check and before anything is decoded, so
-/// nothing reaches the runtime's host-work queue.
-mod delegated_work_ops {
+/// `work_interrupt` is a host-work op of `host.work`
+/// (designs/messages-and-tasks.md §4.2): with hosting off refused as every
+/// one is (`busy`, host-work-v1 §7), after the channel's own authority check
+/// and before anything is decoded, so nothing reaches the runtime's
+/// host-work queue.
+mod work_interrupt_op {
     use super::*;
-    use atem_client::session::host_work::{ALERTS_FEATURE, DELEGATED_FEATURE, SENDERS_FEATURE};
+    use atem_client::session::host_work::WORK_FEATURE;
 
     const ID: &str = "aaaaaaaa-0000-4000-8000-0000000000d1";
     const TASK: &str = "aaaaaaaa-0000-4000-8000-0000000000d2";
-    const OPS: [&str; 3] = ["work_interrupt", "work_resolve", "alert_list"];
 
-    /// The request a newer client would send (the client core never sends
-    /// either to a host that didn't advertise the feature), built from the
-    /// channel's welcome.
-    fn message(rig: &mut Rig, handle: &str, op: &str) -> Vec<u8> {
+    /// The request, built from the channel's welcome, handed to the host.
+    fn interrupt(rig: &mut Rig, handle: &str) {
         let w = welcome(rig, handle);
-        let mut data = json!({
-            "v": 1, "id": ID, "op": op,
+        let data = json!({
+            "v": 1, "id": ID, "op": "work_interrupt",
             "host": {
                 "account_id": w.account_id,
                 "atem_device_id": w.atem_device_id,
                 "host_trust_gen": w.host_trust_gen,
             },
+            "task_id": TASK,
         });
-        if op != "alert_list" {
-            data["task_id"] = json!(TASK);
-        }
-        if op == "work_resolve" {
-            data["resolution"] = json!({"kind": "failed", "detail": "agent exited"});
-        }
-        json!({"type": "session", "data": data})
+        let plain = json!({"type": "session", "data": data})
             .to_string()
-            .into_bytes()
-    }
-
-    /// What `handle` got back for `op` handed to the host: exactly one
-    /// message, an error naming the request.
-    fn refusal(rig: &mut Rig, handle: &str, op: &str) -> (String, Option<String>) {
-        let plain = message(rig, handle, op);
+            .into_bytes();
         let (att, authority) = match &rig.engine.chans[handle].phase {
             Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
             _ => panic!("{handle} is open"),
         };
         rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
         rig.pump();
+    }
+
+    /// What `handle` got back: exactly one message, an error naming the
+    /// request.
+    fn refusal(rig: &mut Rig, handle: &str) -> (String, Option<String>) {
+        interrupt(rig, handle);
         let events = rig.events(handle);
-        assert_eq!(events.len(), 1, "{op}: {events:?}");
+        assert_eq!(events.len(), 1, "{events:?}");
         let CEvent::Error(e) = &events[0] else {
             panic!("an error: {events:?}");
         };
-        assert_eq!(e.re.as_deref(), Some(ID), "{op}");
+        assert_eq!(e.re.as_deref(), Some(ID));
         (e.code.clone(), e.detail.clone())
     }
 
-    /// The refusal of `op`: `busy`, naming the feature the op belongs to.
-    fn not_advertised(op: &str) -> (String, Option<String>) {
-        let feature = if op == "alert_list" {
-            ALERTS_FEATURE
-        } else {
-            DELEGATED_FEATURE
-        };
-        ("busy".into(), Some(format!("{feature} is not advertised")))
-    }
-
     #[test]
-    fn host_refuses_unadvertised() {
+    fn refused_with_hosting_off() {
         let mut rig = Rig::new();
         rig.link_up();
         rig.connect("ch-phone", phone());
         rig.advance(1000);
         rig.connect("ch-bot", bot());
-        for handle in ["ch-phone", "ch-bot"] {
-            for feature in [DELEGATED_FEATURE, ALERTS_FEATURE, SENDERS_FEATURE] {
-                assert!(
-                    !welcome(&mut rig, handle)
-                        .features
-                        .iter()
-                        .any(|f| f == feature),
-                    "{feature}"
-                );
-            }
-        }
-        for op in OPS {
-            // A native member holding `control` has the right to a
-            // directed-work op, and the feature isn't there.
-            assert_eq!(
-                refusal(&mut rig, "ch-phone", op),
-                not_advertised(op),
-                "{op}"
-            );
-            // A service without `notify` has no right to it either way
-            // (`alert_list` is for native members: a service never has it).
-            assert_eq!(refusal(&mut rig, "ch-bot", op).0, "forbidden", "{op}");
-        }
+        // A native member holding `control` has the right to the op, and
+        // hosting is off.
+        assert_eq!(
+            refusal(&mut rig, "ch-phone"),
+            (
+                "busy".into(),
+                Some("agent hosting is disabled or busy".into())
+            )
+        );
+        // A service without `notify` has no right to it either way.
+        assert_eq!(refusal(&mut rig, "ch-bot").0, "forbidden");
         // The channels are as they were, and no host-work request, relay
         // message or fence came of it.
         assert_eq!(rig.engine.status().attachments, 2);
@@ -4309,15 +4271,14 @@ mod delegated_work_ops {
         assert!(rig.relay.is_empty());
     }
 
-    /// The welcome lists delegated host work's features while hosting is on
-    /// (they are host-work features: a host lists those only then, §1), and
-    /// never `host.alerts`. Listed, `host.delegated`'s ops are taken:
-    /// decoded, queued for the runtime and answered with what it says;
-    /// `alert_list` is refused, naming its feature, and never queued.
+    /// The welcome lists host work's features while hosting is on, and none
+    /// of them while it is off (host-work-v1 §1). Listed, the op is taken:
+    /// decoded, queued for the runtime and answered with what it says.
     #[test]
-    fn welcome_lists_the_delegated_features_with_hosting_on() {
+    fn taken_with_hosting_on() {
         use atem_client::session::host_work::{
-            INTERRUPT_ROLLBACK_FEATURE, NATIVE_MAIL_FEATURE, TASK_HINTS_FEATURE,
+            INTERRUPT_ROLLBACK_FEATURE, NATIVE_MAIL_FEATURE, REPLY_FEATURE, SENDERS_FEATURE,
+            TASK_HINTS_FEATURE,
         };
         let mut rig = Rig::new();
         rig.link_up();
@@ -4328,52 +4289,38 @@ mod delegated_work_ops {
             rig.connect(&handle, phone());
             let features = welcome(&mut rig, &handle).features;
             for feature in [
-                "host.work",
-                DELEGATED_FEATURE,
+                WORK_FEATURE,
+                REPLY_FEATURE,
+                atem_client::session::attachments::FEATURE,
                 NATIVE_MAIL_FEATURE,
                 INTERRUPT_ROLLBACK_FEATURE,
                 TASK_HINTS_FEATURE,
                 SENDERS_FEATURE,
             ] {
                 assert_eq!(
-                    features.iter().any(|f| f == feature),
-                    hosting,
+                    features.iter().filter(|f| *f == feature).count(),
+                    usize::from(hosting),
                     "{feature}: {features:?}"
                 );
             }
-            assert!(!features.iter().any(|f| f == ALERTS_FEATURE));
         }
         rig.engine.enable_host_work(true);
-        for op in ["work_interrupt", "work_resolve"] {
-            let plain = message(&mut rig, "ch-0", op);
-            let (att, authority) = match &rig.engine.chans["ch-0"].phase {
-                Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
-                _ => panic!("open"),
-            };
-            rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
-        }
-        rig.pump();
+        interrupt(&mut rig, "ch-0");
         assert!(rig.events("ch-0").is_empty(), "queued, not answered");
         let queued = rig.engine.take_host_work();
-        assert_eq!(queued.len(), 2);
-        for q in queued {
-            assert_eq!(q.request.feature(), DELEGATED_FEATURE);
-            let mono = rig.now.mono;
-            rig.engine
-                .host_work_reply(&q.attachment, &q.request, Err("busy".into()), mono);
-            rig.pump();
-            let events = rig.events("ch-0");
-            assert_eq!(
-                Rig::last_error(&events),
-                Some(("busy".into(), None)),
-                "{events:?}"
-            );
-        }
+        assert_eq!(queued.len(), 1);
+        let q = &queued[0];
+        assert_eq!(q.request.feature(), WORK_FEATURE);
+        let mono = rig.now.mono;
+        rig.engine
+            .host_work_reply(&q.attachment, &q.request, Err("busy".into()), mono);
+        rig.pump();
+        let events = rig.events("ch-0");
         assert_eq!(
-            refusal(&mut rig, "ch-0", "alert_list"),
-            not_advertised("alert_list")
+            Rig::last_error(&events),
+            Some(("busy".into(), None)),
+            "{events:?}"
         );
-        assert!(rig.engine.take_host_work().is_empty());
         assert!(rig.relay.is_empty());
     }
 }
@@ -4976,24 +4923,6 @@ mod host_work_ops {
         let mut rig = rig(true);
         let features = welcome(&mut rig, "ch-phone").features;
         assert!(features.iter().any(|f| f == SESSION_MODEL));
-    }
-
-    /// `host.turn_results` (designs/task-results.md §1.2, §1.10): listed
-    /// with the other host-work features, hosting on, never off; it names
-    /// no op.
-    #[test]
-    fn turn_results_is_listed_with_hosting_on() {
-        use atem_client::session::host_work::TURN_RESULTS_FEATURE;
-        let features = welcome(&mut rig(false), "ch-phone").features;
-        assert!(!features.iter().any(|f| f == TURN_RESULTS_FEATURE));
-        let features = welcome(&mut rig(true), "ch-phone").features;
-        assert_eq!(
-            features
-                .iter()
-                .filter(|f| *f == TURN_RESULTS_FEATURE)
-                .count(),
-            1
-        );
     }
 
     /// `host.agent_options` (designs/agent-auth.md §3): listed with hosting

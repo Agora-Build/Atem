@@ -867,8 +867,8 @@ pub(crate) fn commit_in(
         decided.push(decision);
     }
     set_cursor(&tx, t, identity, &page.mailbox_id, page.through)?;
-    // A stop left on the Station holds the gate until a read after a rewind covers its position again. Two
-    // kinds (review finding 1): those an earlier read left there, awaiting
+    // A stop left on the Station holds the gate until a read after a rewind
+    // covers its position again. Two kinds (review finding 1): those an earlier read left there, awaiting
     // this re-read (`skip_inbox`, the highest of them: a page covering it
     // re-read them all; a later page of the same read only moves on), and
     // those this read leaves there (`skip_inbox_now`), which only the next

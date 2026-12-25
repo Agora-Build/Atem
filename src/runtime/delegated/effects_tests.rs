@@ -86,8 +86,6 @@ async fn bot_running(rig: &mut LocalRig, s: &Senders, prompt: &str, start: u64) 
     task
 }
 
-const BEHIND: &str = "waiting for an earlier task on this session";
-
 /// `n` broker ticks as they come: host-work's scheduling passes only when
 /// due (held by [`hold_host_work`], they don't run).
 fn ticks(rig: &mut LocalRig, n: usize) {
@@ -100,8 +98,8 @@ fn ticks(rig: &mut LocalRig, n: usize) {
 }
 
 /// Design I.5.5 step 2, I.5.6 (VII.A test 3, 6): a revoke cancels the
-/// bot's unstarted task in the record's own transaction (`cancelled`,
-/// `sender revoked`), before any pass; a task whose attempt waits
+/// bot's unstarted task in the record's own transaction (`sender removed`),
+/// before any pass; a task whose attempt waits
 /// `accepted` behind another sender's turn isn't settled there: its
 /// attempt is withdrawn after the commit (`withdrawn by the host`), and the
 /// task is cancelled from that withdrawal. The other sender's turn goes on;
@@ -117,19 +115,19 @@ fn revoke_cancels_unstarted_and_withdraws_an_accepted_attempt() {
         let queued = bot_task(&mut rig, &s, "REVOKE_QUEUED", start + HOUR);
         let accepted = bot_task(&mut rig, &s, "REVOKE_ACCEPTED", start + HOUR);
         for task in [&queued, &accepted] {
-            blocked(&mut rig, task, BEHIND).await;
+            waits(&mut rig, task, "agent working").await;
         }
         let attempt = attempt_behind_the_turn(&mut rig, &accepted, "REVOKE_ACCEPTED");
         feed(&mut rig, &s.log, &[&bot_record(&s.log, revoke(false), 2)]);
         // The record's transaction: the unstarted task cancelled; the one
         // with a live attempt not settled.
-        assert_eq!(settled(&rig, &queued), outcome(Event::Revoked));
-        assert_eq!(settled(&rig, &accepted).0, WorkState::Submitting);
-        assert_eq!(attempts(&rig, &accepted), [(attempt.clone(), None, true)]);
+        assert_eq!(said(&rig, &queued), "cancelled (sender removed)");
+        assert_eq!(said(&rig, &accepted), "delivered (agent working)");
+        assert_eq!(attempts(&rig, &accepted), [(attempt.clone(), None)]);
         // After the commit: the attempt withdrawn, the task cancelled from
         // its withdrawal.
         passes(&mut rig, 1);
-        assert_eq!(settled(&rig, &accepted), outcome(Event::Revoked));
+        assert_eq!(said(&rig, &accepted), "cancelled (sender removed)");
         let receipt = rig
             .bridge
             .host
@@ -137,16 +135,13 @@ fn revoke_cancels_unstarted_and_withdraws_an_accepted_attempt() {
             .unwrap();
         assert_eq!(
             (receipt.state, receipt.detail.as_deref()),
-            (
-                wire::ReceiptState::Rejected,
-                Some(details::WITHDRAWN_BY_THE_HOST)
-            )
+            (wire::ReceiptState::Rejected, Some(DETAIL_WITHDRAWN_BY_HOST))
         );
         assert_eq!(
             attempts(&rig, &accepted),
-            [(attempt, Some("withdrawn".into()), true)]
+            [(attempt, Some("withdrawn".into()))]
         );
-        assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
+        assert!(stored(&rig, &running).in_turn());
         complete(&mut rig, &running).await;
         passes(&mut rig, 3);
         let text = input(&rig);
@@ -171,7 +166,7 @@ fn a_task_never_shows_cancelled_while_its_turn_runs() {
         let s = covered_bot(&mut rig, root, &os, start);
         let running = phone_running(&mut rig, &s, "LIVE_PHONE_RUNNING", start).await;
         let task = bot_task(&mut rig, &s, "LIVE_BOT_STARTS", start + HOUR);
-        blocked(&mut rig, &task, BEHIND).await;
+        waits(&mut rig, &task, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &task, "LIVE_BOT_STARTS");
         // Host-work's scheduling held: the phone's turn ends, and the
         // session host starts the bot's attempt on its own.
@@ -185,42 +180,37 @@ fn a_task_never_shows_cancelled_while_its_turn_runs() {
         })
         .await;
         let never_cancelled = |rig: &LocalRig| {
-            assert_ne!(settled(rig, &task).0, WorkState::Cancelled);
+            assert!(!stored(rig, &task).finished());
         };
         feed(&mut rig, &s.log, &[&bot_record(&s.log, revoke(false), 2)]);
         never_cancelled(&rig);
-        assert_eq!(attempts(&rig, &task), [(attempt.clone(), None, true)]);
+        assert_eq!(attempts(&rig, &task), [(attempt.clone(), None)]);
         // The withdrawal finds it started: nothing ends.
         ticks(&mut rig, 3);
         never_cancelled(&rig);
-        assert_eq!(attempts(&rig, &task), [(attempt.clone(), None, true)]);
+        assert_eq!(attempts(&rig, &task), [(attempt.clone(), None)]);
         // Host-work's scheduling back: the task follows its receipt.
         rig.bridge.work.scheduled = Instant::now();
         rig.until(|r| {
             never_cancelled(r);
-            settled(r, &task) == (WorkState::Submitted, "in the agent's turn".into())
+            said(r, &task) == "working"
         })
         .await;
-        assert_eq!(
-            attempts(&rig, &task),
-            [(attempt, Some("started".into()), true)]
-        );
+        assert_eq!(attempts(&rig, &task), [(attempt, Some("started".into()))]);
         assert!(input(&rig).contains("LIVE_BOT_STARTS"));
-        assert_eq!(settled(&rig, &running).0, WorkState::Completed);
+        assert_eq!(said(&rig, &running), "completed");
         complete(&mut rig, &task).await;
     });
 }
 
 /// Design I.5.5 step 3, I.5.7 (VII.A test 3): a revoke with
 /// `interrupt_running` writes, in its own transaction, an interrupt intent
-/// for the bot's started task (reason `revoke`, the revocation's record
-/// id), none for a task whose turn ended (completed) nor for an unstarted
-/// one (cancelled); the next passes interrupt the turn with host authority,
-/// once, and the turn it ended fails its task, `turn interrupted` (not the
-/// deadline's text; designs/task-results.md §1.4).
+/// for the bot's started task, none for a task whose turn ended (completed)
+/// nor for an unstarted one (cancelled); the next passes interrupt the turn
+/// with host authority, once, and the turn it ended cancels its task,
+/// `sender removed`.
 #[test]
 fn revoke_with_interrupt_writes_intents() {
-    use crate::runtime::delegated::intents::IntentReason;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -230,30 +220,14 @@ fn revoke_with_interrupt_writes_intents() {
         complete(&mut rig, &done).await;
         let running = bot_running(&mut rig, &s, "INTERRUPT_RUNNING", start).await;
         let queued = bot_task(&mut rig, &s, "INTERRUPT_QUEUED", start + HOUR);
-        blocked(&mut rig, &queued, BEHIND).await;
+        waits(&mut rig, &queued, "agent working").await;
         let record = bot_record(&s.log, revoke(true), 2);
         feed(&mut rig, &s.log, &[&record]);
-        let stored = intents(&rig, &running);
-        let [intent] = stored.as_slice() else {
-            panic!("one intent: {stored:?}");
-        };
-        assert_eq!(
-            (
-                intent.attempt_id.as_str(),
-                &intent.reason,
-                intent.done_ms.is_some()
-            ),
-            (
-                stored_record(&rig, &running).status.receipt_id.as_str(),
-                &IntentReason::Revoke {
-                    revocation: record.record_id().to_string()
-                },
-                false
-            )
-        );
-        assert!(intents(&rig, &done).is_empty(), "its turn ended");
-        assert!(intents(&rig, &queued).is_empty());
-        assert_eq!(settled(&rig, &queued), outcome(Event::Revoked));
+        assert_eq!(intent(&rig, &running), Some(false));
+        assert_eq!(said(&rig, &running), "working");
+        assert!(intent(&rig, &done).is_none(), "its turn ended");
+        assert!(intent(&rig, &queued).is_none());
+        assert_eq!(said(&rig, &queued), "cancelled (sender removed)");
         assert_eq!(escs(&rig), 0, "nothing acted before the commit's followups");
         passes(&mut rig, 2);
         escs_delivered(&mut rig, 1).await;
@@ -261,11 +235,9 @@ fn revoke_with_interrupt_writes_intents() {
         passes(&mut rig, 3);
         assert_eq!(escs(&rig), 1, "once per turn");
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| settled(r, &running).0 == WorkState::Failed)
+        rig.until(|r| said(r, &running) == "cancelled (sender removed)")
             .await;
-        assert_eq!(settled(&rig, &running).1, "turn interrupted");
-        rig.until(|r| intents(r, &running)[0].done_ms.is_some())
-            .await;
+        rig.until(|r| intent(r, &running) == Some(true)).await;
         assert_eq!(escs(&rig), 1);
     });
 }
@@ -286,15 +258,15 @@ fn a_later_interrupt_record_writes_intents_once() {
         let running = bot_running(&mut rig, &s, "LATER_INTERRUPT", start).await;
         feed(&mut rig, &s.log, &[&bot_record(&s.log, revoke(false), 2)]);
         passes(&mut rig, 3);
-        assert!(intents(&rig, &running).is_empty());
+        assert!(intent(&rig, &running).is_none());
         assert_eq!(escs(&rig), 0);
-        assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
+        assert!(stored(&rig, &running).in_turn());
         let interrupt = ControlAction::InterruptRunning;
         let first = bot_record(&s.log, interrupt, 3);
         feed(&mut rig, &s.log, &[&first]);
         assert_eq!(
-            intents(&rig, &running).len(),
-            1,
+            intent(&rig, &running),
+            Some(false),
             "in the record's transaction"
         );
         passes(&mut rig, 2);
@@ -303,24 +275,24 @@ fn a_later_interrupt_record_writes_intents_once() {
         // Served again, and another record for the same revocation.
         feed(&mut rig, &s.log, &[&first]);
         feed(&mut rig, &s.log, &[&bot_record(&s.log, interrupt, 4)]);
-        assert_eq!(intents(&rig, &running).len(), 1);
+        assert_eq!(rows(&rig, "intents"), 1);
         passes(&mut rig, 3);
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1);
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| settled(r, &running).0 == WorkState::Failed)
+        rig.until(|r| said(r, &running) == "cancelled (sender removed)")
             .await;
         assert_eq!(escs(&rig), 1);
     });
 }
 
-/// Design I.5.5 step 4, I.6.4 (VII.A test 5): a hold puts the bot's
-/// unstarted task in `blocked`, `paused`, in the record's transaction; one
-/// whose attempt waits `accepted` behind the phone's turn is withdrawn
-/// after the commit, not counted, and paused too. A release lets both run
-/// again (`queued` at its commit), before their deadline, each in turn.
+/// Design I.5.5 step 4, I.6.4 (VII.A test 5): a hold keeps the bot's
+/// unstarted task Delivered, `sender on hold`, from the record's
+/// transaction; one whose attempt waits `accepted` behind the phone's turn
+/// is withdrawn after the commit, and held too. A release lets both run
+/// again, before their deadline, each in turn.
 #[test]
-fn hold_blocks_paused_and_release_resumes() {
+fn a_hold_keeps_tasks_delivered_and_a_release_lets_them_run() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -330,7 +302,7 @@ fn hold_blocks_paused_and_release_resumes() {
         let first = bot_task(&mut rig, &s, "HOLD_FIRST", start + HOUR);
         let second = bot_task(&mut rig, &s, "HOLD_SECOND", start + HOUR);
         for task in [&first, &second] {
-            blocked(&mut rig, task, BEHIND).await;
+            waits(&mut rig, task, "agent working").await;
         }
         let withdrawn = attempt_behind_the_turn(&mut rig, &second, "HOLD_SECOND");
         feed(
@@ -338,14 +310,13 @@ fn hold_blocks_paused_and_release_resumes() {
             &s.log,
             &[&bot_record(&s.log, ControlAction::Hold, 2)],
         );
-        assert_eq!(settled(&rig, &first), outcome(Event::Held));
-        assert_eq!(settled(&rig, &second).0, WorkState::Submitting);
+        assert_eq!(said(&rig, &first), "delivered (sender on hold)");
+        assert_eq!(said(&rig, &second), "delivered (agent working)");
         passes(&mut rig, 1);
-        assert_eq!(settled(&rig, &second), outcome(Event::Held));
+        assert_eq!(said(&rig, &second), "delivered (sender on hold)");
         assert_eq!(
             attempts(&rig, &second),
-            [(withdrawn.clone(), Some("withdrawn".into()), false)],
-            "a hold's withdrawal isn't counted"
+            [(withdrawn.clone(), Some("withdrawn".into()))]
         );
         feed(
             &mut rig,
@@ -353,26 +324,22 @@ fn hold_blocks_paused_and_release_resumes() {
             &[&bot_record(&s.log, ControlAction::Release, 3)],
         );
         for task in [&first, &second] {
-            assert_eq!(
-                settled(&rig, task),
-                (WorkState::Queued, "waiting for a ready agent".into()),
-                "released at its commit"
-            );
+            waits(&mut rig, task, "agent working").await;
         }
         complete(&mut rig, &running).await;
         run(&mut rig, &first, "HOLD_FIRST").await;
         run(&mut rig, &second, "HOLD_SECOND").await;
         let ends = attempts(&rig, &second);
         assert_eq!(ends.len(), 2);
-        assert_eq!(ends[0], (withdrawn, Some("withdrawn".into()), false));
-        assert_eq!((ends[1].1.as_deref(), ends[1].2), (Some("started"), true));
+        assert_eq!(ends[0], (withdrawn, Some("withdrawn".into())));
+        assert_eq!(ends[1].1.as_deref(), Some("started"));
     });
 }
 
 /// Design I.5.5 step 4, host-work-v1 §11.1 rule 6 (VII.A test 5): hold,
 /// release, a later hold; the first release served again at a later
 /// position is a replay: it lifts nothing (its record already counted), so
-/// the bot's task stays `paused` and never runs, the phone's turn ended.
+/// the bot's task stays held and never runs, the phone's turn ended.
 #[test]
 fn a_replayed_release_after_a_later_hold_is_ignored() {
     local_test(async |root| {
@@ -382,29 +349,29 @@ fn a_replayed_release_after_a_later_hold_is_ignored() {
         let s = covered_bot(&mut rig, root, &os, start);
         let running = phone_running(&mut rig, &s, "REPLAY_PHONE_RUNNING", start).await;
         let task = bot_task(&mut rig, &s, "REPLAY_BOT", start + HOUR);
-        blocked(&mut rig, &task, BEHIND).await;
+        waits(&mut rig, &task, "agent working").await;
         feed(
             &mut rig,
             &s.log,
             &[&bot_record(&s.log, ControlAction::Hold, 2)],
         );
-        assert_eq!(settled(&rig, &task), outcome(Event::Held));
+        assert_eq!(said(&rig, &task), "delivered (sender on hold)");
         // Issued after the hold (O1), kept to be served again.
         let release = bot_record(&s.log, ControlAction::Release, 3);
         feed(&mut rig, &s.log, &[&release]);
-        assert_eq!(settled(&rig, &task).0, WorkState::Queued);
+        waits(&mut rig, &task, "agent working").await;
         feed(
             &mut rig,
             &s.log,
             &[&bot_record(&s.log, ControlAction::Hold, 4)],
         );
-        assert_eq!(settled(&rig, &task), outcome(Event::Held));
+        assert_eq!(said(&rig, &task), "delivered (sender on hold)");
         feed(&mut rig, &s.log, &[&release]);
-        assert_eq!(settled(&rig, &task), outcome(Event::Held), "a replay");
+        assert_eq!(said(&rig, &task), "delivered (sender on hold)", "a replay");
         assert!(rig.bridge.start_view().standings[BOT].held);
         complete(&mut rig, &running).await;
         passes(&mut rig, 5);
-        assert_eq!(settled(&rig, &task), outcome(Event::Held));
+        assert_eq!(said(&rig, &task), "delivered (sender on hold)");
         assert!(attempts(&rig, &task).is_empty());
         assert!(!input(&rig).contains("REPLAY_BOT"));
     });
@@ -412,9 +379,9 @@ fn a_replayed_release_after_a_later_hold_is_ignored() {
 
 /// Design I.5.5 step 4, §11.6 "Waiting doesn't hold the session" (VII.A
 /// test 5): the bot's attempt waits `accepted` behind the phone's turn when
-/// the hold lands; it is withdrawn at once and the task paused, so it holds
+/// the hold lands; it is withdrawn at once and the task held, so it holds
 /// the session no longer: once the turn ends, the phone's next task and a
-/// local task run on it, the bot's task still paused.
+/// local task run on it, the bot's task still held.
 #[test]
 fn a_held_task_doesnt_hold_another_senders_or_a_local_task() {
     local_test(async |root| {
@@ -424,7 +391,7 @@ fn a_held_task_doesnt_hold_another_senders_or_a_local_task() {
         let s = covered_bot(&mut rig, root, &os, start);
         let running = phone_running(&mut rig, &s, "HELD_PHONE_RUNNING", start).await;
         let held = bot_task(&mut rig, &s, "HELD_BOT", start + HOUR);
-        blocked(&mut rig, &held, BEHIND).await;
+        waits(&mut rig, &held, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &held, "HELD_BOT");
         let phone = s.phone.clone();
         let next = phone_task(&mut rig, &phone, "HELD_PHONE_NEXT", start + HOUR);
@@ -434,21 +401,18 @@ fn a_held_task_doesnt_hold_another_senders_or_a_local_task() {
             &[&bot_record(&s.log, ControlAction::Hold, 2)],
         );
         passes(&mut rig, 1);
-        assert_eq!(settled(&rig, &held), outcome(Event::Held));
-        assert_eq!(
-            attempts(&rig, &held),
-            [(attempt, Some("withdrawn".into()), false)]
-        );
+        assert_eq!(said(&rig, &held), "delivered (sender on hold)");
+        assert_eq!(attempts(&rig, &held), [(attempt, Some("withdrawn".into()))]);
         complete(&mut rig, &running).await;
         run(&mut rig, &next, "HELD_PHONE_NEXT").await;
         local_task_runs(&mut rig, "LOCAL_PAST_THE_HELD_TASK").await;
-        assert_eq!(settled(&rig, &held), outcome(Event::Held));
+        assert_eq!(said(&rig, &held), "delivered (sender on hold)");
         assert!(!input(&rig).contains("HELD_BOT"));
     });
 }
 
 /// Design I.5.5 step 5, I.1.3: a service no feed covers has nobody to say
-/// whether it is revoked. Its tasks wait, `revocations not yet checked`, and
+/// whether it is revoked. Its tasks wait, `host not ready`, and
 /// it can cancel them; a `cover` opens its gate, for the tasks it had too.
 #[test]
 fn an_uncovered_services_tasks_wait_for_its_cover() {
@@ -462,23 +426,23 @@ fn an_uncovered_services_tasks_wait_for_its_cover() {
         rig.bridge.work.controls_stood_in = false;
         rig.bridge.start_view().standings.clear();
         feed(&mut rig, &s.log, &[]);
-        let waits = bot_task(&mut rig, &s, "COVER_WAITS", start + HOUR);
+        let waiting = bot_task(&mut rig, &s, "COVER_WAITS", start + HOUR);
         let cancelled = bot_task(&mut rig, &s, "COVER_CANCELLED", start + HOUR);
-        for task in [&waits, &cancelled] {
-            blocked(&mut rig, task, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        for task in [&waiting, &cancelled] {
+            waits(&mut rig, task, "host not ready").await;
         }
         local_task_runs(&mut rig, "LOCAL_PAST_THE_UNCOVERED").await;
         let bot = s.bot.clone();
         assert_eq!(
-            status(ask(&mut rig, &bot, Q::Cancel(&cancelled))).state,
-            WorkState::Cancelled
+            status(ask(&mut rig, &bot, Q::Cancel(&cancelled))).to_string(),
+            "cancelled (by sender)"
         );
         feed(
             &mut rig,
             &s.log,
             &[&bot_record(&s.log, ControlAction::Cover, 1)],
         );
-        run(&mut rig, &waits, "COVER_WAITS").await;
+        run(&mut rig, &waiting, "COVER_WAITS").await;
         assert!(!input(&rig).contains("COVER_CANCELLED"));
     });
 }
@@ -509,12 +473,12 @@ async fn browser_tasks(rig: &mut LocalRig, browser: &Authority, start: u64) -> (
     let running = phone_task(rig, browser, "BROWSER_RUNNING", start + BROWSER_MS);
     turn_journaled(rig, &running, "BROWSER_RUNNING").await;
     let queued = phone_task(rig, browser, "BROWSER_QUEUED", start + BROWSER_MS);
-    blocked(rig, &queued, BEHIND).await;
+    waits(rig, &queued, "agent working").await;
     (running, queued)
 }
 
 /// designs/messages-and-tasks.md §6: a `revoke_grant` ends the browser
-/// grant's waiting task, `cancelled`, `sender revoked`, as a service's
+/// grant's waiting task, Cancelled, `sender removed`, as a service's
 /// `revoke` does; its running turn goes on, and completes its task.
 #[test]
 fn a_revoked_grants_waiting_task_ends_and_its_running_one_goes_on() {
@@ -529,11 +493,11 @@ fn a_revoked_grants_waiting_task_ends_and_its_running_one_goes_on() {
         let (running, queued) = browser_tasks(&mut rig, &browser, start).await;
         let (_, frame) = phone.revoke_grant(&grant_id, 1).unwrap();
         envelope_in(&mut rig, &envelope::frame("phone-1", &frame));
-        rig.until(|r| settled(r, &queued) == outcome(Event::Revoked))
+        rig.until(|r| said(r, &queued) == "cancelled (sender removed)")
             .await;
         passes(&mut rig, 3);
-        assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
-        assert!(intents(&rig, &running).is_empty());
+        assert!(stored(&rig, &running).in_turn());
+        assert!(intent(&rig, &running).is_none());
         complete(&mut rig, &running).await;
         assert!(!input(&rig).contains("BROWSER_QUEUED"));
     });
@@ -541,8 +505,8 @@ fn a_revoked_grants_waiting_task_ends_and_its_running_one_goes_on() {
 
 /// designs/messages-and-tasks.md §6, §10: a device-list entry that removes a
 /// browser grant's issuer, or takes its `control`, ends the grant's waiting
-/// task at once, `cancelled`, `sender revoked`, and interrupts its running
-/// turn.
+/// task at once, Cancelled, `sender removed`, and its running one with its
+/// turn interrupted.
 #[test]
 fn a_browsers_tasks_end_with_its_issuers_control() {
     for removed in [true, false] {
@@ -560,13 +524,12 @@ fn a_browsers_tasks_end_with_its_issuers_control() {
             };
             carry(&mut rig, &s.log, entry);
             passes(&mut rig, 1);
-            assert_eq!(settled(&rig, &queued), outcome(Event::Removed));
-            intent_of_entry(&rig, &running, s.log.log.head().seq);
+            assert_eq!(said(&rig, &queued), "cancelled (sender removed)");
+            assert_eq!(intent(&rig, &running), Some(false));
             escs_delivered(&mut rig, 1).await;
             turn_interrupted(&mut rig, &running).await;
-            rig.until(|r| settled(r, &running).0 == WorkState::Failed)
+            rig.until(|r| said(r, &running) == "cancelled (sender removed)")
                 .await;
-            assert_eq!(settled(&rig, &running).1, "turn interrupted");
             assert!(!input(&rig).contains("BROWSER_QUEUED"));
         });
     }
@@ -574,7 +537,7 @@ fn a_browsers_tasks_end_with_its_issuers_control() {
 
 /// designs/messages-and-tasks.md §6, host-work-v1 §11.2: a browser grant
 /// queries its own tasks, reads their replies and cancels one that waits; it
-/// interrupts a turn only with the op `interrupt`, and resolves none.
+/// interrupts a turn only with the op `interrupt`.
 /// Another grant of the same native's, holding `interrupt` too, does
 /// nothing with them.
 #[test]
@@ -589,10 +552,7 @@ fn a_browser_grant_acts_on_its_own_tasks_only() {
         let (_, other) = phones_browser(&mut s, &BROWSER_OPS_INTERRUPT);
         let (running, queued) = browser_tasks(&mut rig, &browser, start).await;
         for task in [&running, &queued] {
-            assert_eq!(
-                status(ask(&mut rig, &browser, Q::Query(task))).task_id,
-                *task
-            );
+            assert!(ask(&mut rig, &browser, Q::Query(task)).is_ok());
             for q in [
                 Q::Query(task),
                 Q::Reply(task),
@@ -604,12 +564,8 @@ fn a_browser_grant_acts_on_its_own_tasks_only() {
         }
         assert_eq!(ask(&mut rig, &browser, Q::Interrupt(&running)), forbidden());
         assert_eq!(
-            oo_resolve(&mut rig, &browser, &running, "resolved").1,
-            forbidden()
-        );
-        assert_eq!(
-            status(ask(&mut rig, &browser, Q::Cancel(&queued))).state,
-            WorkState::Cancelled
+            status(ask(&mut rig, &browser, Q::Cancel(&queued))).to_string(),
+            "cancelled (by sender)"
         );
         complete(&mut rig, &running).await;
         assert!(!reply_text(ask(&mut rig, &browser, Q::Reply(&running))).is_empty());
@@ -702,15 +658,7 @@ fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)>
     let png = b"\x89PNG\r\n\x1a\nREVOKED_SENDERS_ATTACHMENT_BYTES_0123456789";
     vec![
         ("work_enqueue", enqueue),
-        (
-            "work_query",
-            hw::Request::WorkQuery {
-                v: 1,
-                id: id(),
-                host: host.clone(),
-                task_id: task.into(),
-            },
-        ),
+        ("work_query", query(rig, task)),
         (
             "attachment_put",
             hw::Request::AttachmentPut {
@@ -836,8 +784,8 @@ fn a_revoked_senders_requests_are_refused_and_its_attachments_fenced() {
         );
         assert!(rig.bridge.work.pending.is_empty(), "no launch reserved");
         assert_eq!(
-            status(ask(&mut rig, &mac, Q::Query(&task))).state,
-            WorkState::Cancelled,
+            status(ask(&mut rig, &mac, Q::Query(&task))).to_string(),
+            "cancelled (sender removed)",
             "the owner reads it"
         );
         // After the commit: the §H fence, its channel closed after
@@ -930,39 +878,27 @@ fn a_damaged_control_state_answers_every_service_request_busy() {
     });
 }
 
-/// Ledger carry (attribution): a revoke's intent and a deadline's share an
-/// attempt; the Esc is the first pending one's (the revoke's), and only it
-/// records the turn it reached, so the turn it ended reads `turn
-/// interrupted`, never the deadline's `interrupted at deadline`.
+/// designs/messages-and-tasks.md §6: a task ends for the first cause that
+/// stopped it. Its turn, interrupted by a revoke, still runs when its expiry
+/// comes: one Esc, and `sender removed`, never `expired`.
 #[test]
-fn a_turn_a_revoke_interrupted_reads_turn_interrupted_beside_a_deadline_intent() {
-    use crate::runtime::delegated::intents::IntentReason;
+fn the_first_cause_that_stops_a_turn_is_its_tasks_reason() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = covered_bot(&mut rig, root, &os, start);
         let running = bot_running(&mut rig, &s, "SHARED_TURN", start).await;
-        commit_intent(
-            &rig,
-            &running,
-            IntentReason::Revoke {
-                revocation: "rec-1".into(),
-            },
-        );
-        commit_intent(&rig, &running, IntentReason::Deadline);
+        feed(&mut rig, &s.log, &[&bot_record(&s.log, revoke(true), 2)]);
+        commit_expiry(&rig, &running);
         passes(&mut rig, 2);
         escs_delivered(&mut rig, 1).await;
         settle(&mut rig).await;
         passes(&mut rig, 2);
-        let stored = intents(&rig, &running);
-        assert_eq!(stored.len(), 2);
-        assert!(stored[0].delivered_turn.is_some(), "the revoke's Esc");
-        assert_eq!(stored[1].delivered_turn, None, "not the deadline's");
+        assert_eq!(rows(&rig, "intents"), 1);
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| settled(r, &running).0 == WorkState::Failed)
+        rig.until(|r| said(r, &running) == "cancelled (sender removed)")
             .await;
-        assert_eq!(settled(&rig, &running).1, "turn interrupted");
         assert_eq!(escs(&rig), 1);
     });
 }
@@ -1001,7 +937,7 @@ fn a_new_identity_drops_what_the_old_stores_records_asked() {
         rig.bridge.work.followups.push(Followup::Withdraw {
             task_id: "t".into(),
             attempt_id: "a".into(),
-            then: Event::Held,
+            then: Reason::SenderOnHold,
         });
         rig.bridge
             .r9
@@ -1018,37 +954,33 @@ fn a_new_identity_drops_what_the_old_stores_records_asked() {
     });
 }
 
-/// PR 11 setup review note 4 (design I.3.3's "awaiting_result,
-/// outcome_unknown" column): a revoke with `interrupt_running` leaves the
-/// bot's task awaiting its result (its reply's context still publishing
-/// as its turn ended, designs/task-results.md §1.5) and its task of unknown
-/// outcome as they are, writing no intent for either (their turn ended, or
-/// none can be tied to them), so no acknowledgment can count one; the owner
-/// still reads both, the bot neither.
+/// A revoke with `interrupt_running` stops what the bot has in a turn and
+/// leaves its Paused task whose turn is over (`interrupted`) for a person to
+/// decide: a task Working while its reply's context publishes has no turn
+/// left to interrupt, and is Cancelled at once. The owner still reads both,
+/// the bot neither.
 #[test]
-fn a_revoke_leaves_awaiting_and_unknown_outcomes_alone() {
+fn a_revoke_leaves_a_task_paused_with_its_turn_over_alone() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = covered_bot(&mut rig, root, &os, start);
-        let awaiting = bot_running(&mut rig, &s, "REVOKE_LEAVES_AWAITING", start).await;
-        end_awaiting(&mut rig, &awaiting, "REVOKE_LEAVES_REPLY").await;
-        let template = stored_record(&rig, &awaiting);
-        let [unknown] = unknown_outcomes(&rig, &template, BOT, 1)
-            .try_into()
-            .unwrap();
+        let paused = bot_running(&mut rig, &s, "REVOKE_LEAVES_PAUSED", start).await;
+        turn_interrupted(&mut rig, &paused).await;
+        rig.until(|r| said(r, &paused) == "paused (interrupted)")
+            .await;
+        let before = escs(&rig);
+        let publishing = bot_running(&mut rig, &s, "REVOKE_ENDS_PUBLISHING", start).await;
+        end_awaiting(&mut rig, &publishing, "REVOKE_ENDS_REPLY").await;
         feed(&mut rig, &s.log, &[&bot_record(&s.log, revoke(true), 2)]);
+        rig.until(|r| said(r, &publishing) == "cancelled (sender removed)")
+            .await;
         passes(&mut rig, 3);
-        assert!(intents(&rig, &awaiting).is_empty());
-        assert!(intents(&rig, &unknown).is_empty());
-        assert_eq!(settled(&rig, &awaiting).0, WorkState::AwaitingResult);
-        assert_eq!(
-            settled(&rig, &unknown),
-            (WorkState::OutcomeUnknown, details::AGENT_EXITED.into())
-        );
+        assert_eq!(said(&rig, &paused), "paused (interrupted)");
+        assert_eq!(escs(&rig), before);
         let (mac, bot) = (s.mac.clone(), s.bot.clone());
-        for task in [&awaiting, &unknown] {
+        for task in [&publishing, &paused] {
             assert!(ask(&mut rig, &mac, Q::Query(task)).is_ok(), "the owner");
             assert_eq!(ask(&mut rig, &bot, Q::Query(task)), forbidden());
         }
@@ -1398,10 +1330,9 @@ fn a_revoke_fences_a_live_service_once() {
 /// Review m5 (design I.5.5 step 4, I.6.4): the runtime dies after a hold's
 /// record committed and before the bridge withdrew the bot's attempt
 /// waiting `accepted`. The restart withdraws it (`withdrawn at recovery`),
-/// and it still isn't counted: the hold's cause was written with the
-/// record. The task waits `paused`.
+/// and the task waits, `sender on hold`.
 #[test]
-fn a_holds_withdrawal_stays_uncounted_across_a_crash() {
+fn a_holds_withdrawal_is_made_after_a_crash() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -1409,7 +1340,7 @@ fn a_holds_withdrawal_stays_uncounted_across_a_crash() {
         let s = covered_bot(&mut rig, root, &os, start);
         phone_running(&mut rig, &s, "CRASH_PHONE_RUNNING", start).await;
         let task = bot_task(&mut rig, &s, "CRASH_HELD", start + HOUR);
-        blocked(&mut rig, &task, BEHIND).await;
+        waits(&mut rig, &task, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &task, "CRASH_HELD");
         feed(
             &mut rig,
@@ -1420,75 +1351,9 @@ fn a_holds_withdrawal_stays_uncounted_across_a_crash() {
         rig.bridge.work.followups.clear();
         restart(&mut rig, root, &os, false, true);
         passes(&mut rig, 2);
-        assert_eq!(
-            attempts(&rig, &task),
-            [(attempt, Some("withdrawn".into()), false)]
-        );
-        assert_eq!(settled(&rig, &task), outcome(Event::Held));
+        assert_eq!(attempts(&rig, &task), [(attempt, Some("withdrawn".into()))]);
+        assert_eq!(said(&rig, &task), "delivered (sender on hold)");
         assert!(!input(&rig).contains("CRASH_HELD"));
-    });
-}
-
-/// The bot's task with its attempt waiting `accepted` behind the phone's
-/// turn, then a hold and a release in one page (the hold's withdrawal asks
-/// nothing: it was lifted at once): the task and its attempt.
-async fn held_and_released(
-    rig: &mut LocalRig,
-    s: &Senders,
-    prompt: &str,
-    start: u64,
-) -> (String, String) {
-    phone_running(rig, s, &format!("{prompt}_PHONE"), start).await;
-    let task = bot_task(rig, s, prompt, start + HOUR);
-    blocked(rig, &task, BEHIND).await;
-    let attempt = attempt_behind_the_turn(rig, &task, prompt);
-    let hold = bot_record(&s.log, ControlAction::Hold, 2);
-    let release = bot_record(&s.log, ControlAction::Release, 3);
-    feed(rig, &s.log, &[&hold, &release]);
-    (task, attempt)
-}
-
-/// Review N2 (ruling T35d): a release lifts the hold's not-counted mark on
-/// the principal's live attempts in its transaction, so a later withdrawal
-/// of one of them, for another cause (here its grant narrowed), is counted.
-#[test]
-fn a_release_makes_a_later_withdrawal_count_again() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let mut s = covered_bot(&mut rig, root, &os, start);
-        let (task, attempt) = held_and_released(&mut rig, &s, "RELEASED_NARROWED", start).await;
-        passes(&mut rig, 1);
-        assert_eq!(attempts(&rig, &task), [(attempt.clone(), None, true)]);
-        narrowed_off(&mut rig, &mut s);
-        rig.until(|r| settled(r, &task).0 == WorkState::Failed)
-            .await;
-        assert_eq!(
-            attempts(&rig, &task),
-            [(attempt, Some("withdrawn".into()), true)]
-        );
-    });
-}
-
-/// Review N2 across a restart: after a hold and its release, the runtime
-/// dies before the bridge saw the attempt again; the restart's withdrawal
-/// (`withdrawn at recovery`) is counted.
-#[test]
-fn a_release_makes_a_withdrawal_at_recovery_count() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let s = covered_bot(&mut rig, root, &os, start);
-        let (task, attempt) = held_and_released(&mut rig, &s, "RELEASED_CRASH", start).await;
-        rig.bridge.work.followups.clear();
-        restart(&mut rig, root, &os, false, true);
-        passes(&mut rig, 2);
-        assert_eq!(
-            attempts(&rig, &task),
-            [(attempt, Some("withdrawn".into()), true)]
-        );
     });
 }
 
@@ -1886,12 +1751,12 @@ async fn a_pre_cover_task(rig: &mut LocalRig, s: &Senders, start: u64) -> (Strin
     r9_link_up(rig);
     service_hello(rig, &s.log, "bot-1", "svc-bot").unwrap();
     let busy = phone_running(rig, s, "PHONE_BUSY", start).await;
-    let waits = bot_task(rig, s, "PRE_COVER", start + HOUR);
-    blocked(rig, &waits, details::REVOCATIONS_NOT_YET_CHECKED).await;
+    let waiting = bot_task(rig, s, "PRE_COVER", start + HOUR);
+    waits(rig, &waiting, "host not ready").await;
     envelope_in(rig, &envelope::close("bot-1", Some("client_gone")));
     passes(rig, 1);
     assert!(!attached(rig, BOT));
-    (busy, waits)
+    (busy, waiting)
 }
 
 /// The pre-cover task doesn't run and doesn't hold the session: the phone's
@@ -1926,7 +1791,7 @@ fn a_revoke_ends_a_channelless_services_pre_cover_task() {
         );
         passes(&mut rig, 2);
         assert_eq!(rig.bridge.host.control_gen(BOT), before + 1);
-        assert_eq!(settled(&rig, &waits), outcome(Event::Revoked));
+        assert_eq!(said(&rig, &waits), "cancelled (sender removed)");
         the_phone_goes_on(&mut rig, &s, &busy, start).await;
     });
 }
@@ -1972,7 +1837,7 @@ fn a_revokes_fence_lost_to_a_crash_is_written_at_the_next_load() {
         // later task); its `heads` tell no native mailbox again.
         no_native_mailbox(&mut rig);
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
-        assert_eq!(settled(&rig, &waits), outcome(Event::Revoked));
+        assert_eq!(said(&rig, &waits), "cancelled (sender removed)");
         the_phone_goes_on(&mut rig, &s, &busy, start).await;
         // Once: another start writes no fence more.
         restart(&mut rig, root, &os, false, true);

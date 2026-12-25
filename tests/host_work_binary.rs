@@ -521,14 +521,15 @@ fn ask_approval(fake: &std::path::Path, request: &Value) {
     std::fs::rename(&tmp, fake.join("ask-1.json")).unwrap();
 }
 fn work(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
-    dev.request(r, json!({"op":"work_query","host":host(),"task_id":tid}))["result"]["work"].clone()
+    dev.request(r, json!({"op":"work_query","host":host(),"task_id":tid}))["result"]["item"].clone()
 }
 
+/// Waits until task `tid` is `expected`, as its sender reads it.
 fn wait_state(dev: &mut Dev, r: &mut Router, tid: &Value, expected: &str) -> Value {
     let deadline = Instant::now() + WAIT;
     loop {
         let status = work(dev, r, tid);
-        if status["state"] == expected {
+        if status["status"] == expected {
             return status;
         }
         assert!(Instant::now() < deadline, "expected {expected}: {status}");
@@ -536,38 +537,46 @@ fn wait_state(dev: &mut Dev, r: &mut Router, tid: &Value, expected: &str) -> Val
     }
 }
 
-fn wait_detail(dev: &mut Dev, r: &mut Router, tid: &Value, expected: &str) {
+/// Waits until task `tid` is Delivered with `reason`, as its sender reads it.
+fn waits(dev: &mut Dev, r: &mut Router, tid: &Value, reason: &str) {
     let deadline = Instant::now() + WAIT;
     loop {
         let status = work(dev, r, tid);
-        if status["state"] == "blocked"
-            && status["detail"]
-                .as_str()
-                .unwrap_or_default()
-                .contains(expected)
-        {
+        if status["status"] == "delivered" && status["reason"] == reason {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "expected blocked for {expected}: {status}"
+            "expected delivered ({reason}): {status}"
         );
         std::thread::sleep(Duration::from_millis(40));
     }
 }
 
-/// Task `tid`'s status as `runtime/host-work.sqlite` stores it (whether
-/// or not its sender may still read it).
-fn stored(rig: &Rig, tid: &Value) -> Value {
-    stored_work(rig, tid)["status"].clone()
+/// Task `tid`'s status and reason (`""`: none) as
+/// `runtime/host-work.sqlite` stores them (whether or not its sender may
+/// still read it).
+fn stored(rig: &Rig, tid: &Value) -> (String, String) {
+    host_work_db(rig)
+        .query_row(
+            "SELECT status,coalesce(reason,'') FROM work WHERE id=?1",
+            [tid.as_str().unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
 }
 
-/// The task's whole record, as the host-work store keeps it.
-fn stored_work(rig: &Rig, tid: &Value) -> Value {
+/// The host-work store.
+fn host_work_db(rig: &Rig) -> rusqlite::Connection {
     let db =
         rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
-    let record: String = db
+    db
+}
+
+/// The task's record, as the host-work store keeps it.
+fn stored_work(rig: &Rig, tid: &Value) -> Value {
+    let record: String = host_work_db(rig)
         .query_row(
             "SELECT record FROM work WHERE id=?1",
             [tid.as_str().unwrap()],
@@ -577,10 +586,9 @@ fn stored_work(rig: &Rig, tid: &Value) -> Value {
     serde_json::from_str::<Value>(&record).unwrap()
 }
 
-fn wait_stored(rig: &Rig, tid: &Value, state: &str, detail: &str) {
+fn wait_stored(rig: &Rig, tid: &Value, status: &str, reason: &str) {
     within("the stored task", || {
-        let status = stored(rig, tid);
-        status["state"] == state && status["detail"] == detail
+        stored(rig, tid) == (status.into(), reason.into())
     });
 }
 
@@ -665,7 +673,7 @@ fn agent_run(fake: &Path, n: u32, args: &[&str]) -> Value {
 
 /// A task from a service (not a local agent) takes `atem message reply`
 /// from its target session; another session's reply is refused. The reply
-/// is its result at its turn's end (designs/task-results.md §1.8). Nobody
+/// is its answer at its turn's end (designs/messages-and-tasks.md §8). Nobody
 /// completes a task from the sender's side: `atem message complete` is no
 /// command.
 #[test]
@@ -712,14 +720,7 @@ fn a_service_task_takes_a_reply_from_its_target_session_only() {
             .contains("was not sent to this session"),
         "{intruder}"
     );
-    let deadline = Instant::now() + WAIT;
-    while work(&mut dev, &mut r, &first["task_id"])["detail"] != "in the agent's turn" {
-        assert!(
-            Instant::now() < deadline,
-            "the task's turn was never stored"
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    wait_state(&mut dev, &mut r, &first["task_id"], "working");
     let reply = agent_run(
         &rig.fake,
         1,
@@ -735,10 +736,6 @@ fn a_service_task_takes_a_reply_from_its_target_session_only() {
     );
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     let status = wait_state(&mut dev, &mut r, &first["task_id"], "completed");
-    assert_eq!(
-        status["detail"], "turn done; the agent's reply is the result",
-        "{status}"
-    );
     let retry = agent_run(
         &rig.fake,
         2,
@@ -1402,11 +1399,7 @@ fn a_pause_outlives_a_broker_restart_but_never_its_turn() {
     });
     let tag = tag_in(&last_paste(&rig)).unwrap();
     // The runtime saw the agent take it: the turn runs.
-    let deadline = Instant::now() + WAIT;
-    while work(&mut sender, &mut r, &t["task_id"])["detail"] != "in the agent's turn" {
-        assert!(Instant::now() < deadline, "the turn never began");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_state(&mut sender, &mut r, &t["task_id"], "working");
     drop((r, sender, viewer));
     rig.restart();
     let mut r = Router::new(&rig.astation);
@@ -1445,8 +1438,8 @@ fn a_pause_outlives_a_broker_restart_but_never_its_turn() {
     assert!(!serde_json::to_string(&seen).unwrap().contains(&tag));
 }
 
-/// A dispatch whose terminal pause can't be written waits ("waiting to
-/// record the prompt's terminal pause"), pastes nothing and leaves no tag
+/// A dispatch whose terminal pause can't be written waits (`agent not
+/// ready`; runtime.log says why), pastes nothing and leaves no tag
 /// or pause behind; once it can, the attempt that pastes draws its own tag
 /// after the task's input is fixed, and records exactly that one.
 #[test]
@@ -1467,12 +1460,11 @@ fn a_dispatch_that_cannot_record_its_pause_waits_and_leaves_nothing() {
     std::fs::create_dir_all(&pause).unwrap();
     let t = long_task(&launch, "Framed task that must wait");
     enqueue(&mut sender, &mut r, &t);
-    wait_detail(
-        &mut sender,
-        &mut r,
-        &t["task_id"],
-        "waiting to record the prompt's terminal pause",
-    );
+    waits(&mut sender, &mut r, &t["task_id"], "agent not ready");
+    // (The agent just launched reads `agent not ready` too, before it is.)
+    within("the refused pause in runtime.log", || {
+        runtime_log(&rig).contains("waiting to record the prompt's terminal pause")
+    });
     std::thread::sleep(Duration::from_millis(300));
     assert!(!input(&rig).contains("Framed task that must wait"));
     assert_eq!(std::fs::read_to_string(&tags).unwrap_or_default(), "");
@@ -1486,7 +1478,7 @@ fn a_dispatch_that_cannot_record_its_pause_waits_and_leaves_nothing() {
 }
 
 /// A dispatch whose framing tag can't be recorded (after its pause was)
-/// waits ("waiting to record the prompt's framing tag"), pastes nothing and
+/// waits (`agent not ready`; runtime.log says why), pastes nothing and
 /// leaves no pause behind: the pause file goes back to what was held.
 #[test]
 fn a_dispatch_that_cannot_record_its_tag_waits_and_leaves_nothing() {
@@ -1506,12 +1498,11 @@ fn a_dispatch_that_cannot_record_its_tag_waits_and_leaves_nothing() {
     std::fs::create_dir_all(&tags).unwrap();
     let t = long_task(&launch, "Framed task whose tag must wait");
     enqueue(&mut sender, &mut r, &t);
-    wait_detail(
-        &mut sender,
-        &mut r,
-        &t["task_id"],
-        "waiting to record the prompt's framing tag",
-    );
+    waits(&mut sender, &mut r, &t["task_id"], "agent not ready");
+    // (The agent just launched reads `agent not ready` too, before it is.)
+    within("the refused tag in runtime.log", || {
+        runtime_log(&rig).contains("waiting to record the prompt's framing tag")
+    });
     std::thread::sleep(Duration::from_millis(300));
     assert!(!input(&rig).contains("Framed task whose tag must wait"));
     // Every pass tries again: it writes its attempt's pause, fails on the
@@ -1617,8 +1608,8 @@ fn a_turn_that_outlasts_its_tasks_deadline_stays_paused() {
         ));
     }
     assert_eq!(
-        work(&mut sender, &mut r, &short["task_id"])["detail"],
-        "in the agent's turn"
+        work(&mut sender, &mut r, &short["task_id"])["status"],
+        "working"
     );
     assert!(
         frames_in(&during).is_empty(),
@@ -1662,7 +1653,7 @@ fn a_turn_that_outlasts_its_tasks_deadline_stays_paused() {
     let first = user(&seen, "Framed task that outlasts its deadline");
     let second = user(&seen, "Second framed task");
     let binding = viewer.read(&sid);
-    let receipt = stored(&rig, &short["task_id"])["receipt_id"].clone();
+    let receipt = stored_work(&rig, &short["task_id"])["attempt_id"].clone();
     for (page, selector, value) in [
         ("p-before", "before", second["messageId"].clone()),
         ("p-turn", "turn_id", first["turnId"].clone()),
@@ -1798,11 +1789,7 @@ fn a_pause_ends_a_day_after_its_dispatch_on_both_clocks() {
     within("the prompt pasted", || {
         input(&rig).contains("Framed task held for a day")
     });
-    let deadline = Instant::now() + WAIT;
-    while work(&mut sender, &mut r, &t["task_id"])["detail"] != "in the agent's turn" {
-        assert!(Instant::now() < deadline, "the turn never began");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_state(&mut sender, &mut r, &t["task_id"], "working");
     let quiet = viewer_frames(&mut viewer, &mut r, &sid, &pg, Duration::from_millis(1_500));
     assert!(frames_in(&quiet).is_empty(), "frames mid-turn: {quiet:?}");
     r.close(&viewer.handle);
@@ -1862,8 +1849,8 @@ fn sender_text_cannot_pass_for_atems_own_lines() {
     );
     let t = task(&launch, &text);
     assert_eq!(
-        enqueue(&mut dev, &mut r, &t)["result"]["work"]["state"],
-        "queued"
+        enqueue(&mut dev, &mut r, &t)["result"]["item"]["status"],
+        "delivered"
     );
     within("the service's prompt", || {
         last_paste(&rig).contains("after a line separator")
@@ -1922,14 +1909,7 @@ fn task_in_its_turn(rig: &Rig, r: &mut Router, dev: &mut Dev, text: &str) -> Val
             .unwrap_or_default()
             .contains(text)
     });
-    let deadline = Instant::now() + WAIT;
-    while work(dev, r, &t["task_id"])["detail"] != "in the agent's turn" {
-        assert!(
-            Instant::now() < deadline,
-            "the task's turn was never stored"
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    wait_state(dev, r, &t["task_id"], "working");
     t
 }
 
@@ -1948,9 +1928,9 @@ fn result_id_of(run: &Value) -> String {
 /// The sender of a task reads the reply its agent submitted with
 /// `reply_query` (feature `host.reply`), with the authority `work_query`
 /// needs, and so does the owner; reading it changes nothing. The reply is the
-/// task's result at its turn's end (designs/task-results.md §1.8): the
-/// status names it. `work_complete` is answered as a request the core
-/// can't read (`invalid_request`, nothing recorded).
+/// task's answer at its turn's end (designs/messages-and-tasks.md §8).
+/// `work_complete` is answered as a request the core can't read
+/// (`invalid_request`, nothing recorded).
 #[test]
 fn a_service_reads_its_tasks_reply_with_reply_query() {
     let rig = Rig::new("claude");
@@ -1990,16 +1970,9 @@ fn a_service_reads_its_tasks_reply_with_reply_query() {
     assert!(reply["submitted_at"].as_u64().unwrap() > 0, "{reply}");
     assert_eq!(reply["digest"].as_str().unwrap().len(), 64, "{reply}");
     // A reply is not a completion: the turn's end is, the reply its
-    // result.
+    // answer.
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     let status = wait_state(&mut dev, &mut r, tid, "completed");
-    assert_eq!(
-        status["detail"], "turn done; the agent's reply is the result",
-        "{status}"
-    );
-    let named: Value = serde_json::from_str(status["result"]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(named["digest"], reply["digest"], "{status}");
-    assert_eq!(named["result_id"], reply["result_id"], "{status}");
     // The same reply, every time it is asked for.
     assert_eq!(
         reply_query(&mut dev, &mut r, tid)["result"]["reply"],
@@ -2082,14 +2055,7 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
     let sent = task(&launch, "Review the payload contract");
     enqueue(&mut dev, &mut r, &sent);
     let tid = sent["task_id"].clone();
-    let deadline = Instant::now() + WAIT;
-    while work(&mut dev, &mut r, &tid)["detail"] != "in the agent's turn" {
-        assert!(
-            Instant::now() < deadline,
-            "the task's turn was never stored"
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    wait_state(&mut dev, &mut r, &tid, "working");
     let run = agent_run(
         &rig.fake,
         1,
@@ -2103,10 +2069,6 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
     assert_eq!(run["code"], 0, "{run}");
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     let completed = wait_state(&mut dev, &mut r, &tid, "completed");
-    assert_eq!(
-        completed["detail"], "turn done; the agent's reply is the result",
-        "{completed}"
-    );
     let reply = reply_query(&mut dev, &mut r, &tid)["result"]["reply"].clone();
     assert_eq!(reply["text"], "the payload reply", "{reply}");
     assert_eq!(reply["dropped"], false, "{reply}");
@@ -2151,7 +2113,7 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
     );
     // Retries are answered from the records.
     let replay = enqueue(&mut dev, &mut r, &sent);
-    assert_eq!(replay["result"]["work"], completed, "{replay}");
+    assert_eq!(replay["result"]["item"], completed, "{replay}");
     let mut changed = sent.clone();
     changed["prompt"] = json!("Review another contract");
     assert_eq!(
@@ -2159,19 +2121,8 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
         "request_id_reused"
     );
     // The stored task kept everything but its prompt and context text.
-    let db =
-        rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
-    let record: Value = db
-        .query_row(
-            "SELECT record FROM work WHERE id=?1",
-            [tid.as_str().unwrap()],
-            |row| row.get::<_, String>(0),
-        )
-        .map(|text| serde_json::from_str(&text).unwrap())
-        .unwrap();
+    let record = stored_work(&rig, &tid);
     assert_eq!(record["task"]["prompt"], "", "{record}");
-    assert_eq!(record["status"], completed, "{record}");
 }
 
 /// A reply with context is `publishing` (no context, no time) until the
@@ -2225,10 +2176,7 @@ fn a_reply_with_context_reads_publishing_then_submitted_and_survives_a_restart()
     assert_eq!(publishing["text"], "the answer", "{publishing}");
     assert_eq!(publishing["context"], json!([]), "{publishing}");
     assert_eq!(publishing["submitted_at"], Value::Null, "{publishing}");
-    assert_eq!(
-        work(&mut dev, &mut r, tid)["detail"],
-        "reply received; publishing its context"
-    );
+    assert_eq!(work(&mut dev, &mut r, tid)["status"], "working");
     std::fs::remove_file(context.join(format!("{name}.hold"))).unwrap();
     let deadline = Instant::now() + WAIT;
     let submitted = loop {
@@ -2260,8 +2208,9 @@ fn a_reply_with_context_reads_publishing_then_submitted_and_survives_a_restart()
     );
 }
 
-/// A refused reply is read as refused (its reason is the task's detail),
-/// and the corrected reply that replaces it keeps the result id.
+/// A refused reply is read as refused, its task still Working and `atem
+/// message status` saying why, and the corrected reply that replaces it keeps
+/// the result id.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2308,12 +2257,9 @@ fn a_refused_reply_reads_refused_until_a_corrected_one_replaces_it() {
     assert_eq!(refused["text"], "too much", "{refused}");
     assert_eq!(refused["context"], json!([]), "{refused}");
     assert_eq!(refused["submitted_at"], Value::Null, "{refused}");
-    let detail = work(&mut dev, &mut r, &json!(tid))["detail"].clone();
-    assert!(
-        detail.as_str().unwrap().contains("over 32 KiB")
-            && detail.as_str().unwrap().contains("corrected reply"),
-        "{detail}"
-    );
+    assert_eq!(work(&mut dev, &mut r, &json!(tid))["status"], "working");
+    let (shown, err, ok) = rig.sandbox.atem(&["message", "status", tid]);
+    assert!(ok && shown.contains("over 32 KiB"), "{shown}{err}");
     let corrected = agent_run(&rig.fake, 2, &["message", "reply", tid, "a short answer"]);
     assert_eq!(corrected["code"], 0, "{corrected}");
     let reply = reply_query(&mut dev, &mut r, &json!(tid))["result"]["reply"].clone();
@@ -2346,13 +2292,13 @@ fn a_mark_and_the_next_task_share_the_durable_session_queue() {
     mark["mark"] = json!({"mark_id":"mark_123","url":"http://localhost:3000/","title":"Example page",
         "screenshot":reference,"annotations":[{"tool":"arrow","x":24,"y":10,"text":"Make this red"}]});
     let response = enqueue(&mut dev, &mut r, &mark);
-    assert_eq!(response["result"]["kind"], "work", "{response}");
+    assert_eq!(response["result"]["kind"], "item", "{response}");
     let mark_id = &mark["task_id"];
-    wait_detail(&mut dev, &mut r, mark_id, "screenshot");
+    waits(&mut dev, &mut r, mark_id, "waiting for attachments");
     let normal = task(&launch, "Follow up after mark");
     enqueue(&mut dev, &mut r, &normal);
     let normal_id = &normal["task_id"];
-    wait_detail(&mut dev, &mut r, normal_id, "earlier task");
+    waits(&mut dev, &mut r, normal_id, "agent working");
     assert_eq!(
         upload(&mut dev, &mut r, &reference, 0, &bytes[..32])["result"]["upload"]["received"],
         32
@@ -2371,7 +2317,7 @@ fn a_mark_and_the_next_task_share_the_durable_session_queue() {
     rig.restart();
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
-    wait_detail(&mut dev, &mut r, mark_id, "screenshot");
+    waits(&mut dev, &mut r, mark_id, "waiting for attachments");
     let mut other = Dev::new(&mut r, &rig.log, "svc-work", true);
     assert_eq!(
         upload(&mut other, &mut r, &reference, 32, &bytes[32..])["code"],
@@ -2431,7 +2377,7 @@ fn a_mark_and_the_next_task_share_the_durable_session_queue() {
     assert!(Path::new(path).starts_with(rig.sandbox.config().join("runtime/attachments")));
     assert_eq!(rig.sandbox.records().len(), 1);
     let duplicate = enqueue(&mut dev, &mut r, &mark);
-    assert_eq!(duplicate["result"]["work"]["task_id"], *mark_id);
+    assert_eq!(duplicate["result"]["item"]["id"], *mark_id);
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     wait_state(&mut dev, &mut r, mark_id, "completed");
     // Host-work holds the session's lease only through its turn: the next
@@ -2480,7 +2426,7 @@ fn a_missing_screenshot_holds_only_its_target_sessions_queue() {
     t["attachments"] = json!([{"attachment_id":uuid(),"digest":atem_client::session::host_work::digest(&bytes),
         "size":bytes.len(),"media_type":"image/png"}]);
     enqueue(&mut dev, &mut r, &t);
-    wait_detail(&mut dev, &mut r, &t["task_id"], "screenshot");
+    waits(&mut dev, &mut r, &t["task_id"], "waiting for attachments");
     let second_id = uuid();
     dev.launch(&mut r, &second_id, &rig.sandbox.home);
     let second = dev.launched(&mut r, &second_id);
@@ -2723,8 +2669,8 @@ fn a_detached_runtime_serves_remote_launches_with_the_approved_exports() {
     );
     let work = task(&launch, "Work delivered through the background runtime");
     assert_eq!(
-        enqueue(&mut dev, &mut r, &work)["result"]["work"]["state"],
-        "queued"
+        enqueue(&mut dev, &mut r, &work)["result"]["item"]["status"],
+        "delivered"
     );
     within("notification prompt after background startup", || {
         std::fs::read_to_string(rig.fake.join("input"))
@@ -2781,7 +2727,7 @@ fn remote_launch_deduplicates_and_adopts_original_worker_after_restart() {
 
 /// A task waits for a ready agent, is dispatched once, and completes at its
 /// turn's end with the turn's final answer as its reply
-/// (designs/task-results.md §1.4); `work_complete` is answered
+/// (designs/messages-and-tasks.md §8); `work_complete` is answered
 /// `invalid_request`.
 #[test]
 fn notification_waits_for_readiness_dispatches_once_and_completes_at_its_turns_end() {
@@ -2793,8 +2739,8 @@ fn notification_waits_for_readiness_dispatches_once_and_completes_at_its_turns_e
     let launch = dev.launched(&mut r, &rid);
     let first = task(&launch, "Implement backend contract");
     assert_eq!(
-        enqueue(&mut dev, &mut r, &first)["result"]["work"]["state"],
-        "queued"
+        enqueue(&mut dev, &mut r, &first)["result"]["item"]["status"],
+        "delivered"
     );
     within("one submitted prompt", || {
         std::fs::read_to_string(rig.fake.join("input"))
@@ -2802,25 +2748,17 @@ fn notification_waits_for_readiness_dispatches_once_and_completes_at_its_turns_e
             .contains("Implement backend contract")
     });
     assert_eq!(
-        enqueue(&mut dev, &mut r, &first)["result"]["work"]["task_id"],
+        enqueue(&mut dev, &mut r, &first)["result"]["item"]["id"],
         first["task_id"]
     );
     let second = task(&launch, "Followup task must wait");
     enqueue(&mut dev, &mut r, &second);
-    std::thread::sleep(Duration::from_millis(250));
-    assert_eq!(
-        work(&mut dev, &mut r, &second["task_id"])["state"],
-        "blocked"
-    );
+    waits(&mut dev, &mut r, &second["task_id"], "agent working");
     let input = std::fs::read_to_string(rig.fake.join("input")).unwrap();
     assert!(!input.contains("Followup task must wait"));
     assert_eq!(input.matches("Implement backend contract").count(), 1);
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     let status = wait_state(&mut dev, &mut r, &first["task_id"], "completed");
-    assert_eq!(
-        status["detail"], "turn done; its final answer is the reply",
-        "{status}"
-    );
     let answer = reply_query(&mut dev, &mut r, &first["task_id"]);
     assert_eq!(answer["result"]["reply"]["text"], "done", "{answer}");
     assert_eq!(answer["result"]["reply"]["state"], "submitted", "{answer}");
@@ -2877,16 +2815,19 @@ fn notifications_preserve_terminal_drafts_and_can_be_cancelled_or_expire() {
     });
     let t = task(&launch, "must not overwrite draft");
     enqueue(&mut dev, &mut r, &t);
-    wait_detail(&mut dev, &mut r, &t["task_id"], "unsent input");
+    waits(&mut dev, &mut r, &t["task_id"], "agent not ready");
     let cancelled = dev.request(
         &mut r,
         json!({"op":"work_cancel","host":host(),"task_id":t["task_id"]}),
     );
-    assert_eq!(cancelled["result"]["work"]["state"], "cancelled");
+    let cancelled = &cancelled["result"]["item"];
+    assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+    assert_eq!(cancelled["reason"], "by sender", "{cancelled}");
     let mut expiry = task(&launch, "expired notification");
     expiry["expires_at"] = json!(r9log::host_now().wall_ms + 300);
     enqueue(&mut dev, &mut r, &expiry);
-    wait_state(&mut dev, &mut r, &expiry["task_id"], "expired");
+    let expired = wait_state(&mut dev, &mut r, &expiry["task_id"], "cancelled");
+    assert_eq!(expired["reason"], "expired", "{expired}");
     let input = std::fs::read_to_string(rig.fake.join("input")).unwrap();
     assert!(!input.contains("must not overwrite"));
     assert!(!input.contains("expired notification"));
@@ -2912,7 +2853,7 @@ fn notification_does_not_take_over_a_lease_and_dispatches_after_release() {
     assert_eq!(lease["op"], "lease");
     let t = task(&launch, "after explicit release");
     enqueue(&mut dev, &mut r, &t);
-    wait_detail(&mut dev, &mut r, &t["task_id"], "lease");
+    waits(&mut dev, &mut r, &t["task_id"], "agent not ready");
     let released = dev.request(&mut r, json!({"op":"release","binding":lease["binding"]}));
     assert_eq!(released["op"], "lease_released");
     within("dispatch after release", || {
@@ -2941,7 +2882,7 @@ fn notification_waits_for_approval_without_answering_or_typing_into_it() {
     dev.wait(&mut r, |v| v["op"] == "approval_request");
     let t = task(&launch, "do not answer approval");
     enqueue(&mut dev, &mut r, &t);
-    wait_state(&mut dev, &mut r, &t["task_id"], "blocked");
+    waits(&mut dev, &mut r, &t["task_id"], "agent working");
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         !std::fs::read_to_string(rig.fake.join("input"))
@@ -2973,11 +2914,11 @@ fn narrower_service_scopes_cannot_create_sessions_outside_their_scope() {
     assert!(rig.sandbox.records().is_empty());
 }
 
-/// A service narrowed while its task waits: the task fails ("sender's
-/// authorization narrowed"). A later grant doesn't revive it, and the
-/// service reads what became of it.
+/// A service narrowed while its task waits: the task is Cancelled, `sender
+/// removed`. A later grant doesn't revive it, and the service reads what
+/// became of it.
 #[test]
-fn pending_work_fails_once_a_service_is_narrowed_and_stays_failed_after_a_regrant() {
+fn waiting_work_ends_once_its_service_is_narrowed_and_a_regrant_revives_none() {
     let mut rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
@@ -2998,17 +2939,12 @@ fn pending_work_fails_once_a_service_is_narrowed_and_stays_failed_after_a_regran
     let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
     let t = task(&launch, "revoked task");
     enqueue(&mut service, &mut r, &t);
-    wait_state(&mut service, &mut r, &t["task_id"], "blocked");
+    waits(&mut service, &mut r, &t["task_id"], "agent not ready");
     let narrow = rig
         .log
         .narrow_service("svc-work", &ServiceScope::new([HOST]).ops(["view"]), None);
     owner.carry(&mut r, narrow);
-    wait_stored(
-        &rig,
-        &t["task_id"],
-        "failed",
-        "sender's authorization narrowed",
-    );
+    wait_stored(&rig, &t["task_id"], "cancelled", "sender removed");
     let grant = rig.log.set_service(
         "svc-work",
         &ServiceScope::new([HOST]).ops(["launch", "notify", "prompt", "view"]),
@@ -3016,16 +2952,11 @@ fn pending_work_fails_once_a_service_is_narrowed_and_stays_failed_after_a_regran
     );
     owner.carry(&mut r, grant);
     let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let response = service.request(
-        &mut r,
-        json!({"op":"work_query","host":host(),"task_id":t["task_id"]}),
-    );
-    assert_eq!(
-        response["result"]["work"]["detail"], "sender's authorization narrowed",
-        "{response}"
-    );
+    let ended = work(&mut service, &mut r, &t["task_id"]);
+    assert_eq!(ended["status"], "cancelled", "{ended}");
+    assert_eq!(ended["reason"], "sender removed", "{ended}");
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(stored(&rig, &t["task_id"])["state"], "failed");
+    assert_eq!(work(&mut service, &mut r, &t["task_id"]), ended);
     assert!(
         !std::fs::read_to_string(rig.fake.join("input"))
             .unwrap_or_default()
@@ -3056,12 +2987,12 @@ fn interrupted_notification_is_reconciled_without_a_second_prompt() {
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let duplicate = enqueue(&mut dev, &mut r, &t);
     assert_eq!(
-        duplicate["result"]["work"]["task_id"], t["task_id"],
+        duplicate["result"]["item"]["id"], t["task_id"],
         "{duplicate}"
     );
     assert!(matches!(
-        duplicate["result"]["work"]["state"].as_str(),
-        Some("submitted" | "outcome_unknown" | "failed")
+        duplicate["result"]["item"]["status"].as_str(),
+        Some("consumed" | "working" | "paused")
     ));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
@@ -3096,7 +3027,7 @@ fn a_reused_launch_or_task_identity_with_different_content_is_refused() {
 }
 
 #[test]
-fn work_waits_for_drafts_and_fails_once_its_senders_authority_changes() {
+fn work_waits_for_drafts_and_ends_once_its_senders_authority_changes() {
     let mut rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
@@ -3118,14 +3049,13 @@ fn work_waits_for_drafts_and_fails_once_its_senders_authority_changes() {
     let held = task(&launch, "Must remain queued");
     enqueue(&mut service, &mut r, &held);
     let tid = &held["task_id"];
-    wait_detail(&mut service, &mut r, tid, "unsent input");
+    waits(&mut service, &mut r, tid, "agent not ready");
     let narrow = rig
         .log
         .narrow_service("svc-work", &ServiceScope::new([HOST]).ops(["view"]), None);
     owner.carry(&mut r, narrow);
     // Checked under the narrowed grant before the next entry comes.
-    let (failed, narrowed) = ("failed", "sender's authorization narrowed");
-    wait_stored(&rig, tid, failed, narrowed);
+    wait_stored(&rig, tid, "cancelled", "sender removed");
     let grant = rig.log.set_service(
         "svc-work",
         &ServiceScope::new([HOST]).ops(["launch", "message", "notify", "prompt", "view"]),
@@ -3134,8 +3064,8 @@ fn work_waits_for_drafts_and_fails_once_its_senders_authority_changes() {
     owner.carry(&mut r, grant);
     let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
     let work = work(&mut service, &mut r, tid);
-    assert_eq!(work["state"], failed, "not revived by the regrant: {work}");
-    assert_eq!(work["detail"], narrowed);
+    assert_eq!(work["status"], "cancelled", "not revived: {work}");
+    assert_eq!(work["reason"], "sender removed");
     assert!(
         !std::fs::read_to_string(rig.fake.join("input"))
             .unwrap_or_default()
@@ -3144,9 +3074,9 @@ fn work_waits_for_drafts_and_fails_once_its_senders_authority_changes() {
     assert_eq!(frontend.detach(), sid);
 }
 
-/// A service narrowed while its task is queued behind another turn: the task
-/// fails at once ("sender's authorization narrowed"), holding no place, and the
-/// session's next task is dispatched when that turn ends.
+/// A service narrowed while its task waits behind another turn: the task is
+/// Cancelled at once (`sender removed`), holding no place, and the session's
+/// next task is dispatched when that turn ends.
 #[test]
 fn a_service_narrowed_while_its_task_is_queued_frees_the_session() {
     let mut rig = Rig::new("claude");
@@ -3163,17 +3093,12 @@ fn a_service_narrowed_while_its_task_is_queued_frees_the_session() {
     let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
     let queued = task(&launch, "queued before the narrowing");
     enqueue(&mut service, &mut r, &queued);
-    wait_detail(&mut service, &mut r, &queued["task_id"], "earlier task");
+    waits(&mut service, &mut r, &queued["task_id"], "agent working");
     let narrow = rig
         .log
         .narrow_service("svc-work", &ServiceScope::new([HOST]).ops(["view"]), None);
     owner.carry(&mut r, narrow);
-    wait_stored(
-        &rig,
-        &queued["task_id"],
-        "failed",
-        "sender's authorization narrowed",
-    );
+    wait_stored(&rig, &queued["task_id"], "cancelled", "sender removed");
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     wait_state(&mut owner, &mut r, &first["task_id"], "completed");
     release_lease(&mut owner, &mut r, &launch);
@@ -3360,8 +3285,8 @@ fn a_task_goes_to_a_session_by_control_or_a_services_scope() {
     owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let t = task(&launch, "the owner's task");
-    let queued = enqueue(&mut owner, &mut r, &t);
-    assert_eq!(queued["result"]["work"]["state"], "queued", "{queued}");
+    let taken = enqueue(&mut owner, &mut r, &t);
+    assert_eq!(taken["result"]["item"]["status"], "delivered", "{taken}");
     within("the prompt", || input(&rig).contains("the owner's task"));
     let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
     let refused = enqueue(&mut viewer, &mut r, &task(&launch, "the viewer's"));
@@ -3375,8 +3300,8 @@ fn a_task_goes_to_a_session_by_control_or_a_services_scope() {
     release_lease(&mut owner, &mut r, &launch);
     let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
     let by_service = task(&launch, "the service's task");
-    let queued = enqueue(&mut service, &mut r, &by_service);
-    assert_eq!(queued["result"]["work"]["state"], "queued", "{queued}");
+    let taken = enqueue(&mut service, &mut r, &by_service);
+    assert_eq!(taken["result"]["item"]["status"], "delivered", "{taken}");
     within("the service's prompt", || {
         input(&rig).contains("the service's task")
     });
@@ -4767,8 +4692,11 @@ fn a_force_send_is_refused_where_its_enter_would_answer_something() {
         work_dev.a.target(&sid).unwrap().process_gen});
     let t = long_task(&launch, "Run the migration");
     let accepted = enqueue(&mut work_dev, &mut r, &t);
-    assert_eq!(accepted["result"]["work"]["state"], "queued", "{accepted}");
-    wait_state(&mut work_dev, &mut r, &t["task_id"], "submitted");
+    assert_eq!(
+        accepted["result"]["item"]["status"], "delivered",
+        "{accepted}"
+    );
+    wait_state(&mut work_dev, &mut r, &t["task_id"], "working");
     let lease = mac.request(
         &mut r,
         json!({"op": "acquire", "binding": mac.read(&sid), "takeover": true}),
@@ -5088,15 +5016,13 @@ fn codexs_prompts_shown_while_ready_hold_every_chat_prompt() {
         work_dev.a.target(&sid).unwrap().process_gen});
     let t = long_task(&launch, "Run the migration");
     let accepted = enqueue(&mut work_dev, &mut r, &t);
-    assert_eq!(accepted["result"]["work"]["state"], "queued", "{accepted}");
-    wait_detail(
-        &mut work_dev,
-        &mut r,
-        &t["task_id"],
-        "waiting for the question in the terminal to be answered",
+    assert_eq!(
+        accepted["result"]["item"]["status"], "delivered",
+        "{accepted}"
     );
+    waits(&mut work_dev, &mut r, &t["task_id"], "agent not ready");
     std::fs::remove_file(fake.join("question")).unwrap();
-    wait_state(&mut work_dev, &mut r, &t["task_id"], "submitted");
+    wait_state(&mut work_dev, &mut r, &t["task_id"], "working");
     within("the task's turn", || {
         fake_events(&fake).contains("prompt turn-3")
     });
@@ -5117,11 +5043,7 @@ fn a_force_send_after_a_restart_never_goes_into_a_tasks_turn() {
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let t = long_task(&launch, "Run the migration");
     enqueue(&mut sender, &mut r, &t);
-    let deadline = Instant::now() + WAIT;
-    while work(&mut sender, &mut r, &t["task_id"])["detail"] != "in the agent's turn" {
-        assert!(Instant::now() < deadline, "the turn never began");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_state(&mut sender, &mut r, &t["task_id"], "working");
     drop((r, sender));
     rig.restart();
     let mut r = Router::new(&rig.astation);

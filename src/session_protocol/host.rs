@@ -2540,9 +2540,8 @@ impl<J: Journal> SessionHost<J> {
     ///   chat showing another turn, or one that never arrived within
     ///   `RECONCILE_MS` (`outcome could not be established`): the turn may
     ///   still run, but no turn state proves it current, and the interrupt
-    ///   writes no blind Esc, so an intent can't be delivered; the owner
-    ///   learns of it from the host's unresolved alerts (`atem task list
-    ///   --unknown`).
+    ///   writes no blind Esc, so an intent can't be delivered; its task is
+    ///   Paused, `needs a decision`.
     ///
     /// Until the adopted chat arrives the receipt stays `executing` and the
     /// interrupt's turn check refuses (`NotCurrentTurn`, no turn state):

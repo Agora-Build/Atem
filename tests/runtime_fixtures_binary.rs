@@ -1040,8 +1040,6 @@ impl<'a> Host<'a> {
                 atem_client::session::attachments::FEATURE,
                 atem_client::session::workspace::WORKSPACES_FEATURE,
                 hw::AGENT_OPTIONS_FEATURE,
-                hw::TURN_RESULTS_FEATURE,
-                hw::DELEGATED_FEATURE,
                 hw::NATIVE_MAIL_FEATURE,
                 hw::INTERRUPT_ROLLBACK_FEATURE,
                 hw::TASK_HINTS_FEATURE,

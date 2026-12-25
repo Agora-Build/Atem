@@ -251,8 +251,6 @@ impl Judge for NativeCx<'_> {
         self.record(tx, &object, bytes, verdict, mailbox_id, entry.position)
     }
 
-    /// Every object a native's mailbox leaves on the Station would start or
-    /// stop a native's work: each holds the gate's part.
     fn expires_at(&self, entry: &MailboxEntry) -> Option<u64> {
         let object = entry.parse_native_object().ok()?;
         Some(NativeBody::from_object(&object).ok()?.fields.expires_at)

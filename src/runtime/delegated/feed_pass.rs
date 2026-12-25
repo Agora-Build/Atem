@@ -276,7 +276,7 @@ impl HostBridge {
             Ok(synced) => {
                 // What its records' effects ask now that the page committed
                 // (`effects_pass` carries it out).
-                self.work.followups.extend(synced.followups);
+                self.follow_up(synced.followups);
                 synced.next.map(Call::Sync).into_iter().collect()
             }
             Err(error) => {
@@ -342,7 +342,7 @@ impl HostBridge {
             let Ok((again, followups)) = again else {
                 return;
             };
-            self.work.followups.extend(followups);
+            self.follow_up(followups);
             self.keep_reapplied(again);
         }
         self.work.reverified = Some(key);
@@ -585,6 +585,18 @@ impl HostBridge {
         }
     }
 
+    /// What a commit left to do after it: a stopped task's reason goes to the
+    /// start check now, so its attempt can't start any more (its record's
+    /// `ending` covers a restart); the rest is [`HostBridge::effects_pass`]'s.
+    pub(super) fn follow_up(&mut self, followups: Vec<Followup>) {
+        for followup in &followups {
+            if let Followup::Stop { attempt_id, reason } = followup {
+                self.start_view().stop(attempt_id, reason.clone());
+            }
+        }
+        self.work.followups.extend(followups);
+    }
+
     /// What control records' effects asked of the bridge once their
     /// transaction committed ([`Followup`], design I.5.5 to I.5.7), carried
     /// out after the Station's messages and in host-work's pass, hosting
@@ -607,8 +619,7 @@ impl HostBridge {
     ///   receipt-database fault (then they go: the restart it asks for
     ///   recovers the store): [`HostBridge::withdraw_for_record`], and the
     ///   pending intents carried out (`carry_out_intents`, as every
-    ///   scheduling pass does), each stopped task's reason told to the start
-    ///   check first.
+    ///   scheduling pass does).
     ///
     /// A store write that fails is a receipt-database fault (`work_fail`).
     pub(in crate::runtime::host_bridge) fn effects_pass(&mut self, cx: &mut Cx) {
@@ -626,8 +637,10 @@ impl HostBridge {
             })
             .collect();
         let mut rest = Vec::new();
+        let mut intents = false;
         for followup in followups {
             match followup {
+                Followup::Stop { .. } => intents = true,
                 Followup::Fence { principal } => {
                     let effects = self.r9_call(|r9, parts| r9.fence_revoked(&principal, parts));
                     self.r9_exec(effects, cx);
@@ -642,36 +655,28 @@ impl HostBridge {
             }
         }
         self.sync_services(cx);
-        if rest.is_empty() {
+        if self.work.error || self.work.store.is_none() {
             return;
         }
-        let mut later = Vec::new();
-        let mut intents = false;
+        if !self.work.recovered {
+            // The intents go with the recovery, the withdrawals after it.
+            self.work.followups = rest;
+            return;
+        }
         for followup in rest {
-            match followup {
-                _ if self.work.error || self.work.store.is_none() => {}
-                f if !self.work.recovered => later.push(f),
-                Followup::Withdraw {
-                    task_id,
-                    attempt_id,
-                    then,
-                } => {
-                    if self
-                        .withdraw_for_record(&task_id, &attempt_id, then, cx)
-                        .is_err()
-                    {
-                        self.work_fail();
-                        return;
-                    }
-                }
-                Followup::Stop { attempt_id, reason } => {
-                    self.start_view().stop(&attempt_id, reason);
-                    intents = true;
-                }
-                Followup::Fence { .. } | Followup::HoldFence { .. } => {}
+            if let Followup::Withdraw {
+                task_id,
+                attempt_id,
+                then,
+            } = followup
+                && self
+                    .withdraw_for_record(&task_id, &attempt_id, then, cx)
+                    .is_err()
+            {
+                self.work_fail();
+                return;
             }
         }
-        self.work.followups = later;
         if intents && self.carry_out_intents(cx).is_err() {
             self.work_fail();
         }
@@ -1003,7 +1008,7 @@ impl HostBridge {
         } else if self.kept_elsewhere() {
             // The next pass with the list pinned makes it, and so does an
             // owner's command that opens the store (ruling T35f, m4).
-            "; services are refused (busy) until this host identity's own store is made (by the runtime's next pass with its device list pinned, or by an owner command that opens the store, such as `atem task list --unknown` or `atem message status`) and has read its Station's control feed in full".to_string()
+            "; services are refused (busy) until this host identity's own store is made (by the runtime's next pass with its device list pinned, or by an owner command that opens the store, such as `atem message status`) and has read its Station's control feed in full".to_string()
         } else if matches!(self.work.feeds, Feeds::Loaded(_)) {
             "; services are refused (busy) until this host's first complete read of its Station's control feed (it needs the Station's heads)".to_string()
         } else {

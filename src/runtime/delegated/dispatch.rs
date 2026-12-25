@@ -167,12 +167,13 @@ impl HostBridge {
         if let Some(reason) = waits.by_sender.get(&order) {
             return self.give(r, reason.clone());
         }
-        // Condition 1: no earlier task of its session holds it.
-        if !occupied.insert(sid.clone()) {
+        // Condition 1, no earlier task of its session holds it (one that is
+        // gone, none holds), then condition 6.
+        let blocker = self.delegated_session_blocker(r, cx);
+        if blocker != Some(Reason::NoAgentRunning) && !occupied.insert(sid.clone()) {
             return self.give(r, Reason::AgentWorking);
         }
-        // Condition 6.
-        if let Some(reason) = self.delegated_session_blocker(r, cx) {
+        if let Some(reason) = blocker {
             return self.give(r, reason);
         }
         let paths = self
