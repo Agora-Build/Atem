@@ -6449,9 +6449,11 @@ pub fn verify_machine_proof(
 
 /// Whether a custodian's app grants a request by itself
 /// (`auto_unlock::unlock_check_request_auto`): `ask` as `unlockPendingRead`
-/// gave it, `evidence` `{ownChannel, lock?: {statement, signature},
-/// highestSeen, sameNetwork, onlyLink}` (`highestSeen` a bigint or a
-/// number). `{type: "release", checked}`, `checked` the
+/// gave it, `evidence` `{ownChannel, lock, highestSeen, sameNetwork,
+/// onlyLink}` (`highestSeen` a bigint or a number), `lock` the Station's
+/// answer, `{type: "statement", signed: {statement, signature}}` or
+/// `{type: "has_none"}`: when it didn't answer, don't call this, ask a
+/// person. A member left out throws. `{type: "release", checked}`, `checked` the
 /// `CheckedUnlockRequest` to build the grant from, or `{type: "ask_person",
 /// condition, reason}`. A refusal throws as `unlockCheckRequest`'s does.
 #[wasm_bindgen(js_name = unlockCheckRequestAuto)]

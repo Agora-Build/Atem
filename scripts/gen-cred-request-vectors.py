@@ -27,7 +27,8 @@ outcome is the one it was built for.
 - `asks`: an `unlock_pending` with each form of `ask`.
 - `machine_proofs`: a custodian's check of each kind, with what the host
   signs and its key's own signature (its S as the key gave it).
-- `auto`: automatic unlock: the `unlock_pending`, the copy, the evidence.
+- `auto`: automatic unlock: the `unlock_pending`, the copy, the evidence (a
+  `lock` of null is the Station's answer that it has none).
 - `states`: a `cred` state, as text.
 
 A refusal's `reason` is the reader's, in the shared core's words.
@@ -313,7 +314,7 @@ def check_auto(world, custodian, pending, held, now, evidence):
     lock, highest = evidence["lock"], int(evidence["highest_seen"])
     if lock is None:
         if highest != 0:
-            return 2, f"no lock statement was given for the host, and this custodian has seen counter {highest}"
+            return 2, f"the Station has no lock statement for the host, and this custodian has seen counter {highest}"
     else:
         try:
             read = host_lock.verify_host_lock_for_custodian(world.managers, lock["statement"], lock["signature"], highest)
@@ -355,9 +356,14 @@ def read_default(d):
     if not all(isinstance(v, str) for v in d.values()) or cred.SERVICE_RE.fullmatch(d["service"]) is None:
         return False
     try:
-        if cred.reference(d["ref"]) == "names":
-            return False
+        kind = cred.reference(d["ref"])
     except cred.Refused:
+        return False
+    if kind == "names":
+        return False
+    # A connection is of the service; which one a named value is of, only the
+    # list of names says.
+    if kind == "connection" and cred.ascii_lower(d["ref"].split(":", 1)[0]) != cred.ascii_lower(d["service"]):
         return False
     return ("project_id" not in d or matches(UUID4, d["project_id"])) and ("session_id" not in d or matches(SESSION, d["session_id"]))
 
@@ -392,7 +398,7 @@ def read_state(s):
         raise Refused("by")
     if not all(read_default(d) for d in defaults):
         raise Refused("defaults")
-    order = [(d["service"].encode(), (d.get("project_id") or d.get("session_id") or "").encode()) for d in defaults]
+    order = [(cred.ascii_lower(d["service"]).encode(), (d.get("project_id") or d.get("session_id") or "").encode()) for d in defaults]
     if order != sorted(set(order)):
         raise Refused("defaults")
     if len(jcs(s).encode()) > MAX_STATE_BYTES:
@@ -878,6 +884,7 @@ def state_cases(now):
         ("a_host_open_for_two_sessions", {**session, "sessions": [SES_A, SES_B]}, None),
         ("the_highest_counter_json_carries", {**started, "lock": MAX_SAFE}, None),
         ("a_default_of_each_scope", {**started, "defaults": [default, of_project, of_session, fish]}, None),
+        ("defaults_sorted_by_service_ignoring_case", {**started, "defaults": [{**default, "service": "agora"}, fish]}, None),
         ("not_an_object", "locked", "cred"),
         ("another_member", {**started, "host_id": "dev-1"}, "cred"),
         ("another_state", {**started, "state": "open"}, "state"),
@@ -903,6 +910,8 @@ def state_cases(now):
         ("a_default_that_is_the_list_of_names", {**started, "defaults": [{**default, "ref": "atem.names"}]}, "defaults"),
         ("a_default_outside_the_service_rule", {**started, "defaults": [{**default, "service": "Agora:"}]}, "defaults"),
         ("two_defaults_of_the_host_for_a_service", {**started, "defaults": [default, {**default, "ref": "Agora:Live"}]}, "defaults"),
+        ("two_defaults_for_a_service_in_another_case", {**started, "defaults": [default, {"service": "agora", "ref": "agora:Live"}]}, "defaults"),
+        ("a_default_whose_ref_is_of_another_service", {**started, "defaults": [{**default, "ref": "Cloudflare:Production"}]}, "defaults"),
         ("defaults_out_of_order_by_service", {**started, "defaults": [fish, default]}, "defaults"),
         ("defaults_out_of_order_by_id", {**started, "defaults": [of_session, of_project]}, "defaults"),
     ]

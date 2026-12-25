@@ -664,7 +664,8 @@ io_record! {
         pub by: Option<String>,
         /// The counter of the newest lock statement the host applied, or 0.
         pub lock: u64,
-        /// The defaults set on the host, sorted by service.
+        /// The defaults set on the host, sorted by service ignoring ASCII
+        /// case: one for each service and scope.
         pub defaults: Vec<HostDefault>,
     }
 }

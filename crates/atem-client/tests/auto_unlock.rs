@@ -15,9 +15,9 @@ use atem_client::credentials::HostLock;
 use atem_client::credentials::read::Signed;
 use atem_client::custody::unlock::{
     Ask, AskPerson, AskedBy, AutoEvidence, AutoUnlock, CheckedRequest, DeniedCode, MachineProof,
-    MachineRefusal, REQUEST_WINDOW_MS, RequestRefusal, SignRefusal, UnlockGrantRequest,
-    UnlockRequest, Verdict, W_MS, check_request_auto, machine_proof_input, request_hash,
-    sign_unlock_grant, verify_machine_proof,
+    MachineRefusal, REQUEST_WINDOW_MS, RequestRefusal, SignRefusal, StationLock,
+    UnlockGrantRequest, UnlockRequest, Verdict, W_MS, check_request_auto, machine_proof_input,
+    request_hash, sign_unlock_grant, verify_machine_proof,
 };
 use atem_client::custody::{CustodianRef, CustodyBody, Rotation};
 use atem_client::domain::SignLabel;
@@ -311,6 +311,7 @@ struct Case {
     now: u64,
     ask: Ask,
     own_channel: bool,
+    /// `None`: the Station has none.
     lock: Option<Signed>,
     highest_seen: u64,
     same_network: bool,
@@ -329,7 +330,10 @@ impl Case {
             &self.ask,
             &AutoEvidence {
                 own_channel: self.own_channel,
-                lock: self.lock.as_ref(),
+                lock: self
+                    .lock
+                    .as_ref()
+                    .map_or(StationLock::HasNone, StationLock::Statement),
                 highest_seen: self.highest_seen,
                 same_network: self.same_network,
                 only_link: self.only_link,
@@ -582,7 +586,7 @@ fn each_condition_failing_alone_is_named() {
         (
             case.but(|c| c.lock = None),
             2,
-            "no lock statement was given for the host, and this custodian has seen counter 4",
+            "the Station has no lock statement for the host, and this custodian has seen counter 4",
         ),
         (
             case.but(|c| c.lock = tampered),
@@ -677,7 +681,7 @@ fn the_first_condition_that_failed_is_named() {
     let pairs: [(Break, Break, u8, &str); 6] = [
         (person, other_channel, 1, "the host didn't ask by itself"),
         (other_channel, no_lock, 1, "the request didn't come over"),
-        (no_lock, network, 2, "no lock statement"),
+        (no_lock, network, 2, "the Station has no lock statement"),
         (network, second_link, 3, "the host's link isn't from"),
         (second_link, no_proof, 3, "another link claims"),
         (no_proof, old, 4, "the unlock carries no machine proof"),

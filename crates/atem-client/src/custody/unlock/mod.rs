@@ -42,7 +42,7 @@ pub mod window;
 pub use ask::{
     Ask, AskedBy, MachineProof, MachineRefusal, machine_proof_input, verify_machine_proof,
 };
-pub use auto::{AskPerson, AutoEvidence, AutoUnlock, check_request_auto};
+pub use auto::{AskPerson, AutoEvidence, AutoUnlock, StationLock, check_request_auto};
 pub use check::{
     CheckedRequest, Confirmation, DeniedCode, HeldKid, Mode, REQUEST_WINDOW_MS, RequestRefusal,
     Verdict, check_request,

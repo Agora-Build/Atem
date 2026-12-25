@@ -1646,7 +1646,9 @@ lock, defaults}`: `LockState` is `Locked`, `Unlocked` or `Session{sessions}`;
 `Grant` (`Grant` with the two open states only); `by` is the manager's device
 id, only with `Manager` or `Grant`; `defaults` are `HostDefault{service,
 reference, scope}` with `scope` `Host`, `Project{project_id}` or
-`Session{session_id}`. `WelcomeInfo.cred` gives it (none from a host that
+`Session{session_id}`, one for each service and scope, services compared
+ignoring ASCII case and a connection's reference of that service, as in the
+list of names. `WelcomeInfo.cred` gives it (none from a host that
 sent none; one that doesn't read refuses the welcome, `Invalid{malformed}`),
 and each `ClientEvent::CredChanged{cred}` replaces it.
 
@@ -1706,22 +1708,25 @@ it; an app needs it alone only to show whether a host proved its machine.
 statement, signature, now, ask, evidence)` decides whether the app grants a
 request with no confirmation. It takes what `unlock_check_request` takes but
 the mode, the `ask` beside the request, and
-`AutoUnlockEvidence{own_channel, lock?, highest_seen, same_network,
+`AutoUnlockEvidence{own_channel, lock, highest_seen, same_network,
 only_link}`:
 
 | evidence | what makes it true |
 |---|---|
 | `own_channel` | the request is the answer of `send_unlock_get` or `send_unlock_begin` on a connection this app made to that host, which takes only a request that names it. A request the Mac got over its Astation link isn't |
-| `lock` | the host's lock statement (`CredSigned`) the Station gave for this request, as it came; none when the Station has none |
+| `lock` | what the Station answered about the host's lock statement for this request, a `StationLock`: `Statement{signed}`, the statement as it came, or `HasNone`, that it has none (JS `{type: "statement", signed}` or `{type: "has_none"}`; left out, it throws) |
 | `highest_seen` | the highest counter this custodian has seen in the host's lock statements, 0 for none: the app keeps it |
 | `same_network` | the Station says the host's link comes from the network of its last unlock |
 | `only_link` | the Station says no other link claims to be this host |
+
+If the Station didn't answer (the read failed), there is no evidence: don't call
+the function, ask a person.
 
 `unlock_check_request`'s checks but the 7-day window's come first, and their
 refusals are that function's (`Custody{code}` with `denied`). Then the five
 conditions, in the contract's order: (1) `ask.by` is `Auto`, on `own_channel`;
 (2) `verify_host_lock_for_custodian` takes `lock` at `highest_seen`, it names
-the request's host, `locked` is clear, `auto` is set; no statement passes only
+the request's host, `locked` is clear, `auto` is set; `HasNone` passes only
 at `highest_seen` 0; (3) `same_network` and `only_link`; (4) the machine proof;
 (5) the held copy is inside the 7-day window. All hold: `Release{checked}`, a
 `CheckedUnlockRequest` whose verdict is `AutoRelease` and whose
@@ -1767,7 +1772,7 @@ them exhaustively.
 
 Tests: `credentials/cred-requests-v1.json` (48 access requests, 42
 `host.creds` and `unlock_pending` messages, 26 `ask`s, 15 machine proofs, 35
-automatic unlocks and 37 lock states, taken and refused, over
+automatic unlocks and 40 lock states, taken and refused, over
 `credentials/device-list-v1.json` and its keys) runs in the core's
 `tests/cred_requests.rs`, the FFI's `tests/cred_requests.rs` and all three
 suites; `r9-vectors-push-hint`'s `cred_*` in the core's
@@ -2756,7 +2761,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   code; the 35 automatic unlocks (all five conditions met, each failing alone,
   two failing with the first named, and a refusal of the request's checks
   before any condition), a released one's grant built and signed under
-  `UnlockGrantRoutine` with no confirmation; and the 37 lock states read,
+  `UnlockGrantRoutine` with no confirmation; and the 40 lock states read,
   written again or refused; and `r9-vectors-push-hint`'s `cred_requested`
   hints (both verifiers, open, acks, the 31 cases with the book, sequences,
   other kinds).

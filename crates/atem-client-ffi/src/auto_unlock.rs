@@ -142,6 +142,18 @@ pub fn verify_machine_proof(
         .map_err(|refusal| custody_error(refusal.code(), refusal.reason()))
 }
 
+io_data_enum! {
+    /// What the Station answered about the host's lock statement. When it
+    /// didn't answer (the read failed), there is no evidence: don't call
+    /// `unlock_check_request_auto`, ask a person.
+    pub enum StationLock {
+        /// The statement it holds, as it came.
+        Statement { signed: CredSigned },
+        /// It holds none for this host.
+        HasNone,
+    }
+}
+
 io_record! {
     /// What the app knows of an unlock request besides the request, for the
     /// conditions of an automatic unlock.
@@ -151,9 +163,9 @@ io_record! {
         /// connection this app made to that host. A request the Mac got over
         /// its Astation link isn't.
         pub own_channel: bool,
-        /// The host's lock statement the Station gave for this request, as
-        /// it came; none when the Station has none.
-        pub lock: Option<CredSigned>,
+        /// The host's lock statement, as the Station answered for this
+        /// request.
+        pub lock: StationLock,
         /// The highest counter this custodian has seen in the host's lock
         /// statements (0 when it has seen none). Keep it.
         pub highest_seen: u64,
@@ -183,7 +195,7 @@ pub enum AutoUnlock {
 /// conditions, in order: (1) the host asked by itself, over this
 /// custodian's own channel; (2) the lock statement allows it: a current
 /// manager's, not below `highest_seen`, this host's, not locked, automatic
-/// unlock on; none only when none was ever seen; (3) the Station's two
+/// unlock on; that the Station has none only when none was ever seen; (3) the Station's two
 /// answers; (4) the machine proof (`verify_machine_proof`); (5) the copy is
 /// inside the 7-day window.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -199,7 +211,10 @@ pub fn unlock_check_request_auto(
     evidence: AutoUnlockEvidence,
 ) -> Result<AutoUnlock> {
     let held = held_of(held_json.as_deref())?;
-    let lock = evidence.lock.as_ref().map(signed_of);
+    let signed = match &evidence.lock {
+        StationLock::Statement { signed } => Some(signed_of(signed)),
+        StationLock::HasNone => None,
+    };
     let decided = core::check_request_auto(
         &log.lock(),
         &custodian,
@@ -210,7 +225,9 @@ pub fn unlock_check_request_auto(
         &ask_of(&ask)?,
         &core::AutoEvidence {
             own_channel: evidence.own_channel,
-            lock: lock.as_ref(),
+            lock: signed
+                .as_ref()
+                .map_or(core::StationLock::HasNone, core::StationLock::Statement),
             highest_seen: evidence.highest_seen,
             same_network: evidence.same_network,
             only_link: evidence.only_link,

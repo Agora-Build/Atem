@@ -10,8 +10,8 @@
 //! 2. the host's lock statement allows it: it is one a custodian takes
 //!    ([`verify_host_lock_for_custodian`]: its signer a current manager, its
 //!    counter not below the highest seen), it names the request's host,
-//!    `locked` is clear and `auto` is set. No statement passes only a
-//!    custodian that has seen none;
+//!    `locked` is clear and `auto` is set. That the Station has none
+//!    ([`StationLock::HasNone`]) passes only a custodian that has seen none;
 //! 3. the Station's two answers: the host's link comes from the network of
 //!    its last unlock, and no other link claims to be this host;
 //! 4. `ask.machine` verifies against the machine the host registered
@@ -36,6 +36,17 @@ use crate::custody::object::CustodyBody;
 use crate::encoding::Hash32;
 use crate::membership::Membership;
 
+/// What the Station answered about the host's lock statement. It takes an
+/// answer: with none (the read failed) there is no evidence, and the app asks
+/// a person without calling [`check_request_auto`].
+#[derive(Debug, Clone, Copy)]
+pub enum StationLock<'a> {
+    /// The statement it holds, as it came.
+    Statement(&'a Signed),
+    /// It holds none for this host.
+    HasNone,
+}
+
 /// What the app knows of a request besides the request, for the conditions.
 #[derive(Debug, Clone, Copy)]
 pub struct AutoEvidence<'a> {
@@ -43,9 +54,8 @@ pub struct AutoEvidence<'a> {
     /// the answer of `unlock_get` or `unlock_begin` on a connection the app
     /// made to that host.
     pub own_channel: bool,
-    /// The host's lock statement the Station gave for this request; none
-    /// when it has none.
-    pub lock: Option<&'a Signed>,
+    /// The host's lock statement, as the Station answered for this request.
+    pub lock: StationLock<'a>,
     /// The highest counter this custodian has seen in the host's lock
     /// statements; 0 when it has seen none.
     pub highest_seen: u64,
@@ -138,13 +148,16 @@ fn lock_allows(
     host_id: &str,
     evidence: &AutoEvidence<'_>,
 ) -> Result<(), String> {
-    let Some(lock) = evidence.lock else {
-        return match evidence.highest_seen {
-            0 => Ok(()),
-            seen => Err(format!(
-                "no lock statement was given for the host, and this custodian has seen counter {seen}"
-            )),
-        };
+    let lock = match evidence.lock {
+        StationLock::Statement(lock) => lock,
+        StationLock::HasNone if evidence.highest_seen == 0 => return Ok(()),
+        StationLock::HasNone => {
+            return Err(format!(
+                "the Station has no lock statement for the host, and this custodian has seen \
+                 counter {}",
+                evidence.highest_seen
+            ));
+        }
     };
     let lock = verify_host_lock_for_custodian(
         list,

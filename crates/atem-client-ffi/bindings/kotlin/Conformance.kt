@@ -5637,7 +5637,8 @@ fun main(args: Array<String>) {
             val expect = c["expect"].obj()
             fun run() = unlockCheckRequestAuto(cqLog, c["custodian"].s(), c["held"]?.let { cq["auto"]["copies"][it.s()].s() },
                 pending.request, pending.signature, at, pending.ask,
-                AutoUnlockEvidence(evidence["own_channel"] as Boolean, evidence["lock"]?.let { credSigned(it) },
+                AutoUnlockEvidence(evidence["own_channel"] as Boolean,
+                    evidence["lock"]?.let { StationLock.Statement(credSigned(it)) } ?: StationLock.HasNone,
                     evidence["highest_seen"].s().toULong(), evidence["same_network"] as Boolean, evidence["only_link"] as Boolean))
             if (expect["refused"] != null) {
                 val (code, _, denied) = custodyCode { run() }

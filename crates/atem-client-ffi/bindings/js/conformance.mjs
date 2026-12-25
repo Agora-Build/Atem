@@ -4880,16 +4880,22 @@ check("unlock: automatic unlock, and its grant that asks nobody", () => {
   for (const c of cq.auto.cases) {
     const pending = m.unlockPendingRead(c.pending);
     const { evidence } = c;
-    const run = () => m.unlockCheckRequestAuto(cqLog, c.custodian, c.held === null ? undefined : cq.auto.copies[c.held],
-      pending.request, pending.signature, c.now, pending.ask, {
-        ownChannel: evidence.own_channel,
-        ...(evidence.lock ? { lock: { statement: unhex(evidence.lock.statement), signature: unhex(evidence.lock.signature) } } : {}),
-        highestSeen: BigInt(evidence.highest_seen),
-        sameNetwork: evidence.same_network,
-        onlyLink: evidence.only_link,
-      });
+    const given = {
+      ownChannel: evidence.own_channel,
+      lock: evidence.lock ? { type: "statement", signed: credSigned(evidence.lock) } : { type: "has_none" },
+      highestSeen: BigInt(evidence.highest_seen),
+      sameNetwork: evidence.same_network,
+      onlyLink: evidence.only_link,
+    };
+    const run = (sent = given) => m.unlockCheckRequestAuto(cqLog, c.custodian, c.held === null ? undefined : cq.auto.copies[c.held],
+      pending.request, pending.signature, c.now, pending.ask, sent);
+    if (c.name === "a_host_with_no_statement_and_none_seen") {
+      // Only the Station's answer says that it has none.
+      const { lock, ...unread } = given;
+      for (const wrong of [unread, { ...given, lock: undefined }, { ...given, lock: null }]) throwsCode(() => run(wrong), "malformed");
+    }
     if (c.expect.refused !== undefined) {
-      const refusal = custody(run);
+      const refusal = custody(() => run());
       eq([refusal.code, refusal.denied.code], [c.expect.refused, c.expect.refused], c.name);
       continue;
     }

@@ -424,10 +424,15 @@ fn automatic_unlock() {
             pending.ask,
             AutoUnlockEvidence {
                 own_channel: evidence["own_channel"] == true,
-                lock: evidence["lock"].as_object().map(|lock| CredSigned {
-                    statement: unhex(&s(&lock["statement"])),
-                    signature: unhex(&s(&lock["signature"])),
-                }),
+                lock: match evidence["lock"].as_object() {
+                    Some(lock) => StationLock::Statement {
+                        signed: CredSigned {
+                            statement: unhex(&s(&lock["statement"])),
+                            signature: unhex(&s(&lock["signature"])),
+                        },
+                    },
+                    None => StationLock::HasNone,
+                },
                 highest_seen: s(&evidence["highest_seen"]).parse().unwrap(),
                 same_network: evidence["same_network"] == true,
                 only_link: evidence["only_link"] == true,

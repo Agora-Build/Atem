@@ -545,20 +545,28 @@ pub struct HostDefault {
 }
 
 impl HostDefault {
-    /// Its place among the state's defaults: by `service`, then by the
-    /// project or session id (the host's own first).
-    fn order(&self) -> (&str, &str) {
+    /// Its place among the state's defaults: by `service` ignoring ASCII
+    /// case, as the list of names compares it, then by the project or session
+    /// id (the host's own first).
+    fn order(&self) -> (String, &str) {
         let id = match &self.scope {
             DefaultScope::Host => "",
             DefaultScope::Project { project_id } => project_id,
             DefaultScope::Session { session_id } => session_id,
         };
-        (&self.service, id)
+        (self.service.to_ascii_lowercase(), id)
     }
 
+    /// Its fields' rules. A connection is of the service, as in the list of
+    /// names; which service a named value is of, only the list says.
     fn ok(&self) -> bool {
+        let of_service = |r: Reference| {
+            r.kind() != RefKind::Names
+                && r.service()
+                    .is_none_or(|own| own.eq_ignore_ascii_case(&self.service))
+        };
         service_ok(&self.service)
-            && Reference::parse(&self.reference).is_ok_and(|r| r.kind() != RefKind::Names)
+            && Reference::parse(&self.reference).is_ok_and(of_service)
             && match &self.scope {
                 DefaultScope::Host => true,
                 DefaultScope::Project { project_id } => project_id_ok(project_id),
@@ -618,8 +626,9 @@ pub struct CredState {
     /// The counter of the newest lock statement the host applied, or 0; a
     /// JSON integer, so at most 2^53−1.
     pub lock: u64,
-    /// The defaults set on this host, sorted by `service`, then by the
-    /// project or session id, the host's own first; one for each.
+    /// The defaults set on this host, sorted by `service` ignoring ASCII
+    /// case, then by the project or session id, the host's own first; one
+    /// for each.
     pub defaults: Vec<HostDefault>,
 }
 

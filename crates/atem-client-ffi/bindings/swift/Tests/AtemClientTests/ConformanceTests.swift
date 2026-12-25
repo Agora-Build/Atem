@@ -6645,7 +6645,8 @@ final class ConformanceTests: XCTestCase {
                 let expect = o(c["expect"])
                 let held = (c["held"] as? String).map { s(o(auto["copies"])[$0]) }
                 let given = AutoUnlockEvidence(ownChannel: hlFlag(evidence["own_channel"]),
-                    lock: (evidence["lock"] as? [String: Any]).map { credSigned($0) }, highestSeen: try hlNumber(evidence["highest_seen"]),
+                    lock: (evidence["lock"] as? [String: Any]).map { StationLock.statement(signed: credSigned($0)) } ?? .hasNone,
+                    highestSeen: try hlNumber(evidence["highest_seen"]),
                     sameNetwork: hlFlag(evidence["same_network"]), onlyLink: hlFlag(evidence["only_link"]))
                 func run() throws -> AutoUnlock {
                     try unlockCheckRequestAuto(log: cqLog, custodian: s(c["custodian"]), heldJson: held, statement: pending.request,

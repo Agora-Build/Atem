@@ -15,8 +15,8 @@ use atem_client::credentials::CredRequest;
 use atem_client::credentials::read::Signed;
 use atem_client::custody::CustodyObject;
 use atem_client::custody::unlock::{
-    AutoEvidence, AutoUnlock, MachineProof, UnlockGrantRequest, Verdict, check_request_auto,
-    machine_proof_input, sign_unlock_grant, verify_machine_proof,
+    AutoEvidence, AutoUnlock, MachineProof, StationLock, UnlockGrantRequest, Verdict,
+    check_request_auto, machine_proof_input, sign_unlock_grant, verify_machine_proof,
 };
 use atem_client::encoding::Hash32;
 use atem_client::membership::{Entry, HostNow, Membership};
@@ -199,7 +199,9 @@ fn automatic_unlock() {
             &pending.ask,
             &AutoEvidence {
                 own_channel: evidence["own_channel"] == true,
-                lock: lock.as_ref(),
+                lock: lock
+                    .as_ref()
+                    .map_or(StationLock::HasNone, StationLock::Statement),
                 highest_seen: text(evidence, "highest_seen").parse().unwrap(),
                 same_network: evidence["same_network"] == true,
                 only_link: evidence["only_link"] == true,
