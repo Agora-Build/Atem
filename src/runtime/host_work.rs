@@ -649,8 +649,8 @@ fn read_repo(entry: &toml::Table) -> Result<RepoConfig, String> {
 }
 
 /// `folders`: the paths of the right form, each once, in the file's order
-/// (their checks on disk are [`Config::load`]'s).
-fn read_folders(value: &toml::Value, problems: &mut Vec<String>) -> Vec<String> {
+/// (their checks on disk: [`usable_folders`]).
+pub fn read_folders(value: &toml::Value, problems: &mut Vec<String>) -> Vec<String> {
     use atem_client::session::workspace::root_ok;
     let Some(items) = value.as_array() else {
         problems.push("`folders` skipped: must be a list of paths".into());
@@ -682,6 +682,19 @@ fn read_folders(value: &toml::Value, problems: &mut Vec<String>) -> Vec<String> 
         }
     }
     folders
+}
+
+/// The folders checked on disk (each must exist, be this user's, have no
+/// symlinked component and overlap no other); a skipped one is said in
+/// `problems`.
+pub fn usable_folders(folders: &[String], problems: &mut Vec<String>) -> super::workspaces::Roots {
+    let (roots, skipped) = super::workspaces::Roots::usable(folders);
+    problems.extend(
+        skipped
+            .into_iter()
+            .map(|(i, why)| format!("folders: {:?} skipped: {why}", folders[i])),
+    );
+    roots
 }
 
 /// `[workspaces]`: the limits; a bad value keeps its default.
@@ -783,6 +796,21 @@ fn private_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// `dir`'s `runtime.toml`: `None` when there is none, an error when a load
+/// takes nothing from it (not private, not a regular file).
+pub fn config_bytes(dir: &Path) -> Result<Option<Vec<u8>>> {
+    match private_read(&dir.join(CONFIG_FILE), 256 * 1024) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 impl Config {
     /// The private configuration at `dir`, read tolerantly: one mistake
     /// never turns the host off.
@@ -816,16 +844,13 @@ impl Config {
                 )],
             ),
         };
-        let (mut config, mut problems) = match private_read(&dir.join(CONFIG_FILE), 256 * 1024) {
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
+        let (mut config, mut problems) = match config_bytes(dir) {
+            Ok(None) => {
                 kept().remove(dir);
                 (Self::default(), Vec::new())
             }
             Err(e) => unread(format!("can't be read: {e:#}")),
-            Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
                 Err(_) => unread("not UTF-8".into()),
                 Ok(text) => match text.parse::<toml::Table>() {
                     Err(error) => unread(syntax_problem(text, &error)),
@@ -837,14 +862,7 @@ impl Config {
                 },
             },
         };
-        // The folders are checked on disk (each must exist, be this
-        // user's, have no symlinked component and overlap no other).
-        let (roots, skipped) = super::workspaces::Roots::usable(&config.folders);
-        problems.extend(
-            skipped
-                .into_iter()
-                .map(|(i, why)| format!("folders: {:?} skipped: {why}", config.folders[i])),
-        );
+        let roots = usable_folders(&config.folders, &mut problems);
         config.folders = roots.configured();
         Loaded {
             config,

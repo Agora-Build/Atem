@@ -211,6 +211,9 @@ FILES+=("$ITEMS_VECTOR")
 REPOS_VECTOR="atem-client-${VERSION}-projects-project-repos-v1.json"
 cp designs/protocol/fixtures/projects/project-repos-v1.json "$OUT/$REPOS_VECTOR"
 FILES+=("$REPOS_VECTOR")
+ROWS_VECTOR="atem-client-${VERSION}-rows-rows-v1.json"
+cp designs/protocol/fixtures/rows/rows-v1.json "$OUT/$ROWS_VECTOR"
+FILES+=("$ROWS_VECTOR")
 # Session descriptors and what a client reads from each (session-v1 §4;
 # `last_message`, `model`, `models`, `sign_in`), for apps that decode them.
 DESCRIPTOR_VECTOR="atem-client-${VERSION}-session-descriptors-v1.json"

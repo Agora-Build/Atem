@@ -404,7 +404,7 @@ impl TrustStore {
         }
         match self.verified(astation_id) {
             Some(trust) => format!("Verified: yes  (safety code {})", trust.safety_code),
-            None => "Verified: no  (run 'atem pair verify' to verify this device)".to_string(),
+            None => "Verified: no  (run 'atem pair' to verify this device)".to_string(),
         }
     }
 }
@@ -728,7 +728,7 @@ mod tests {
         );
         assert_eq!(
             loaded.verification_line("other"),
-            "Verified: no  (run 'atem pair verify' to verify this device)"
+            "Verified: no  (run 'atem pair' to verify this device)"
         );
         // A revocation wins over the pin.
         let mut revoked = loaded;

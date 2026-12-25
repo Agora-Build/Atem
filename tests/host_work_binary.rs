@@ -2792,7 +2792,7 @@ fn records_left_by_another_host_identity_are_moved_aside() {
 /// A runtime a command starts detached (`atem agent list` here) gets only
 /// the runtime's own variables and the names `runtime.toml`'s profiles
 /// approve, never the user's whole environment; it serves remote launches
-/// and tasks, and with a pinned device list it has no idle exit.
+/// and tasks, and on a paired host it has no idle exit.
 #[test]
 fn a_detached_runtime_serves_remote_launches_with_the_approved_exports() {
     let mut rig = Rig::prepared("claude", |_| {});
@@ -2831,7 +2831,7 @@ fn a_detached_runtime_serves_remote_launches_with_the_approved_exports() {
     assert_eq!(
         rig.sandbox.runtime_pid(),
         Some(pid),
-        "a host with a pinned list has no idle exit"
+        "a paired host's runtime has no idle exit"
     );
 
     let (out, err, ok) = rig.sandbox.atem(&["agent", "list"]);

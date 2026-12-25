@@ -151,6 +151,8 @@ designs/messages-and-tasks.md: a new file in the manifest),
 `atem-client-<version>-projects-project-repos-v1.json` (the field seal
 and a project's repos document, designs/projects.md §3: a new file in the
 manifest),
+`atem-client-<version>-rows-rows-v1.json` (memory, skill and vault rows,
+designs/memory-and-vault-scopes.md: a new file in the manifest),
 `atem-client-<version>-session-descriptors-v1.json` (amended for
 `session.last_message`, which Astation asked for cases of, #120 comment
 7668763574: a new file in the manifest),
@@ -1783,6 +1785,52 @@ Tests: `projects/project-repos-v1.json` (written by
 `scripts/gen-repos-vectors.py`) runs in the core's and the FFI's
 `tests/project_repos.rs` and in five checks of each conformance suite.
 
+### Memory, skill and vault rows
+
+`atem_client::rows`
+([memory-and-vault-scopes.md](../memory-and-vault-scopes.md)): what each text
+of a row is sealed for, its keyed hashes and its scope fields. An app builds
+and opens rows with these calls, not with `field_seal`: a text sealed for
+another record or field opens on no host.
+
+`RowScopeData{scope, host, project, repo}` is the four scope fields as a row
+carries them.
+
+| Call | Gives |
+|---|---|
+| `row_scope_global()` | the `global` scope |
+| `row_scope_host(atem_id)`, `row_scope_project(project_id)` | a host's, a project's |
+| `row_scope_repo(kid, account_key, repo_key)` | a repo's, by its repo key (`repo_key_of_remote`), hashed under the account key; anything else is refused, a `local:` key too, since such a folder has no repo |
+| `row_scope_check(scope)` | nothing, or the refusal of a row whose four fields don't fit the contract's table. Every call below that takes a scope checks it the same way |
+| `fact_seal(kid, account_key, id, scope, content)` | `SealedFactData{scope, content, content_hash}`, what the fact's row carries: `content` sealed for the fact's id, `content_hash` the keyed hash of the exact text. Empty `content` is refused |
+| `fact_open(kid, account_key, id, content)` | the plain text; a deleted fact's blank `content` is `""` |
+| `skill_seal(kid, account_key, scope, name, version, files)` | `SealedSkillData{files, content_hash}` for `files`, a list of `SkillFileData{path, bytes}`. The result's `files` is the row's own object, each sealed path with its sealed file (`""` for an empty one), sent with `files_encoding: "e1-text"`. A path given twice and an empty path are refused |
+| `skill_open(kid, account_key, scope, name, version, files)` | the plain files by path, from an `e1-text` row's `files`. Refused: a path or a file that isn't sealed, two paths that open to one |
+| `vault_summary_seal(kid, account_key, id, summary)`, `vault_summary_open(kid, account_key, id, text)` | a vault's summary, sealed for the vault's id |
+| `vault_entry_seal(kid, account_key, id, content)`, `vault_entry_open(kid, account_key, id, text)` | an entry's content, sealed for the vault's id |
+| `repo_directory_summary()` | the summary of the reserved vault that names repo hashes (`atem.repos`): the vault whose opened summary equals it is the directory |
+| `repo_directory_entry_seal(kid, account_key, id, repo_key)` | the directory's entry for one repo key; what `row_scope_repo` refuses is refused |
+| `repo_directory_read(kid, account_key, id, entries)` | `RepoDirectoryData{names, skipped}`: `names` each repo key by its hash under `kid`, the `repo` a scope carries; `skipped` how many of the sealed `entries` don't open or hold no repo key |
+
+- A skill's files are sealed for the scope's name (`global`, `host`,
+  `project`, `repo`), the skill's name and its version: open the files and
+  seal them again for another of the three. `content_hash` stays the same
+  under one account key.
+- Nothing binds a fact or a vault to its scope: `scope` in `fact_seal` is
+  only checked and handed back beside the text.
+- A row under another kid is refused as `field_open` refuses it
+  (`unavailable_kid`; `field_kid` says which key a text needs).
+
+A refusal is `Field{code, detail}` (§4), `bad_row` for a malformed row. Keys
+and plain text cross as in the section above. JS has the same functions in
+camelCase (`factSeal`, `repoDirectoryRead`, …), a version as a number, and
+both maps (`files`, `names`) as plain objects.
+
+Tests: `rows/rows-v1.json` (written by `scripts/gen-row-vectors.py`) runs in
+the core's and the FFI's `tests/rows.rs` and in four checks of each
+conformance suite. The core's test also passes the skill transport's vectors
+(`skills-wire/`) through the same reader and writer.
+
 ### Items (v0.20.0; designs/messages-and-tasks.md)
 
 The shapes of v0.20.0's messages and tasks, from the shared core's
@@ -2236,7 +2284,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 | `Credential{code, detail}` | an account Credentials statement, value, grant, floor or read refused (§2 "Account Credentials"): the reader's classes in its order, `malformed`, `list_frozen` (exit 5), `signer_unknown`, `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`; a read's `no_grant` and `not_listed`; a manager's `signer_mismatch`, `counter_refused`, `signing_failed`; `detail` the reason in the vectors' words; `cred_refusal_exit(code)` its `atem cred get` exit code (JS `kind: "credential"`; a new variant: a source change for an exhaustive switch) |
 | `Custody{code, detail, denied}` | unlock custody refused (§2 "Unlock custody (#234)"): a custodian's read and the bridge (`malformed`, `binding`, `list_behind`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_for_this_device`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`, `conflict`, `open_failed`, `key_check_mismatch`, and `unavailable`: the key store failed, nothing decided); a custodian's checks of an unlock request and its grant's builder (`not_a_custodian`, `bad_request`, `no_custody`, `storage_kid_not_current`, `time`, `copy_too_old`), each with `denied`, the `UnlockDenied` to answer with as it is; the host's check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`); a grant's signing (`cancelled`: the owner declined, answer nothing; `signing_failed`: the provider failed; `confirmations`, `bad_signature`); `denied` none but for a custodian's refusal (JS `kind: "custody"` with `denied`; a new variant: a source change for an exhaustive switch) |
 | `Keys{code, detail}` | K rotation v2 refused (§2 "K rotation v2 (#234)"): a statement, grant, report or `host.keys` message read or judged (a reader given JSON that isn't strict answers `Invalid{not_strict_json}` first, as every reader of the bindings does; `Keys{malformed}` is a shape it refuses), in the host's order (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_manager`, `bad_signature`, `mismatch`, `kid_not_listed`, `not_current_kid`, `locked`, `open_failed`, `key_conflict`; `signer_unknown`, `kid_not_listed` and `locked` are what a host keeps pending), a manager's builder refusing before any signature as a host would at the signer's head, and the signer's `signing_failed` (the provider declined or failed); `detail` the reason (JS `kind: "keys"`; a new variant: a source change for an exhaustive switch) |
-| `Field{code, detail}` | a field sealed under the account key (§2 "The field seal and a project's repos document"): an open's, in its order, `malformed`, `unavailable_kid` (the text is under another kid), `invalid` (not base64), `too_short`, `auth_failed`; a seal's `bad_kid`, `seal_failed`; `bad_key` (not 32 bytes); `project_repos_open`'s `too_long` (JS `kind: "field"`; a new variant: a source change for an exhaustive switch) |
+| `Field{code, detail}` | a field sealed under the account key (§2 "The field seal and a project's repos document"): an open's, in its order, `malformed`, `unavailable_kid` (the text is under another kid), `invalid` (not base64), `too_short`, `auth_failed`; a seal's `bad_kid`, `seal_failed`; `bad_key` (not 32 bytes); `project_repos_open`'s `too_long`; `bad_row`, a memory, skill or vault row that is malformed (§2 "Memory, skill and vault rows") (JS `kind: "field"`; a new variant: a source change for an exhaustive switch) |
 | `Repos{code, detail}` | a project's repos document refused (the same section): `digest_mismatch`, `malformed` (the builder's only code; in a reader, not strict JSON or no integer `v`, and in version 1 a field outside its rule), `unsupported_version` (any other integer `v`), `wrong_project`; `detail` the reason in the vectors' words (JS `kind: "repos"`; a new variant: a source change for an exhaustive switch) |
 | `State{detail}` | `state` (a call out of order: `already started`, `not waiting for accept`, `no signature pending`, …; or the object changed while the provider was signing) |
 
@@ -2397,7 +2445,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (233 checks in JS, 235 in Kotlin and in Swift: the same 233
+- **Conformance** (237 checks in JS, 239 in Kotlin and in Swift: the same 237
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the three device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2421,7 +2469,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 233 and 235 above): `custody/custody-v1.json`'s
+  language, of the 237 and 239 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2436,7 +2484,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 233 and 235 above):
+  conformance checks per language, of the 237 and 239 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2449,13 +2497,19 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/project_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 233 and 235
+  core and the FFI; five conformance checks per language, of the 237 and 239
   above): `projects/project-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
+- **Memory, skill and vault rows** (`tests/rows.rs` in the core and the FFI;
+  four conformance checks per language, of the 237 and 239 above):
+  `rows/rows-v1.json`'s scopes built, read and refused; a fact, a skill
+  version (one file empty), a vault and the directory of repo names, each
+  listed text opened, and each freshly sealed one opened as the listed record
+  and field; the keyed hashes; and every refusal with its code.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  fourteen conformance checks per language, of the 233 and 235 above):
+  fourteen conformance checks per language, of the 237 and 239 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 20 a scope refuses, 18 of them in Kotlin and Swift, whose scope kind
@@ -2478,7 +2532,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grant without its device (`mismatch`) and through
   `verify_cred_grant_any_device`.
 - **The host lock statement** (`tests/host_lock.rs` in the core and the
-  FFI; five conformance checks per language, of the 233 and 235 above):
+  FFI; five conformance checks per language, of the 237 and 239 above):
   `credentials/host-lock-v1.json` over `credentials/device-list-v1.json`:
   the 10 statements read strictly and the 28 the reader refuses, by
   `host_lock_parse`, the three verifiers and the builder; a manager's
@@ -2508,7 +2562,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   platform providers (`JdkKeys`, `CryptoKitKeys`), whose failed open is
   `ProviderError.OpenFailed` (§3): the same verdicts.
 - **Device-list actions** (`tests/host_actions.rs`, Rust; eight conformance
-  checks in JS, nine in Kotlin and Swift, of the 233 and 235 above): every
+  checks in JS, nine in Kotlin and Swift, of the 237 and 239 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
   (`expect`: the live projects, the removed ones, who may message whom, a
@@ -2589,7 +2643,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   (`host_features_vectors_through_the_bindings`), and its `removed`
   section through `verify_removed_host_route`
   (`removed_host_route_vectors_through_the_bindings`; one conformance
-  check per language, of the 233 and 235 above).
+  check per language, of the 237 and 239 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
   in the FFI; two conformance checks per language, of the 196 and 198
   above): `r9-vectors-push-hint`'s `task_status` hints through

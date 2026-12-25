@@ -86,7 +86,9 @@ pub(crate) fn before_custody_line(cred: &crate::paths::CredPaths) -> Option<&'st
         .then_some(crate::memory::custody::BEFORE_CUSTODY_TEXT)
 }
 
-/// `ATEM_RUNTIME_IDLE_SECS` (for tests), else 10 minutes.
+/// An unpaired profile's idle exit: `ATEM_RUNTIME_IDLE_SECS` (for tests),
+/// else 10 minutes. A paired host's runtime never exits when idle
+/// (`server::Server::idle_expired`).
 fn idle_timeout() -> Duration {
     std::env::var("ATEM_RUNTIME_IDLE_SECS")
         .ok()

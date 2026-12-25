@@ -336,7 +336,7 @@ fn the_steps_before_a_read_give_their_exit_codes() {
     write_trust(&config, None);
     let ran = get(&sandbox, Some(&doc));
     assert_eq!(ran.code, 5, "{ran:?}");
-    assert!(ran.stderr.contains("atem pair verify"), "{ran:?}");
+    assert!(ran.stderr.contains("`atem pair` pins one"), "{ran:?}");
     write_list(&config);
     let pairing = support::profile::ProfilePaths::in_dir(&config).pairing;
     std::fs::write(&pairing.freeze, "{}").unwrap();

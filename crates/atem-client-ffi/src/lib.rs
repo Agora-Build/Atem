@@ -91,6 +91,9 @@
 //! - [`project_repos`]: a project's repos document (designs/projects.md
 //!   §3): built, read, hashed, sealed under the account key, opened, and
 //!   accepted for a signed project entry;
+//! - [`rows`]: the memory, skill and vault rows
+//!   (designs/memory-and-vault-scopes.md): their scope fields, a fact, a
+//!   skill version, a vault and the directory of repo names;
 //! - [`host_work`]: a task's `result_id` (host-work-v1 §11.5), the
 //!   derivation the connection checks a `reply_query`'s reply against, and
 //!   the request reader and result correlation the connection applies;
@@ -152,6 +155,7 @@ pub mod project_repos;
 pub mod provider;
 pub mod publish;
 pub mod push;
+pub mod rows;
 pub mod service;
 pub mod station;
 pub mod station_binding;

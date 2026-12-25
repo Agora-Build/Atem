@@ -34,7 +34,7 @@
 //!   retired at once. How long a routine previous key still opens mail
 //!   (24 h) is counted on the receiving host's own clock from when it
 //!   applied the entry, by the host (step 4), never here.
-//! - **Voided** by a newer `add_host` of the host (`atem pair verify`, or a
+//! - **Voided** by a newer `add_host` of the host (a new verification, or a
 //!   re-add) and by its `remove_host`: no key until a new entry for the new
 //!   generation, and no previous key carries over.
 //!

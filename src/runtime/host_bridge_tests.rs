@@ -2037,7 +2037,7 @@ fn an_unpinned_host_refuses_r8_and_names_the_missing_pin() {
 /// the runtime starts with no device list (not again at every pass or
 /// refused `hello`), never on a host with a list, once more when that list
 /// goes away while the host is still paired, and never on a host that isn't
-/// paired (`atem pair verify` would answer "Not paired").
+/// paired (`atem pair` comes first).
 #[test]
 fn the_runtime_says_why_once_at_start() {
     use super::R8_REFUSED;
@@ -5061,8 +5061,6 @@ fn the_host_route_is_answered_only_with_a_pinned_list_that_can_serve() {
     };
     MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("bridge host")).unwrap();
     let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
-    // Nothing held: no recovery wait keeps the runtime up (#234 item 2).
-    assert!(!bridge.recovery_holds_runtime());
     route::set(&handle, bridge.route_state());
     let mut link = LinkRoute::new(handle.clone(), ROOM, ATEM_ID);
     let first = HostChallenge::new(ROOM);
@@ -5448,14 +5446,6 @@ fn a_host_paired_during_the_accounts_recovery_waits_with_no_route() {
         "paired, waiting for the recovery (usable after about 24 h more of this host running)"
     );
     assert!(passive_recovery_wait(&pairing).is_some());
-    // The runtime stays up while it waits on an open list (re-review M3)…
-    assert!(bridge.recovery_holds_runtime());
-    drop(bridge);
-    // …and not once the list's own state stops it (a freeze file that
-    // doesn't read: frozen).
-    crate::paths::write_test_file(&pairing.freeze, b"{damaged");
-    let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
-    assert!(!bridge.recovery_holds_runtime());
 }
 
 /// §R9.7b: a frozen device list answers no challenge.
@@ -7352,7 +7342,7 @@ fn host_enc_key(pairing: &crate::paths::PairingPaths) -> Option<(u64, Vec<u8>)> 
 /// A runtime start on a pinned host that has no host encryption key (its
 /// key file lost, or paired before it existed) makes one for its trust
 /// generation, and the next start keeps it. A re-pin read while it runs
-/// (`atem pair verify`: the next generation) gets a new key. With no pinned
+/// (a new verification: the next generation) gets a new key. With no pinned
 /// list, none is made.
 #[test]
 fn the_host_enc_key_is_made_at_start_on_a_pinned_host() {
@@ -7392,7 +7382,7 @@ fn the_host_enc_key_is_made_at_start_on_a_pinned_host() {
         "kept"
     );
 
-    // `atem pair verify` while it runs: the new pin (which took the old key
+    // A new verification while it runs: the new pin (which took the old key
     // away) is read at the next pass, and its generation gets a new key.
     log.add_host(DEVICE, TRUST_GEN + 1, &secret("bridge host 2"));
     pin(&log, TRUST_GEN + 1, "bridge host 2");

@@ -35,8 +35,7 @@ atem repl                               # Interactive REPL with AI command inter
 atem login                              # Log in with Agora Console (opens browser)
 atem logout                             # Log out from SSO
 atem status                             # Account, pairing, verification, credentials, Astation link, sessions, Memory (read-only)
-atem pair                               # Pair with Astation, then verify this device (shows the status when already paired)
-atem pair verify                        # Verify this device with the paired Astation (no re-pairing)
+atem pair                               # Pair with Astation and verify this device (shows the status when already paired and verified)
 atem unpair [--yes]                     # Remove the Astation pairing (asks first; your own login stays)
 ```
 
@@ -56,16 +55,25 @@ match, type `y` here, and approve on that device.
 Either side can finish first. atem reads that `y` from the terminal itself,
 never from piped input or keys typed earlier, so run `atem pair` in an
 interactive terminal. If verification fails, the pairing stays saved, Astation
-is told, and `atem pair` exits nonzero; run `atem pair verify` to retry. A connected session alone does not
+is told, and `atem pair` exits nonzero; run `atem pair` again to retry (it
+verifies the saved pairing and pairs nothing again). A connected session alone does not
 mean the device is verified; check `atem status`. Pairing signs nobody in:
 Agora API calls (`atem project list`) use your own `atem login`. One pairing
 at a time: `atem unpair` removes it and keeps your own login.
 
-Once paired, `atem pair` only prints the status (`Already paired. Verify this
-device: atem pair verify · Replace the pairing: atem unpair, then atem pair`):
-it never pairs again or changes keys, trust or sessions. `atem pair verify`
-verifies the existing pairing on the runtime's Astation link, does nothing when the
-device is already verified, and refuses after a revocation (run `atem unpair`,
+Pairing lets every manager device of your account start agents on this
+machine, as your user. So before it connects, `atem pair` says so and asks
+once where agents may start: folders, separated by commas (empty for none).
+They limit where agents start, not what they can read. It writes them as
+`folders = [...]` at the top of `~/.config/atem/runtime.toml`, where you can
+change them later.
+
+Once paired and verified, `atem pair` only prints the status (`Already paired.
+Replace the pairing: atem unpair, then atem pair`): it never pairs again or
+changes keys, trust or sessions. On a paired machine whose device isn't
+verified yet (a verification that stopped, failed or was cancelled), it
+verifies the existing pairing on the runtime's Astation link. It refuses
+after a revocation (run `atem unpair`,
 which sets the revoked keys aside, then `atem pair`). `atem status` reads
 local files and asks an already running cred agent and `atem runtime`
 (never starting either, never writing, never using the network): the session
@@ -86,7 +94,7 @@ P-256 key (the Mac, iPhone and Android apps alike). `atem cred unlock` asks
 every custodian at once (approve on any one of them) and starts a
 background `atem cred-agent` that holds the keys in memory;
 on a device no Astation verified it stops with `This device isn't verified.
-Run atem pair verify first.` and never starts pairing or verification.
+Run atem pair first.` and never starts pairing or verification.
 `atem cred lock` wipes them and stops the agent. After upgrading atem, run
 `atem cred lock` then `atem cred unlock` to pick up the new agent (the unlock
 first updates Atem's runtime, which starts the agent, to the new build).
@@ -221,7 +229,7 @@ such as timestamps and ciphertext sizes; it is not authoritative for device
 trust or encryption state. Migration cannot prove that a server erased old
 plaintext backups.
 
-The device must be verified (`atem pair`, or `atem pair verify` to retry) and unlocked (`atem cred unlock`).
+The device must be verified (`atem pair`) and unlocked (`atem cred unlock`).
 While it is locked, `atem sync` keeps changes queued. Switching encryption on
 or off migrates existing data; each verified atem finishes its part at its next
 `atem cred unlock` (`atem sync` alone doesn't contact Astation). **Turning on**
@@ -299,12 +307,12 @@ your working directory and your own login for that CLI. Nothing here replaces
 the CLI with an API conversation. It works without Astation.
 
 Sessions belong to a background `atem runtime` (started on demand, one per
-profile; it exits after 10 minutes with no sessions and no frontends), and each agent runs in its own `atem
+profile; on a paired machine it never exits when idle, on one that isn't paired it exits after 10 minutes with no sessions and no frontends), and each agent runs in its own `atem
 worker` process. Closing the terminal window or hiding it (prefix, then `h`)
 leaves the session running; `atem agent attach` reopens it. Several Claude
 and Codex sessions can run at once, and they keep running if the runtime
 itself restarts. The runtime also holds this machine's one Astation
-connection: `atem pair`, `atem pair verify`, `atem cred unlock` and `atem cred
+connection: `atem pair`, `atem cred unlock` and `atem cred
 projects` run on it (they start the runtime if needed) and never open their
 own, so pairing never disconnects a running session. When an agent that
 printed something ends, its last output and a short summary are saved under

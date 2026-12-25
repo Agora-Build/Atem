@@ -159,9 +159,10 @@ const R9_FRAME_BACKLOG: usize = 512 * 1024;
 /// runtime.log's line for a paired host with no device list (session-v1
 /// "No r8 admission"): once at the runtime's start, and again when a pinned
 /// list goes away while the host is still paired. An unpaired host says
-/// nothing: it has no remote session to explain, and `atem pair verify`
-/// would answer "Not paired".
-const NO_LIST_LINE: &str = "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair verify)";
+/// nothing: it has no remote session to explain, and `atem pair` comes
+/// first anyway.
+const NO_LIST_LINE: &str =
+    "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair)";
 
 /// The broker's monotonic clock in milliseconds (tests move it forward).
 #[derive(Clone, Debug)]
@@ -1307,18 +1308,6 @@ impl HostBridge {
         status.push_pending = push.pending;
         status.push_oldest_ms = push.oldest_ms;
         Some(status)
-    }
-
-    /// Paired during the account's recovery (#234 item 2) and still waiting
-    /// for it on an open list (or about to apply the entries held behind
-    /// it): the runtime stays up, so the wait's time is persisted while the
-    /// host runs and the host becomes usable when it ends, with no command
-    /// run. A frozen, faulted or held list holds nothing
-    /// (`MembershipHost::recovery_holds_runtime`).
-    pub fn recovery_holds_runtime(&self) -> bool {
-        self.membership
-            .as_ref()
-            .is_some_and(|m| m.recovery_holds_runtime(&host_now()))
     }
 
     /// Whether the relay link answers a `host_challenge` now (§R9.7b): only
@@ -5428,7 +5417,7 @@ pub(crate) const R8_REFUSED: &str =
 /// The link's r8 `hello` on a host with no device list (session-v1 "No r8
 /// admission"): no remote client is served until one is pinned.
 pub(crate) const R8_REFUSED_NO_PIN: &str =
-    "no device list pinned: Atem serves remote sessions only over r9 (run atem pair verify)";
+    "no device list pinned: Atem serves remote sessions only over r9 (run atem pair)";
 
 /// Why the link's r8 `hello` is refused: this host has a device list
 /// (`listed`: open, or one that failed to open), or none is pinned.
@@ -5440,8 +5429,8 @@ fn r8_refusal_for(listed: bool) -> &'static str {
     }
 }
 
-/// Whether `src` is paired: a pairing with its current binding, what `atem
-/// pair verify` needs (`NO_LIST_LINE` advises it only then).
+/// Whether `src` is paired: a pairing with its current binding, which
+/// `atem pair` verifies (`NO_LIST_LINE` is written only then).
 fn paired(src: &crate::profile::Sources) -> bool {
     crate::pairing::load(src).is_ok_and(|state| state.binding.is_some())
 }

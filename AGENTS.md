@@ -30,7 +30,7 @@ cargo test -p atem-core -p atem-core-ffi       # token library and C ABI
 cargo test                         # everything (slow)
 
 python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures    # independent check of the shared vectors
-python3 -I scripts/gen-<cred|custody|host-lock|key|repos>-vectors.py --check <file>   # a generator's vectors (without --check it writes the file)
+python3 -I scripts/gen-<cred|custody|host-lock|key|repos|row>-vectors.py --check <file>   # a generator's vectors (without --check it writes the file)
 ./scripts/check-atem-client-bindings.sh [kotlin] [wasm] [swift] [e2e]   # binding conformance (KOTLINC, JNA_JAR, WASM_BINDGEN from env)
 ./scripts/check-atem-core-ffi.sh                # atem-core's C ABI from C (and Swift on macOS)
 ./scripts/ci-debug-hooks.sh <1|2> [--dry-run]   # CI's debug-only tests, in two shards
@@ -58,6 +58,7 @@ python3 -I scripts/gen-<cred|custody|host-lock|key|repos>-vectors.py --check <fi
 7. **The profile is private.** Directories are 0700, files 0600, writes are atomic. `src/paths.rs` is the one definition of the layout.
 8. **New cross-machine or cross-agent features are tier 2:** gate them with `auth::require_pairing` (see Capability tiers).
 9. **A design changes with its code.** Update the design in the same change, and delete the text it replaces.
+10. **A development build doesn't move the service.** Set `ATEM_SERVICE=off` for a build you run against the default profile (`scripts/run-local-dev-tests.sh` and the binary tests' sandbox do): its commands would otherwise point the installed service at that build.
 
 ## Where things are
 
@@ -72,7 +73,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Session host: sessions, leases, receipts, journal | `src/session_protocol/`, `src/runtime/host_bridge.rs` | `protocol/atem-session-v1.md` |
 | Device list, projects, r9 channel admission, push hints, host route | `src/session_protocol/{membership,r9}/`, `src/runtime/session_project.rs` | `projects.md`, `account-trust.md`, the r9 appendix of `protocol/atem-session-v1.md` |
 | Astation link: connect, authentication, relay only, the selected Station | `src/app.rs`, `app/`, `websocket_client.rs`, `station_route.rs` | `astation-connection.md`, `protocol/station-route-v1.md` |
-| Pairing and device verification | `src/pairing.rs`, `pairing_wire.rs`, `pair_verify.rs`, `memory/verification.rs`, `runtime/ops.rs` | `astation-connection.md`, `e2e-encryption.md` |
+| Pairing and device verification | `src/pairing.rs`, `pairing_wire.rs`, `pair_verify.rs`, `pair_folders.rs`, `memory/verification.rs`, `runtime/ops.rs` | `astation-connection.md`, `e2e-encryption.md` |
 | Agent PTY and the shared terminal | `src/pty_session.rs`, `pty_open.rs`, `terminal_share.rs`, `tui/` | `shared-terminal.md` |
 | Agent chat and approvals (Claude and Codex adapters, the hook script) | `src/chat/`, `runtime/worker_chat.rs`, `runtime/worker_approvals.rs` | `agent-chat-host.md`, `agent-chat-api.md` |
 | Hosting: `runtime.toml`, remote launch, tasks, messages, attachments | `src/runtime/host_work*.rs`, `host_attachments.rs`, `turn_results.rs` | `agent-hosting.md`, `protocol/atem-host-work-v1.md`, `task-results.md`, `task-delete.md` |

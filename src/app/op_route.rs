@@ -162,7 +162,7 @@ impl App {
         self.op_route.as_ref().map(|route| route.link_gen)
     }
 
-    /// `atem pair verify`: the link's pairing moves to a new binding in the
+    /// A new verification of the pairing: its link's pairing moves to a new binding in the
     /// next trust generation (`pairing::rebind_for_verification`), and the
     /// link adopts it, so it stays current. Returns (before, after) for the
     /// operation's own handle.

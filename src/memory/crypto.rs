@@ -725,7 +725,7 @@ fn field_kid<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
 /// What a device that isn't verified gets for any relay data (memory,
 /// skills, vault): it syncs nothing, so the relay can neither plant plain
 /// text in it nor read its data (encryption is the only mode, #130).
-pub const NOT_VERIFIED: &str = "This device isn't verified. Run `atem pair verify` first.";
+pub const NOT_VERIFIED: &str = "This device isn't verified. Run `atem pair` first.";
 
 /// The one gate for relay data: `Err(NOT_VERIFIED)` unless this profile
 /// (`paths`) is verified with `astation_id`. Every encryption context is

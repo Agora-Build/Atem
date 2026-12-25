@@ -1568,7 +1568,7 @@ fn a_reverify_never_admits_a_revoked_service_in_between() {
             refusal(service_hello(&mut rig, &s.log, "bot-1", "svc-bot")),
             revoked_refusal()
         );
-        // `atem pair verify`: the host's next trust generation on the same
+        // A new verification: the host's next trust generation on the same
         // list, pinned, and the session host rebound to it.
         s.log.add_host("host", 2, &secret("delegated host"));
         let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
@@ -1711,7 +1711,7 @@ fn a_failed_store_swap_never_leaves_the_host_without_its_control_state() {
 }
 
 /// The host's next trust generation on the same device list, pinned, and
-/// the session host rebound to it (`atem pair verify`, as a runtime sees
+/// the session host rebound to it (a new verification, as a runtime sees
 /// it).
 fn reverify(rig: &mut LocalRig, root: &Path, s: &mut Senders) {
     use crate::session_protocol::membership::r9log::secret;

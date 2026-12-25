@@ -4202,7 +4202,7 @@ mod tests {
             assert_eq!(client.connected_astation_id(), Some("mac-local"));
             assert!(!src.paths.pairing.record.exists(), "unpaired {unpaired}: a record appeared");
             assert!(!crate::status::profile_paired(&src));
-            assert_eq!(crate::status::already_paired(&src), None);
+            assert_eq!(crate::status::pair_start(&src).unwrap(), crate::status::PairStart::Pair);
             let report = crate::status::gather_with(&src, None);
             assert_eq!(report.pairing.value, "not paired");
             // Still usable: the guard compares against no saved session.
@@ -4250,7 +4250,7 @@ mod tests {
         let (url, server) = granting_peer("mac-local", "loopback").await;
         client.connect_without_pairing(&url).await.unwrap();
         assert_eq!(crate::pairing::tests::session_id(state.path()).as_deref(), Some("stale"));
-        assert_eq!(crate::status::already_paired(&src), None);
+        assert_eq!(crate::status::pair_start(&src).unwrap(), crate::status::PairStart::Pair);
         drop(client);
         server.await.unwrap();
     }
@@ -4282,7 +4282,7 @@ mod tests {
             client.adopt_binding(&before, &after).unwrap();
             client.refresh_session().unwrap();
             assert_eq!(crate::status::pairing(&src).unwrap().astation_id, "mac-pair");
-            assert!(crate::status::already_paired(&src).is_some(), "{transport}");
+            assert_ne!(crate::status::pair_start(&src).unwrap(), crate::status::PairStart::Pair, "{transport}");
             assert_eq!(
                 crate::pairing::tests::session_id(state.path()).as_deref(),
                 Some("granted-session")
