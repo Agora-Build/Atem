@@ -2096,8 +2096,8 @@ fn key_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Val
 fn write_key_push_vectors() {
     let path = fixtures_dir().join("r9-vectors-push-hint.json");
     let mut text = std::fs::read_to_string(&path).unwrap();
-    let anchor = "  \"kind\": ";
-    if let Some(start) = text.find("\n  \"key_").map(|at| at + 1) {
+    let anchor = "\n  \"kind\": ";
+    if let Some(start) = text.find("\n  \"key_") {
         let end = text.find(anchor).unwrap();
         text.replace_range(start..end, "");
     }
@@ -2109,7 +2109,7 @@ fn write_key_push_vectors() {
     let lines: Vec<&str> = pretty.lines().collect();
     let mut block = lines[1..lines.len() - 1].join("\n");
     block.push_str(",\n");
-    let at = text.find(anchor).unwrap();
+    let at = text.find(anchor).unwrap() + 1;
     text.insert_str(at, &block);
     let parsed: Value = serde_json::from_str(&text).unwrap();
     for (key, value) in &fields {

@@ -4954,7 +4954,7 @@ with a `state`:
 - Delivery is an unlock hint's: resent every 10 s and at each reconnect
   until acknowledged, the episode's resolved hint is acknowledged, or
   `expires_at + 300 000`; the relay forgets an episode once its hints are
-  stale (`RelayLedger`). No seen.
+  stale. No seen.
 - **Silent** (Astation, #234 7927553143): the Mac answers it at once in
   the background, a phone while Astation is in the foreground, with no
   notification and no provider push, so the relay schedules no push of any

@@ -7,13 +7,15 @@ mod support;
 
 use std::collections::BTreeSet;
 
+use atem_client::account_key::KeyNeed;
 use atem_client::credentials::CredRequest;
 use atem_client::encoding::{Hash32, dec, hex};
 use atem_client::membership::{Entry, HostNow, Membership};
 use atem_client::push::{
     self, Accepted, CredRequestHint, CredRequestHintState, CredRequestReason, DeviceClass,
-    EndReason, EpisodeKey, EpisodeKind, HintBook, HostCredRequest, Identity, KeyHint, Outbox,
-    RecipientInfo, Refusal as PushRefusal, RelayLedger, UnlockHint, Verdict, Verifier,
+    EndReason, Episode, EpisodeHint, EpisodeKey, EpisodeKind, HintBook, HostCredRequest, Identity,
+    KeyHint, KeyPlain, KeyReason, Outbox, RecipientInfo, Refusal as PushRefusal, RelayLedger,
+    UnlockHint, UnlockPlain, UnlockReason, Verdict, Verifier,
 };
 use atem_client::signed::SealedPart;
 use atem_client::{KeyId, KeyProvider, SignedObject};
@@ -695,6 +697,122 @@ fn the_outbox() {
     outbox.send_episode_hints(&hints, NOW);
     assert!(outbox.tick(NOW + WINDOW + 300_000).is_empty());
     assert!(outbox.is_empty());
+}
+
+/// The open hint to dev-phone and the resolved hint of the episode
+/// [`REQUEST_ID`] of `plain`'s kind.
+fn open_and_resolved<P: Episode>(
+    book: &Book,
+    log: &Membership,
+    plain: &P,
+    reason: P::Reason,
+) -> [SignedObject; 2] {
+    let (host, key) = (host(), key(log));
+    let until = NOW + P::OPEN_MS.min(WINDOW);
+    let enc = book.public("dev-phone/enc");
+    [
+        EpisodeHint::sign_open(
+            &book.provider,
+            &host,
+            &key,
+            NOW,
+            until,
+            "dev-phone",
+            &enc,
+            plain,
+        ),
+        EpisodeHint::<P>::sign_resolved(&book.provider, &host, &key, NOW, until, reason, NOW),
+    ]
+    .map(Result::unwrap)
+}
+
+/// One id as an unlock, a need and a request is three episodes: only the
+/// `kind` tells them apart. One of them acknowledged or resolved leaves the
+/// other two waiting in the outbox, and open and pushed at the relay (a need
+/// is never pushed).
+#[test]
+fn one_id_in_three_kinds_is_three_episodes() {
+    fn send<P: Episode>(outbox: &mut Outbox, open: &SignedObject, log: &Membership) {
+        let hint = EpisodeHint::<P>::verify(open, log, NOW, Verifier::Client).unwrap();
+        outbox.send_episode_hints(&[hint], NOW);
+    }
+    let (v, book) = (Vectors::load(), Book::load());
+    let log = log_l(&v);
+    let unlock = UnlockPlain {
+        request_hash: Hash32::of(b"a request"),
+    };
+    let need = KeyPlain {
+        kid: "7a3c9e10".into(),
+        need: KeyNeed::Grant,
+    };
+    let kinds = [
+        EpisodeKind::Unlock,
+        EpisodeKind::KeyNeed,
+        EpisodeKind::CredRequest,
+    ];
+    let hints = [
+        open_and_resolved(&book, &log, &unlock, UnlockReason::Granted),
+        open_and_resolved(&book, &log, &need, KeyReason::Applied),
+        open_and_resolved(&book, &log, &request(), CredRequestReason::Approved),
+    ];
+    let phone = |_: &str| RecipientInfo {
+        class: DeviceClass::Mobile,
+        connected: false,
+        immediate_mobile: false,
+    };
+    for (one, kind) in kinds.into_iter().enumerate() {
+        let others: Vec<SignedObject> = (0..3)
+            .filter(|i| *i != one)
+            .map(|i| hints[i][0].clone())
+            .collect();
+        let open = Identity::EpisodeOpen {
+            kind,
+            key: key(&log),
+            device_id: "dev-phone".into(),
+        };
+        let resolved = Identity::EpisodeResolved {
+            kind,
+            key: key(&log),
+        };
+        for ack in [open, resolved] {
+            let mut outbox = Outbox::new();
+            send::<UnlockPlain>(&mut outbox, &hints[0][0], &log);
+            send::<KeyPlain>(&mut outbox, &hints[1][0], &log);
+            send::<CredRequest>(&mut outbox, &hints[2][0], &log);
+            outbox.on_ack(std::slice::from_ref(&ack));
+            let left = outbox.reconnect(NOW);
+            assert_eq!(left, [push::push_hint_message(&others)], "{ack:?}");
+        }
+
+        let mut ledger = RelayLedger::new();
+        for [open, _] in &hints {
+            assert_eq!(ledger.receive_hint(open, &log, NOW).0, Verdict::Accepted);
+        }
+        let resolved = &hints[one][1];
+        assert_eq!(
+            ledger.receive_hint(resolved, &log, NOW).0,
+            Verdict::Accepted
+        );
+        for (i, [open, _]) in hints.iter().enumerate() {
+            let verdict = if i == one {
+                Verdict::IgnoredAfterResolved
+            } else {
+                Verdict::Idempotent
+            };
+            assert_eq!(ledger.receive_hint(open, &log, NOW).0, verdict, "{kind:?}");
+        }
+        let pushes: Vec<&str> = ledger
+            .due(NOW + 60_000, &phone)
+            .iter()
+            .map(|p| p.kind)
+            .collect();
+        let want = match kind {
+            EpisodeKind::Unlock => ["replace", "mobile"],
+            EpisodeKind::KeyNeed => ["mobile", "mobile"],
+            EpisodeKind::CredRequest => ["mobile", "replace"],
+        };
+        assert_eq!(pushes, want, "{kind:?}");
+    }
 }
 
 /// One request on the host: a hint to each custodian at its head, then one
