@@ -5223,7 +5223,7 @@ in `designs/atem-memory.md` and in the comment and test in
 `src/memory/secrets.rs` once `atem cred get` exists. **Not implemented:**
 that change; both still say `atem vault get` (left until a value can be read
 end to end, once Astation's credential editor writes the first directory:
-until then an agent told to run it would only get exit 3).
+until then an agent told to run it would only get exit 2).
 
 ### The `credentials` launch mode
 
@@ -5385,11 +5385,6 @@ constant time.
 
 **As built** (Atem's readings where the text above leaves a case open,
 for Astation's confirmation):
-- **The project.** The workspace's project as the launch read it (its
-  record's, `SpawnWorkspace::project`); one the launch couldn't read is
-  `cred_unavailable` ("the workspace's project couldn't be read"), never
-  global alone in its place. An adopted session's refreshes use the project
-  its worker's record names.
 - **Which launches.** Every launch of a profile listing `credentials`:
   `host_launch` (naming it or defaulting to it), a local route's or a host
   sender's launch on message, a delegated sender's launch. A Claude profile
