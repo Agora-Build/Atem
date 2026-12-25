@@ -3881,7 +3881,7 @@ mod tests {
             state(&later),
             (WorkState::OutcomeUnknown, "write interrupted".into())
         );
-        assert_eq!(wait_rows(&store), [later.clone()]);
+        assert_eq!(wait_rows(&store), std::slice::from_ref(&later));
         assert!(store.holds_unknown_outcome(&session).unwrap(), "the later");
         let grant: String = store
             .db
