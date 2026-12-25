@@ -3,11 +3,6 @@
 //! "Admission of natives' objects"), on every paired host. What the native
 //! mailbox committed (`native_mail_store`: an opened `task`, `cancel` or
 //! `interrupt`, or a refused task's `closed` row) becomes a decision here.
-//! Nobody completes a task from the sender's side
-//! (designs/messages-and-tasks.md §8): a `complete` never reaches the inbox
-//! (the native mailbox refuses it as a plaintext that doesn't read), and a
-//! row of one an earlier build wrote is refused as a row that no longer
-//! reads.
 //!
 //! - **When.** While hosting runs, gate open or not (an inbox row holds its
 //!   own sender's starts, so admission never waits for the gate): on the
@@ -39,9 +34,9 @@
 //!      record, before any record (security review M1).
 //!   3. **The deadline** (the envelope's `expires_at`) past on `D`, not
 //!      under a clock anchor: a closed record, `expired`.
-//!   4. **The target:** registered at the task's `process_gen` and
-//!      `running`, one its sender may send a task to (the channel's own
-//!      check, `may_send_task`): else closed, `not admitted: target session
+//!   4. **The target:** a session registered at the task's `process_gen` and
+//!      `running`, or an address on this host; one its sender may send a
+//!      task to (the channel's own check, `may_send_task`): else closed, `not admitted: target session
 //!      ended`; its project still being read, the row waits.
 //!   5. **Capacity:** the unresolved outcomes (`unresolved_capacity`), then
 //!      the store's room (`Store::work_room`): closed, with the limit's
@@ -108,6 +103,7 @@ use crate::runtime::delegated::start::{CANCELLED_BEFORE_SUBMISSION, Event};
 use crate::runtime::delegated::{DelegatedSender, MailboxProvenance, native_authority};
 use atem_client::host_mail::{NativePlain, native_standing};
 use atem_client::membership::Membership;
+use atem_client::session::items::Aim;
 use rusqlite::Transaction;
 use std::sync::atomic::AtomicU64;
 
@@ -550,22 +546,22 @@ impl HostBridge {
             Err(reason) => return Ok(Self::standing_refused(row, reason)),
         };
         // Only the ids and the envelope's deadline: nothing else of a task
-        // that failed its checks is kept.
-        let host = self.work_host();
+        // that failed its checks is kept. Its target names a session nothing
+        // has.
+        let aim = Aim::Session {
+            session_id: SessionId::new().to_string(),
+            process_gen: uuid::Uuid::new_v4().to_string(),
+        };
         let task = hw::WorkTask {
             task_id: closed.task_id.clone(),
             workflow_id: closed.workflow_id.clone(),
-            target: wire::Target {
-                account_id: host.account_id,
-                atem_device_id: host.atem_device_id,
-                host_trust_gen: host.host_trust_gen,
-                session_id: String::new(),
-                process_gen: String::new(),
-            },
+            target: atem_client::session::items::Target::new(self.work_host(), aim)
+                .map_err(|part| anyhow::anyhow!("no {part} for a closed record"))?,
             expires_at: closed.expires_at,
             prompt: String::new(),
             context: Vec::new(),
             attachments: Vec::new(),
+            mark: None,
         };
         let record = self.closed_record(
             &a,
@@ -601,31 +597,43 @@ impl HostBridge {
         Ok(record)
     }
 
-    /// §3.3 step 4: the target session of `a`'s `task`, among `sessions`.
+    /// §3.3 step 4: the target of `a`'s `task`, a session among `sessions` or
+    /// an address on this host.
     fn native_target(
         &self,
         a: &Sender,
         task: &hw::WorkTask,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Target {
-        let Some(session) = SessionId::parse(&task.target.session_id)
-            .and_then(|id| sessions.get(&id))
-            .filter(|_| self.work_host().contains(&task.target))
-        else {
-            return Target::Ended;
+        let host = self.work_host();
+        let (sid, project) = match task.target.aim() {
+            Aim::Session {
+                session_id,
+                process_gen,
+            } => {
+                let running = SessionId::parse(session_id)
+                    .and_then(|id| sessions.get(&id))
+                    .is_some_and(|s| {
+                        s.process_gen == *process_gen
+                            && s.state == crate::runtime::broker::SessionState::Running
+                    });
+                if !running {
+                    return Target::Ended;
+                }
+                if self.repos.repo_of(session_id).is_none() {
+                    return Target::Reading;
+                }
+                (session_id.as_str(), self.project_of(session_id))
+            }
+            Aim::Project {
+                project_id,
+                session,
+                ..
+            } => (session.as_deref().unwrap_or(""), Some(project_id.clone())),
         };
-        if session.process_gen != task.target.process_gen
-            || session.state != crate::runtime::broker::SessionState::Running
-        {
-            return Target::Ended;
-        }
-        let (host, sid) = (&task.target.atem_device_id, session.id.as_str());
-        if self.repos.repo_of(sid).is_none() {
-            return Target::Reading;
-        }
-        let project = self.project_of(sid);
-        if a.remote()
-            .is_some_and(|a| may_send_task(a, host, sid, project.as_deref()))
+        if task.target.host() == &host
+            && a.remote()
+                .is_some_and(|a| may_send_task(a, &host.atem_device_id, sid, project.as_deref()))
         {
             Target::Ok
         } else {
@@ -662,9 +670,7 @@ impl HostBridge {
             let kind = match plain {
                 NativePlain::Cancel { .. } => kind::CANCEL,
                 NativePlain::Interrupt { .. } => kind::INTERRUPT,
-                NativePlain::Task { .. } | NativePlain::Complete { .. } => {
-                    unreachable!("no stop: a task, or a complete, which no row holds")
-                }
+                NativePlain::Task { .. } => unreachable!("no stop"),
             };
             return Ok(Decision::Early { task_id, kind });
         };
@@ -702,7 +708,7 @@ impl HostBridge {
                 // settled for it before the stop's own expiry; settled, it
                 // would lose the stop's Esc too (final review M3).
                 if rollback.is_some()
-                    && self.project_unread(&task.task.target, cx.sessions)
+                    && self.project_unread(&task, cx.sessions)
                     && (at.anchored || row.expires_at > at.now_d)
                 {
                     return Ok(Decision::Waits);
@@ -773,9 +779,7 @@ impl HostBridge {
                     }
                 }
             }
-            NativePlain::Task { .. } | NativePlain::Complete { .. } => {
-                unreachable!("no stop: a task, or a complete, which no row holds")
-            }
+            NativePlain::Task { .. } => unreachable!("no stop"),
         })
     }
 

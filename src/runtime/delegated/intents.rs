@@ -613,8 +613,7 @@ mod tests {
     use super::*;
     use crate::runtime::delegated::{Admission, DelegatedSender};
     use crate::runtime::host_work::WorkRecord;
-    use crate::session_protocol::wire::Target;
-    use atem_client::session::host_work::{self as hw, HostTarget, WorkStatus, WorkTask};
+    use atem_client::session::host_work::HostTarget;
 
     fn uuid() -> String {
         uuid::Uuid::new_v4().to_string()
@@ -635,59 +634,20 @@ mod tests {
 
     /// A task, enqueued: its id.
     fn task(store: &Store) -> String {
-        let task_id = uuid();
-        let r = WorkRecord {
+        let r = WorkRecord::for_test(Admission {
             principal: "member:dev-phone".into(),
-            attachment_owner: String::new(),
-            route: None,
-            project: "local:project".into(),
-            named: None,
-            digest: hw::digest(task_id.as_bytes()),
-            task: WorkTask {
-                task_id: task_id.clone(),
-                workflow_id: uuid(),
-                target: Target {
-                    account_id: "acct".into(),
-                    atem_device_id: "host".into(),
-                    host_trust_gen: 1,
-                    session_id: "ses-aaaaaaaaaaaa".into(),
-                    process_gen: uuid(),
-                },
-                expires_at: u64::MAX / 2,
-                prompt: "build it".into(),
-                context: vec![],
-                attachments: vec![],
+            principal_key: "ab".repeat(32),
+            sender: DelegatedSender::Native {
+                device_id: "dev-phone".into(),
             },
-            status: WorkStatus {
-                task_id: task_id.clone(),
-                receipt_id: uuid(),
-                state: WorkState::Queued,
-                detail: "waiting for a ready agent".into(),
-                result: None,
-                resolved: None,
-            },
-            turn_id: None,
-            user_message_id: None,
-            message: None,
-            deadline_passed: false,
-            cancel_id: None,
-            list_stop: None,
-            rollback_of: None,
-            delegated: Admission {
-                principal: "member:dev-phone".into(),
-                principal_key: "ab".repeat(32),
-                sender: DelegatedSender::Native {
-                    device_id: "dev-phone".into(),
-                },
-                ops_at_admission: vec!["notify".into(), "prompt".into()],
-                scope_at_admission: serde_json::Value::Null,
-                grant_expires_at: None,
-                device_list_seq: 3,
-                mailbox: None,
-            },
-        };
+            ops_at_admission: vec!["notify".into(), "prompt".into()],
+            scope_at_admission: serde_json::Value::Null,
+            grant_expires_at: None,
+            device_list_seq: 3,
+            mailbox: None,
+        });
         store.enqueue(&r).unwrap();
-        task_id
+        r.task.task_id
     }
 
     fn write(store: &Store, task: &str, attempt: &str, reason: IntentReason) -> bool {

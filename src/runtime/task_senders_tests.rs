@@ -95,17 +95,12 @@ fn request(rig: &LocalRig, expires_at: u64, prompt: &str) -> hw::Request {
         task: hw::WorkTask {
             task_id: id(),
             workflow_id: id(),
-            target: wire::Target {
-                account_id: host.account_id,
-                atem_device_id: host.atem_device_id,
-                host_trust_gen: host.host_trust_gen,
-                session_id: rig.sid.to_string(),
-                process_gen: rig.sessions[&rig.sid].process_gen.clone(),
-            },
+            target: rig.target(),
             expires_at,
             prompt: prompt.into(),
             context: vec![],
             attachments: vec![],
+            mark: None,
         },
     }
 }
@@ -133,8 +128,8 @@ fn enqueue(rig: &mut LocalRig, a: &Authority) -> Result<WorkState, HostWorkError
     }
 }
 
-/// designs/messages-and-tasks.md §2, with no route in `runtime.toml` and no
-/// profile of the session's provider: a member device holding `control`
+/// designs/messages-and-tasks.md §2, with no profile of the session's
+/// provider in `runtime.toml`: a member device holding `control`
 /// sends a task to any session, a service and a browser grant to one in
 /// their scope with `notify` and `prompt`; anyone else is `forbidden`. A
 /// session whose launch record isn't read yet takes none, whoever asks.
@@ -143,7 +138,6 @@ fn a_task_is_taken_by_its_senders_authority_alone() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let c = callers(&mut rig);
-        rig.bridge.work.config.routes.clear();
         rig.bridge.work.config.profile_mut("p").provider = "codex".into();
         for (who, a, taken) in [
             ("phone", &c.phone, true),
@@ -237,16 +231,14 @@ fn a_projects_scope_sends_no_task() {
     });
 }
 
-/// The task of a native holding `control`, to a session no route reaches and
-/// no profile matches: its record keeps no route, only the session's
-/// project; a retry returns it.
+/// The task of a native holding `control`, to a session no profile matches:
+/// its record keeps the session's project; a retry returns it.
 #[test]
-fn a_natives_task_records_no_route() {
+fn a_natives_task_records_its_sessions_project() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let c = callers(&mut rig);
         let sid = rig.sid.to_string();
-        rig.bridge.work.config.routes.clear();
         rig.bridge.work.config.profile_mut("p").provider = "codex".into();
         let project = rig.bridge.repos.key_of(&sid).unwrap().to_string();
         let first = request(&rig, host_now().wall_ms + 60_000, "FIRST");
@@ -259,7 +251,7 @@ fn a_natives_task_records_no_route() {
             "{reply:?}"
         );
         let record = stored_record(&rig, &task.task_id);
-        assert_eq!((record.route, record.project), (None, project));
+        assert_eq!(record.project, project);
         // A retry returns the task.
         assert_eq!(ask(&mut rig, &c.phone, &first), Ok(reply));
     });

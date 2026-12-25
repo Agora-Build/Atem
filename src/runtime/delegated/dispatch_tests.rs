@@ -60,8 +60,8 @@ pub(super) fn fresh_manual_clock(rig: &mut LocalRig, os: &ManualOs) {
     manual_clock(rig, os);
 }
 
-/// The rig as a delegated host: the phone pinned with
-/// route `rm`, the delegated clock on `os`, and with `gate` the host's own
+/// The rig as a delegated host: the phone pinned,
+/// the delegated clock on `os`, and with `gate` the host's own
 /// Station's gate open (as its feed sync and fetch make it, stood in for
 /// here; otherwise only the phone's own caught-up channel opens it). The
 /// phone's authority, and the list.
@@ -127,12 +127,12 @@ async fn complete(rig: &mut LocalRig, task: &str) {
 /// the lease it took given back (local input wins, so the next task finds
 /// the session free).
 async fn local_task_runs(rig: &mut LocalRig, text: &str) {
-    let mut message = rig.message();
-    message.text = text.into();
-    rig.publish(&message);
+    let mut sent = rig.task();
+    sent.prompt = text.into();
+    rig.enqueue(&sent);
     rig.until(|r| input(r).contains(text)).await;
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    rig.until(|r| r.work(&message).status.state == WorkState::Completed)
+    rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
         .await;
     rig.bridge
         .local_input(
@@ -597,7 +597,7 @@ fn a_withdrawal_for_the_stations_mailbox_is_counted() {
         let (binding, _) = rig
             .bridge
             .host
-            .binding_for_work(&att, &record.task.target)
+            .binding_for_work(&att, &record.attempted_at().unwrap())
             .unwrap();
         let data = json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
             "binding": binding, "request_id": a.attempt_id, "kind": "prompt",
@@ -911,9 +911,9 @@ fn a_deferred_carriage_blocks_every_delegated_remote_task_not_local() {
         let mut ch = channel(&mut rig, &log, "ph-1", "dev-phone");
         let carry =
             |rig: &mut LocalRig, ch: &mut atem_client::connect::Attached, entries: Vec<Value>| {
-                let message = json!({"type": "session", "data": {"v": 1, "op": "membership",
+                let sent = json!({"type": "session", "data": {"v": 1, "op": "membership",
                 "id": uuid::Uuid::new_v4().to_string(), "entries": entries}});
-                let frame = ch.send(&message, 2).unwrap();
+                let frame = ch.send(&sent, 2).unwrap();
                 envelope_in(rig, &envelope::frame("ph-1", &frame));
             };
         let recovery = log.recovery_add("dev-new");
@@ -1058,7 +1058,7 @@ fn withdrawals_at_the_start_settle_from_the_event() {
                 let (binding, _) = rig
                     .bridge
                     .host
-                    .binding_for_work(&att, &record.task.target)
+                    .binding_for_work(&att, &record.attempted_at().unwrap())
                     .unwrap();
                 let data = json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
                 "binding": binding, "request_id": a.attempt_id, "kind": "prompt",
@@ -1270,16 +1270,14 @@ fn a_model_switch_going_holds_a_delegated_task() {
 }
 
 /// A native's delegated task runs in any session, whatever `runtime.toml`
-/// holds: no route, a session in no workspace, whose profile is another
-/// provider's. The process generation and the recorded project still count,
-/// and a message's task still needs its route to reach the session.
+/// holds: a session in no workspace, whose profile is another provider's. The
+/// process generation and the recorded project still count.
 #[test]
 fn a_delegated_task_runs_in_any_session() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let (phone, _) = delegated(&mut rig, root, &os, true);
-        rig.bridge.work.config.routes.clear();
         let profile = rig.bridge.work.config.profile_mut("p");
         profile.provider = "codex".into();
         profile.revision = 2;
@@ -1291,7 +1289,6 @@ fn a_delegated_task_runs_in_any_session() {
         let task = enqueued(&req);
         as_phone(&mut rig, &phone, &req).unwrap();
         let record = stored_record(&rig, &task);
-        assert_eq!(record.route, None);
         // Condition 6: its process and its recorded project still count.
         let blocker = |rig: &mut LocalRig, record: &WorkRecord| {
             let cx = Cx {
@@ -1303,16 +1300,11 @@ fn a_delegated_task_runs_in_any_session() {
         assert_eq!(blocker(&mut rig, &record), None);
         let unavailable = Some("target session unavailable");
         let mut other = record.clone();
-        other.task.target.process_gen = uuid::Uuid::new_v4().to_string();
+        other.agent.as_mut().unwrap().process_gen = uuid::Uuid::new_v4().to_string();
         assert_eq!(blocker(&mut rig, &other), unavailable);
         let mut other = record.clone();
         other.project = "local:elsewhere".into();
         assert_eq!(blocker(&mut rig, &other), unavailable);
-        // A message's task through a route is unavailable there (the route
-        // is gone, the session in no workspace).
-        let mut message = record.clone();
-        message.route = Some(accepted_route("rm"));
-        assert_eq!(blocker(&mut rig, &message), unavailable);
         // It runs.
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
         rig.until(|r| input(r).contains("ANY_SESSION")).await;

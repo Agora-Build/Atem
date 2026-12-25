@@ -10,8 +10,8 @@
 //!   text will be escaped (a `|` before each line that folds to Atem's
 //!   marker `[atem`), for a preview or a check;
 //! - [`framing_checked_len`]: a sender's preflight of a task's rendered
-//!   size, from the task's complete inputs, before it enqueues it or
-//!   publishes a message (a size-only check: the host is authoritative);
+//!   size, from the task's complete inputs, before it enqueues it (a
+//!   size-only check: the host is authoritative);
 //! - [`framing_unicode_version`]: the Unicode version of all the folding
 //!   data (a build with other data would escape other lines).
 //!
@@ -71,10 +71,9 @@ pub fn framing_folds_to_marker(line: String) -> bool {
 }
 
 /// A task's rendered size, for a sender's preflight before it enqueues
-/// (`work_enqueue`) or publishes a message (`message_publish`): the exact
-/// size of the framed `text`, `mark` and `context` blocks with the longest
-/// first and last lines any sender, route or message gets, and no
-/// screenshot lines. It calls the shared `framing::checked_len`, the
+/// (`work_enqueue`): the exact size of the framed `text`, `mark` and
+/// `context` blocks with the longest first and last lines any sender gets,
+/// and no screenshot lines. It calls the shared `framing::checked_len`, the
 /// calculation the host makes.
 ///
 /// **Size only.** It checks nothing but the size: not a snapshot's digest
@@ -91,12 +90,8 @@ pub fn framing_folds_to_marker(line: String) -> bool {
 ///
 /// Compare the result with the task's bound: 32,768 bytes, or 28,672 (that
 /// minus a 4,096-byte reserve for the screenshot lines added at dispatch)
-/// when the task has attachments. **A message with a mark always has one,
-/// its screenshot, so a mark's bound is 28,672, never 32,768.** The host
-/// compares the same number in `work_enqueue` (the task's own attachments)
-/// and in `message_publish`, where each agent recipient's task is the
-/// message's text and context plus the mark, with the mark's screenshot as
-/// its one attachment. `work_enqueue` measures its task with no mark. Above
+/// when the task has attachments or a mark. **A mark always has a
+/// screenshot, so a mark's bound is 28,672, never 32,768.** Above
 /// 32,768 the value is only a lower bound: once the raw bytes alone are over
 /// it, nothing is escaped.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -171,15 +166,6 @@ mod vectors {
                 workflow_id: string(h, "workflow_id")?,
                 sender: string(h, "sender")?,
                 session: optional(h, "session")?,
-                message: h
-                    .get("message")
-                    .map(|m| -> Result<_> {
-                        Ok(framing::FromMessage {
-                            route_id: string(m, "route_id")?,
-                            message_id: string(m, "message_id")?,
-                        })
-                    })
-                    .transpose()?,
             },
             "result" => Header::Result {
                 task_id: string(h, "task_id")?,

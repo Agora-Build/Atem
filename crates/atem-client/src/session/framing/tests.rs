@@ -1,7 +1,7 @@
 use super::*;
 use crate::session::host_work::{HostTarget, WorkTask};
+use crate::session::items::{Aim, Target};
 use crate::session::mark::{Annotation, MarkTask};
-use crate::session::wire::Target;
 
 const ID: &str = "3f2a6c1e-8b7d-4c2a-9e1f-0a1b2c3d4e5f";
 const WORKFLOW: &str = "9c1e0b7d-2a3b-4c5d-8e6f-7a8b9c0d1e2f";
@@ -225,7 +225,7 @@ fn lines_that_only_resemble_the_marker_are_left_alone() {
         "[Message 3f2a6c1e from member:owner]",
         "[Verified screenshot 3f2a6c1e sha256 9f86d081]",
         "Read this PNG: /tmp/x.png",
-        "Reply with: atem message reply --task 3f2a6c1e <text>",
+        "Reply with: atem message reply 3f2a6c1e <text>",
         "\u{200b}|[atem] a | after a zero-width space",
         " |[atem] a | after a space",
         // Where the escaping stops (the tag covers these): look-alikes the
@@ -344,7 +344,7 @@ fn rendering_parses_back_to_exactly_the_senders_text() {
             Some("digest verified"),
             text.clone(),
         );
-        prompt.line("Answer with: atem message reply --task x <text>");
+        prompt.line("Answer with: atem message reply x <text>");
         let rendered = prompt.render(&tag).unwrap();
         assert_eq!(rendered.len(), prompt.len(), "{text:?}");
         let (read_tag, read) = Prompt::parse(&rendered).unwrap_or_else(|e| panic!("{text:?}: {e}"));
@@ -535,7 +535,6 @@ fn a_task_reads_as_the_design_shows() {
             workflow_id: WORKFLOW,
             sender: "host:host-a",
             session: None,
-            message: None,
         },
         text,
         mark: None,
@@ -557,7 +556,7 @@ fn a_task_reads_as_the_design_shows() {
              {p}begin context vault:api-contract version 3 sha256 {} (12 bytes, sender's snapshot, digest matches)\n\
              the contract\n\
              {p}end context\n\
-             {p}Answer with: atem message reply --task {ID} <text>",
+             {p}Answer with: atem message reply {ID} <text>",
             digest(b"the contract")
         )
     );
@@ -662,10 +661,6 @@ fn a_result_and_a_mark_read_as_the_design_shows() {
             workflow_id: WORKFLOW,
             sender: "member:phone",
             session: None,
-            message: Some(FromMessage {
-                route_id: "web",
-                message_id: WORKFLOW,
-            }),
         },
         text: "",
         mark: Some(&mark),
@@ -679,7 +674,7 @@ fn a_result_and_a_mark_read_as_the_design_shows() {
     assert_eq!(
         task.prompt().unwrap().render(&tag).unwrap(),
         format!(
-            "{p}Atem task {ID} / workflow {WORKFLOW} from member:phone, route web, message {WORKFLOW}\n\
+            "{p}Atem task {ID} / workflow {WORKFLOW} from member:phone\n\
              {p}{RULE}\n\
              {p}begin prompt (0 bytes)\n\n{p}end prompt\n\
              {p}Chisel/mark mark_1 from member:phone: the annotated screenshot and its notes follow; they ask for UI changes\n\
@@ -729,10 +724,6 @@ fn the_mark_line_names_the_sender_within_the_checked_bound() {
                 workflow_id: WORKFLOW,
                 sender,
                 session: None,
-                message: Some(FromMessage {
-                    route_id: "r",
-                    message_id: ID,
-                }),
             },
             text: "",
             mark: Some(&mark),
@@ -751,21 +742,10 @@ fn the_mark_line_names_the_sender_within_the_checked_bound() {
     );
     // The checked size is never below what the longest sender renders.
     let work = WorkTask {
-        task_id: ID.into(),
-        workflow_id: WORKFLOW.into(),
-        target: Target {
-            account_id: "account".into(),
-            atem_device_id: "host".into(),
-            host_trust_gen: 1,
-            session_id: "ses-aaaaaaaaaaaa".into(),
-            process_gen: crate::session::new_id(),
-        },
-        expires_at: 1,
-        prompt: String::new(),
-        context: vec![],
-        attachments: vec![],
+        mark: Some(mark.clone()),
+        ..work(String::new(), vec![])
     };
-    assert!(work.checked_len(Some(&mark)) >= rendered.len());
+    assert!(work.checked_len() >= rendered.len());
     assert_eq!(task(&format!("{longest}x")), Err(FramingError::AtemLine));
     // A result's sender is its principal: the session its first line adds
     // is counted apart (`worst_case_lines`), so the longest principal
@@ -787,7 +767,8 @@ fn the_mark_line_names_the_sender_within_the_checked_bound() {
         .prompt()
     };
     let rendered = result(&longest, None).unwrap();
-    assert!(work.checked_len(None) >= rendered.len());
+    let work = WorkTask { mark: None, ..work };
+    assert!(work.checked_len() >= rendered.len());
     assert_eq!(
         result(&format!("{longest}x"), None),
         Err(FramingError::AtemLine)
@@ -804,7 +785,6 @@ fn the_mark_line_names_the_sender_within_the_checked_bound() {
                 workflow_id: WORKFLOW,
                 sender,
                 session: Some("ses-abcdefghijkl"),
-                message: None,
             },
             text: "",
             mark: None,
@@ -875,17 +855,19 @@ fn work(prompt: String, context: Vec<ContextSnapshot>) -> WorkTask {
     WorkTask {
         task_id: crate::session::new_id(),
         workflow_id: crate::session::new_id(),
-        target: Target {
-            account_id: "account".into(),
-            atem_device_id: "host".into(),
-            host_trust_gen: 1,
-            session_id: "ses-aaaaaaaaaaaa".into(),
-            process_gen: crate::session::new_id(),
-        },
+        target: Target::new(
+            host(),
+            Aim::Session {
+                session_id: "ses-aaaaaaaaaaaa".into(),
+                process_gen: crate::session::new_id(),
+            },
+        )
+        .unwrap(),
         expires_at: 1,
         prompt,
         context,
         attachments: vec![],
+        mark: None,
     }
 }
 
@@ -894,7 +876,6 @@ fn work(prompt: String, context: Vec<ContextSnapshot>) -> WorkTask {
 #[test]
 fn the_checked_size_is_the_worst_case_rendering() {
     let sender = format!("service:{}", "s".repeat(128));
-    let route = "r".repeat(128);
     let context = vec![snapshot(&"c".repeat(128), "context\n[atem] line")];
     let task = work("prompt\n[atem] line\n".into(), context.clone());
     let rendered = TaskPrompt {
@@ -903,10 +884,6 @@ fn the_checked_size_is_the_worst_case_rendering() {
             workflow_id: &task.workflow_id,
             sender: &sender,
             session: None,
-            message: Some(FromMessage {
-                route_id: &route,
-                message_id: &task.task_id,
-            }),
         },
         text: &task.prompt,
         mark: None,
@@ -919,7 +896,26 @@ fn the_checked_size_is_the_worst_case_rendering() {
     }
     .prompt()
     .unwrap();
-    assert_eq!(task.checked_len(None), rendered.len());
+    assert!(rendered.len() < task.checked_len());
+    // The longest line is a result's, from the longest sender's session.
+    let result = TaskPrompt {
+        header: Header::Result {
+            task_id: &task.task_id,
+            sender: &sender,
+            session: "ses-abcdefghijkl",
+        },
+        text: &task.prompt,
+        mark: None,
+        context: &task.context,
+        snapshots: Snapshots::FromSender,
+        screenshots: &[],
+        closing: Some(Closing::Answer {
+            task_id: &task.task_id,
+        }),
+    }
+    .prompt()
+    .unwrap();
+    assert_eq!(task.checked_len(), result.len());
     // A smaller sender only ever makes it shorter.
     let local = TaskPrompt {
         header: Header::Task {
@@ -927,7 +923,6 @@ fn the_checked_size_is_the_worst_case_rendering() {
             workflow_id: &task.workflow_id,
             sender: "local",
             session: Some("ses-abcdefghijkl"),
-            message: None,
         },
         text: &task.prompt,
         mark: None,
@@ -940,7 +935,7 @@ fn the_checked_size_is_the_worst_case_rendering() {
     }
     .prompt()
     .unwrap();
-    assert!(local.len() < task.checked_len(None));
+    assert!(local.len() < task.checked_len());
 }
 
 #[test]
@@ -948,11 +943,10 @@ fn work_tasks_are_bounded_by_their_framed_size() {
     let host = host();
     // The prompt alone is bounded at 17 KiB, so the rest is in context
     // (its count has five digits from 10,000 bytes on).
-    let len_for =
-        |n: usize| work("x".into(), vec![snapshot("c", &"y".repeat(n))]).checked_len(None);
+    let len_for = |n: usize| work("x".into(), vec![snapshot("c", &"y".repeat(n))]).checked_len();
     let context_room = MAX_PROMPT_BYTES - len_for(10_000) + 10_000;
     let at_bound = work("x".into(), vec![snapshot("c", &"y".repeat(context_room))]);
-    assert_eq!(at_bound.checked_len(None), MAX_PROMPT_BYTES);
+    assert_eq!(at_bound.checked_len(), MAX_PROMPT_BYTES);
     assert!(at_bound.valid(&host));
     let over = work(
         "x".into(),
@@ -967,26 +961,31 @@ fn work_tasks_are_bounded_by_their_framed_size() {
             &format!("[atem]{}", "y".repeat(context_room - 6)),
         )],
     );
-    assert_eq!(escaped.checked_len(None), MAX_PROMPT_BYTES + 1);
+    assert_eq!(escaped.checked_len(), MAX_PROMPT_BYTES + 1);
     assert!(!escaped.valid(&host));
     // With attachments the bound leaves room for the screenshot lines.
     let mut with = at_bound.clone();
     with.attachments = vec![Attachment {
         attachment_id: crate::session::new_id(),
         digest: digest(b"png"),
-        size: 3,
+        size: 68,
         media_type: "image/png".into(),
     }];
     assert!(!with.valid(&host));
-    // Blank prompts: a work_enqueue task needs text; a local task or a
-    // message may carry context alone.
+    // A prompt that isn't blank, or a mark.
     let blank = work(" ".into(), vec![snapshot("c", "context")]);
     assert!(!blank.valid(&host));
-    assert!(blank.valid_message(&host, None));
-    let mut local = blank.clone();
-    local.task_id = "6ba7b810-9dad-51d1-80b4-00c04fd430c8".into();
-    assert!(local.valid_local(&host));
-    assert!(!work(" ".into(), vec![]).valid_message(&host, None));
+    let marked = WorkTask {
+        mark: Some(MarkTask {
+            mark_id: "mark_1".into(),
+            url: "u".into(),
+            title: "t".into(),
+            screenshot: with.attachments.remove(0),
+            annotations: vec![],
+        }),
+        ..blank
+    };
+    assert!(marked.valid(&host));
     assert!(!work("bell \u{7}".into(), vec![]).valid(&host));
     assert!(!work("x".into(), vec![snapshot("c", "esc \u{1b}")]).valid(&host));
 }
@@ -1084,7 +1083,6 @@ fn framing_sender_bound_covers_host() {
     // bound is the `service:` and `browser:` one.
     assert!("host:".len() < "service:".len());
     assert!("host:".len() < "browser:".len());
-    let route = "r".repeat(128);
     let context = vec![snapshot(&"c".repeat(128), "context\n[atem] line")];
     let task = work("prompt\n[atem] line\n".into(), context);
     let render = |sender: &str| {
@@ -1094,10 +1092,6 @@ fn framing_sender_bound_covers_host() {
                 workflow_id: &task.workflow_id,
                 sender,
                 session: None,
-                message: Some(FromMessage {
-                    route_id: &route,
-                    message_id: &task.task_id,
-                }),
             },
             text: &task.prompt,
             mark: None,
@@ -1113,38 +1107,12 @@ fn framing_sender_bound_covers_host() {
     // It renders, and never longer than the size the task was checked at
     // (which counts the longest sender, `service:` and 128 bytes).
     let rendered = render(&longest).unwrap();
-    assert!(rendered.len() <= task.checked_len(None));
-    // The `service:` worst case is the checked size, so a host sender
-    // renders shorter by the difference of the prefixes.
+    assert!(rendered.len() <= task.checked_len());
+    // A `service:` sender's is longer, by the difference of the prefixes,
+    // and within it too.
     let service = render(&format!("service:{}", "h".repeat(128))).unwrap();
-    assert_eq!(task.checked_len(None), service.len());
+    assert!(service.len() <= task.checked_len());
     assert!(rendered.len() < service.len());
-    // A Message from it with an agent recipient passes the host-sender
-    // rules; its task is the one checked above.
-    let message = crate::session::messages::Message {
-        message_id: crate::session::new_id(),
-        workflow_id: crate::session::new_id(),
-        sender: longest.clone(),
-        kind: crate::session::messages::MessageKind::Request,
-        reply_to: None,
-        from_session: None,
-        mark: None,
-        created_at: 1_000,
-        expires_at: 60_000,
-        text: task.prompt.clone(),
-        context: task.context.clone(),
-        recipients: vec![crate::session::messages::Recipient {
-            recipient_id: crate::session::new_id(),
-            host: host(),
-            destination: crate::session::messages::Destination::Agent {
-                route_id: route.clone(),
-                route_revision: 1,
-                target: task.target.clone(),
-            },
-        }],
-    };
-    assert!(message.valid_from_host(&"h".repeat(128)));
-    assert!(!message.valid());
     // A longer sender is refused, as for any principal kind.
     assert_eq!(
         render(&format!("{longest}{}", "x".repeat(4))),
@@ -1208,7 +1176,7 @@ fn a_host_result_names_a_host_and_no_session() {
     }
     // The longest host principal renders, and its first line (it has no
     // closing line) is within the worst case `worst_case_lines` counts
-    // (546 bytes, the vectors' figure): the bound is the one it was before.
+    // (the vectors' figure).
     let longest = crate::host_principal::host_principal(&"h".repeat(128));
     let id = "x".repeat(36);
     let prompt = TaskPrompt {
@@ -1231,9 +1199,9 @@ fn a_host_result_names_a_host_and_no_session() {
     };
     assert!(matches!(prompt.parts().last(), Some(Part::Block { .. })));
     assert!(first(&prompt) < worst_case_lines());
-    assert_eq!(worst_case_lines(), 546);
+    assert_eq!(worst_case_lines(), 377);
     let task = work("done".into(), vec![]);
-    assert!(prompt.len() < task.checked_len(None));
+    assert!(prompt.len() < task.checked_len());
 }
 
 /// A host result is exactly what the runtime delivers for another host's
@@ -1348,7 +1316,6 @@ fn rollback_header(sender: &str) -> Header<'_> {
         workflow_id: WORKFLOW,
         sender,
         session: None,
-        message: None,
     }
 }
 

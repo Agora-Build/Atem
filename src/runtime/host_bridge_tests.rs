@@ -1491,7 +1491,7 @@ fn legacy_mark_assignment_cannot_inject_local_origin_input() {
             result["data"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("message_publish")
+                .contains("work_enqueue")
         );
         rt.peer.drain(Duration::from_millis(250)).await;
         assert!(

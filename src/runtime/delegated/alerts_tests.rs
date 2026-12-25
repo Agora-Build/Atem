@@ -178,10 +178,8 @@ fn an_alert_ends_when_a_reply_moves_its_task() {
 
 /// Design I.4.6 ("Capacity"), host-work-v1 §11.6: at 64 unresolved
 /// outcomes from the phone, its requests that would make a new task are
-/// refused `busy`, `too many unresolved outcomes`, and nothing is recorded:
-/// `work_enqueue`, and `message_publish` with an agent recipient. A message
-/// with no task (a notice) is accepted, a retry of a task accepted before is
-/// answered with its status, and another sender (the bot) isn't refused.
+/// refused `busy`, `too many unresolved outcomes`, and nothing is recorded.
+/// A retry of a task accepted before is answered with its status, and another sender (the bot) isn't refused.
 /// One resolved, the phone's next task is accepted.
 #[test]
 fn sixty_four_from_one_sender_refuse_its_new_tasks() {
@@ -208,30 +206,6 @@ fn sixty_four_from_one_sender_refuse_its_new_tasks() {
         assert_eq!(ask_req(&mut rig, &s.phone, &refused), too_many());
         let store = rig.bridge.work.store.as_ref().unwrap();
         assert!(store.work(&enqueued(&refused)).unwrap().is_none());
-        let (publish, message_task) = phone_message(&rig, "CAP_MESSAGE", None);
-        assert_eq!(ask_req(&mut rig, &s.phone, &publish), too_many());
-        let hw::Request::Publish { message, .. } = &publish else {
-            unreachable!()
-        };
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        assert!(store.message(&message.message_id).unwrap().is_none());
-        assert!(store.work(&message_task).unwrap().is_none());
-        // A notice makes no task: accepted.
-        let (mut notice, _) = phone_message(&rig, "CAP_NOTICE", None);
-        if let hw::Request::Publish { message, .. } = &mut notice {
-            message.recipients[0].destination = Destination::Project {
-                route_id: "rm".into(),
-                route_revision: 1,
-            };
-        }
-        let Ok(ResultBody::Message { message: receipt }) = ask_req(&mut rig, &s.phone, &notice)
-        else {
-            panic!("a message result");
-        };
-        assert!(matches!(
-            receipt.recipients[0].delivery,
-            Delivery::Stored {}
-        ));
         // A retry of the task accepted before: its status.
         assert!(matches!(
             ask_req(&mut rig, &s.phone, &below),
@@ -278,19 +252,17 @@ fn two_fifty_six_refuse_every_remote_sender_not_local() {
         let (host, by_sender) = store.unresolved().unwrap();
         assert_eq!((host, by_sender.len()), (256, 4));
         assert!(!by_sender.contains_key(PHONE) && !by_sender.contains_key(BOT));
-        // The phone: its task and its message.
+        // The phone.
         let task = phone_enqueue(&rig, "HOST_PHONE");
         assert_eq!(ask_req(&mut rig, &s.phone, &task), too_many());
-        let (publish, _) = phone_message(&rig, "HOST_MESSAGE", None);
-        assert_eq!(ask_req(&mut rig, &s.phone, &publish), too_many());
         // The bot.
         let bot = phone_enqueue(&rig, "HOST_BOT");
         assert_eq!(ask_req(&mut rig, &s.bot, &bot), too_many());
         let store = rig.bridge.work.store.as_ref().unwrap();
         assert!(store.work(&enqueued(&bot)).unwrap().is_none());
         // Local: never refused for unresolved outcomes.
-        let local = rig.message();
-        rig.publish(&local);
+        let local = rig.task();
+        rig.enqueue(&local);
         let task = rig.work(&local);
         assert_eq!(task.principal, "local");
         assert!(matches!(
@@ -349,7 +321,7 @@ async fn exits_with_a_reply(root: &Path, refused: bool) {
             binding: Binding {
                 task_id: task.clone(),
                 session_id: rig.sid.to_string(),
-                process_gen: record.task.target.process_gen.clone(),
+                process_gen: record.process_gen().into(),
                 turn_id: rig
                     .bridge
                     .collab_task_turn(&record, &rig.sessions)
@@ -501,7 +473,7 @@ fn a_reply_never_becomes_an_unknown_outcomes_detail() {
                 binding: Binding {
                     task_id: task.clone(),
                     session_id: rig.sid.to_string(),
-                    process_gen: unknown.task.target.process_gen.clone(),
+                    process_gen: unknown.process_gen().into(),
                     turn_id: "turn-1".into(),
                 },
                 text: "a reply".into(),
@@ -523,26 +495,19 @@ fn a_reply_never_becomes_an_unknown_outcomes_detail() {
             );
         }
         row.state = ReplyState::Submitted;
-        let frame = crate::runtime::host_work::MessageFrame {
-            message_id: uuid::Uuid::new_v4().to_string(),
-            mark: None,
-        };
-        for message in [None, Some(frame)] {
-            let mut record = unknown.clone();
-            record.message = message;
-            collab_bridge::apply_reply(&mut record, &row);
-            assert_eq!(
-                (record.status.state, record.status.detail.as_str()),
-                (
-                    WorkState::Completed,
-                    crate::runtime::turn_results::REPLY_IS_THE_RESULT
-                )
-            );
-            assert_eq!(
-                record.status.result,
-                Some(hw::ContextSnapshot::naming_reply(&task, Some(&row.digest)))
-            );
-        }
+        let mut record = unknown.clone();
+        collab_bridge::apply_reply(&mut record, &row);
+        assert_eq!(
+            (record.status.state, record.status.detail.as_str()),
+            (
+                WorkState::Completed,
+                crate::runtime::turn_results::REPLY_IS_THE_RESULT
+            )
+        );
+        assert_eq!(
+            record.status.result,
+            Some(hw::ContextSnapshot::naming_reply(&task, Some(&row.digest)))
+        );
         // (c): another task written `outcome_unknown` with a
         // detail that is no §11.6 reason.
         let store = rig.bridge.work.store.as_ref().unwrap();

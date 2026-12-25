@@ -1,9 +1,8 @@
 // The sending host in the bridge (design II.4.4, II.6; host-work-v1
-// §11.5): the rig's host (`host`, its `atem_id` `atem-host`) as a
+// §11.5): the rig's host (`host`) as a
 // host-sender host whose list gives host B (`host-b`) an encryption key,
 // and project `build` lists both with messaging on. A send to B is planned,
-// its envelope sealed to B's key and committed with the message before
-// any put. Shares the mailbox tests' rig (`mb_host`); every name here
+// its envelope sealed to B's key and committed with the item before any put. Shares the mailbox tests' rig (`mb_host`); every name here
 // starts with `sp_`.
 
 /// The rig as a sending host: `mb_host`, and B's encryption key in the
@@ -59,20 +58,24 @@ fn sp_open(rig: &LocalRig, bytes: &[u8]) -> atem_client::host_mail::EnvelopePlai
         .unwrap()
 }
 
-/// The rows of `message`: (host, state, code).
-fn sp_rows(rig: &LocalRig, message: &str) -> Vec<(String, String, Option<String>)> {
-    crate::runtime::delegated::remote_send::rows(
-        &rig.bridge.work.store.as_ref().unwrap().db,
-        message,
-    )
-    .unwrap()
-    .into_iter()
-    .map(|r| (r.host_id, r.state, r.code))
-    .collect()
+/// The delivery rows of the task `id`: (host, state, code).
+fn sp_rows(rig: &LocalRig, id: &str) -> Vec<(String, String, Option<String>)> {
+    rig.bridge
+        .work
+        .store
+        .as_ref()
+        .unwrap()
+        .db
+        .prepare("SELECT host_id, state, code FROM remote_deliveries WHERE task_id=?1")
+        .unwrap()
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
 }
 
-/// The engine's row of `message` to B: its number, state and bytes.
-fn sp_engine(rig: &LocalRig, message: &str) -> (i64, String, Vec<u8>) {
+/// The engine's row of the task `id` to B: its number, state and bytes.
+fn sp_engine(rig: &LocalRig, id: &str) -> (i64, String, Vec<u8>) {
     rig.bridge
         .work
         .store
@@ -81,61 +84,39 @@ fn sp_engine(rig: &LocalRig, message: &str) -> (i64, String, Vec<u8>) {
         .db
         .query_row(
             "SELECT n, state, bytes FROM mail_outbox WHERE target_host='host-b' AND object_id=?1",
-            [message],
+            [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap()
 }
 
-/// The stage-1 outbox row of `message`: its state, detail and the local
-/// part's `select` budget (none: no local part).
-fn sp_record(rig: &LocalRig, message: &str) -> (String, String, Option<u32>) {
-    let (state, detail, envelope): (String, String, String) = rig
-        .bridge
-        .work
-        .store
-        .as_ref()
-        .unwrap()
-        .db
-        .query_row(
-            "SELECT state, detail, envelope FROM outbox WHERE message_id=?1",
-            [message],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    let envelope: Message = serde_json::from_str(&envelope).unwrap();
-    let budget = envelope.recipients.first().map(|r| match &r.destination {
-        Destination::Select { budget, .. } => *budget,
-        _ => panic!("not a select"),
-    });
-    (state, detail, budget)
-}
-
-/// [`sp_record`] of a message with a local part.
-fn sp_local(rig: &LocalRig, message: &str) -> (String, String, u32) {
-    let (state, detail, budget) = sp_record(rig, message);
-    (state, detail, budget.expect("a local part"))
-}
-
-/// A send of `to` that lives an hour.
-fn sp_send(rig: &mut LocalRig, to: &[&str]) -> anyhow::Result<String> {
+/// A send to the address `to` that lives an hour.
+fn sp_send(rig: &mut LocalRig, to: &str) -> Result<String, String> {
     let mut request = send_request(to);
     request.expires_ms = HOUR;
-    rig.bridge
-        .collab_send("atem-host", &rig.sid, request, &rig.sessions)
+    send(rig, request)
 }
 
-/// A send to B: planned from the committed list, its envelope sealed to
-/// B's key (the host-sender Message, `select` for B) and committed with
-/// the message, `ready`, before any put; the local part a nominal one
-/// that addresses no agent here.
+/// The request B reads in the envelope of the task `id`.
+fn sp_request(rig: &LocalRig, id: &str) -> atem_client::host_mail::ItemRequest {
+    let atem_client::host_mail::EnvelopePlain::Request(request) =
+        sp_open(rig, &sp_engine(rig, id).2)
+    else {
+        panic!("not a request");
+    };
+    request
+}
+
+/// A send to B: planned from the committed list, its envelope (the item's
+/// kind and project in its body, its text and target sealed to B's key)
+/// committed with the item, `ready`, before any put. Nothing runs here.
 #[test]
 fn a_send_to_another_host_commits_its_sealed_envelope_before_any_put() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        let id = sp_send(&mut rig, &["atem:host-b/rh"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         // Committed (another connection reads it) before any put.
         let other = Store::open(&root.join("runtime")).unwrap();
         let committed: (String, Vec<u8>) = other
@@ -157,67 +138,65 @@ fn a_send_to_another_host_commits_its_sealed_envelope_before_any_put() {
         assert_eq!(bytes, committed.1);
         let put = sp_out(&mut rig).remove(0);
         assert_eq!(put.object().to_json().to_string().into_bytes(), committed.1);
-        let atem_client::host_mail::EnvelopePlain::Request { message } = sp_open(&rig, &bytes)
-        else {
-            panic!("not a request");
-        };
-        assert_eq!(message.message_id, id);
-        assert_eq!(message.sender, "host:host");
-        assert_eq!(message.text, "check");
+        let (_, body) = put.mail().unwrap();
         assert_eq!(
-            message.recipients[0].destination,
-            Destination::Select {
-                selectors: vec!["atem:host-b/rh".into()],
-                budget: 32,
-                launch: false,
-            }
+            (body.id.as_str(), body.item),
+            (id.as_str(), Some(mb_item()))
         );
-        // No local part (ruling R42): the message's record only.
-        assert_eq!(
-            sp_record(&rig, &id),
-            ("accepted".into(), "to other hosts only".into(), None)
-        );
-        assert_eq!(rows(&rig, "messages"), 0, "nothing received here");
-        let workflow = message.workflow_id;
+        let request = sp_request(&rig, &id);
+        assert_eq!(request.text, "check");
+        assert_eq!(request.from_session.as_deref(), Some(rig.sid.as_str()));
+        assert_eq!((request.target.repo, request.target.session), (None, None));
+        assert_eq!(rows(&rig, "work"), 0, "nothing runs here");
+        let workflow = request.workflow_id;
         assert_eq!(counted(&rig, &format!("send:{workflow}")), 1);
         assert_eq!(counted(&rig, &format!("receive:{workflow}")), 0);
     });
 }
 
-/// A send that reaches this host's agents and B's: the local part keeps
-/// stage 1's path with its share of the one budget, B gets the other.
+/// The address's repo and session parts go to B as they were written, and an
+/// address with no host part is the project's one other host.
 #[test]
-fn a_mixed_send_keeps_stage_1_and_splits_the_budget() {
+fn an_addresss_repo_and_session_go_to_its_host() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        let id = sp_send(&mut rig, &["atem:atem-host", "atem:host-b"]).unwrap();
-        let (state, _, budget) = sp_local(&rig, &id);
-        assert_eq!((state.as_str(), budget), ("accepted", 16));
-        let atem_client::host_mail::EnvelopePlain::Request { message } =
-            sp_open(&rig, &sp_engine(&rig, &id).2)
-        else {
-            panic!("not a request");
-        };
-        let Destination::Select { budget, .. } = &message.recipients[0].destination else {
-            panic!("not a select");
-        };
-        assert_eq!(*budget, 16);
-        let workflow = message.workflow_id;
-        assert_eq!(counted(&rig, &format!("receive:{workflow}")), 1);
-        // A host the list doesn't have refuses the whole send.
+        let id = sp_send(&mut rig, "BUILD/host-b/ses-ab23cd45ef67").unwrap();
+        let target = sp_request(&rig, &id).target;
         assert_eq!(
-            sp_send(&mut rig, &["tag:x", "atem:host-z"])
-                .unwrap_err()
-                .to_string(),
-            "atem:host-z: no current host of this account's device list has that id"
+            (target.repo, target.session),
+            (None, Some("ses-ab23cd45ef67".into()))
         );
+        let id = sp_send(&mut rig, "build").unwrap();
+        assert_eq!(sp_rows(&rig, &id)[0].0, "host-b");
+        // What names no host or repo makes no item, with the choices (the
+        // repos once the host read the project's document).
+        rig.until(|r| **r.bridge.documents.held() != Default::default())
+            .await;
+        for (to, why) in [
+            (
+                "build/x",
+                "no host x in project build; its hosts: host, host-b",
+            ),
+            (
+                "build/host-b/api",
+                "no repo api in project build; its repos: github.com/agora-build/build",
+            ),
+            (
+                "other/host-b",
+                "no project other of this host; its projects: build",
+            ),
+        ] {
+            let before = rows(&rig, "outbox");
+            assert_eq!(sp_send(&mut rig, to).unwrap_err(), why);
+            assert_eq!(rows(&rig, "outbox"), before);
+        }
     });
 }
 
-/// A send with context: its row publishes with it, then its envelope is
-/// sealed with the frozen snapshot, once.
+/// A send with context waits for its publication, then its envelope is sealed
+/// with the frozen snapshot, once.
 #[test]
 fn a_context_send_seals_its_frozen_context() {
     local_test(async |root| {
@@ -232,33 +211,20 @@ fn a_context_send_seals_its_frozen_context() {
                 ..Default::default()
             })
             .unwrap();
-        let mut request = send_request(&["atem:host-b"]);
+        let mut request = send_request("build/host-b");
         request.memory = vec!["mem_c0ffee01".into()];
-        let id = rig
-            .bridge
-            .collab_send("atem-host", &rig.sid, request, &rig.sessions)
-            .unwrap();
-        assert_eq!(
-            sp_rows(&rig, &id),
-            [("host-b".into(), "publishing".into(), None)]
-        );
+        let id = send(&mut rig, request).unwrap();
+        assert_eq!(sp_outbox(&rig, &id).0, "publishing");
+        assert_eq!(sp_rows(&rig, &id), [], "nothing sealed yet");
         rig.until(|r| r.bridge.work.context_jobs.contains_key(&id))
             .await;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let frozen = snapshot("the orders contract changed");
         tx.send(Ok(vec![frozen.clone()])).unwrap();
         rig.bridge.work.context_jobs.insert(id.clone(), rx);
-        rig.until(|r| sp_rows(r, &id)[0].1 == "ready").await;
-        let atem_client::host_mail::EnvelopePlain::Request { message } =
-            sp_open(&rig, &sp_engine(&rig, &id).2)
-        else {
-            panic!("not a request");
-        };
-        assert_eq!(message.context, [frozen]);
-        assert_eq!(
-            sp_record(&rig, &id),
-            ("accepted".into(), "to other hosts only".into(), None)
-        );
+        rig.until(|r| sp_outbox(r, &id).0 == "accepted").await;
+        assert_eq!(sp_rows(&rig, &id)[0].1, "ready");
+        assert_eq!(sp_request(&rig, &id).context, [frozen]);
     });
 }
 
@@ -313,7 +279,7 @@ fn a_put_carries_the_sealed_bytes_and_repeats_every_ten_minutes() {
         let _host = sp_host(&mut rig, root, &os);
         let t = host_now().wall_ms;
         sp_d(&rig, t);
-        let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         let puts = sp_out(&mut rig);
         assert_eq!(puts.len(), 1);
         let (_, _, bytes) = sp_engine(&rig, &id);
@@ -344,7 +310,7 @@ fn a_lost_stored_is_put_again_with_the_same_bytes() {
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         sp_d(&rig, host_now().wall_ms);
-        let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         let first = sp_out(&mut rig).remove(0);
         mb_tick(&mut rig, &mut host, 34_999);
         assert!(sp_out(&mut rig).is_empty());
@@ -371,7 +337,7 @@ fn quota_is_retried_and_other_refusals_are_final() {
         let _host = sp_host(&mut rig, root, &os);
         let t = host_now().wall_ms;
         sp_d(&rig, t);
-        let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         let put = sp_out(&mut rig).remove(0);
         sp_refused(&mut rig, &put, PutRefusal::Quota);
         assert_eq!(sp_rows(&rig, &id)[0].1, "ready");
@@ -413,7 +379,7 @@ fn an_object_past_its_expiry_is_never_put_again() {
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         sp_d(&rig, host_now().wall_ms);
-        let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         let put = sp_out(&mut rig).remove(0);
         sp_stored(&mut rig, &put);
         let expires_at = put.mail().unwrap().1.expires_at;
@@ -436,7 +402,7 @@ fn an_identity_change_retires_the_puts() {
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
         sp_d(&rig, host_now().wall_ms);
-        let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         let first = sp_out(&mut rig).remove(0);
         let mut moved = rig.bridge.work_host();
         moved.host_trust_gen = 2;
@@ -494,6 +460,7 @@ fn a_status_object_is_put_until_stored_never_after() {
                 host_id: "host-b".into(),
                 host_trust_gen: 1,
             },
+            item: None,
             enc_kid: atem_client::keys::enc_kid(&b_enc).unwrap(),
             id: uuid::Uuid::new_v4().to_string(),
             created_at: t,
@@ -563,7 +530,7 @@ fn no_put_goes_before_the_links_heads() {
             || LinkKind::Routed,
             || Some(ORIGIN.into()),
         );
-        let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         assert_eq!(sp_engine(&rig, &id).1, "queued");
         assert!(sp_out(&mut rig).is_empty(), "no heads on this generation");
         mb_heads(&mut rig, MB_MAILBOX, 0);
@@ -582,7 +549,7 @@ fn an_answer_with_no_reading_of_d_writes_nothing() {
         let _host = sp_host(&mut rig, root, &os);
         let t = host_now().wall_ms;
         sp_d(&rig, t);
-        let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         let put = sp_out(&mut rig).remove(0);
         rig.bridge.start_view().now_d_ms = None;
         sp_stored(&mut rig, &put);
@@ -597,7 +564,7 @@ fn an_answer_with_no_reading_of_d_writes_nothing() {
 }
 
 /// A send to B with `memory` as context, publishing: its id.
-fn sp_context_send(rig: &mut LocalRig, root: &Path, to: &[&str]) -> String {
+fn sp_context_send(rig: &mut LocalRig, root: &Path) -> String {
     let memories = crate::memory::store::Store::open(&root.join("knowledge.db")).unwrap();
     memories
         .upsert_memory(&crate::memory::model::Memory {
@@ -606,12 +573,10 @@ fn sp_context_send(rig: &mut LocalRig, root: &Path, to: &[&str]) -> String {
             ..Default::default()
         })
         .unwrap();
-    let mut request = send_request(to);
+    let mut request = send_request("build/host-b");
     request.memory = vec!["mem_c0ffee02".into()];
     request.expires_ms = HOUR;
-    rig.bridge
-        .collab_send("atem-host", &rig.sid, request, &rig.sessions)
-        .unwrap()
+    send(rig, request).unwrap()
 }
 
 /// The publication of `id` completes with its frozen snapshot.
@@ -631,11 +596,9 @@ fn sp_outbox(rig: &LocalRig, id: &str) -> (String, String) {
         .as_ref()
         .unwrap()
         .db
-        .query_row(
-            "SELECT state, detail FROM outbox WHERE message_id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .query_row("SELECT state, detail FROM outbox WHERE id=?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .unwrap()
 }
 
@@ -648,7 +611,7 @@ fn an_outbox_that_cant_seal_retries_with_its_own_reason() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        let id = sp_context_send(&mut rig, root, &["atem:host-b"]);
+        let id = sp_context_send(&mut rig, root);
         // The host key gone: no envelope can be signed.
         let file = rig
             .bridge
@@ -661,7 +624,7 @@ fn an_outbox_that_cant_seal_retries_with_its_own_reason() {
         std::fs::rename(&file, &aside).unwrap();
         rig.bridge.host_key = None;
         sp_publish(&mut rig, &id).await;
-        rig.until(|r| sp_outbox(r, &id).1 != "waiting for verified context publication")
+        rig.until(|r| sp_outbox(r, &id).1 != "publishing its context")
             .await;
         assert_eq!(
             sp_outbox(&rig, &id),
@@ -670,7 +633,7 @@ fn an_outbox_that_cant_seal_retries_with_its_own_reason() {
                 "host senders' outbox unavailable; publication will retry".into()
             )
         );
-        assert_eq!(sp_rows(&rig, &id)[0].1, "publishing");
+        assert_eq!(sp_rows(&rig, &id), []);
         std::fs::rename(&aside, &file).unwrap();
     });
 }
@@ -684,7 +647,7 @@ fn a_row_whose_bytes_dont_read_is_refused() {
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
         sp_d(&rig, host_now().wall_ms);
-        let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         rig.bridge
             .work
             .store
@@ -721,8 +684,7 @@ fn a_row_whose_bytes_dont_read_is_refused() {
 }
 
 /// A seal that fails inside the accepting transaction leaves nothing of
-/// the send (review L6): no stage-1 row, message, counter, delivery or
-/// engine row.
+/// the send (review L6): no item, task, counter, delivery or engine row.
 #[test]
 fn a_failed_seal_rolls_the_whole_send_back() {
     local_test(async |root| {
@@ -740,7 +702,7 @@ fn a_failed_seal_rolls_the_whole_send_back() {
         rig.bridge.host_key = None;
         let before: Vec<i64> = [
             "outbox",
-            "messages",
+            "work",
             "counters",
             "remote_deliveries",
             "mail_outbox",
@@ -749,15 +711,13 @@ fn a_failed_seal_rolls_the_whole_send_back() {
         .map(|t| rows(&rig, t))
         .collect();
         assert_eq!(
-            sp_send(&mut rig, &["atem:atem-host", "atem:host-b"])
-                .unwrap_err()
-                .to_string(),
+            sp_send(&mut rig, "build/host-b").unwrap_err(),
             // Refused now, and nothing retries it (review L-N1).
             "host senders' outbox unavailable (no device list or host key); see `atem status`"
         );
         let after: Vec<i64> = [
             "outbox",
-            "messages",
+            "work",
             "counters",
             "remote_deliveries",
             "mail_outbox",
@@ -769,8 +729,7 @@ fn a_failed_seal_rolls_the_whole_send_back() {
     });
 }
 
-/// The envelope follows the committed list when the message is accepted,
-/// not the one that planned it (review L6): B's key rotated while the
+/// The envelope follows the committed list when the item is accepted, not the one that planned it (review L6): B's key rotated while the
 /// context published, the envelope is sealed to the new key, signed at
 /// the new head.
 #[test]
@@ -781,7 +740,7 @@ fn a_context_send_seals_to_the_list_at_acceptance() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let id = sp_context_send(&mut rig, root, &["atem:host-b"]);
+        let id = sp_context_send(&mut rig, root);
         // B's key rotates.
         let mut keys = atem_client::SoftwareKeys::new();
         let (host_key, enc) = (
@@ -806,7 +765,7 @@ fn a_context_send_seals_to_the_list_at_acceptance() {
         sign_and_carry(&mut rig, &mut host.s, action);
         let head = rig.bridge.membership.as_ref().unwrap().head();
         sp_publish(&mut rig, &id).await;
-        rig.until(|r| sp_rows(r, &id)[0].1 == "ready").await;
+        rig.until(|r| sp_outbox(r, &id).0 == "accepted").await;
         let bytes = sp_engine(&rig, &id).2;
         let object = atem_client::host_mail::parse_object(&bytes).unwrap();
         let (_, body) = atem_client::host_mail::MailBody::from_object(&object).unwrap();
@@ -818,143 +777,45 @@ fn a_context_send_seals_to_the_list_at_acceptance() {
     });
 }
 
-/// A `project:` fan-out skips a host that can't be a target (no key yet)
-/// and says why, in the send's output and as the message's own row; the
-/// others go (ruling R40). The local part keeps its share.
-#[test]
-fn a_fan_out_skips_a_host_without_a_key_and_says_why() {
-    local_test(async |root| {
-        use crate::session_protocol::membership::r9log::secret;
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        let entry = host.s.log.add_host("host-c", 1, &secret("host c"));
-        carry(&mut rig, &host.s.log, entry);
-        sign_and_carry(
-            &mut rig,
-            &mut host.s,
-            hs_project("wide", "wide", &["host", "host-b", "host-c"], true),
-        );
-        let id = sp_send(&mut rig, &["project:wide"]).unwrap();
-        const WHY: &str = "host host-c has no encryption key in the device list yet; it can't receive messages from other hosts";
-        assert_eq!(rig.bridge.remote_skipped(&id), [format!("host-c: {WHY}")]);
-        let rows = crate::runtime::delegated::remote_send::rows(
-            &rig.bridge.work.store.as_ref().unwrap().db,
-            &id,
-        )
-        .unwrap();
-        let states: Vec<_> = rows
-            .iter()
-            .map(|r| (r.host_id.as_str(), r.state.as_str(), r.detail.as_str()))
-            .collect();
-        assert_eq!(
-            states,
-            [
-                ("host-b", "ready", "waiting to be put in the host's mailbox"),
-                ("host-c", "skipped", WHY),
-            ]
-        );
-        assert_eq!(sp_local(&rig, &id).2, 16);
-    });
-}
-
-/// A send to other hosts only counts once at the sender, as stage 1 counts
-/// a send (`per_hour`, `per_workflow`), and splits the 32 agents across
-/// those hosts only (ruling R42).
-#[test]
-fn a_send_to_other_hosts_only_counts_once_toward_the_limits() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let _host = sp_host(&mut rig, root, &os);
-        let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
-        assert_eq!(sp_record(&rig, &id).2, None);
-        let session = rig.sid.to_string();
-        assert_eq!(counted(&rig, &format!("hour:{session}")), 1);
-        assert_eq!(rows(&rig, "remote_deliveries"), 1);
-    });
-}
-
-/// The sender's limits (collaboration §6; design II.9, "On the sending
-/// host") refuse a send to other hosts at send, as stage 1 refuses a local
-/// one, before anything is reserved or sealed for it. A context send is
-/// refused while the session's earlier sends, those still publishing
-/// included, fill `per_hour` (stage 1 counts them at send); a send without
-/// context once the counted ones do (a mixed send, one to other hosts only,
-/// a `project:` fan-out). A refused send leaves no delivery row and no
-/// envelope.
+/// The sender's limits (designs/messages-and-tasks.md §13) refuse a send to
+/// another host at send, before anything is sealed for it: a context send
+/// while the session's earlier sends, those still publishing included, fill
+/// the hour; a send without context once the counted ones do. A refused send
+/// leaves no item, no delivery row and no envelope.
 #[test]
 fn a_remote_send_over_the_senders_limits_is_refused_at_send() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        // The hour's limit less two, each a workflow of its own.
+        // The hour's limit less one, each a workflow of its own.
         let per_hour = i64::from(crate::runtime::collab::LIMITS.per_hour);
-        let limit = format!("limit: {per_hour} messages per hour");
-        for _ in 0..per_hour - 2 {
-            sp_send(&mut rig, &["atem:host-b"]).unwrap();
+        assert_eq!(per_hour, 30);
+        let limit = "limit: 30 items per hour";
+        for _ in 0..per_hour - 1 {
+            sp_send(&mut rig, "build/host-b").unwrap();
         }
-        let first = sp_send(&mut rig, &["atem:atem-host", "atem:host-b"]).unwrap();
-        let session = rig.sid.to_string();
-        assert_eq!(counted(&rig, &format!("hour:{session}")), per_hour - 1);
+        let hour = format!("hour:{}", rig.sid);
+        assert_eq!(counted(&rig, &hour), per_hour - 1);
         // A context send: publishing, counted at send toward the hour.
-        let publishing = sp_context_send(&mut rig, root, &["atem:host-b"]);
+        let publishing = sp_context_send(&mut rig, root);
         assert_eq!(sp_outbox(&rig, &publishing).0, "publishing");
         let context_send = |rig: &mut LocalRig| {
-            let mut request = send_request(&["atem:host-b"]);
+            let mut request = send_request("build/host-b");
             request.memory = vec!["mem_c0ffee02".into()];
-            request.expires_ms = HOUR;
-            rig.bridge
-                .collab_send("atem-host", &rig.sid, request, &rig.sessions)
+            send(rig, request)
         };
-        let reserved = rows(&rig, "remote_deliveries");
-        assert_eq!(context_send(&mut rig).unwrap_err().to_string(), limit);
-        assert_eq!(rows(&rig, "remote_deliveries"), reserved, "none reserved");
-        // A send without context counts what was accepted: the second goes,
-        // then every kind of send to other hosts is refused.
-        sp_send(&mut rig, &["atem:host-b"]).unwrap();
-        assert_eq!(counted(&rig, &format!("hour:{session}")), per_hour);
-        let (rows_before, sealed_before) = (
-            rows(&rig, "remote_deliveries"),
-            rows_where(&rig, "mail_outbox", "kind='atem-envelope'"),
-        );
-        for to in [
-            &["atem:atem-host", "atem:host-b"][..],
-            &["atem:host-b"][..],
-            &["project:build"][..],
-        ] {
-            assert_eq!(
-                sp_send(&mut rig, to).unwrap_err().to_string(),
-                limit,
-                "{to:?}"
-            );
-        }
-        assert_eq!(context_send(&mut rig).unwrap_err().to_string(), limit);
-        assert_eq!(rows(&rig, "remote_deliveries"), rows_before, "no row");
-        assert_eq!(
-            rows_where(&rig, "mail_outbox", "kind='atem-envelope'"),
-            sealed_before,
-            "nothing sealed"
-        );
-        assert_eq!(sp_local(&rig, &first).0, "accepted");
+        assert_eq!(context_send(&mut rig).unwrap_err(), limit);
+        // A send without context counts what was accepted: one more goes,
+        // then none does.
+        sp_send(&mut rig, "build/host-b").unwrap();
+        assert_eq!(counted(&rig, &hour), per_hour);
+        let tables = ["outbox", "remote_deliveries", "mail_outbox"];
+        let before = tables.map(|t| rows(&rig, t));
+        assert_eq!(sp_send(&mut rig, "build/host-b").unwrap_err(), limit);
+        assert_eq!(context_send(&mut rig).unwrap_err(), limit);
+        assert_eq!(tables.map(|t| rows(&rig, t)), before, "nothing kept");
     });
-}
-
-/// The rows of `table` where `filter` holds.
-fn rows_where(rig: &LocalRig, table: &str, filter: &str) -> i64 {
-    rig.bridge
-        .work
-        .store
-        .as_ref()
-        .unwrap()
-        .db
-        .query_row(
-            &format!("SELECT count(*) FROM {table} WHERE {filter}"),
-            [],
-            |r| r.get(0),
-        )
-        .unwrap()
 }
 
 /// `forbidden` is held to where its put went (review L-N2): a device-list
@@ -968,7 +829,7 @@ fn a_list_move_between_a_put_and_its_forbidden_counts() {
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         sp_d(&rig, host_now().wall_ms);
-        let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         let put = sp_out(&mut rig).remove(0);
         // The list moves while the put is out (B's new `add_host`, say).
         sign_and_carry(

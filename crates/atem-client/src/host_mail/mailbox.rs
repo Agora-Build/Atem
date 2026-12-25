@@ -1160,9 +1160,7 @@ mod tests {
             &rig.sender,
             &rig.host_key,
             &rig.fields(),
-            &EnvelopePlain::Cancel {
-                task_id: TASK.into(),
-            },
+            &EnvelopePlain::Cancel { id: TASK.into() },
             &rig.enc_pub,
             &[5u8; 32],
         )

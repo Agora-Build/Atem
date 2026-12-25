@@ -453,10 +453,6 @@ fn stop_of(sealed: &str) -> NativeStopData {
             task_id,
             rollback_task_id: v.get("rollback").map(|r| s(&r["task_id"])),
         },
-        "complete" => NativeStopData::Complete {
-            task_id,
-            result_json: v["result"].to_string(),
-        },
         other => panic!("no stop {other}"),
     }
 }
@@ -539,16 +535,17 @@ fn the_phones_builders_seal_what_the_host_opens() {
         host_b_opens(&f, &phone, &task).to_bytes().unwrap().to_vec(),
         unpadded(&f.sealed("task")).into_bytes()
     );
-    // Each stop, P-256 and Ed25519.
+    // Each stop, a task to a project's address, and Ed25519.
     for label in [
         "cancel",
         "interrupt",
         "interrupt_rollback",
-        "complete",
+        "task_to_a_project",
         "task_desk",
     ] {
         let sealed = f.sealed(label);
-        let object = if label == "task_desk" {
+        let is_task = label.starts_with("task");
+        let object = if is_task {
             let v: Value = serde_json::from_str(&sealed).unwrap();
             phone_task(&phone, &b, mail_like(&f, label), &v)
         } else {
@@ -562,7 +559,7 @@ fn the_phones_builders_seal_what_the_host_opens() {
             .unwrap()
         };
         let size = check_body(label, &object);
-        assert_eq!(size > 4096, label == "task_desk", "{label}: {size}");
+        assert_eq!(size > 4096, is_task, "{label}: {size}");
         assert_eq!(
             host_b_opens(&f, &phone, &object)
                 .to_bytes()

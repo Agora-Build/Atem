@@ -1,8 +1,7 @@
 // Host senders' tasks and the device list's entries, in the bridge
 // (designs/projects.md §6; host-work-v1 §11.6): the rig's host, its list
 // naming this host, host B and the phone, and a project `build` holding
-// this host and B with messaging on; route `rh` names no host (a host
-// sender needs no route principal). These tests don't go through the
+// this host and B with messaging on. These tests don't go through the
 // mailbox: a host sender's task is the phone's task rewritten as B's (its
 // admission frozen by `Admission::for_host`), as admission stores it.
 // Included beside the other delegated tests, whose helpers and imports it
@@ -27,24 +26,9 @@ fn host_senders_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> HostSend
     log.add_host("host", 1, &secret("delegated host"));
     log.add_native("dev-phone", &["control", "view"]);
     log.add_host("host-b", 1, &secret("host b"));
-    log.set_project("build", &["host", "host-b"], true);
+    let repos = Some(project_document().repos_hash());
+    log.set_project_repos("build", &["host", "host-b"], true, repos);
     rig.pin(&root.join("profile"), &log, "delegated host");
-    for (id, principal) in [("rm", PHONE), ("rh", "local")] {
-        rig.bridge
-            .work
-            .config
-            .routes
-            .push(crate::runtime::host_work::Route {
-                id: id.into(),
-                revision: 1,
-                profile_id: "p".into(),
-                principals: vec![principal.into()],
-                labels: vec![],
-                paths: vec![],
-                launch: Default::default(),
-                results: false,
-            });
-    }
     fresh_manual_clock(rig, os);
     rig.bridge.ensure_feeds();
     rig.bridge.start_view().gates.open_own_station(ORIGIN);
@@ -57,24 +41,36 @@ fn host_senders_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> HostSend
     HostSenders { log, phone }
 }
 
-/// Host B's task of `prompt` through route `rh`, its deadline
-/// `expires_at`, admitted on the host's committed list now, with the
-/// message frame admission writes (a host sender's task is a message's,
-/// never a `work_enqueue` task): its id.
+/// Host B's task of `prompt` for `build`, its deadline `expires_at`,
+/// admitted on the host's committed list now, on the rig's session: its id.
 fn host_task(rig: &mut LocalRig, s: &HostSenders, prompt: &str, expires_at: u64) -> String {
+    host_task_for(rig, s, "build", prompt, expires_at)
+}
+
+/// [`host_task`] for `project`.
+fn host_task_for(
+    rig: &mut LocalRig,
+    s: &HostSenders,
+    project: &str,
+    prompt: &str,
+    expires_at: u64,
+) -> String {
+    use atem_client::session::items::{Aim, Target};
+    let project_id = crate::session_protocol::membership::r9log::project_id(project);
     let id = phone_task(rig, &s.phone, prompt, expires_at);
     let list = rig.bridge.membership.as_ref().unwrap().membership();
-    let epoch = host_sender_permits(list, "host", "host-b", None).unwrap();
+    let epoch = host_sender_permits(list, "host", "host-b", &project_id, None).unwrap();
     let admission = Admission::for_host(list, "host-b", epoch).unwrap();
     let store = rig.bridge.work.store.as_ref().unwrap();
     let mut r = store.work(&id).unwrap().unwrap();
     r.principal = HOST_B.into();
-    r.route = Some(accepted_route("rh"));
     r.delegated = admission;
-    r.message = Some(crate::runtime::host_work::MessageFrame {
-        message_id: uuid::Uuid::new_v4().to_string(),
-        mark: None,
-    });
+    let aim = Aim::Project {
+        project_id,
+        repo: None,
+        session: None,
+    };
+    r.task.target = Target::new(rig.bridge.work_host(), aim).unwrap();
     store.save_work(&r).unwrap();
     id
 }
@@ -515,23 +511,23 @@ fn leaving_and_joining_again_in_one_catch_up_fails_the_task() {
 }
 
 /// As [`leaving_and_joining_again_in_one_catch_up_fails_the_task`], for
-/// `messaging` turned off and on again, and for a `project_remove` followed
-/// by a new project holding both hosts (a removed id is never set again).
+/// `messaging` turned off and on again, and for a `project_remove`, whose
+/// project another one of both hosts doesn't stand in for.
 #[test]
 fn messaging_off_and_on_or_a_removal_and_a_new_project_fail_the_task() {
     type Change = fn(&mut HostSenders, &mut LocalRig);
-    let cases: [(&str, Change); 2] = [
-        ("messaging off, then on", |s, rig| {
+    let cases: [(&str, &str, Change); 2] = [
+        ("messaging off, then on", "build", |s, rig| {
             sign_and_carry(rig, s, hs_muted());
             sign_and_carry(rig, s, hs_joined());
         }),
-        ("a removal, then a new project", |s, rig| {
+        ("a removal, then a new project", "rebuild", |s, rig| {
             sign_and_carry(rig, s, hs_removed());
             s.log.set_project("rebuild", &["host", "host-b"], true);
             carry_newest(rig, s);
         }),
     ];
-    for (what, change) in cases {
+    for (what, covers, change) in cases {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let start = host_now().wall_ms;
@@ -545,7 +541,7 @@ fn messaging_off_and_on_or_a_removal_and_a_new_project_fail_the_task() {
             assert_eq!(applied(&rig), s.log.log.head().seq, "{what}");
             assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed), "{what}");
             // Covered again at the head: a task admitted now starts.
-            let next = host_task(&mut rig, &s, "HS_RESET_NEXT", start + HOUR);
+            let next = host_task_for(&mut rig, &s, covers, "HS_RESET_NEXT", start + HOUR);
             ticks(&mut rig, 1);
             assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed), "{what}");
             assert_eq!(settled(&rig, &next).0, WorkState::Queued, "{what}");
@@ -553,10 +549,9 @@ fn messaging_off_and_on_or_a_removal_and_a_new_project_fail_the_task() {
     }
 }
 
-/// Per entry, a project entry that leaves both hosts in a project with
-/// messaging stops nothing: `build` renamed, another project of the two
-/// made, and `build` removed while that one holds both, in one catch-up or
-/// apart: B's task runs.
+/// Per entry, a project entry that leaves both hosts in the task's project,
+/// its messaging on, stops nothing: `build` renamed, another project of the
+/// two made. B's task runs.
 #[test]
 fn an_entry_that_still_lets_the_sender_message_stops_nothing() {
     local_test(async |root| {
@@ -573,14 +568,9 @@ fn an_entry_that_still_lets_the_sender_message_stops_nothing() {
         assert_eq!(settled(&rig, &queued).0, WorkState::Queued, "a rename");
         s.log.set_project("docs", &["host", "host-b"], true);
         carry_newest(&mut rig, &s);
-        sign_and_carry(&mut rig, &mut s, hs_removed());
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(
-            settled(&rig, &queued).0,
-            WorkState::Queued,
-            "another messaging project holds both"
-        );
+        assert_eq!(settled(&rig, &queued).0, WorkState::Queued, "another one");
         rig.bridge.work.scheduled = Instant::now();
         rig.until(|r| input(r).contains("HS_STILL_COVERED")).await;
     });

@@ -1,9 +1,8 @@
 //! An item's reason (designs/messages-and-tasks.md §6): a contract text
 //! beside a status, matched exactly, its parts in `<…>` varying.
 
-use super::Status;
+use super::{MAX_AGENTS, Status};
 use crate::identity::atem_id_ok;
-use crate::session::messages::MAX_RECIPIENTS;
 use crate::session::wire::is_session_id;
 
 /// A reason's bound: the `task_status` hint detail's.
@@ -241,7 +240,7 @@ impl Reason {
         {
             let (k, n) = counts.split_once(OF)?;
             let (k, n) = (count(k)?, count(n)?);
-            return (k < n && n as usize <= MAX_RECIPIENTS).then_some(Reason::TakenBy { k, n });
+            return (k < n && n as usize <= MAX_AGENTS).then_some(Reason::TakenBy { k, n });
         }
         if let Some(ids) = text.strip_prefix(SEVERAL) {
             let sessions: Vec<String> = ids.split(", ").map(str::to_owned).collect();

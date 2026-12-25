@@ -10,23 +10,18 @@
 //! [`admit`].
 //!
 //! - **A request**: deduplicated against this host's own permanent records
-//!   (a message record, a recorded whole refusal: never only the mailbox's
+//!   (a task record, a recorded whole refusal: never only the mailbox's
 //!   claims); the sender's standing checked again on the committed list
 //!   (`signed_at_head` at or after its current membership epoch); then
-//!   step 7: each recipient for this host's triple, with the device list's
-//!   rule (`host_sender_permits`, designs/projects.md §6: both hosts in one
-//!   live project whose `messaging` is `true`) in place of a channel
-//!   scope, `select` expanded once with stage 1's `resolve` over the agents
-//!   of this host's routes; the limits; the message record, its tasks (each
-//!   with its admission record, `Admission::for_host`) and its early stops.
+//!   step 7: the device list's rule for the project it was sent under
+//!   (`host_sender_permits`, designs/projects.md §6: live, `messaging`
+//!   `true`, holding both hosts) in place of a channel scope; the limits;
+//!   the task (with its admission record, `Admission::for_host`), whose
+//!   agent the dispatch finds (`target.rs`), and its early stops.
 //! - **A `cancel`** (II.7): applied to the sender's own task admitted in
 //!   its current membership epoch, else not reached; one whose task isn't
-//!   here yet is kept as an early stop (ruling R38). Nobody completes
-//!   a task from the sender's side (designs/messages-and-tasks.md §8): a
-//!   `complete` never reaches the inbox (the mailbox refuses it as a
-//!   plaintext that doesn't read), and a row of one an earlier build wrote
-//!   is refused as a row that no longer reads.
-//! - **Status objects** (II.4.4): the message's current status, sealed to
+//!   here yet is kept as an early stop (ruling R38).
+//! - **Status objects** (II.4.4): the task's current status, sealed to
 //!   the sender's current `host_enc_key` with this host's
 //!   `host_channel_key`, signed at the committed head; a refused
 //!   authenticated object's status (`report`); and, each pass, the statuses
@@ -34,21 +29,18 @@
 //!   trigger). A sender with no current key, or no longer a current host,
 //!   gets none: the record keeps the state for the owner.
 use super::*;
-use crate::runtime::delegated::admit::{self, InboxRow};
+use crate::runtime::delegated::admit::{self, InboxRow, Mail};
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::effects::Followup;
 use crate::runtime::delegated::host_senders::{host_sender_permits, host_standing};
 use crate::runtime::delegated::outbox::{self, Policy};
 use crate::runtime::delegated::start::{CANCELLED_BEFORE_SUBMISSION, Event};
-use crate::runtime::host_work::MessageRecord;
 use crate::session_protocol::r9::HostKey;
-use atem_client::host_mail::{EnvelopePlain, HostRef, MailFields, ResultPlain};
+use atem_client::host_mail::status::{Delivery, RecipientReceipt};
+use atem_client::host_mail::{HostRef, MailFields, ResultPlain};
 use atem_client::host_principal::{host_principal, host_principal_key, parse_host_principal};
 use atem_client::membership::Membership;
-use atem_client::session::messages::{
-    Delivery, Destination, Message, MessageReceipt, Recipient, RecipientReceipt,
-};
-use atem_client::session::select::Selector;
+use atem_client::session::items::Aim;
 use rusqlite::Transaction;
 use std::sync::atomic::AtomicU64;
 
@@ -65,13 +57,6 @@ const STATUSES_PER_PASS: usize = 64;
 
 static UNADMITTED: AtomicU64 = AtomicU64::new(0);
 static UNSEALED: AtomicU64 = AtomicU64::new(0);
-
-/// A route as a host sender's request names it: its id and revision.
-#[derive(Clone, Copy)]
-struct RouteAt<'a> {
-    id: &'a str,
-    revision: u64,
-}
 
 /// What signs and seals this host's status objects (design II.4.4): its
 /// committed device list, itself as a current host at its own trust
@@ -110,6 +95,7 @@ impl Signing {
             created_at: self.now_d,
             expires_at: self.now_d.saturating_add(hw::MAX_LIFETIME_MS),
             signed_at_head: self.list.head(),
+            item: None,
         };
         match self.key.seal_result(&fields, plain, &key.current.key) {
             Ok(object) => Some((object.to_json().to_string().into_bytes(), target)),
@@ -122,37 +108,42 @@ impl Signing {
         }
     }
 
-    /// The current status of `record` (a host sender's message) to its
-    /// sender, enqueued in `tx` (the one before it superseded), or none
-    /// owed when the sender can't receive one (no key, no longer a current
-    /// host, or another key than the one the message came under).
-    fn status(
+    /// `plain`, about the host sender's task `record`, sealed to its sender,
+    /// only at the key it was admitted under (review L4, design II.2.1):
+    /// re-verified since, its old outbox is gone, so the new generation gets
+    /// none.
+    fn seal_to_sender(
         &self,
-        tx: &Transaction,
-        store: &Store,
-        record: &MessageRecord,
-    ) -> anyhow::Result<()> {
-        let message_id = &record.message.message_id;
+        record: &WorkRecord,
+        plain: &ResultPlain,
+    ) -> Option<(Vec<u8>, HostRef)> {
+        let sender = parse_host_principal(&record.principal)?;
+        let key = &self.list.host(sender)?.host_key;
+        (host_principal_key(key).to_hex() == record.delegated.principal_key)
+            .then(|| self.seal(sender, plain))?
+    }
+
+    /// The current status of the host sender's task `record` to its sender,
+    /// enqueued in `tx` (the one before it superseded), or none owed when
+    /// the sender can't receive one (no key, no longer a current host, or
+    /// another key than the one the task came under).
+    fn status(&self, tx: &Transaction, record: &WorkRecord) -> anyhow::Result<()> {
+        let id = &record.task.task_id;
         let plain = ResultPlain::Status {
-            message_id: message_id.clone(),
-            recipients: admit::receipts(store, record)?,
+            message_id: id.clone(),
+            recipients: vec![RecipientReceipt {
+                recipient_id: id.clone(),
+                delivery: Delivery::Work {
+                    work: (&record.status).into(),
+                },
+            }],
         };
-        // Only to the sender at the key it was admitted under (review L4,
-        // design II.2.1): re-verified since, its old outbox is gone, so
-        // the new generation gets none.
-        let sealed = parse_host_principal(&record.message.sender)
-            .filter(|sender| {
-                self.list.host(sender).is_some_and(|h| {
-                    record.sender_key == json!(host_principal_key(&h.host_key).to_hex())
-                })
-            })
-            .and_then(|sender| self.seal(sender, &plain));
-        match sealed {
+        match self.seal_to_sender(record, &plain) {
             Some((bytes, to)) => {
                 let n = outbox::enqueue(tx, &bytes, &to, Policy::UntilStored)?;
-                admit::sent(tx, message_id, n)
+                admit::sent(tx, id, n)
             }
-            None => admit::clear(tx, message_id),
+            None => admit::clear(tx, id),
         }
     }
 
@@ -160,34 +151,20 @@ impl Signing {
     /// reply as `reply_query` returns it once `submitted` (design II.4.4),
     /// enqueued in `tx` and recorded sent; none owed when it can't go: the
     /// reply isn't submitted (or no longer kept), or the sender can't
-    /// receive one (no key, no longer a current host, or another key than
-    /// the one its message came under). The owner still reads the reply.
+    /// receive one (as [`Signing::status`]). The owner still reads the
+    /// reply.
     fn result(&self, tx: &Transaction, store: &Store, task_id: &str) -> anyhow::Result<()> {
         use crate::runtime::collab::results::{self, ReplyState};
         use crate::runtime::delegated::results_back;
         let reply = results::load(tx, task_id)?
             .filter(|row| row.state == ReplyState::Submitted && !row.reply.dropped);
-        let task = store.work(task_id)?;
-        let record = task
-            .as_ref()
-            .and_then(|t| t.message.as_ref())
-            .map(|frame| store.message(&frame.message_id))
-            .transpose()?
-            .flatten();
-        let (Some(reply), Some(task), Some(record)) = (reply, task, record) else {
-            return results_back::clear_result(tx, task_id);
-        };
-        let plain = ResultPlain::Result {
-            task_id: task_id.to_owned(),
-            reply: reply.wire(),
-        };
-        let sealed = parse_host_principal(&task.principal)
-            .filter(|sender| {
-                self.list.host(sender).is_some_and(|h| {
-                    record.sender_key == json!(host_principal_key(&h.host_key).to_hex())
-                })
-            })
-            .and_then(|sender| self.seal(sender, &plain));
+        let sealed = reply.zip(store.work(task_id)?).and_then(|(reply, task)| {
+            let plain = ResultPlain::Result {
+                task_id: task_id.to_owned(),
+                reply: reply.wire(),
+            };
+            self.seal_to_sender(&task, &plain)
+        });
         match sealed {
             Some((bytes, to)) => {
                 let n = outbox::enqueue(tx, &bytes, &to, Policy::UntilStored)?;
@@ -316,7 +293,7 @@ impl HostBridge {
         let Some(signing) = self.signing() else {
             return;
         };
-        let (mut decided, failed, followups) = match self.admit_with(&signing, cx.sessions) {
+        let (mut decided, failed, followups) = match self.admit_with(&signing) {
             Ok(done) => done,
             Err(error) => {
                 super::delegated_mail_pass::log_limited(&UNADMITTED, || {
@@ -375,11 +352,7 @@ impl HostBridge {
     /// Every report and inbox row decided, each on its own: whether a row
     /// was taken, and what failed (each logged; review M2: one failing
     /// skips none of the others).
-    fn admit_with(
-        &self,
-        signing: &Signing,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> anyhow::Result<(bool, Vec<Failed>, Vec<Followup>)> {
+    fn admit_with(&self, signing: &Signing) -> anyhow::Result<(bool, Vec<Failed>, Vec<Followup>)> {
         let Some(store) = self.outbox_store() else {
             return Ok((false, Vec::new(), Vec::new()));
         };
@@ -415,7 +388,7 @@ impl HostBridge {
             // task starts (fail closed) until it is settled, through a
             // restart too (it is the store's); the rows after it, another
             // sender's included, are decided all the same.
-            match self.admit_row(store, signing, &row, sessions) {
+            match self.admit_row(store, signing, &row) {
                 Ok((taken, after)) => {
                     decided |= taken;
                     followups.extend(after);
@@ -447,15 +420,15 @@ impl HostBridge {
             let tx = store.immediate()?;
             match failure {
                 Failed::Row(row, _) => {
-                    if let Some(EnvelopePlain::Request { message }) = &row.plain {
+                    if let Some(Mail::Request { task, .. }) = &row.mail {
                         admit::refuse(
                             &tx,
                             &row.sender_host,
-                            &message.message_id,
-                            &message.digest(),
+                            &task.task_id,
+                            &row.digest,
                             "busy",
                             signing.now_d,
-                            message.expires_at,
+                            task.expires_at,
                         )?;
                     }
                     signing.refusal(&tx, &row.sender_host, &row.object_id, "busy")?;
@@ -494,22 +467,19 @@ impl HostBridge {
         store: &Store,
         signing: &Signing,
         row: &InboxRow,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> anyhow::Result<(bool, Vec<Followup>)> {
         let tx = store.immediate()?;
         let mut followups = Vec::new();
-        let decided = match &row.plain {
-            Some(EnvelopePlain::Request { message }) => {
-                self.admit_request(&tx, store, signing, row, message, sessions)?;
+        let decided = match &row.mail {
+            Some(Mail::Request { task, from_session }) => {
+                self.admit_request(&tx, store, signing, row, task, from_session.as_deref())?;
                 true
             }
-            Some(EnvelopePlain::Cancel { task_id }) => {
-                self.admit_stop(&tx, store, signing, row, task_id, &mut followups)?
+            Some(Mail::Cancel { id }) => {
+                self.admit_stop(&tx, store, signing, row, id, &mut followups)?
             }
-            // Its bytes no longer read (a stricter reader than the one that
-            // wrote it), a `complete` among them: refused and reported
-            // (review L2).
-            Some(EnvelopePlain::Complete { .. }) | None => {
+            // Its bytes no longer read: refused and reported (review L2).
+            None => {
                 admit::refuse_unreadable(&tx, row, signing.now_d)?;
                 true
             }
@@ -530,7 +500,7 @@ impl HostBridge {
         // Debug builds: the runtime is killed here, a request's admission
         // and its status committed, nothing put yet.
         #[cfg(not(test))]
-        if matches!(row.plain, Some(EnvelopePlain::Request { .. })) {
+        if matches!(row.mail, Some(Mail::Request { .. })) {
             crate::runtime::test_hooks::crash_point(
                 "crash_after_admission_commit",
                 "after a host sender's request was admitted, before its status was put",
@@ -540,7 +510,7 @@ impl HostBridge {
     }
 
     /// The statuses owed (a host sender's task changed state: [`admit`]'s
-    /// trigger), each sealed with its message's current state and enqueued,
+    /// trigger), each sealed with its current state and enqueued,
     /// the mark cleared, in one transaction; at most
     /// [`STATUSES_PER_PASS`] a pass; then the whole refusals a resend asked
     /// again. While hosting runs or is paused (a
@@ -565,27 +535,26 @@ impl HostBridge {
                 return;
             }
         };
-        for message_id in owed {
+        for task_id in owed {
             let sealed = (|| -> anyhow::Result<()> {
                 let tx = store.immediate()?;
-                match store.message(&message_id)? {
-                    Some(record) => signing.status(&tx, store, &record)?,
-                    None => admit::clear(&tx, &message_id)?,
+                match store.work(&task_id)? {
+                    Some(record) => signing.status(&tx, &record)?,
+                    None => admit::clear(&tx, &task_id)?,
                 }
                 tx.commit()?;
                 Ok(())
             })();
-            // One that can't be built (a task record that doesn't read)
-            // is dropped, never blocking the others: the record keeps the
+            // One that can't be built (its record doesn't read) is dropped, never blocking the others: the record keeps the
             // state for the owner.
             if let Err(error) = sealed {
                 super::delegated_mail_pass::log_limited(&UNSEALED, || {
                     format!(
-                        "atem runtime: message {message_id}'s status not sent to its host sender ({error:#})"
+                        "atem runtime: task {task_id}'s status not sent to its host sender ({error:#})"
                     )
                 });
                 let dropped = store.immediate().and_then(|tx| {
-                    admit::clear(&tx, &message_id)?;
+                    admit::clear(&tx, &task_id)?;
                     Ok(tx.commit()?)
                 });
                 if dropped.is_err() {
@@ -603,20 +572,20 @@ impl HostBridge {
         let Ok(refusals) = admit::owed_refusals(&store.db, STATUSES_PER_PASS) else {
             return;
         };
-        for (sender, message_id, code) in refusals {
+        for (sender, item_id, code) in refusals {
             let sent = store.immediate().and_then(|tx| {
-                signing.refusal(&tx, &sender, &message_id, &code)?;
-                admit::refusal_sent(&tx, &sender, &message_id)?;
+                signing.refusal(&tx, &sender, &item_id, &code)?;
+                admit::refusal_sent(&tx, &sender, &item_id)?;
                 Ok(tx.commit()?)
             });
             if let Err(error) = sent {
                 super::delegated_mail_pass::log_limited(&UNSEALED, || {
                     format!(
-                        "atem runtime: message {message_id}'s refusal not sent again to its host sender ({error:#})"
+                        "atem runtime: item {item_id}'s refusal not sent again to its host sender ({error:#})"
                     )
                 });
                 let dropped = store.immediate().and_then(|tx| {
-                    admit::refusal_sent(&tx, &sender, &message_id)?;
+                    admit::refusal_sent(&tx, &sender, &item_id)?;
                     Ok(tx.commit()?)
                 });
                 if dropped.is_err() {
@@ -700,57 +669,45 @@ impl HostBridge {
     }
 
     /// A host sender's request (design II.4.2 step 7, "Duplicates"; the
-    /// module docs), decided in `tx`: its message record and tasks, or a
-    /// refusal, and the status to its sender.
-    #[allow(clippy::too_many_arguments)]
+    /// module docs), decided in `tx`: its `task`, or a refusal, and the
+    /// status to its sender.
     fn admit_request(
         &self,
         tx: &Transaction,
         store: &Store,
         signing: &Signing,
         row: &InboxRow,
-        message: &Message,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
+        task: &hw::WorkTask,
+        from_session: Option<&str>,
     ) -> anyhow::Result<()> {
         let sender = row.sender_host.as_str();
         let principal = host_principal(sender);
-        let id = &message.message_id;
-        let digest = message.digest();
-        // A refusal of the whole request, recorded for good when `record`
-        // (a resend is answered the same), reported to its sender.
+        let id = &task.task_id;
+        let digest = &row.digest;
+        // A refusal of the item, recorded for good when `record` (a resend is
+        // answered the same), reported to its sender.
         let refuse = |code: &str, record: bool| -> anyhow::Result<()> {
             if record {
-                admit::refuse(
-                    tx,
-                    sender,
-                    id,
-                    &digest,
-                    code,
-                    signing.now_d,
-                    message.expires_at,
-                )?;
+                let until = task.expires_at;
+                admit::refuse(tx, sender, id, digest, code, signing.now_d, until)?;
             }
             signing.refusal(tx, sender, id, code)
         };
         // Duplicates: this host's own permanent records. The same content
         // again is its current status; other content, or an id another
-        // principal used here, `request_id_reused` (host-work v1's rule).
-        if let Some(old) = store.message(id)? {
-            if old.message.sender != principal || old.receipt.digest != digest {
+        // principal or a send of this host's used here, `request_id_reused`
+        // (host-work v1's rule).
+        if let Some(old) = store.work(id)? {
+            if old.principal != principal || old.digest != *digest {
                 return refuse("request_id_reused", false);
             }
-            return signing.status(tx, store, &old);
+            return signing.status(tx, &old);
         }
-        let local: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE message_id=?1)",
-            [id],
-            |r| r.get(0),
-        )?;
-        if local {
+        if crate::runtime::collab::sent(tx, id)?.is_some() {
             return refuse("request_id_reused", false);
         }
         if let Some((recorded, code)) = admit::refusal(tx, sender, id)? {
-            return if recorded == digest {
+            return if recorded == *digest {
                 refuse(&code, false)
             } else {
                 refuse("request_id_reused", false)
@@ -758,357 +715,62 @@ impl HostBridge {
         }
         // Expired before admission took it (a long pause, an outage; review
         // L6): no task past its deadline. Not judged under a clock anchor.
-        if message.expires_at <= signing.now_d && !signing.anchored {
+        if task.expires_at <= signing.now_d && !signing.anchored {
             return refuse("busy", true);
         }
         let list = &signing.list;
-        // The sender's standing now, against the head it signed at.
-        let Some(standing) = may_send(list, sender, row.signed_seq) else {
+        // The sender's standing now, against the head it signed at, and
+        // whether it may send here under the item's project.
+        let host = self.work_host();
+        let me = host.atem_device_id.as_str();
+        let Aim::Project { project_id, .. } = task.target.aim() else {
+            return refuse("invalid_request", true);
+        };
+        let admission = may_send(list, sender, row.signed_seq)
+            .filter(|_| host_sender_permits(list, me, sender, project_id, None).is_ok())
+            .and_then(|epoch| Some((epoch, Admission::for_host(list, sender, epoch)?)));
+        let Some((standing, admission)) = admission else {
             return refuse("forbidden", true);
         };
-        // A host sender's Message, without attachments (checked when it
-        // opened; here as the last line).
-        if !message.valid_from_host(sender) {
-            return refuse("invalid_request", true);
-        }
-        let host = self.work_host();
-        let mine: Vec<&Recipient> = message
-            .recipients
-            .iter()
-            .filter(|r| r.host == host)
-            .collect();
-        // None for this host's triple (another host, or this one at an
-        // older trust generation).
-        if mine.is_empty() {
+        // Sealed to this host at another trust generation.
+        if task.target.host() != &host {
             return refuse("stale_target", true);
         }
-        let mut tasks = Vec::new();
-        let mut recipients = Vec::new();
-        for r in mine {
-            let delivery = self.deliver(list, message, &digest, r, sender, sessions, &mut tasks)?;
-            recipients.push(RecipientReceipt {
-                recipient_id: r.recipient_id.clone(),
-                delivery,
-            });
-        }
-        // A task that could never be dispatched refuses the message (its
-        // text and context are every task's).
-        if tasks
-            .iter()
-            .any(|t| crate::runtime::collab::task_problem(&t.task, &host).is_some())
-        {
-            return refuse("invalid_request", true);
-        }
-        for task in &tasks {
-            if store.work(&task.task.task_id)?.is_some() {
-                return refuse("request_id_reused", true);
-            }
-        }
-        // The limits (II.9), as a channel member's publish meets them.
-        if (!tasks.is_empty() && store.over_capacity(&principal)?)
-            || !crate::runtime::host_work::message_room(tx, &tasks)?
-        {
+        // The limits (II.9), as a channel member's task meets them, and a
+        // workflow's.
+        if store.over_capacity(&principal)? || !store.has_room()? {
             return refuse("busy", true);
         }
-        if let Err(error) = crate::runtime::collab::count_received(
-            tx,
-            &crate::runtime::collab::LIMITS,
-            &message.workflow_id,
-            message.created_at,
-        ) {
+        let limits = &crate::runtime::collab::LIMITS;
+        if let Err(error) =
+            crate::runtime::collab::count_received(tx, limits, &task.workflow_id, signing.now_d)
+        {
             if error.to_string().starts_with("limit:") {
                 return refuse("busy", true);
             }
             return Err(error);
         }
-        // Early stops of its tasks (ruling R38): a cancel cancels it now;
-        // one kept before a removal and a re-add no longer applies,
-        // `forbidden`, answered by its own id (ruling R48, review N3).
-        for task in &mut tasks {
-            for stop in admit::take_stops(tx, sender, &task.task.task_id, standing)? {
-                if stop.current {
-                    task.status.state = WorkState::Cancelled;
-                    task.status.detail = CANCELLED_BEFORE_SUBMISSION.into();
-                } else {
-                    signing.refusal(tx, sender, &stop.object_id, "forbidden")?;
-                }
+        let mut record = WorkRecord::new(
+            admission,
+            String::new(),
+            from_session.map(str::to_owned),
+            task.clone(),
+            digest.clone(),
+            "waiting for a ready agent",
+        );
+        // Its early stops (ruling R38): a cancel cancels it now; one kept
+        // before a removal and a re-add no longer applies, `forbidden`,
+        // answered by its own id (ruling R48, review N3).
+        for stop in admit::take_stops(tx, sender, id, standing)? {
+            if stop.current {
+                record.status.state = WorkState::Cancelled;
+                record.status.detail = CANCELLED_BEFORE_SUBMISSION.into();
+            } else {
+                signing.refusal(tx, sender, &stop.object_id, "forbidden")?;
             }
         }
-        let key = list
-            .host(sender)
-            .map(|h| host_principal_key(&h.host_key).to_hex())
-            .unwrap_or_default();
-        let record = MessageRecord {
-            sender_key: json!(key),
-            message: message.clone(),
-            receipt: MessageReceipt {
-                message_id: id.clone(),
-                digest,
-                sender: principal,
-                recipients,
-            },
-        };
-        crate::runtime::host_work::insert_message(tx, &record, &tasks)?;
-        signing.status(tx, store, &record)?;
-        Ok(())
-    }
-
-    /// One recipient of a host sender's request for this host (step 7),
-    /// with the device list's rule in place of a channel scope
-    /// (designs/projects.md §6; no route's `principals` are read): a notice
-    /// `stored`, an agent task `work`, a `select` expanded once
-    /// (`resolved` or `no_match`), else `refused{forbidden}`. Its tasks go
-    /// to `tasks`.
-    #[allow(clippy::too_many_arguments)]
-    fn deliver(
-        &self,
-        list: &Membership,
-        message: &Message,
-        digest: &str,
-        r: &Recipient,
-        sender: &str,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-        tasks: &mut Vec<WorkRecord>,
-    ) -> anyhow::Result<Delivery> {
-        let forbidden = || Delivery::Refused {
-            code: "forbidden".into(),
-        };
-        let me = self.work_host().atem_device_id;
-        let at = |route_id: &str, revision: u64| {
-            self.work
-                .config
-                .route(route_id)
-                .filter(|route| route.revision == revision)
-        };
-        // Whether the sender may send to this host at all.
-        let permitted = host_sender_permits(list, &me, sender, None).is_ok();
-        Ok(match &r.destination {
-            // A host notice.
-            Destination::Host => {
-                if permitted {
-                    Delivery::Stored {}
-                } else {
-                    forbidden()
-                }
-            }
-            Destination::Project {
-                route_id,
-                route_revision,
-            } => match at(route_id, *route_revision) {
-                Some(_) if permitted => Delivery::Stored {},
-                _ => forbidden(),
-            },
-            Destination::Agent {
-                route_id,
-                route_revision,
-                target,
-            } => {
-                let task = message.task(r);
-                // The task's project: its session's workspace's (`""` for
-                // one recorded with none, ruling R10; none while unknown).
-                let project = self
-                    .repos
-                    .repo_of(&target.session_id)
-                    .map(Option::unwrap_or_default);
-                let record = task.zip(project).and_then(|(task, project)| {
-                    self.host_task(
-                        list,
-                        message,
-                        digest,
-                        sender,
-                        RouteAt {
-                            id: route_id,
-                            revision: *route_revision,
-                        },
-                        task,
-                        project.to_string(),
-                    )
-                });
-                match record {
-                    Some(record) if self.host_target_ok(&record, target, sessions) => {
-                        let delivery = Delivery::Work {
-                            work: (&record.status).into(),
-                        };
-                        tasks.push(record);
-                        delivery
-                    }
-                    _ => forbidden(),
-                }
-            }
-            // `launch` on the wire is read and does nothing: no message
-            // starts an agent.
-            Destination::Select {
-                selectors, budget, ..
-            } => {
-                if !permitted {
-                    return Ok(forbidden());
-                }
-                let Ok(selectors) = selectors
-                    .iter()
-                    .map(|s| s.parse::<Selector>())
-                    .collect::<Result<Vec<_>, _>>()
-                else {
-                    return Ok(forbidden());
-                };
-                // The agents of this host's routes (II.6, "The receiver
-                // decides"): no sending session to leave out.
-                let candidates = self.candidates_where(sessions, |_| true);
-                let resolved = crate::runtime::collab::resolve(
-                    &me,
-                    &candidates,
-                    &selectors,
-                    *budget,
-                    "",
-                    &message.message_id,
-                    &r.recipient_id,
-                );
-                let host = self.work_host();
-                let mut progress = Vec::new();
-                for t in resolved {
-                    // The session's own project (`""` for one recorded with
-                    // none, ruling R10).
-                    let Some(project) = self
-                        .repos
-                        .repo_of(&t.session_id)
-                        .map(|key| key.unwrap_or_default().to_string())
-                    else {
-                        continue;
-                    };
-                    let task = hw::WorkTask {
-                        task_id: t.task_id,
-                        workflow_id: message.workflow_id.clone(),
-                        target: wire::Target {
-                            account_id: host.account_id.clone(),
-                            atem_device_id: host.atem_device_id.clone(),
-                            host_trust_gen: host.host_trust_gen,
-                            session_id: t.session_id,
-                            process_gen: t.process_gen,
-                        },
-                        expires_at: message.expires_at,
-                        prompt: message.text.clone(),
-                        context: message.context.clone(),
-                        attachments: Vec::new(),
-                    };
-                    if let Some(record) = self.host_task(
-                        list,
-                        message,
-                        digest,
-                        sender,
-                        RouteAt {
-                            id: &t.route_id,
-                            revision: t.route_revision,
-                        },
-                        task,
-                        project,
-                    ) {
-                        progress.push((&record.status).into());
-                        tasks.push(record);
-                    }
-                }
-                if progress.is_empty() {
-                    Delivery::NoMatch {}
-                } else {
-                    Delivery::Resolved { tasks: progress }
-                }
-            }
-        })
-    }
-
-    /// The task `task` of a host sender's message through `route_id` at
-    /// `revision` (design I.4.1), to a session of `project` (its
-    /// workspace's): queued, its admission record frozen at the sender's
-    /// membership epoch; none when the route isn't there at that revision
-    /// or the sender may not send to this host.
-    #[allow(clippy::too_many_arguments)]
-    fn host_task(
-        &self,
-        list: &Membership,
-        message: &Message,
-        digest: &str,
-        sender: &str,
-        route: RouteAt<'_>,
-        task: hw::WorkTask,
-        project: String,
-    ) -> Option<WorkRecord> {
-        let RouteAt {
-            id: route_id,
-            revision,
-        } = route;
-        let route = self
-            .work
-            .config
-            .route(route_id)
-            .filter(|route| route.revision == revision)?;
-        let profile = self.work.config.profile(&route.profile_id)?;
-        let me = self.work_host().atem_device_id;
-        let epoch = host_sender_permits(list, &me, sender, None).ok()?;
-        let admission = Admission::for_host(list, sender, epoch)?;
-        let principal = host_principal(sender);
-        Some(WorkRecord {
-            principal,
-            attachment_owner: String::new(),
-            route: Some(AcceptedRoute {
-                route_id: route_id.to_owned(),
-                route_revision: revision,
-                profile_id: profile.id.clone(),
-                profile_revision: profile.revision,
-            }),
-            project,
-            named: self
-                .repos
-                .named_of(&task.target.session_id)
-                .map(str::to_string),
-            digest: hw::digest(&serde_json::to_vec(&(digest, &task.task_id)).ok()?),
-            status: WorkStatus {
-                task_id: task.task_id.clone(),
-                receipt_id: uuid::Uuid::new_v4().to_string(),
-                state: WorkState::Queued,
-                detail: "waiting for a ready agent".into(),
-                result: None,
-                resolved: None,
-            },
-            task,
-            turn_id: None,
-            user_message_id: None,
-            message: Some(MessageFrame {
-                message_id: message.message_id.clone(),
-                mark: None,
-            }),
-            delegated: admission,
-            deadline_passed: false,
-            cancel_id: None,
-            list_stop: None,
-            rollback_of: None,
-        })
-    }
-
-    /// Whether an agent recipient's `target` is a session `record`'s route
-    /// reaches on this host (a channel member's check, `work_allowed`'s:
-    /// its process generation, provider, workspace and launch project).
-    fn host_target_ok(
-        &self,
-        record: &WorkRecord,
-        target: &wire::Target,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> bool {
-        let config = &self.work.config;
-        let Some(accepted) = &record.route else {
-            return false;
-        };
-        let Some(route) = config.route(&accepted.route_id) else {
-            return false;
-        };
-        let Some(profile) = config.profile(&accepted.profile_id) else {
-            return false;
-        };
-        self.work_host().contains(target)
-            && SessionId::parse(&target.session_id)
-                .and_then(|id| sessions.get(&id))
-                .is_some_and(|s| {
-                    s.process_gen == target.process_gen
-                        && self.session_matches(s, route, profile)
-                        && self.session_project_is(s.id.as_str(), &record.project)
-                })
+        store.enqueue(&record)?;
+        signing.status(tx, &record)
     }
 
     /// A host sender's `cancel` of `task_id` (design II.7), decided in
@@ -1120,8 +782,8 @@ impl HostBridge {
     ///   live attempt) and cancels it (`cancelled before submission`).
     ///   Otherwise it isn't reached, and is refused by its own object id
     ///   (ruling R48): `busy` for the task's state, `forbidden` when the
-    ///   sender has no authority over it now. Either way the message's
-    ///   current status goes to the sender.
+    ///   sender has no authority over it now. Either way the task's current
+    ///   status goes to the sender.
     /// - No such task yet: an early stop until its expiry (dropped once
     ///   expired, or when its sender may not send now).
     /// - Another sender's task: nothing, and no status.
@@ -1167,13 +829,7 @@ impl HostBridge {
             Some(_) => (!self.mailbox_cancel(store, &mut task, &row.object_id, followups)?)
                 .then_some("busy"),
         };
-        let record = match &task.message {
-            Some(frame) => store.message(&frame.message_id)?,
-            None => None,
-        };
-        if let Some(record) = record {
-            signing.status(tx, store, &record)?;
-        }
+        signing.status(tx, &task)?;
         if let Some(code) = unreached {
             signing.refusal(tx, sender, &row.object_id, code)?;
         }

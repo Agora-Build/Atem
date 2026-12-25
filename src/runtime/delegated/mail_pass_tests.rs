@@ -21,6 +21,14 @@ struct MbHost {
     mono: u64,
 }
 
+/// What B's envelopes are about: a task in project `build`.
+fn mb_item() -> atem_client::host_mail::MailItem {
+    atem_client::host_mail::MailItem {
+        kind: atem_client::session::items::Kind::Task,
+        project_id: crate::session_protocol::membership::r9log::project_id("build"),
+    }
+}
+
 fn mb_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
     use crate::runtime::delegated::station::{LinkKind, Station};
     use crate::session_protocol::membership::r9log::secret;
@@ -271,13 +279,14 @@ fn mb_cancel(
         created_at: now - 1_000,
         expires_at: now + HOUR,
         signed_at_head: head,
+        item: Some(mb_item()),
     };
     atem_client::host_mail::seal_envelope(
         keys,
         &atem_client::KeyId::new("host-b"),
         &fields,
         &atem_client::host_mail::EnvelopePlain::Cancel {
-            task_id: uuid::Uuid::new_v4().to_string(),
+            id: uuid::Uuid::new_v4().to_string(),
         },
         &host.enc_pub,
     )
@@ -656,6 +665,7 @@ fn mb_result(rig: &LocalRig, host: &MbHost) -> Value {
         created_at: now - 1_000,
         expires_at: now + HOUR,
         signed_at_head: list.head(),
+        item: None,
     };
     atem_client::host_mail::seal_result(
         &host.sender,

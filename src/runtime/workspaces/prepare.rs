@@ -228,11 +228,7 @@ impl CreatePlan {
 #[derive(Debug)]
 pub enum Prepared {
     /// Its record `ready`: the directory as checked, and its facts.
-    Ready {
-        id: String,
-        at: Resolved,
-        facts: DirFacts,
-    },
+    Ready { at: Resolved, facts: DirFacts },
     /// Nothing left of it (but a directory not proven its own, kept), its
     /// record (if any) `failed` with `reason` (its `runtime.log` line, with
     /// Git's words, written already).
@@ -300,11 +296,7 @@ pub fn run(plan: &CreatePlan) -> Prepared {
                 plan.described(),
                 super::one_line(&plan.created_by)
             );
-            Prepared::Ready {
-                id: plan.id.clone(),
-                at,
-                facts,
-            }
+            Prepared::Ready { at, facts }
         }
         Err(Failure { reason, cause }) => {
             // Git's words (paths, a URL) for runtime.log only.

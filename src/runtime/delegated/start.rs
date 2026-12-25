@@ -4,7 +4,7 @@
 //!
 //! - **The view** ([`StartView`]) holds what the check reads: the device list's
 //!   state (frozen, held, faulted, deferred, its head and members), the
-//!   senders' standings (revoked, held, coverage), the routes of the
+//!   senders' standings (revoked, held, coverage), the
 //!   `runtime.toml` that loaded, the gates and the host's own device-list fetch
 //!   (their device-list part, [`StartView::fetched`]), the journal's halt, the
 //!   revoked browser grants and the delegated clock's last reading. It sits
@@ -16,7 +16,7 @@
 //!   Station's messages. So the check, asked inside the session host's
 //!   `accepted` → `executing` step, sees a freeze committed earlier in the same
 //!   call chain.
-//! - **The check** ([`may_start`]) is conditions 2, 2a, 3, 4 and 5, and the
+//! - **The check** ([`may_start`]) is conditions 2, 2a, 3 and 5, and the
 //!   deadline on the delegated clock. It answers the event that stops the
 //!   task, if any ([`Event`]), whose state the task takes
 //!   ([`Event::outcome`]).
@@ -35,9 +35,9 @@
 use super::details;
 use super::fetch::ListPart;
 use super::gate::{GateWait, Gates};
-use super::host_senders::host_sender_permits;
+use super::host_senders::{host_sender_permits, messages};
 use super::{Admission, DelegatedSender, SenderStanding, grant_issuer, wire_sender};
-use crate::runtime::host_work::{Accepted, Config, Profile, WorkRecord, may_send_task};
+use crate::runtime::host_work::{Config, Profile, WorkRecord, may_send_task};
 use crate::runtime::session_project::Projects;
 use crate::session_protocol::host::{StartCheck, StartRequest, StartVerdict};
 use crate::session_protocol::membership::ListState;
@@ -48,6 +48,7 @@ use atem_client::membership::entry::MemberKind;
 use atem_client::membership::{MemberState, MemberStatus, Membership};
 use atem_client::principal::{Authority, RevokedGrants};
 use atem_client::session::host_work::WorkState;
+use atem_client::session::items::Aim;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -74,8 +75,8 @@ pub enum Event {
     Held,
     /// The current grant no longer covers the target, `notify` and `prompt`.
     Narrowed,
-    /// The revision, principals or profile of a message's route changed.
-    RouteChanged,
+    /// A launch's profile is no longer the one it was approved under.
+    ProfileChanged,
     /// The device list is frozen, held or faulted (or gone).
     AuthorityChanged,
     /// The sender's revocation gate is closed (I.5.8).
@@ -113,7 +114,7 @@ impl Event {
             Event::Revoked | Event::Removed => (WorkState::Cancelled, details::SENDER_REVOKED),
             Event::Held => (WorkState::Blocked, details::PAUSED),
             Event::Narrowed => (WorkState::Failed, details::AUTHORIZATION_NARROWED),
-            Event::RouteChanged => (WorkState::Failed, details::ROUTE_CHANGED),
+            Event::ProfileChanged => (WorkState::Failed, details::PROFILE_CHANGED),
             Event::AuthorityChanged => (WorkState::Failed, details::AUTHORITY_CHANGED),
             Event::GateClosed => (WorkState::Blocked, details::REVOCATIONS_NOT_YET_CHECKED),
             Event::MailboxClosed => (
@@ -153,6 +154,13 @@ impl Event {
     }
 }
 
+/// The project and the session part a task's address names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressedTo {
+    pub project_id: String,
+    pub session: Option<String>,
+}
+
 /// What the check needs of a task: its admission record and the rest of
 /// what it was accepted under, from a task record that read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,11 +169,13 @@ pub struct StartTask {
     pub admission: Admission,
     /// `expires_at`, compared with the delegated clock.
     pub deadline: u64,
-    pub target: Target,
-    /// What it was accepted under: its route and profile, for a message's
-    /// task (condition 4).
-    pub accepted: Accepted,
-    /// The project its session's launch named (`WorkRecord::named`).
+    /// The address it was sent to; none of a task sent to a session.
+    pub address: Option<AddressedTo>,
+    /// The agent it runs on; none while no agent matched its address.
+    pub agent: Option<Target>,
+    /// Its agent's workspace's repo key (`WorkRecord::project`), and the
+    /// project its launch named (`WorkRecord::named`).
+    pub repo_key: String,
     pub named: Option<String>,
     /// Its host sender's `cancel` reached it while its attempt waited
     /// (`WorkRecord::cancel_id`, review N1): it never starts.
@@ -182,8 +192,19 @@ impl StartTask {
             task_id: r.task.task_id.clone(),
             admission: r.delegated.clone(),
             deadline: r.task.expires_at,
-            target: r.task.target.clone(),
-            accepted: r.accepted(),
+            address: match r.task.target.aim() {
+                Aim::Session { .. } => None,
+                Aim::Project {
+                    project_id,
+                    session,
+                    ..
+                } => Some(AddressedTo {
+                    project_id: project_id.clone(),
+                    session: session.clone(),
+                }),
+            },
+            agent: r.agent.clone(),
+            repo_key: r.project.clone(),
             named: r.named.clone(),
             cancelled: r.cancel_id.is_some(),
             list_stop: r.list_stop.map(|stop| stop.event),
@@ -356,7 +377,7 @@ impl StartView {
     }
 }
 
-/// Conditions 2, 2a, 3, 4 and 5 of design I.4.3, and the deadline on the
+/// Conditions 2, 2a, 3 and 5 of design I.4.3, and the deadline on the
 /// delegated clock (`now_d_ms`; none: not compared), for `task` against
 /// `view`: `Ok` when it may start, else what stops it. Events that settle
 /// the task come before those that only make it wait, so a revoked or
@@ -367,7 +388,7 @@ impl StartView {
 /// 2. the sender removed from the list (or another key in its place), a
 ///    browser grant's issuer removed, under another key or without
 ///    `control`, then revoked: `cancelled`, `sender revoked` (2);
-/// 3. the route or profile changed (4), the grant narrowed (3): `failed`;
+/// 3. the grant narrowed (3): `failed`;
 /// 4. the deadline passed: `expired`;
 /// 5. the journal halted (2a), a control state that doesn't read (5), the
 ///    sender held (2), a deferred entry or the list held at an unknown
@@ -380,7 +401,8 @@ impl StartView {
 /// grant names its ops and session for good, so what admitted the task still
 /// holds (3), and a task's deadline is never past the grant's expiry, so the
 /// deadline (4) is that expiry's check too. `local` passes 2, 3 and the gate:
-/// nobody revokes it. Before all of them, a task its host sender cancelled
+/// nobody revokes it; one sent to an address needs its project as a host
+/// sender's does. Before all of them, a task its host sender cancelled
 /// while its attempt waited never starts: `cancelled`, `cancelled before
 /// submission` (design II.8; review N1).
 pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> Result<(), Event> {
@@ -395,16 +417,32 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
         return host_may_start(view, task, now_d_ms);
     }
     let sender = in_effect(view, adm)?;
-    if view.config.route_changed(&task.accepted) {
-        return Err(Event::RouteChanged);
+    if let (DelegatedSender::Local, Some(to)) = (&adm.sender, &task.address)
+        && !messages(
+            &sender.list.membership,
+            &to.project_id,
+            &view.host_id,
+            &view.host_id,
+        )
+    {
+        return Err(Event::Narrowed);
     }
-    let session = &task.target.session_id;
-    let (repo_key, named) = (&task.accepted.project, task.named.as_deref());
-    let untold = match sender.authority(view)? {
-        Some(authority) => project_in_scope(view, repo_key, named, |project| {
-            may_send_task(&authority, &view.host_id, session, project)
-        })?,
-        None => Ok(()),
+    let untold = match (sender.authority(view)?, &task.agent, &task.address) {
+        (Some(authority), Some(agent), _) => {
+            let (repo_key, named) = (&task.repo_key, task.named.as_deref());
+            project_in_scope(view, repo_key, named, |project| {
+                may_send_task(&authority, &view.host_id, &agent.session_id, project)
+            })?
+        }
+        // No agent yet: the grant covers the address.
+        (Some(authority), None, Some(to)) => {
+            let session = to.session.as_deref().unwrap_or_default();
+            if !may_send_task(&authority, &view.host_id, session, Some(&to.project_id)) {
+                return Err(Event::Narrowed);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     };
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Event::Expired);
@@ -420,11 +458,9 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
 /// 2. its standing (2): a current host at the membership epoch its
 ///    admission recorded: else `Removed` (`cancelled`, `sender revoked`). A
 ///    new key changes nothing; a host sender is never held;
-/// 3. the rule (3): the two hosts still in one live project whose
-///    `messaging` is `true` ([`host_sender_permits`]): else `Narrowed`;
-/// 4. the route (4): at its revision, its profile unchanged: else
-///    `RouteChanged`;
-/// 5. the deadline, then the waits: the journal halted, a control state that
+/// 3. the rule (3): the project it was sent under still live, `messaging`
+///    on, holding both hosts ([`host_sender_permits`]): else `Narrowed`;
+/// 4. the deadline, then the waits: the journal halted, a control state that
 ///    doesn't read, a deferred entry, the host's own Station's gate (its
 ///    feed and device-list parts, and the mailbox's with none of its own
 ///    inbox rows waiting for admission; another sender's rows don't hold
@@ -443,10 +479,9 @@ fn host_may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> 
     let Some((host_id, epoch)) = adm.host_admitted() else {
         return Err(Event::Narrowed);
     };
-    host_sender_permits(&list.membership, &view.host_id, host_id, Some(epoch))?;
-    if view.config.route_changed(&task.accepted) {
-        return Err(Event::RouteChanged);
-    }
+    let project = task.address.as_ref().map_or("", |to| &to.project_id);
+    let me = &view.host_id;
+    host_sender_permits(&list.membership, me, host_id, project, Some(epoch))?;
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Event::Expired);
     }
@@ -672,10 +707,8 @@ pub enum LaunchVerdict {
 
 /// What the spawn-boundary check needs of a delegated sender's launch
 /// (`host_launch`, §3): its admission record, the profile it was approved
-/// under, the workspace it runs in and its expiry. A launch has no route:
-/// the profile stands for the
-/// route of condition 4 (its id, revision and principals as approved); a
-/// `projects` scope is compared with the project a session in its
+/// under (as approved), the workspace it runs
+/// in and its expiry; a `projects` scope is compared with the project a session in its
 /// workspace belongs to (as the launch itself was authorized).
 #[derive(Clone)]
 pub struct StartLaunch {
@@ -689,12 +722,12 @@ pub struct StartLaunch {
     pub expires_at: u64,
 }
 
-/// Conditions 2, 2a, 3 (with `launch` in place of `notify` and `prompt`),
-/// 4 and 5 of design I.4.3 for a delegated sender's `launch`, and its
-/// expiry, against `view` at `now_d_ms` (the delegated clock's reading):
+/// Conditions 2, 2a, 3 (with `launch` in place of `notify` and `prompt`, and
+/// the profile it was approved under) and 5 of design I.4.3 for a delegated
+/// sender's `launch`, and its expiry, against `view` at `now_d_ms` (the delegated clock's reading):
 /// checked at the spawn boundary, before the worker is spawned ("Launches").
-/// The events and their order are [`may_start`]'s, condition 4 being the
-/// profile it was approved under and the deadline its expiry; what settles
+/// The events and their order are [`may_start`]'s, the deadline being its
+/// expiry; what settles
 /// a task fails the launch with the event's detail, what blocks one makes it
 /// wait, and an expiry passed is `expired before the spawn`. One
 /// difference: a control state that doesn't read makes a service's launch
@@ -721,7 +754,7 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
     let adm = &launch.admission;
     let sender = in_effect(view, adm)?;
     if view.config.profile(&launch.profile.id) != Some(&launch.profile) {
-        return Err(Event::RouteChanged);
+        return Err(Event::ProfileChanged);
     }
     // None when the launch couldn't read it (ruling R10): a `projects`
     // scope never holds it. A launch names no session.
@@ -757,8 +790,9 @@ impl StartCheck for DelegatedStart {
         };
         let its = task.task_id == req.provenance.task_id
             && wire_sender(&task.admission.principal, &view.host_id) == req.provenance.sender
-            && task.target.session_id == req.session_id
-            && task.target.process_gen == req.process_gen;
+            && task.agent.as_ref().is_some_and(|agent| {
+                agent.session_id == req.session_id && agent.process_gen == req.process_gen
+            });
         if !its {
             return StartVerdict::Withdraw;
         }

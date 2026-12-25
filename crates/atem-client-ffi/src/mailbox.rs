@@ -41,9 +41,11 @@ use atem_client::host_mail::mailbox::{
 };
 use atem_client::host_mail::native::{NativeBody, parse_native_object};
 use atem_client::host_mail::{self, HostRef, MAX_MAIL_OBJECT_BYTES, MailBody, MailKind};
+use atem_client::session::items::Kind;
 
 use crate::encoding::canonical_lossy;
 use crate::error::{AtemError, Result};
+use crate::items::ItemKind;
 use crate::types::{LogHead, RelayRefusalCode};
 
 record! {
@@ -67,11 +69,22 @@ impl From<HostRef> for MailHostData {
 unit_enum! {
     /// A mailbox object's kind: its body's `type`.
     pub enum MailObjectType {
-        /// `atem-envelope`: the sender asks (a request, a cancel, a complete).
+        /// `atem-envelope`: the sender asks (a request, a cancel).
         AtemEnvelope,
         /// `atem-result`: the host that ran the work answers (a status, a
         /// refusal, a result).
         AtemResult,
+    }
+}
+
+io_record! {
+    /// What an envelope is about, in its body
+    /// (designs/messages-and-tasks.md §4.1): its item's kind and the project
+    /// it is sent under.
+    pub struct MailItemData {
+        pub kind: ItemKind,
+        /// The project's id (UUID v4).
+        pub project_id: String,
     }
 }
 
@@ -98,6 +111,8 @@ record! {
         pub expires_at: u64,
         /// The head of the sender's own device list when it signed.
         pub signed_at_head: LogHead,
+        /// An envelope's item; none for a result.
+        pub item: Option<MailItemData>,
         /// Lowercase hex: names the sealed part beside the body.
         pub sealed_hash: String,
     }
@@ -319,6 +334,13 @@ fn body_data(kind: MailKind, body: MailBody) -> MailBodyData {
         created_at: body.created_at,
         expires_at: body.expires_at,
         signed_at_head: body.signed_at_head.into(),
+        item: body.item.map(|item| MailItemData {
+            kind: match item.kind {
+                Kind::Message => ItemKind::Message,
+                Kind::Task => ItemKind::Task,
+            },
+            project_id: item.project_id,
+        }),
         sealed_hash: body.sealed_hash.to_hex(),
     }
 }

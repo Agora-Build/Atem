@@ -12,8 +12,8 @@
 //! Every reader is strict: exactly its members, no `null`, each value
 //! within its rule. A builder makes nothing a reader refuses.
 //!
-//! Nothing in the runtime uses it yet: today's Task, Message, envelope and
-//! result plaintexts are unchanged.
+//! The Task and the envelope carry the kind, the address and the target; the
+//! runtime doesn't use the statuses, the reasons and the receipt yet.
 
 use serde_json::{Map, Value, json};
 
@@ -33,7 +33,7 @@ pub use address::{
 pub use reason::{MAX_REASON_BYTES, Reason};
 pub use requests::{
     ACTIVITY_FEATURE, Activity, ActivityChanged, Entry, EntryFrom, EntryTo, MAX_ACTIVITY_ENTRIES,
-    Request, Response, ResultBody,
+    MESSAGES_FEATURE, Request, Response, ResultBody,
 };
 pub use target::{Aim, Target};
 
@@ -244,6 +244,8 @@ pub fn replaces(n: u64, held_n: u64) -> bool {
 
 /// A message's text bound (§1).
 pub const MAX_MESSAGE_TEXT_BYTES: usize = 16 * 1024;
+/// The agents one message reaches on a host (§13).
+pub const MAX_AGENTS: usize = 32;
 
 /// What a message to `astation` also carries when a member device holding
 /// `manage` reads it (§4.3): its text, its context snapshots and the session

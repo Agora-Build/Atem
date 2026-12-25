@@ -14,30 +14,29 @@
 //!   ruling R47). Its request's
 //!   admission takes it ([`take_stops`]) in its own transaction.
 //! - **Whole refusals** (`mail_refusals`): a request admission refused as a
-//!   whole (the sender, the message id, its digest and the code), kept
-//!   beside the host-work message records, which are never deleted: a
+//!   whole (the sender, the item id, its digest and the code), kept
+//!   beside the host-work task records, which are never deleted: a
 //!   resend is judged against both ([`refusal`]), never only against the
-//!   mailbox's claims, which are pruned. Kept a margin past the message's
+//!   mailbox's claims, which are pruned. Kept a margin past the item's
 //!   expiry, at most [`MAX_REFUSALS_PER_SENDER`] per sender (review L11).
 //!   A copy the mailbox reads as a duplicate marks it owed again
-//!   ([`resend_status`]), as an admitted message's status is.
-//! - **Status owed** (`mail_status_owed`): a host sender's message whose
+//!   ([`resend_status`]), as an admitted item's status is.
+//! - **Status owed** (`mail_status_owed`): a host sender's task whose
 //!   status is to go to it. A trigger on `work` marks it in the statement
-//!   that changes the state of one of its tasks (a host sender's: its
-//!   principal `host:…`), whoever writes it; the bridge seals the message's
-//!   current status, enqueues it and clears the mark in one transaction
-//!   ([`sent`], [`clear`]).
-//! - **The latest status** (`mail_status_sent`): per message, the put
+//!   that changes its state (its principal `host:…`), whoever writes it;
+//!   the bridge seals its current status, enqueues it and clears the mark
+//!   in one transaction ([`sent`], [`clear`]).
+//! - **The latest status** (`mail_status_sent`): per task, the put
 //!   engine's row of the status sent last. A newer one supersedes it while
 //!   the Station hasn't stored it (the engine settles it: never put again):
-//!   each status is its own object with its own id, and carries every
-//!   task's current state.
+//!   each status is its own object with its own id, and carries the task's
+//!   current state.
 use super::outbox;
-use crate::runtime::host_work::{MessageRecord, Store};
-use anyhow::{Result, anyhow};
-use atem_client::host_mail::EnvelopePlain;
-use atem_client::session::messages::{Delivery, RecipientReceipt, WorkProgress};
+use anyhow::Result;
+use atem_client::host_mail::{EnvelopePlain, MailBody};
+use atem_client::session::host_work::{WorkTask, digest};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 
 /// Recorded whole refusals kept per sender host, at most (review L11).
 pub const MAX_REFUSALS_PER_SENDER: u64 = 1024;
@@ -48,30 +47,62 @@ pub const MAX_EARLY_STOPS: u64 = 32;
 pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mail_stops (
         sender_host TEXT NOT NULL, object_id TEXT NOT NULL, task_id TEXT NOT NULL,
-        kind TEXT NOT NULL, expires_at INTEGER NOT NULL, epoch INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL, epoch INTEGER NOT NULL,
         PRIMARY KEY(sender_host, object_id)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS mail_stops_task ON mail_stops(sender_host, task_id);
     CREATE TABLE IF NOT EXISTS mail_refusals (
-        sender_host TEXT NOT NULL, message_id TEXT NOT NULL, digest TEXT NOT NULL,
+        sender_host TEXT NOT NULL, item_id TEXT NOT NULL, digest TEXT NOT NULL,
         code TEXT NOT NULL, at_ms INTEGER NOT NULL, keep_until INTEGER NOT NULL,
         owed INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY(sender_host, message_id)) WITHOUT ROWID;
+        PRIMARY KEY(sender_host, item_id)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS mail_refusals_owed ON mail_refusals(sender_host) WHERE owed=1;
     CREATE INDEX IF NOT EXISTS mail_refusals_keep ON mail_refusals(keep_until);
     CREATE INDEX IF NOT EXISTS mail_refusals_sender ON mail_refusals(sender_host, at_ms);
-    CREATE TABLE IF NOT EXISTS mail_status_owed (message_id TEXT PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS mail_status_owed (task_id TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS mailbox_refused_report ON mailbox_refused(n) WHERE report=1;
     CREATE TABLE IF NOT EXISTS mail_status_sent (
-        message_id TEXT PRIMARY KEY, outbox_n INTEGER NOT NULL) WITHOUT ROWID;
+        task_id TEXT PRIMARY KEY, outbox_n INTEGER NOT NULL) WITHOUT ROWID;
     CREATE TRIGGER IF NOT EXISTS mail_status_changed AFTER UPDATE OF state ON work
     WHEN NEW.state IS NOT OLD.state AND CASE WHEN json_valid(NEW.record)
-        THEN json_extract(NEW.record, '$.principal') GLOB 'host:*'
-            AND json_extract(NEW.record, '$.message.message_id') IS NOT NULL
-        ELSE 0 END
+        THEN json_extract(NEW.record, '$.principal') GLOB 'host:*' ELSE 0 END
     BEGIN
-        INSERT OR IGNORE INTO mail_status_owed(message_id)
-            VALUES(json_extract(NEW.record, '$.message.message_id'));
+        INSERT OR IGNORE INTO mail_status_owed(task_id) VALUES(NEW.id);
     END;";
+
+/// What an inbox row holds of an opened envelope: the task its item is, or
+/// the id of the item it cancels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mail {
+    Request {
+        task: Box<WorkTask>,
+        from_session: Option<String>,
+    },
+    Cancel {
+        id: String,
+    },
+}
+
+impl Mail {
+    /// What `plain`, opened under `body`, asks; none when it names no task.
+    pub fn of(plain: EnvelopePlain, body: &MailBody) -> Option<Mail> {
+        Some(match plain {
+            EnvelopePlain::Request(request) => Mail::Request {
+                task: Box::new(request.task(body)?),
+                from_session: request.from_session,
+            },
+            EnvelopePlain::Cancel { id } => Mail::Cancel { id },
+        })
+    }
+
+    /// Its row's `kind`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Mail::Request { .. } => "request",
+            Mail::Cancel { .. } => "cancel",
+        }
+    }
+}
 
 /// One inbox row as admission reads it (`mailbox_store`'s seam).
 #[derive(Debug, Clone)]
@@ -81,10 +112,11 @@ pub struct InboxRow {
     pub object_id: String,
     /// The object's `object_hash` (hex): its evidence.
     pub object_hash: String,
-    /// None when its bytes no longer read as a plaintext.
-    pub plain: Option<EnvelopePlain>,
-    /// Its object's expiry and `signed_at_head.seq`: 0 for a row written
-    /// before the inbox kept them.
+    /// None when its bytes no longer read.
+    pub mail: Option<Mail>,
+    /// The digest of those bytes: a request's.
+    pub digest: String,
+    /// Its object's expiry and `signed_at_head.seq`.
     pub expires_at: u64,
     pub signed_seq: u64,
     /// Held (ruling R47): a stop waiting for room among its sender's early
@@ -99,11 +131,13 @@ pub fn inbox(db: &Connection, limit: usize) -> Result<Vec<InboxRow>> {
             coalesce(signed_seq, 0), held, object_hash FROM mailbox_inbox ORDER BY n LIMIT ?1",
     )?;
     let rows = q.query_map([limit as i64], |r| {
+        let bytes: Vec<u8> = r.get(3)?;
         Ok(InboxRow {
             n: r.get(0)?,
             sender_host: r.get(1)?,
             object_id: r.get(2)?,
-            plain: EnvelopePlain::parse(&r.get::<_, Vec<u8>>(3)?).ok(),
+            mail: serde_json::from_slice(&bytes).ok(),
+            digest: digest(&bytes),
             expires_at: r.get(4)?,
             signed_seq: r.get(5)?,
             held: r.get(6)?,
@@ -118,8 +152,7 @@ pub fn take_row(tx: &Transaction, n: i64) -> Result<bool> {
     Ok(tx.execute("DELETE FROM mailbox_inbox WHERE n=?1", [n])? == 1)
 }
 
-/// Inbox row `row`, whose plaintext no longer reads (a stricter reader than
-/// the one that wrote it), refused `malformed` with its evidence, marked
+/// Inbox row `row`, whose bytes no longer read, refused `malformed` with its evidence, marked
 /// for its sender (the copy was authenticated when it opened; review L2):
 /// never a removal without a decision. Kept as the mailbox keeps a
 /// refusal, a margin past its object's expiry (`now_ms` at least).
@@ -161,8 +194,8 @@ pub fn keep_stop(tx: &Transaction, row: &InboxRow, task_id: &str, epoch: u64) ->
         return Ok(false);
     }
     tx.execute(
-        "INSERT OR IGNORE INTO mail_stops(sender_host, object_id, task_id, kind, expires_at,
-            epoch) VALUES(?1, ?2, ?3, 'cancel', ?4, ?5)",
+        "INSERT OR IGNORE INTO mail_stops(sender_host, object_id, task_id, expires_at, epoch)
+        VALUES(?1, ?2, ?3, ?4, ?5)",
         params![
             row.sender_host,
             row.object_id,
@@ -186,8 +219,7 @@ pub struct TakenStop {
 
 /// The early stops of `sender_host` naming `task_id`, taken (all of them,
 /// by object id): each with whether it still applies, so the ones that
-/// don't are answered (review N3). Every early stop is a `cancel`; a row of
-/// another kind (an earlier build's) goes with them, unread.
+/// don't are answered (review N3).
 pub fn take_stops(
     tx: &Transaction,
     sender_host: &str,
@@ -197,7 +229,7 @@ pub fn take_stops(
     let stops: Vec<TakenStop> = {
         let mut q = tx.prepare(
             "SELECT object_id, epoch=?3 FROM mail_stops
-            WHERE sender_host=?1 AND task_id=?2 AND kind='cancel' ORDER BY object_id",
+            WHERE sender_host=?1 AND task_id=?2 ORDER BY object_id",
         )?;
         q.query_map(params![sender_host, task_id, epoch], |r| {
             Ok(TakenStop {
@@ -220,58 +252,57 @@ pub fn prune_stops(db: &Connection, now_ms: u64) -> Result<usize> {
     Ok(db.execute("DELETE FROM mail_stops WHERE expires_at <= ?1", [now_ms])?)
 }
 
-/// The early stops kept now: `(sender host, task id, kind)` (tests).
+/// The early stops kept now: `(sender host, task id)` (tests).
 #[cfg(test)]
-pub fn stops(db: &Connection) -> Result<Vec<(String, String, String)>> {
-    let mut q = db.prepare(
-        "SELECT sender_host, task_id, kind FROM mail_stops ORDER BY sender_host, task_id",
-    )?;
-    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+pub fn stops(db: &Connection) -> Result<Vec<(String, String)>> {
+    let mut q =
+        db.prepare("SELECT sender_host, task_id FROM mail_stops ORDER BY sender_host, task_id")?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The recorded whole refusal of `sender_host`'s message `message_id`: its
-/// digest and code.
+/// The recorded whole refusal of `sender_host`'s item `item_id`: its digest
+/// and code.
 pub fn refusal(
     db: &Connection,
     sender_host: &str,
-    message_id: &str,
+    item_id: &str,
 ) -> Result<Option<(String, String)>> {
     Ok(db
         .query_row(
-            "SELECT digest, code FROM mail_refusals WHERE sender_host=?1 AND message_id=?2",
-            [sender_host, message_id],
+            "SELECT digest, code FROM mail_refusals WHERE sender_host=?1 AND item_id=?2",
+            [sender_host, item_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
 }
 
-/// How long past its message's expiry a whole refusal is kept: beyond the
-/// mailbox's own margin, so no copy of the message can still reach
+/// How long past its item's expiry a whole refusal is kept: beyond the
+/// mailbox's own margin, so no copy of the item can still reach
 /// admission once it goes (a copy a day past its expiry is refused
 /// `expired` by the mailbox itself, and nothing is pruned under a clock
 /// anchor).
 const REFUSAL_MARGIN_MS: u64 = 2 * super::mailbox_store::KEEP_MARGIN_MS;
 
-/// Records the whole refusal of `sender_host`'s message `message_id`
+/// Records the whole refusal of `sender_host`'s item `item_id`
 /// (`digest`, expiring at `expires_at`) with `code` (review L11: kept until
 /// [`REFUSAL_MARGIN_MS`] past its expiry, at most
 /// [`MAX_REFUSALS_PER_SENDER`] per sender, the oldest dropped).
 pub fn refuse(
     tx: &Transaction,
     sender_host: &str,
-    message_id: &str,
+    item_id: &str,
     digest: &str,
     code: &str,
     at_ms: u64,
     expires_at: u64,
 ) -> Result<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO mail_refusals(sender_host, message_id, digest, code, at_ms,
+        "INSERT OR IGNORE INTO mail_refusals(sender_host, item_id, digest, code, at_ms,
             keep_until) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             sender_host,
-            message_id,
+            item_id,
             digest,
             code,
             at_ms,
@@ -279,8 +310,8 @@ pub fn refuse(
         ],
     )?;
     tx.execute(
-        "DELETE FROM mail_refusals WHERE sender_host=?1 AND message_id NOT IN
-        (SELECT message_id FROM mail_refusals WHERE sender_host=?1
+        "DELETE FROM mail_refusals WHERE sender_host=?1 AND item_id NOT IN
+        (SELECT item_id FROM mail_refusals WHERE sender_host=?1
             ORDER BY at_ms DESC LIMIT ?2)",
         params![sender_host, MAX_REFUSALS_PER_SENDER],
     )?;
@@ -293,31 +324,28 @@ pub fn prune_refusals(db: &Connection, now_ms: u64) -> Result<usize> {
     Ok(db.execute("DELETE FROM mail_refusals WHERE keep_until <= ?1", [now_ms])?)
 }
 
-/// The messages whose status is owed, at most `limit`.
+/// The host senders' tasks whose status is owed, at most `limit`.
 pub fn owed(db: &Connection, limit: usize) -> Result<Vec<String>> {
-    let mut q = db.prepare("SELECT message_id FROM mail_status_owed LIMIT ?1")?;
+    let mut q = db.prepare("SELECT task_id FROM mail_status_owed LIMIT ?1")?;
     let rows = q.query_map([limit as i64], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// No status of `message_id` is owed any more (none can go: its sender
-/// can't receive one now; the record keeps the state).
-pub fn clear(tx: &Transaction, message_id: &str) -> Result<()> {
-    tx.execute(
-        "DELETE FROM mail_status_owed WHERE message_id=?1",
-        [message_id],
-    )?;
+/// No status of `task_id` is owed any more (none can go: its sender can't
+/// receive one now; the record keeps the state).
+pub fn clear(tx: &Transaction, task_id: &str) -> Result<()> {
+    tx.execute("DELETE FROM mail_status_owed WHERE task_id=?1", [task_id])?;
     Ok(())
 }
 
-/// The status of `message_id` enqueued as the engine's row `n`, in the
+/// The status of `task_id` enqueued as the engine's row `n`, in the
 /// transaction that enqueued it: the one before it superseded (settled,
 /// never put, while the Station hasn't stored it), and none owed.
-pub fn sent(tx: &Transaction, message_id: &str, n: i64) -> Result<()> {
+pub fn sent(tx: &Transaction, task_id: &str, n: i64) -> Result<()> {
     let before: Option<i64> = tx
         .query_row(
-            "SELECT outbox_n FROM mail_status_sent WHERE message_id=?1",
-            [message_id],
+            "SELECT outbox_n FROM mail_status_sent WHERE task_id=?1",
+            [task_id],
             |r| r.get(0),
         )
         .optional()?;
@@ -325,58 +353,58 @@ pub fn sent(tx: &Transaction, message_id: &str, n: i64) -> Result<()> {
         outbox::settle(tx, before)?;
     }
     tx.execute(
-        "INSERT INTO mail_status_sent(message_id, outbox_n) VALUES(?1, ?2)
-        ON CONFLICT(message_id) DO UPDATE SET outbox_n=excluded.outbox_n",
-        params![message_id, n],
+        "INSERT INTO mail_status_sent(task_id, outbox_n) VALUES(?1, ?2)
+        ON CONFLICT(task_id) DO UPDATE SET outbox_n=excluded.outbox_n",
+        params![task_id, n],
     )?;
-    clear(tx, message_id)
+    clear(tx, task_id)
 }
 
-/// `sender_host`'s resend of its request `message_id`, read as a duplicate
-/// by the mailbox (ruling R45): the admitted message's status is owed
+/// `sender_host`'s resend of its request `item_id`, read as a duplicate
+/// by the mailbox (ruling R45): the admitted task's status is owed
 /// again, so one the Station lost goes again, but only once the latest
 /// status was stored (review L7): one still waiting to be stored is put
 /// again anyway, the same object, never superseded by a copy of itself
 /// (whose first might be stored already, its answer lost). A whole refusal
 /// recorded for it is owed again on every such resend
 /// ([`owed_refusals`]): each goes as an object of its own, none superseding
-/// another, and a repeat changes nothing at the sender. Nothing for a
-/// message neither admitted nor refused from that sender.
-pub fn resend_status(tx: &Transaction, sender_host: &str, message_id: &str) -> Result<()> {
+/// another, and a repeat changes nothing at the sender. Nothing for an
+/// item neither admitted nor refused from that sender.
+pub fn resend_status(tx: &Transaction, sender_host: &str, item_id: &str) -> Result<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO mail_status_owed(message_id)
-        SELECT id FROM messages WHERE id=?1
-            AND json_extract(record, '$.message.sender')=?2
+        "INSERT OR IGNORE INTO mail_status_owed(task_id)
+        SELECT id FROM work WHERE id=?1
+            AND CASE WHEN json_valid(record) THEN json_extract(record, '$.principal') END=?2
             AND NOT EXISTS(SELECT 1 FROM mail_status_sent s
                 JOIN mail_outbox o ON o.n=s.outbox_n
-                WHERE s.message_id=?1 AND o.state='queued')",
+                WHERE s.task_id=?1 AND o.state='queued')",
         params![
-            message_id,
+            item_id,
             atem_client::host_principal::host_principal(sender_host)
         ],
     )?;
     tx.execute(
-        "UPDATE mail_refusals SET owed=1 WHERE sender_host=?1 AND message_id=?2",
-        [sender_host, message_id],
+        "UPDATE mail_refusals SET owed=1 WHERE sender_host=?1 AND item_id=?2",
+        [sender_host, item_id],
     )?;
     Ok(())
 }
 
 /// The whole refusals owed again to their sender (a resend read as a
-/// duplicate): `(sender host, message id, code)`, at most `limit`.
+/// duplicate): `(sender host, item id, code)`, at most `limit`.
 pub fn owed_refusals(db: &Connection, limit: usize) -> Result<Vec<(String, String, String)>> {
-    let mut q = db
-        .prepare("SELECT sender_host, message_id, code FROM mail_refusals WHERE owed=1 LIMIT ?1")?;
+    let mut q =
+        db.prepare("SELECT sender_host, item_id, code FROM mail_refusals WHERE owed=1 LIMIT ?1")?;
     let rows = q.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The whole refusal of `sender_host`'s `message_id` no longer owed (sent
+/// The whole refusal of `sender_host`'s `item_id` no longer owed (sent
 /// again, or it can't go), in `tx`.
-pub fn refusal_sent(tx: &Transaction, sender_host: &str, message_id: &str) -> Result<()> {
+pub fn refusal_sent(tx: &Transaction, sender_host: &str, item_id: &str) -> Result<()> {
     tx.execute(
-        "UPDATE mail_refusals SET owed=0 WHERE sender_host=?1 AND message_id=?2",
-        [sender_host, message_id],
+        "UPDATE mail_refusals SET owed=0 WHERE sender_host=?1 AND item_id=?2",
+        [sender_host, item_id],
     )?;
     Ok(())
 }
@@ -402,39 +430,4 @@ pub fn reported(tx: &Transaction, evidence: &str) -> Result<()> {
         [evidence],
     )?;
     Ok(())
-}
-
-/// The receipts of `record`'s recipients now (design II.4.4): each task's
-/// current state, a resolution's tasks in their fixed order; the other
-/// deliveries as recorded.
-pub fn receipts(store: &Store, record: &MessageRecord) -> Result<Vec<RecipientReceipt>> {
-    let progress = |task_id: &str| -> Result<WorkProgress> {
-        let task = store
-            .work(task_id)?
-            .ok_or_else(|| anyhow!("missing task {task_id} of a host sender's message"))?;
-        Ok((&task.status).into())
-    };
-    record
-        .receipt
-        .recipients
-        .iter()
-        .map(|r| {
-            let delivery = match &r.delivery {
-                Delivery::Work { work } => Delivery::Work {
-                    work: progress(&work.task_id)?,
-                },
-                Delivery::Resolved { tasks } => Delivery::Resolved {
-                    tasks: tasks
-                        .iter()
-                        .map(|t| progress(&t.task_id))
-                        .collect::<Result<_>>()?,
-                },
-                other => other.clone(),
-            };
-            Ok(RecipientReceipt {
-                recipient_id: r.recipient_id.clone(),
-                delivery,
-            })
-        })
-        .collect()
 }

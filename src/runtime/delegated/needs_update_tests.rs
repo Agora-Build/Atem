@@ -187,7 +187,7 @@ fn a_held_host_refuses_a_send_to_another_host() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let host = sp_host(&mut rig, root, &os);
-        let id = sp_send(&mut rig, &["atem:host-b/rh"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         assert_eq!(
             sp_rows(&rig, &id),
             [("host-b".into(), "ready".into(), None)]
@@ -195,7 +195,7 @@ fn a_held_host_refuses_a_send_to_another_host() {
         let stored = |rig: &LocalRig| (rows(rig, "outbox"), rows(rig, "remote_deliveries"));
         let before = stored(&rig);
         nu_hold(&mut rig, &host.s.log);
-        for to in [&["atem:host-b/rh"][..], &["project:build"][..]] {
+        for to in ["build/host-b", "build"] {
             assert_eq!(
                 sp_send(&mut rig, to).unwrap_err().to_string(),
                 "the device list isn't loaded yet; see `atem status`",
@@ -215,7 +215,7 @@ fn a_held_host_puts_nothing_it_accepted_before_the_hold() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let id = sp_send(&mut rig, &["atem:host-b/rh"]).unwrap();
+        let id = sp_send(&mut rig, "build/host-b").unwrap();
         nu_hold(&mut rig, &host.s.log);
         let mut sent = rig.app.astation_client.capture_sent_for_test();
         rig.bridge.r9_link = Some(1);

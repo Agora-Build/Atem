@@ -53,13 +53,22 @@ fn an_edit(plain: &NativePlain, edit: impl FnOnce(&mut hw::WorkTask)) -> NativeP
     plain
 }
 
+/// `agent` as a task's target, as `edit` changes it.
+fn an_target(
+    agent: &wire::Target,
+    edit: impl FnOnce(&mut wire::Target),
+) -> atem_client::session::items::Target {
+    let mut agent = agent.clone();
+    edit(&mut agent);
+    session_at(&agent)
+}
+
 /// The inbox kind of `plain`.
 fn an_kind(plain: &NativePlain) -> &'static str {
     match plain {
         NativePlain::Task { .. } => "task",
         NativePlain::Cancel { .. } => "cancel",
         NativePlain::Interrupt { .. } => "interrupt",
-        NativePlain::Complete { .. } => "complete",
     }
 }
 
@@ -501,14 +510,19 @@ fn an_a_target_session_that_ended_closes_the_task() {
         let os = ManualOs::at(start);
         let _host = mb_host(&mut rig, root, &os);
         let (base, _) = an_task(&rig, "AN_TARGET", start + HOUR);
+        let agent = rig.agent();
         let fresh = |edit: &dyn Fn(&mut hw::WorkTask)| {
             an_edit(&base, |task| {
                 task.task_id = uuid::Uuid::new_v4().to_string();
                 edit(task);
             })
         };
-        let unknown = fresh(&|task| task.target.session_id = SessionId::new().to_string());
-        let other_gen = fresh(&|task| task.target.process_gen = uuid::Uuid::new_v4().to_string());
+        let unknown = fresh(&|task| {
+            task.target = an_target(&agent, |t| t.session_id = SessionId::new().to_string());
+        });
+        let other_gen = fresh(&|task| {
+            task.target = an_target(&agent, |t| t.process_gen = uuid::Uuid::new_v4().to_string());
+        });
         for plain in [&unknown, &other_gen] {
             an_inbox(&rig, plain, start + HOUR);
         }
@@ -824,82 +838,6 @@ fn an_cancel_follows_work_cancels_delegated_rule() {
     });
 }
 
-/// Nobody completes a task from the sender's side
-/// (designs/messages-and-tasks.md §8): the phone's `complete`, sealed with
-/// the shared core and read through the native mailbox, is refused as a
-/// plaintext that doesn't read (`plaintext_malformed`: a refusal row under
-/// the object's evidence, claimed, reported to no one): no inbox row, no
-/// early stop, its task as it was, whether the task is here or not. A
-/// `complete` row an earlier build left in the inbox is refused at
-/// admission as a row that no longer reads (`malformed`), the task as it
-/// was.
-#[test]
-fn an_a_complete_is_refused_as_a_plaintext_that_doesnt_read() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let host = mb_host(&mut rig, root, &os);
-        r9_link_up(&mut rig);
-        let phone = host.s.phone.clone();
-        let task = phone_task(&mut rig, &phone, "AN_COMPLETE", start + 3 * HOUR);
-        run_awaiting(&mut rig, &task, "AN_COMPLETE", "the answer").await;
-        let before = stored_record(&rig, &task);
-        assert_eq!(before.status.state, WorkState::AwaitingResult);
-        let absent = uuid::Uuid::new_v4().to_string();
-        let objects: Vec<Value> = [&task, &absent]
-            .into_iter()
-            .map(|id| {
-                let done = NativePlain::Complete {
-                    task_id: id.clone(),
-                    result: ad_snapshot(),
-                };
-                an_sealed(&rig, &host, &done, start - 1_000, start + HOUR)
-            })
-            .collect();
-        nm_heads(&mut rig, None, Some((NM_MAILBOX, 2)));
-        for object in &objects {
-            let (syncs, _) = mb_out(&mut rig);
-            mb_receive(
-                &mut rig,
-                &mb_page(&syncs[0], 2, std::slice::from_ref(object)),
-            );
-        }
-        assert_eq!(nm_store(&rig).inbox, 0, "no inbox row");
-        let db = &rig.bridge.work.store.as_ref().unwrap().db;
-        for object in &objects {
-            let evidence = atem_client::host_mail::object_hash(
-                &atem_client::host_mail::parse_native_object(object.to_string().as_bytes())
-                    .unwrap(),
-            )
-            .to_hex();
-            assert_eq!(
-                crate::runtime::delegated::native_mail_store::refusal_of(db, &evidence)
-                    .unwrap()
-                    .as_deref(),
-                Some("plaintext_malformed")
-            );
-        }
-        an_admit(&mut rig);
-        assert!(an_stops(&rig).is_empty(), "no early stop");
-        assert_eq!(an_json(&stored_record(&rig, &task)), an_json(&before));
-        // A row an earlier build wrote.
-        let old = an_inbox(
-            &rig,
-            &NativePlain::Complete {
-                task_id: task.clone(),
-                result: ad_snapshot(),
-            },
-            start + HOUR,
-        );
-        an_admit(&mut rig);
-        assert_eq!(an_inbox_rows(&rig), 0);
-        assert_eq!(an_refusal(&rig, &old).as_deref(), Some("malformed"));
-        assert!(an_stops(&rig).is_empty());
-        assert_eq!(an_json(&stored_record(&rig, &task)), an_json(&before));
-    });
-}
-
 /// §3.5, `interrupt` (no `rollback`): `work_interrupt`'s rule. The phone's
 /// running task's turn gets one Esc, written once the row's removal
 /// commits (no intent: one-shot); the turn ends interrupted and the task
@@ -975,7 +913,6 @@ fn an_interrupt_with_rollback_stops_and_queues_the_rollback() {
         assert!(pending_write(&rig, &attempt).is_some(), "the Esc");
         let r = rollback_record(&rig, &rb).expect("the rollback task stored");
         assert_eq!(r.principal, PHONE);
-        assert_eq!(r.route, None);
         assert_eq!(r.rollback_of.clone().unwrap().task_id, task);
         assert_eq!(r.task.prompt, framing::rollback_line(&task, false));
         assert_eq!(r.delegated.mailbox.unwrap().object_id, row.id);
@@ -1586,10 +1523,11 @@ fn an_steps_three_to_five_come_in_their_order() {
         let os = ManualOs::at(start);
         let _host = mb_host(&mut rig, root, &os);
         let (base, _) = an_task(&rig, "AN_ORDER", start + HOUR);
+        let agent = rig.agent();
         let ended = || {
             an_edit(&base, |task| {
                 task.task_id = uuid::Uuid::new_v4().to_string();
-                task.target.session_id = SessionId::new().to_string();
+                task.target = an_target(&agent, |t| t.session_id = SessionId::new().to_string());
             })
         };
         // Step 3 before step 4.

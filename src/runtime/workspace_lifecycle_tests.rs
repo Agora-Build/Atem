@@ -42,7 +42,7 @@ fn wl_create(
         free_gb: None,
     };
     match run(&plan) {
-        Prepared::Ready { id, at, .. } => (id, at.dir().to_path_buf()),
+        Prepared::Ready { at, .. } => (plan.id, at.dir().to_path_buf()),
         Prepared::Failed { reason } => panic!("failed: {reason}"),
     }
 }
@@ -350,7 +350,7 @@ fn wl_the_daily_expiry_and_the_status_counts() {
         );
         // A session's use restarts the count and clears the reason.
         let before = ws_row(&mut rig, &kept).last_used;
-        rig.bridge.note_workspace(&kept);
+        rig.bridge.workspace_used(&kept);
         let row = ws_row(&mut rig, &kept);
         assert!(row.last_used >= before && row.reason.is_none());
     });

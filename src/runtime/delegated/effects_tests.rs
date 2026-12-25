@@ -693,24 +693,12 @@ fn flushed(rig: &mut LocalRig, handle: &str) -> (Vec<Vec<u8>>, Vec<Option<String
 }
 
 /// Every kind of request a service sends, now: `work_enqueue`,
-/// `work_query` of `task`, a notice-only `message_publish`,
-/// `attachment_put`, `host_profiles`, `host_launch` and `host_launch_query`,
+/// `work_query` of `task`, `attachment_put`, `host_profiles`, `host_launch` and `host_launch_query`,
 /// by kind.
 fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)> {
     let host = rig.bridge.work_host();
     let id = || uuid::Uuid::new_v4().to_string();
     let enqueue = phone_enqueue(rig, "REVOKED_SENDERS_NEW_TASK");
-    let (mut notice, _) = message_from(rig, BOT, "rs", "REVOKED_SENDERS_NOTICE", None);
-    if let hw::Request::Publish { message, .. } = &mut notice {
-        message.recipients = vec![Recipient {
-            recipient_id: id(),
-            host: host.clone(),
-            destination: Destination::Project {
-                route_id: "rs".into(),
-                route_revision: 1,
-            },
-        }];
-    }
     let png = b"\x89PNG\r\n\x1a\nREVOKED_SENDERS_ATTACHMENT_BYTES_0123456789";
     vec![
         ("work_enqueue", enqueue),
@@ -723,7 +711,6 @@ fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)>
                 task_id: task.into(),
             },
         ),
-        ("message_publish", notice),
         (
             "attachment_put",
             hw::Request::AttachmentPut {
@@ -1443,7 +1430,7 @@ fn a_holds_withdrawal_stays_uncounted_across_a_crash() {
     });
 }
 
-/// The bot's task (a message's, through route `rs`) with its attempt waiting `accepted` behind the phone's
+/// The bot's task with its attempt waiting `accepted` behind the phone's
 /// turn, then a hold and a release in one page (the hold's withdrawal asks
 /// nothing: it was lifted at once): the task and its attempt.
 async fn held_and_released(
@@ -1454,7 +1441,6 @@ async fn held_and_released(
 ) -> (String, String) {
     phone_running(rig, s, &format!("{prompt}_PHONE"), start).await;
     let task = bot_task(rig, s, prompt, start + HOUR);
-    through_route(rig, &task, "rs");
     blocked(rig, &task, BEHIND).await;
     let attempt = attempt_behind_the_turn(rig, &task, prompt);
     let hold = bot_record(&s.log, ControlAction::Hold, 2);
@@ -1465,25 +1451,18 @@ async fn held_and_released(
 
 /// Review N2 (ruling T35d): a release lifts the hold's not-counted mark on
 /// the principal's live attempts in its transaction, so a later withdrawal
-/// of one of them, for another cause (here its route changed), is counted.
+/// of one of them, for another cause (here its grant narrowed), is counted.
 #[test]
 fn a_release_makes_a_later_withdrawal_count_again() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let s = covered_bot(&mut rig, root, &os, start);
-        let (task, attempt) = held_and_released(&mut rig, &s, "RELEASED_ROUTE", start).await;
+        let mut s = covered_bot(&mut rig, root, &os, start);
+        let (task, attempt) = held_and_released(&mut rig, &s, "RELEASED_NARROWED", start).await;
         passes(&mut rig, 1);
         assert_eq!(attempts(&rig, &task), [(attempt.clone(), None, true)]);
-        rig.bridge
-            .work
-            .config
-            .routes
-            .iter_mut()
-            .find(|r| r.id == "rs")
-            .unwrap()
-            .revision = 2;
+        narrowed_off(&mut rig, &mut s);
         rig.until(|r| settled(r, &task).0 == WorkState::Failed)
             .await;
         assert_eq!(

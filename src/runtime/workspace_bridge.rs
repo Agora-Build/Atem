@@ -1,5 +1,5 @@
 //! Workspaces in the host-work bridge (designs/agent-workspaces.md §5, §6):
-//! where a launch runs, and which sessions a route reaches.
+//! where a launch runs.
 //!
 //! - a launch names its workspace ([`WorkspaceSpec`]): a recorded one by
 //!   its id, or an existing directory under a root as `{root, path}`
@@ -21,9 +21,7 @@
 //!   handed to the launcher as any other once its workspace is `ready`, its
 //!   facts read from it, or fails with the reason;
 //! - a session's workspace is its record's id (`BrokerSession::workspace_id`,
-//!   from its worker's spec and record); a route reaches a session of its
-//!   profile's provider whose workspace is under a configured root, and,
-//!   with `paths`, under one of them ([`HostBridge::session_in_route`]).
+//!   from its worker's spec and record).
 //!
 //! Who resolves what:
 //!
@@ -39,7 +37,7 @@
 //! module's).
 use super::workspace_lifecycle::BEING_DELETED;
 use super::*;
-use crate::runtime::host_work::{Route, ref_allowed};
+use crate::runtime::host_work::ref_allowed;
 use crate::runtime::workspace_launch::{
     CODEX_REPO_CONFIG_OFF, DirFacts, LaunchedWorkspace, codex_refused,
 };
@@ -128,23 +126,6 @@ fn launchable(row: &WorkspaceRow) -> Result<(), HostWorkError> {
         WorkspaceState::Preparing => Err(busy(WORKSPACE_PREPARING)),
         WorkspaceState::Failed => Err(forbidden(WORKSPACE_FAILED)),
         WorkspaceState::Deleted => Err(forbidden(WORKSPACE_DELETED)),
-    }
-}
-
-/// Where a session's workspace is, as its record says: its root as
-/// configured and its path under it (what routes match on).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::runtime) struct Spot {
-    pub root: String,
-    pub path: String,
-}
-
-impl From<&WorkspaceRow> for Spot {
-    fn from(row: &WorkspaceRow) -> Self {
-        Spot {
-            root: row.root.clone(),
-            path: row.path.clone(),
-        }
     }
 }
 
@@ -339,10 +320,7 @@ impl HostBridge {
                         .map_err(|_| busy(RECORDS_UNAVAILABLE))?
                 };
                 match validity {
-                    Validity::Current { row, at } => {
-                        self.work.spots.insert(row.id.clone(), Spot::from(&row));
-                        (at, Some(row.id))
-                    }
+                    Validity::Current { row, at } => (at, Some(row.id)),
                     Validity::Gone => return Err(forbidden(NO_SUCH_WORKSPACE)),
                     Validity::Unusable(_) => return Err(busy(WORKSPACE_UNCHECKED)),
                 }
@@ -424,8 +402,7 @@ impl HostBridge {
         ))
     }
 
-    /// [`HostBridge::workspace_at`], the records opened first and the
-    /// workspace's spot taken from its record as it is now (`spots`).
+    /// [`HostBridge::workspace_at`], the records opened first.
     fn record_workspace(
         &mut self,
         roots: &Roots,
@@ -434,45 +411,8 @@ impl HostBridge {
     ) -> Result<ResolvedWorkspace, HostWorkError> {
         self.workspace_db().ok_or(busy(RECORDS_UNAVAILABLE))?;
         let workspace = self.workspace_at(roots, at, facts)?;
-        self.refresh_spot(&workspace.id);
         self.work.lists.records_changed();
         Ok(workspace)
-    }
-
-    /// Workspace `id`'s spot noted from its record, if not yet
-    /// ([`HostBridge::refresh_spot`]).
-    fn note_spot(&mut self, id: &str) {
-        if !self.work.spots.contains_key(id) {
-            self.refresh_spot(id);
-        }
-    }
-
-    /// Workspace `id`'s spot taken from its record as it is now (a record
-    /// moves: its root re-spelled, a created workspace moved and found
-    /// again by its content), overwriting what was noted: a record whose
-    /// root is no longer configured is checked again first, so it follows
-    /// to the root that holds its directory now. Called whenever a lookup
-    /// may have moved it (`record_existing`, `validated`), and for each
-    /// session added.
-    pub(in crate::runtime) fn refresh_spot(&mut self, id: &str) {
-        let configured = &self.work.config.folders;
-        let row = self.work.workspaces.as_ref().and_then(|db| {
-            let store = db.store();
-            let row = store.by_id(id).ok().flatten()?;
-            if configured.contains(&row.root) {
-                return Some(row);
-            }
-            // Only a record whose root isn't configured is checked, with
-            // the roots as last loaded: where it is now, else as it was.
-            let moved = match store.validated(&self.work_roots(), &row) {
-                Ok(Validity::Current { row, .. }) => Some(row),
-                _ => None,
-            };
-            Some(moved.unwrap_or(row))
-        });
-        if let Some(row) = row {
-            self.work.spots.insert(row.id.clone(), Spot::from(&row));
-        }
     }
 
     /// Whether `a` may launch into a workspace whose repo key is `repo_key`,
@@ -523,26 +463,6 @@ impl HostBridge {
                 .any(|p| a.in_scope(projects.host_id, "", Some(&p.id)))
     }
 
-    /// Whether `route` reaches a session in workspace `id` (its spot, as
-    /// recorded: `session_in_route`'s rule; never a root itself, which is
-    /// no workspace).
-    fn route_covers(&self, route: &Route, id: &str) -> bool {
-        self.work.spots.get(id).is_some_and(|spot| {
-            !spot.path.is_empty()
-                && self.work.config.folders.contains(&spot.root)
-                && route.covers_path(&spot.path)
-        })
-    }
-
-    /// Workspace `id`'s spot (a session's, just added), from its record as
-    /// it is now; a session runs there now ([`HostBridge::workspace_used`]).
-    pub(in crate::runtime) fn note_workspace(&mut self, id: &str) {
-        if self.workspace_db().is_some() {
-            self.workspace_used(id);
-            self.refresh_spot(id);
-        }
-    }
-
     /// A session ran in workspace `id` now (it started, was adopted or
     /// ended): its last use, what `workspace_list` orders by
     /// (`WorkspaceStore::touch`; a record gone meanwhile is no matter).
@@ -551,26 +471,6 @@ impl HostBridge {
             let _ = db.store().touch(id, host_now().wall_ms);
         }
         self.work.lists.records_changed();
-    }
-
-    /// Each live session's workspace spot read from its record when not
-    /// noted yet (`spots`: refreshed whenever a lookup returns its record,
-    /// cleared whenever the configured roots change).
-    pub(in crate::runtime) fn note_workspaces(
-        &mut self,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) {
-        let missing: Vec<String> = sessions
-            .values()
-            .filter_map(|s| s.workspace_id.clone())
-            .filter(|id| !self.work.spots.contains_key(id))
-            .collect();
-        if missing.is_empty() || self.workspace_db().is_none() {
-            return;
-        }
-        for id in missing {
-            self.note_spot(&id);
-        }
     }
 
     /// `order`'s launch into the workspace `create` asks for
@@ -788,10 +688,7 @@ impl HostBridge {
         for (request, prepared) in self.work.preparing.pass() {
             self.work.lists.records_changed();
             match prepared {
-                Prepared::Ready { id, at, facts } => {
-                    if self.workspace_db().is_some() {
-                        self.refresh_spot(&id);
-                    }
+                Prepared::Ready { at, facts } => {
                     if let Some(create) = self.work.creates.get_mut(&request) {
                         create.ready = Some((at, facts));
                     }
@@ -1033,21 +930,5 @@ impl HostBridge {
         if result.is_err() {
             self.work_fail();
         }
-    }
-
-    /// Whether `session` runs in a workspace `route` covers: its workspace
-    /// (as recorded) is under a root configured now and, with the route's
-    /// `paths`, at or under one of them. A session with no workspace (a
-    /// local launch outside every root, or a worker adopted from a build
-    /// before workspaces) is no route's.
-    pub(in crate::runtime) fn session_in_route(
-        &self,
-        session: &BrokerSession,
-        route: &Route,
-    ) -> bool {
-        session
-            .workspace_id
-            .as_ref()
-            .is_some_and(|id| self.route_covers(route, id))
     }
 }

@@ -66,13 +66,14 @@ fn hk_deliver(
         created_at: now - 1_000,
         expires_at: now + HOUR,
         signed_at_head: head,
+        item: Some(mb_item()),
     };
     let cancel = atem_client::host_mail::seal_envelope(
         &host.sender,
         &atem_client::KeyId::new("host-b"),
         &fields,
         &atem_client::host_mail::EnvelopePlain::Cancel {
-            task_id: uuid::Uuid::new_v4().to_string(),
+            id: uuid::Uuid::new_v4().to_string(),
         },
         key,
     )

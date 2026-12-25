@@ -31,8 +31,7 @@
 //!   `host_lock`, `unlock_begin`; designs/credentials.md, `host.creds`);
 //! - [`items`]: v0.20.0's items (designs/messages-and-tasks.md): kinds,
 //!   statuses, reasons, the status shape and the receipt, addresses, the
-//!   channel target, `work_resume`, `work_done` and the activity list. The
-//!   runtime doesn't use it yet.
+//!   channel target, `work_resume`, `work_done` and the activity list.
 use rand_core::{OsRng, RngCore};
 
 pub mod agent_options;
@@ -47,10 +46,8 @@ pub mod host_work;
 pub mod items;
 pub mod keys;
 pub mod mark;
-pub mod messages;
 pub mod r9;
 pub mod revision;
-pub mod select;
 pub mod terminal;
 pub mod unlock;
 pub mod wire;

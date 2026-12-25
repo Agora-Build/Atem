@@ -526,8 +526,6 @@ impl HostBridge {
         if self.work.error {
             return Err("busy".into());
         }
-        // A UUID v5: a host sender's selector task, the owner's alone.
-        self.selector_task_named(a, task_id)?;
         let r = self
             .work
             .store
@@ -639,7 +637,7 @@ impl HostBridge {
                     .rollback_task(a, &r, rb, digest, wall, cx.sessions)
                     .map_err(|e| PlanRefused {
                         transient: (e.code == "busy" && e.detail.is_none())
-                            || self.project_unread(&r.task.target, cx.sessions),
+                            || self.project_unread(&r, cx.sessions),
                         error: rollback_refused(e),
                     })?;
                 // Room for it, before anything acts.
@@ -687,18 +685,18 @@ impl HostBridge {
         }))
     }
 
-    /// Whether `target`'s session runs at its process generation with its
+    /// Whether `r`'s session runs at its process generation with its
     /// launch project not read yet (after a restart, its worker record not
     /// read): a task to it can't be checked now, but will be.
     pub(super) fn project_unread(
         &self,
-        target: &wire::Target,
+        r: &WorkRecord,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> bool {
-        SessionId::parse(&target.session_id)
+        SessionId::parse(r.session_id())
             .and_then(|id| sessions.get(&id))
             .is_some_and(|s| {
-                s.process_gen == target.process_gen
+                s.process_gen == r.process_gen()
                     && s.state == crate::runtime::broker::SessionState::Running
                     && self.repos.repo_of(s.id.as_str()).is_none()
             })
@@ -883,13 +881,17 @@ impl HostBridge {
         let task = hw::WorkTask {
             task_id: rb.task_id.clone(),
             workflow_id: of.task.workflow_id.clone(),
-            target: of.task.target.clone(),
+            target: of
+                .attempted_at()
+                .and_then(|agent| crate::runtime::host_work::session_target(&agent))
+                .map_err(|_| "busy")?,
             expires_at: wall
                 .saturating_add(hw::MAX_LIFETIME_MS)
                 .min(grant_ends.unwrap_or(u64::MAX)),
             prompt: atem_client::session::framing::rollback_line(&of.task.task_id, false),
             context: vec![],
             attachments: vec![],
+            mark: None,
         };
         let mut record = self.new_work_record(a, admission, digest, &task);
         record.rollback_of = Some(crate::runtime::host_work::RollbackOf {
@@ -933,7 +935,7 @@ impl HostBridge {
                 // In the journal (`accepted`): the withdrawal finds it by
                 // its id, so these values go nowhere.
                 let immutable = Immutable {
-                    target: r.task.target.clone(),
+                    target: r.attempted_at()?,
                     payload_digest: String::new(),
                     provenance: self.provenance(&r),
                 };

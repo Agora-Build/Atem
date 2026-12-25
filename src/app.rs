@@ -38,7 +38,7 @@ pub const REPROOF_CLOSE: u16 = 1013;
 
 /// Legacy ID-only notifications cannot authenticate a task sender or transfer files.
 pub const MARK_UPGRADE_REQUIRED: &str =
-    "Chisel/mark requires message_publish with a mark payload and uploaded screenshot; upgrade the Astation/Chisel sender";
+    "Chisel/mark requires work_enqueue with a mark payload and uploaded screenshot; upgrade the Astation/Chisel sender";
 
 #[derive(Debug, Clone)]
 pub enum AppMode {

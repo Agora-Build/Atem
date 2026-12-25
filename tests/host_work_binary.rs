@@ -131,11 +131,6 @@ provider = {provider:?}
 args = ["--profile", "oss"]
 env_names = [{env_name:?}, "FAKE_DIR", "PROVIDER_TEST_KEY"]
 env_file = {env_file:?}
-[[routes]]
-id = "backend"
-revision = 1
-profile_id = "backend"
-principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
 "#,
                 folders = support::folders_toml(&sandbox.home),
                 env_file = env_file.to_str().unwrap()
@@ -525,44 +520,6 @@ fn ask_approval(fake: &std::path::Path, request: &Value) {
     std::fs::write(&tmp, request.to_string()).unwrap();
     std::fs::rename(&tmp, fake.join("ask-1.json")).unwrap();
 }
-fn notice(sender: &str, text: &str, destinations: Vec<Value>) -> Value {
-    let now = r9log::host_now().wall_ms;
-    json!({"message_id":uuid(),"workflow_id":uuid(),"sender":sender,
-        "created_at":now,"expires_at":now+60_000,"text":text,"context":[],
-        "recipients":destinations.into_iter().map(|destination| json!({"recipient_id":uuid(),"host":host(),"destination":destination})).collect::<Vec<_>>()})
-}
-fn publish(dev: &mut Dev, r: &mut Router, message: &Value) -> Value {
-    dev.request(
-        r,
-        json!({"op":"message_publish","host":host(),"message":message}),
-    )
-}
-/// `sender`'s message of `text` to the agent of `launch`, through the route
-/// `backend` at `revision`, published: its task's id.
-fn publish_to_agent(
-    dev: &mut Dev,
-    r: &mut Router,
-    launch: &Value,
-    sender: &str,
-    text: &str,
-    revision: u64,
-) -> Value {
-    let target = task(launch, "unused")["target"].clone();
-    let destination =
-        json!({"kind":"agent","route_id":"backend","route_revision":revision,"target":target});
-    let message = notice(sender, text, vec![destination]);
-    let published = publish(dev, r, &message);
-    let delivery = &published["result"]["message"]["recipients"][0]["delivery"];
-    assert_eq!(delivery["state"], "work", "{published}");
-    message["recipients"][0]["recipient_id"].clone()
-}
-fn message_status(dev: &mut Dev, r: &mut Router, message: &Value) -> Value {
-    dev.request(
-        r,
-        json!({"op":"message_query","host":host(),"message_id":message["message_id"]}),
-    )["result"]["message"]
-        .clone()
-}
 fn work(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
     dev.request(r, json!({"op":"work_query","host":host(),"task_id":tid}))["result"]["work"].clone()
 }
@@ -746,10 +703,13 @@ fn a_service_task_takes_a_reply_from_its_target_session_only() {
     assert_eq!(launched["op"], "launched", "{launched}");
     within("the other agent", || other.join("events").exists());
     let tid = first["task_id"].as_str().unwrap();
-    let intruder = agent_run(&other, 1, &["message", "reply", "--task", tid, "not mine"]);
+    let intruder = agent_run(&other, 1, &["message", "reply", tid, "not mine"]);
     assert_ne!(intruder["code"], 0, "{intruder}");
     assert!(
-        intruder["stderr"].as_str().unwrap().contains("mismatch"),
+        intruder["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("was not sent to this session"),
         "{intruder}"
     );
     let deadline = Instant::now() + WAIT;
@@ -760,7 +720,11 @@ fn a_service_task_takes_a_reply_from_its_target_session_only() {
         );
         std::thread::sleep(Duration::from_millis(40));
     }
-    let reply = agent_run(&rig.fake, 1, &["message", "reply", "the service's answer"]);
+    let reply = agent_run(
+        &rig.fake,
+        1,
+        &["message", "reply", tid, "the service's answer"],
+    );
     assert_eq!(reply["code"], 0, "{reply}");
     assert!(
         reply["stdout"]
@@ -778,7 +742,7 @@ fn a_service_task_takes_a_reply_from_its_target_session_only() {
     let retry = agent_run(
         &rig.fake,
         2,
-        &["message", "reply", "--task", tid, "the service's answer"],
+        &["message", "reply", tid, "the service's answer"],
     );
     assert_eq!(retry["code"], 0, "{retry}");
     assert_eq!(retry["stdout"], reply["stdout"]);
@@ -1941,48 +1905,6 @@ fn sender_text_cannot_pass_for_atems_own_lines() {
     );
 }
 
-/// A message's agent recipient completes at its turn's end, as a
-/// `work_enqueue` task does (designs/messages-and-tasks.md §8): its answer
-/// is the turn's last text, read with `reply_query`, and its deadline
-/// passing afterwards changes nothing.
-#[test]
-fn a_messages_task_completes_at_its_turns_end_with_its_answer() {
-    let rig = Rig::new("claude");
-    let mut r = Router::new(&rig.astation);
-    let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let rid = uuid();
-    dev.launch(&mut r, &rid, &rig.sandbox.home);
-    let launch = dev.launched(&mut r, &rid);
-    let mut message = notice(
-        "service:svc-work",
-        "Short-lived work",
-        vec![
-            json!({"kind":"agent","route_id":"backend","route_revision":1,"target":task(&launch,"unused")["target"]}),
-        ],
-    );
-    message["expires_at"] = json!(r9log::host_now().wall_ms + 4_000);
-    publish(&mut dev, &mut r, &message);
-    let short = message["recipients"][0]["recipient_id"].clone();
-    within("the service's prompt", || {
-        std::fs::read_to_string(rig.fake.join("input"))
-            .unwrap_or_default()
-            .contains("Short-lived work")
-    });
-    std::fs::write(rig.fake.join("complete"), "").unwrap();
-    let status = wait_state(&mut dev, &mut r, &short, "completed");
-    assert_eq!(
-        status["detail"], "turn done; its final answer is the reply",
-        "{status}"
-    );
-    let reply = reply_query(&mut dev, &mut r, &short)["result"]["reply"].clone();
-    assert_eq!(reply["state"], "submitted", "{reply}");
-    let named: Value = serde_json::from_str(status["result"]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(named["result_id"], reply["result_id"], "{status}");
-    // Past its deadline it is still completed.
-    std::thread::sleep(Duration::from_millis(4_500));
-    assert_eq!(work(&mut dev, &mut r, &short), status);
-}
-
 fn reply_query(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
     dev.request(r, json!({"op":"reply_query","host":host(),"task_id":tid}))
 }
@@ -2035,7 +1957,6 @@ fn a_service_reads_its_tasks_reply_with_reply_query() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     assert!(dev.a.welcome().features.iter().any(|f| f == "host.reply"));
-    assert!(!dev.a.welcome().features.iter().any(|f| f == "host.select"));
     let first = task_in_its_turn(&rig, &mut r, &mut dev, "Answer with atem message reply");
     let tid = &first["task_id"];
     // No reply yet: an answer, not an error.
@@ -2047,7 +1968,16 @@ fn a_service_reads_its_tasks_reply_with_reply_query() {
         "{none}"
     );
     // The agent replies in its turn.
-    let run = agent_run(&rig.fake, 1, &["message", "reply", "the service's answer"]);
+    let run = agent_run(
+        &rig.fake,
+        1,
+        &[
+            "message",
+            "reply",
+            tid.as_str().unwrap(),
+            "the service's answer",
+        ],
+    );
     assert_eq!(run["code"], 0, "{run}");
     let result_id = result_id_of(&run);
     let response = reply_query(&mut dev, &mut r, tid);
@@ -2149,14 +2079,9 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
     let rid = uuid();
     dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
-    let target = task(&launch, "unused")["target"].clone();
-    let message = notice(
-        &format!("member:{MAC}"),
-        "Review the payload contract",
-        vec![json!({"kind":"agent","route_id":"backend","route_revision":1,"target":target})],
-    );
-    publish(&mut dev, &mut r, &message);
-    let tid = message["recipients"][0]["recipient_id"].clone();
+    let sent = task(&launch, "Review the payload contract");
+    enqueue(&mut dev, &mut r, &sent);
+    let tid = sent["task_id"].clone();
     let deadline = Instant::now() + WAIT;
     while work(&mut dev, &mut r, &tid)["detail"] != "in the agent's turn" {
         assert!(
@@ -2165,7 +2090,16 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
         );
         std::thread::sleep(Duration::from_millis(40));
     }
-    let run = agent_run(&rig.fake, 1, &["message", "reply", "the payload reply"]);
+    let run = agent_run(
+        &rig.fake,
+        1,
+        &[
+            "message",
+            "reply",
+            tid.as_str().unwrap(),
+            "the payload reply",
+        ],
+    );
     assert_eq!(run["code"], 0, "{run}");
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     let completed = wait_state(&mut dev, &mut r, &tid, "completed");
@@ -2173,27 +2107,25 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
         completed["detail"], "turn done; the agent's reply is the result",
         "{completed}"
     );
-    let receipt = message_status(&mut dev, &mut r, &message);
     let reply = reply_query(&mut dev, &mut r, &tid)["result"]["reply"].clone();
     assert_eq!(reply["text"], "the payload reply", "{reply}");
     assert_eq!(reply["dropped"], false, "{reply}");
 
     // A day past its deadline.
     let clock = rig.sandbox.dir.path().join("host-clock");
-    let expires_at = message["expires_at"].as_u64().unwrap();
+    let expires_at = sent["expires_at"].as_u64().unwrap();
     host_clock_at(&clock, expires_at + 86_400_000 + 60_000);
     rig.clock = Some(clock);
     drop(r);
     rig.restart();
     within("the payloads dropped", || {
         runtime_log(&rig).contains(
-            "host work: dropped the payloads of 1 task, 1 message, 0 uploads (records kept)",
+            "host work: dropped the payloads of 1 task, 0 sends, 0 uploads (records kept)",
         )
     });
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     assert_eq!(work(&mut dev, &mut r, &tid), completed);
-    assert_eq!(message_status(&mut dev, &mut r, &message), receipt);
     // A delegated task's reply is kept 30 days after it settled.
     assert_eq!(
         reply_query(&mut dev, &mut r, &tid)["result"]["reply"],
@@ -2218,12 +2150,12 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
         "{dropped}"
     );
     // Retries are answered from the records.
-    let replay = publish(&mut dev, &mut r, &message);
-    assert_eq!(replay["result"]["message"], receipt, "{replay}");
-    let mut changed = message.clone();
-    changed["text"] = json!("Review another contract");
+    let replay = enqueue(&mut dev, &mut r, &sent);
+    assert_eq!(replay["result"]["work"], completed, "{replay}");
+    let mut changed = sent.clone();
+    changed["prompt"] = json!("Review another contract");
     assert_eq!(
-        publish(&mut dev, &mut r, &changed)["code"],
+        enqueue(&mut dev, &mut r, &changed)["code"],
         "request_id_reused"
     );
     // The stored task kept everything but its prompt and context text.
@@ -2272,7 +2204,14 @@ fn a_reply_with_context_reads_publishing_then_submitted_and_survives_a_restart()
     let run = agent_run(
         &rig.fake,
         1,
-        &["message", "reply", "--vault", "v-late:1@1", "the answer"],
+        &[
+            "message",
+            "reply",
+            tid.as_str().unwrap(),
+            "--vault",
+            "v-late:1@1",
+            "the answer",
+        ],
     );
     assert_eq!(run["code"], 0, "{run}");
     assert!(
@@ -2352,15 +2291,7 @@ fn a_refused_reply_reads_refused_until_a_corrected_one_replaces_it() {
     let run = agent_run(
         &rig.fake,
         1,
-        &[
-            "message",
-            "reply",
-            "--task",
-            tid,
-            "--vault",
-            "v-big:1@1",
-            "too much",
-        ],
+        &["message", "reply", tid, "--vault", "v-big:1@1", "too much"],
     );
     assert_eq!(run["code"], 0, "{run}");
     let result_id = result_id_of(&run);
@@ -2383,11 +2314,7 @@ fn a_refused_reply_reads_refused_until_a_corrected_one_replaces_it() {
             && detail.as_str().unwrap().contains("corrected reply"),
         "{detail}"
     );
-    let corrected = agent_run(
-        &rig.fake,
-        2,
-        &["message", "reply", "--task", tid, "a short answer"],
-    );
+    let corrected = agent_run(&rig.fake, 2, &["message", "reply", tid, "a short answer"]);
     assert_eq!(corrected["code"], 0, "{corrected}");
     let reply = reply_query(&mut dev, &mut r, &json!(tid))["result"]["reply"].clone();
     assert_eq!(reply["state"], "submitted", "{reply}");
@@ -2396,54 +2323,8 @@ fn a_refused_reply_reads_refused_until_a_corrected_one_replaces_it() {
     assert_ne!(reply["digest"], refused["digest"], "{reply}");
 }
 
-/// A message to an agent is a task named by its recipient id: its sender
-/// reads the agent's reply with that id, and nobody else does.
 #[test]
-fn a_message_sender_reads_the_reply_to_its_message_by_recipient_id() {
-    let rig = Rig::new("claude");
-    let mut r = Router::new(&rig.astation);
-    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
-    let rid = uuid();
-    dev.launch(&mut r, &rid, &rig.sandbox.home);
-    let launch = dev.launched(&mut r, &rid);
-    let target = task(&launch, "unused")["target"].clone();
-    let message = notice(
-        &format!("member:{MAC}"),
-        "Review the backend contract",
-        vec![json!({"kind":"agent","route_id":"backend","route_revision":1,"target":target})],
-    );
-    publish(&mut dev, &mut r, &message);
-    let recipient = message["recipients"][0]["recipient_id"].clone();
-    within("the message prompt", || {
-        std::fs::read_to_string(rig.fake.join("input"))
-            .unwrap_or_default()
-            .contains("Review the backend contract")
-    });
-    let deadline = Instant::now() + WAIT;
-    while work(&mut dev, &mut r, &recipient)["detail"] != "in the agent's turn" {
-        assert!(Instant::now() < deadline, "the turn was never stored");
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    let id = recipient.as_str().unwrap();
-    let run = agent_run(
-        &rig.fake,
-        1,
-        &["message", "reply", "--task", id, "looks good"],
-    );
-    assert_eq!(run["code"], 0, "{run}");
-    let reply = reply_query(&mut dev, &mut r, &recipient)["result"]["reply"].clone();
-    assert_eq!(reply["state"], "submitted", "{reply}");
-    assert_eq!(reply["text"], "looks good", "{reply}");
-    assert_eq!(reply["result_id"], result_id_of(&run).as_str(), "{reply}");
-    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    assert_eq!(
-        reply_query(&mut service, &mut r, &recipient)["code"],
-        "forbidden"
-    );
-}
-
-#[test]
-fn mark_screenshots_and_messages_share_the_durable_session_queue() {
+fn a_mark_and_the_next_task_share_the_durable_session_queue() {
     let mut rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
@@ -2457,28 +2338,20 @@ fn mark_screenshots_and_messages_share_the_durable_session_queue() {
     let rid = uuid();
     dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
-    let destination = json!({"kind":"agent","route_id":"backend","route_revision":1,
-        "target":task(&launch, "unused")["target"]});
     let bytes = screenshot();
     let reference = json!({"attachment_id":uuid(),"digest":atem_client::session::host_work::digest(&bytes),
         "size":bytes.len(),"media_type":"image/png"});
-    let mut mark = notice(&format!("member:{MAC}"), "", vec![destination.clone()]);
+    let mut mark = task(&launch, "");
+    mark["context"] = json!([]);
     mark["mark"] = json!({"mark_id":"mark_123","url":"http://localhost:3000/","title":"Example page",
         "screenshot":reference,"annotations":[{"tool":"arrow","x":24,"y":10,"text":"Make this red"}]});
-    let response = publish(&mut dev, &mut r, &mark);
-    assert_eq!(
-        response["result"]["message"]["recipients"][0]["delivery"]["state"], "work",
-        "{response}"
-    );
-    let mark_id = &mark["recipients"][0]["recipient_id"];
+    let response = enqueue(&mut dev, &mut r, &mark);
+    assert_eq!(response["result"]["kind"], "work", "{response}");
+    let mark_id = &mark["task_id"];
     wait_detail(&mut dev, &mut r, mark_id, "screenshot");
-    let normal = notice(
-        &format!("member:{MAC}"),
-        "Follow up after mark",
-        vec![destination],
-    );
-    publish(&mut dev, &mut r, &normal);
-    let normal_id = &normal["recipients"][0]["recipient_id"];
+    let normal = task(&launch, "Follow up after mark");
+    enqueue(&mut dev, &mut r, &normal);
+    let normal_id = &normal["task_id"];
     wait_detail(&mut dev, &mut r, normal_id, "earlier task");
     assert_eq!(
         upload(&mut dev, &mut r, &reference, 0, &bytes[..32])["result"]["upload"]["received"],
@@ -2521,10 +2394,9 @@ fn mark_screenshots_and_messages_share_the_durable_session_queue() {
     let (tag, prompt) = atem_client::session::framing::Prompt::parse(&paste).unwrap();
     let prefix = tag.prefix();
     let first = format!(
-        "{prefix}Atem task {} / workflow {} from member:{MAC}, route backend, message {}",
+        "{prefix}Atem task {} / workflow {} from member:{MAC}",
         mark_id.as_str().unwrap(),
-        mark["workflow_id"].as_str().unwrap(),
-        mark["message_id"].as_str().unwrap()
+        mark["workflow_id"].as_str().unwrap()
     );
     assert!(paste.starts_with(&format!("{first}\n")), "{paste}");
     assert!(
@@ -2558,16 +2430,13 @@ fn mark_screenshots_and_messages_share_the_durable_session_queue() {
     assert_eq!(std::fs::read(path).unwrap(), bytes);
     assert!(Path::new(path).starts_with(rig.sandbox.config().join("runtime/attachments")));
     assert_eq!(rig.sandbox.records().len(), 1);
-    let duplicate = publish(&mut dev, &mut r, &mark);
-    assert_eq!(
-        duplicate["result"]["message"]["message_id"],
-        mark["message_id"]
-    );
+    let duplicate = enqueue(&mut dev, &mut r, &mark);
+    assert_eq!(duplicate["result"]["work"]["task_id"], *mark_id);
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     wait_state(&mut dev, &mut r, mark_id, "completed");
     // Host-work holds the session's lease only through its turn: the next
     // task follows.
-    within("ordinary message after mark turn", || {
+    within("the next task after the mark's turn", || {
         std::fs::read_to_string(rig.fake.join("input"))
             .unwrap_or_default()
             .contains("Follow up after mark")
@@ -2667,7 +2536,7 @@ fn a_host_without_a_pinned_list_makes_no_host_work_store() {
 }
 
 /// `runtime.toml` with a key a profile doesn't have (`cwd`): the entry is
-/// skipped whole, and the route of that profile with it.
+/// skipped whole.
 fn break_config(rig: &Rig) -> String {
     let path = rig.sandbox.config().join("runtime.toml");
     let good = std::fs::read_to_string(&path).unwrap();
@@ -2681,18 +2550,15 @@ fn break_config(rig: &Rig) -> String {
 }
 
 /// What runtime.log and `atem status` say of [`break_config`]'s file.
-const BROKEN: [&str; 2] = [
-    "runtime.toml: [[profiles]] entry 1 (`backend`) skipped: unknown key `cwd`",
-    "runtime.toml: [[routes]] entry 1 (`backend`) skipped: profile_id names no profile in use",
-];
+const BROKEN: &str = "runtime.toml: [[profiles]] entry 1 (`backend`) skipped: unknown key `cwd`";
 
 fn runtime_log(rig: &Rig) -> String {
     std::fs::read_to_string(rig.sandbox.dir.path().join("runtime.log")).unwrap_or_default()
 }
 
 /// One mistake doesn't turn the host off: a profile entry with an unknown
-/// key is skipped whole (and its route), each problem written to
-/// runtime.log once and shown by `atem status`; a launch naming that
+/// key is skipped whole, the problem written to runtime.log once and shown
+/// by `atem status`; a launch naming that
 /// profile is refused, and the host goes on serving. The file fixed, the
 /// profile is in use again with no restart.
 #[test]
@@ -2703,14 +2569,12 @@ fn a_bad_profile_entry_is_skipped_and_the_host_stays_on() {
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let good = break_config(&rig);
     within("the problems in runtime.log", || {
-        BROKEN.iter().all(|line| runtime_log(&rig).contains(line))
+        runtime_log(&rig).contains(BROKEN)
     });
     let (status, err, ok) = rig.sandbox.atem(&["status"]);
     assert!(ok, "{status}{err}");
-    for line in BROKEN {
-        let line = line.replacen("runtime.toml: ", "runtime.toml:   ", 1);
-        assert!(status.contains(&line), "{status}");
-    }
+    let line = BROKEN.replacen("runtime.toml: ", "runtime.toml:   ", 1);
+    assert!(status.contains(&line), "{status}");
     assert!(status.contains("\nFolders:        "), "{status}");
     assert_eq!(
         dev.launch(&mut r, &uuid(), &rig.sandbox.home)["code"],
@@ -2727,9 +2591,7 @@ fn a_bad_profile_entry_is_skipped_and_the_host_stays_on() {
     assert_eq!(ids, ["claude", "codex"], "{profiles}");
     // Each problem is logged when it first appears, not at every read.
     std::thread::sleep(Duration::from_millis(2_500));
-    for line in BROKEN {
-        assert_eq!(runtime_log(&rig).matches(line).count(), 1);
-    }
+    assert_eq!(runtime_log(&rig).matches(BROKEN).count(), 1);
 
     private(&rig.sandbox.config().join("runtime.toml"), &good);
     let rid = uuid();
@@ -2987,7 +2849,7 @@ fn launch_requires_the_launch_permission() {
         );
     }
     assert!(rig.sandbox.records().is_empty());
-    // A native holding `control` whom no route names may launch.
+    // A native holding `control` may launch.
     let mut native = Dev::new(&mut r, &rig.log, "unapproved", false);
     let rid = uuid();
     native.launch(&mut r, &rid, &rig.sandbox.home);
@@ -3234,213 +3096,7 @@ fn a_reused_launch_or_task_identity_with_different_content_is_refused() {
 }
 
 #[test]
-fn ordinary_messages_use_account_membership_without_agent_execution_permission() {
-    let rig = Rig::new("claude");
-    let mut r = Router::new(&rig.astation);
-    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
-    let rid = uuid();
-    owner.launch(&mut r, &rid, &rig.sandbox.home);
-    let launch = owner.launched(&mut r, &rid);
-    let target = task(&launch, "unused")["target"].clone();
-    let mut messenger = Dev::new(&mut r, &rig.log, "messenger", false);
-    let message = notice(
-        "member:messenger",
-        "Memory is ready",
-        vec![
-            json!({"kind":"host"}),
-            json!({"kind":"project","route_id":"backend","route_revision":1}),
-            json!({"kind":"agent","route_id":"backend","route_revision":1,"target":target}),
-        ],
-    );
-    let response = publish(&mut messenger, &mut r, &message);
-    let recipients = &response["result"]["message"]["recipients"];
-    assert_eq!(recipients[0]["delivery"]["state"], "stored");
-    assert_eq!(recipients[1]["delivery"]["state"], "stored");
-    assert_eq!(recipients[2]["delivery"]["state"], "refused");
-    assert_eq!(recipients[2]["delivery"]["code"], "forbidden");
-    assert_eq!(
-        message_status(&mut messenger, &mut r, &message)["sender"],
-        "member:messenger"
-    );
-    assert!(
-        !std::fs::read_to_string(rig.fake.join("input"))
-            .unwrap_or_default()
-            .contains("Memory is ready")
-    );
-}
-
-#[test]
-fn inline_message_fanout_dispatches_once_and_retains_independent_recipient_results_after_restart() {
-    let mut rig = Rig::new("claude");
-    let mut r = Router::new(&rig.astation);
-    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
-    let rid = uuid();
-    dev.launch(&mut r, &rid, &rig.sandbox.home);
-    let launch = dev.launched(&mut r, &rid);
-    let target = task(&launch, "unused")["target"].clone();
-    let mut stale = target.clone();
-    stale["process_gen"] = json!(uuid());
-    let message = notice(
-        &format!("member:{MAC}"),
-        "Review the backend contract",
-        vec![
-            json!({"kind":"agent","route_id":"backend","route_revision":1,"target":target}),
-            json!({"kind":"agent","route_id":"backend","route_revision":1,"target":stale}),
-            json!({"kind":"host"}),
-        ],
-    );
-    let response = publish(&mut dev, &mut r, &message);
-    let statuses = &response["result"]["message"]["recipients"];
-    assert_eq!(statuses[0]["delivery"]["state"], "work");
-    assert_eq!(statuses[1]["delivery"]["state"], "refused");
-    assert_eq!(statuses[2]["delivery"]["state"], "stored");
-    within("inline message prompt", || {
-        std::fs::read_to_string(rig.fake.join("input"))
-            .unwrap_or_default()
-            .contains("Review the backend contract")
-    });
-    let task_id = message["recipients"][0]["recipient_id"].clone();
-    std::fs::write(rig.fake.join("complete"), "").unwrap();
-    // The recipient's task completes at its turn's end, its answer its
-    // result.
-    let done = wait_state(&mut dev, &mut r, &task_id, "completed");
-    assert_eq!(
-        done["detail"], "turn done; its final answer is the reply",
-        "{done}"
-    );
-    assert_eq!(done["result"]["kind"], "result", "{done}");
-    drop(r);
-    rig.restart();
-    let mut r = Router::new(&rig.astation);
-    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
-    let replay = publish(&mut dev, &mut r, &message);
-    let progress = &replay["result"]["message"]["recipients"];
-    assert_eq!(progress[0]["delivery"]["work"]["state"], "completed");
-    assert_eq!(
-        progress[0]["delivery"]["work"]["receipt_id"],
-        done["receipt_id"]
-    );
-    // The message's receipt names the result, never its text.
-    let mut reference = done["result"].clone();
-    reference.as_object_mut().unwrap().remove("text");
-    assert_eq!(progress[0]["delivery"]["work"]["result"], reference);
-    assert_eq!(progress[1], statuses[1]);
-    assert_eq!(progress[2], statuses[2]);
-    assert_eq!(
-        std::fs::read_to_string(rig.fake.join("input"))
-            .unwrap()
-            .matches("Review the backend contract")
-            .count(),
-        1
-    );
-    assert_eq!(rig.sandbox.records().len(), 1);
-}
-
-#[test]
-fn messages_bind_sender_content_destinations_and_service_scope() {
-    let rig = Rig::configured("claude", |log| {
-        log.enroll_service(
-            "svc-message",
-            &ServiceScope::new([HOST]).ops(["message", "view"]),
-            r9log::host_now().wall_ms + 60_000,
-        );
-        log.enroll_service(
-            "svc-scoped-message",
-            &ServiceScope::new([HOST])
-                .ops(["message", "view"])
-                .sessions(Some(["ses-abcdefghijkl"])),
-            r9log::host_now().wall_ms + 60_000,
-        );
-    });
-    let mut r = Router::new(&rig.astation);
-    let mut dev = Dev::new(&mut r, &rig.log, "svc-message", true);
-    let message = notice("service:svc-message", "Ready", vec![json!({"kind":"host"})]);
-    let stored = publish(&mut dev, &mut r, &message);
-    assert_eq!(
-        stored["result"]["message"]["recipients"][0]["delivery"]["state"],
-        "stored"
-    );
-    let mut changed = message.clone();
-    changed["text"] = json!("Different instructions");
-    assert_eq!(
-        publish(&mut dev, &mut r, &changed)["code"],
-        "request_id_reused"
-    );
-    changed = message.clone();
-    changed["recipients"][0]["recipient_id"] = json!(uuid());
-    assert_eq!(
-        publish(&mut dev, &mut r, &changed)["code"],
-        "request_id_reused"
-    );
-    changed = message.clone();
-    changed["message_id"] = json!(uuid());
-    changed["sender"] = json!(format!("member:{MAC}"));
-    assert_eq!(publish(&mut dev, &mut r, &changed)["code"], "forbidden");
-    // The sending session, the reply link, kinds other than a request and a
-    // `select` recipient (host-work-v1 §11.5) are local-only: a remote
-    // envelope with one is invalid. The SDK refuses to send it (the host
-    // refuses it at decode, `invalid_request`; the shared vectors cover
-    // that), and nothing is recorded.
-    let reply_to = json!({"message_id": uuid(), "task_id": uuid()});
-    let select = json!([{"recipient_id":uuid(),"host":host(),
-        "destination":{"kind":"select","selectors":["tag:a"],"budget":1}}]);
-    for (field, value, extra) in [
-        ("from_session", json!("ses-abcdefghijkl"), None),
-        ("reply_to", reply_to.clone(), None),
-        ("kind", json!("result"), Some(("reply_to", reply_to))),
-        ("recipients", select, None),
-    ] {
-        let mut local_only = notice("service:svc-message", "Ready", vec![json!({"kind":"host"})]);
-        local_only[field] = value;
-        if let Some((name, value)) = extra {
-            local_only[name] = value;
-        }
-        let refused = dev
-            .a
-            .send(
-                &json!({"type":"session","data":{"v":1,"id":uuid(),"op":"message_publish",
-                    "host":host(),"message":local_only}}),
-                client_ms(),
-            )
-            .unwrap_err();
-        assert!(
-            format!("{refused:?}").contains("invalid_request"),
-            "{field}: {refused:?}"
-        );
-        assert!(message_status(&mut dev, &mut r, &local_only).is_null());
-    }
-    let mut other = Dev::new(&mut r, &rig.log, "unapproved", false);
-    assert!(
-        other.request(
-            &mut r,
-            json!({"op":"message_query","host":host(),"message_id":message["message_id"]})
-        )["result"]
-            .is_null()
-    );
-    let mut scoped = Dev::new(&mut r, &rig.log, "svc-scoped-message", true);
-    let message = notice(
-        "service:svc-scoped-message",
-        "Out of session scope",
-        vec![json!({"kind":"host"})],
-    );
-    assert_eq!(
-        publish(&mut scoped, &mut r, &message)["result"]["message"]["recipients"][0]["delivery"]["state"],
-        "refused"
-    );
-    let mut view = Dev::new(&mut r, &rig.log, "svc-view", true);
-    assert_eq!(
-        publish(
-            &mut view,
-            &mut r,
-            &notice("service:svc-view", "Denied", vec![json!({"kind":"host"})])
-        )["code"],
-        "forbidden"
-    );
-    assert!(rig.sandbox.records().is_empty());
-}
-
-#[test]
-fn message_work_waits_for_drafts_and_fails_once_its_senders_authority_changes() {
+fn work_waits_for_drafts_and_fails_once_its_senders_authority_changes() {
     let mut rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
@@ -3459,27 +3115,16 @@ fn message_work_waits_for_drafts_and_fails_once_its_senders_authority_changes() 
             .contains("draft")
     });
     let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let message = notice(
-        "service:svc-work",
-        "Must remain queued",
-        vec![
-            json!({"kind":"agent","route_id":"backend","route_revision":1,"target":task(&launch,"unused")["target"]}),
-        ],
-    );
-    publish(&mut service, &mut r, &message);
-    wait_detail(
-        &mut service,
-        &mut r,
-        &message["recipients"][0]["recipient_id"],
-        "unsent input",
-    );
+    let held = task(&launch, "Must remain queued");
+    enqueue(&mut service, &mut r, &held);
+    let tid = &held["task_id"];
+    wait_detail(&mut service, &mut r, tid, "unsent input");
     let narrow = rig
         .log
         .narrow_service("svc-work", &ServiceScope::new([HOST]).ops(["view"]), None);
     owner.carry(&mut r, narrow);
     // Checked under the narrowed grant before the next entry comes.
     let (failed, narrowed) = ("failed", "sender's authorization narrowed");
-    let tid = &message["recipients"][0]["recipient_id"];
     wait_stored(&rig, tid, failed, narrowed);
     let grant = rig.log.set_service(
         "svc-work",
@@ -3488,8 +3133,7 @@ fn message_work_waits_for_drafts_and_fails_once_its_senders_authority_changes() 
     );
     owner.carry(&mut r, grant);
     let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let status = message_status(&mut service, &mut r, &message);
-    let work = &status["recipients"][0]["delivery"]["work"];
+    let work = work(&mut service, &mut r, tid);
     assert_eq!(work["state"], failed, "not revived by the regrant: {work}");
     assert_eq!(work["detail"], narrowed);
     assert!(
@@ -3539,53 +3183,6 @@ fn a_service_narrowed_while_its_task_is_queued_frees_the_session() {
         input(&rig).contains("the owner's next task")
     });
     assert!(!input(&rig).contains("queued before the narrowing"));
-}
-
-/// A message's task queued under a route revision the owner then replaces
-/// fails at once ("route changed"), freeing its session; a task, which has
-/// no route, runs on, and the next one is dispatched once it ends.
-#[test]
-fn a_messages_task_whose_route_changed_fails_and_frees_its_session() {
-    let rig = Rig::new("claude");
-    let mut r = Router::new(&rig.astation);
-    let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let rid = uuid();
-    dev.launch(&mut r, &rid, &rig.sandbox.home);
-    let launch = dev.launched(&mut r, &rid);
-    let first = task(&launch, "keeps the agent busy");
-    enqueue(&mut dev, &mut r, &first);
-    within("the first prompt", || {
-        input(&rig).contains("keeps the agent busy")
-    });
-    let sender = "service:svc-work";
-    let queued = publish_to_agent(
-        &mut dev,
-        &mut r,
-        &launch,
-        sender,
-        "queued under revision one",
-        1,
-    );
-    wait_detail(&mut dev, &mut r, &queued, "earlier task");
-    // The owner approves a new revision of the route.
-    let path = rig.sandbox.config().join("runtime.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let route = "[[routes]]\nid = \"backend\"\nrevision = 1";
-    assert!(text.contains(route));
-    private(
-        &path,
-        &text.replace(route, "[[routes]]\nid = \"backend\"\nrevision = 2"),
-    );
-    wait_stored(&rig, &queued, "failed", "route changed");
-    std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut dev, &mut r, &first["task_id"], "completed");
-    release_lease(&mut dev, &mut r, &launch);
-    let next = task(&launch, "after the change");
-    enqueue(&mut dev, &mut r, &next);
-    within("the next prompt", || {
-        input(&rig).contains("after the change")
-    });
-    assert!(!input(&rig).contains("queued under revision one"));
 }
 
 /// `sender`'s launch, held (`hold_launches`) while `runtime.toml` becomes
@@ -3717,7 +3314,7 @@ fn launches_through_changed_files(mut rig: Rig, good: &str, sender: &str) {
         "label = \"Backend\"\ncwd = \"/tmp\"\n",
     );
     let state = launch_through_a_change(&rig, &mut r, sender, &skipped, |_, _| {
-        runtime_log(&rig).contains(BROKEN[0])
+        runtime_log(&rig).contains(BROKEN)
     });
     assert_ne!(state, "started");
     assert_eq!(rig.sandbox.records().len(), started, "nothing started");
@@ -3750,127 +3347,22 @@ fn a_remote_launch_whose_profile_changed_never_starts() {
     assert!(rig.sandbox.records().is_empty());
 }
 
-/// A message's task queued behind another turn whose route no longer names
-/// its sender (the revision unchanged) fails at once ("route changed"), and
-/// the session's next task is dispatched when that turn ends.
+/// A native holding `control` and a service in its scope each send a task to
+/// a session over their own channels (designs/messages-and-tasks.md §2); a
+/// native with `view` only is `forbidden`, and so is a task to another
+/// process generation.
 #[test]
-fn a_messages_task_whose_route_dropped_its_sender_fails_and_frees_its_session() {
+fn a_task_goes_to_a_session_by_control_or_a_services_scope() {
     let rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
     owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
-    let first = task(&launch, "the owner's turn");
-    enqueue(&mut owner, &mut r, &first);
-    within("the owner's prompt", || {
-        input(&rig).contains("the owner's turn")
-    });
-    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let queued = publish_to_agent(
-        &mut service,
-        &mut r,
-        &launch,
-        "service:svc-work",
-        "queued before the route dropped it",
-        1,
-    );
-    wait_detail(&mut service, &mut r, &queued, "earlier task");
-    // The owner takes the service off the route (the profile still names
-    // it; the revision stays).
-    let path = rig.sandbox.config().join("runtime.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let (profiles, routes) = text.split_once("[[routes]]").unwrap();
-    let listed = "\"service:svc-work\", ";
-    assert!(routes.contains(listed));
-    private(
-        &path,
-        &format!("{profiles}[[routes]]{}", routes.replace(listed, "")),
-    );
-    wait_stored(&rig, &queued, "failed", "route changed");
-    std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut owner, &mut r, &first["task_id"], "completed");
-    release_lease(&mut owner, &mut r, &launch);
-    let next = task(&launch, "the owner's next task");
-    enqueue(&mut owner, &mut r, &next);
-    within("the next prompt", || {
-        input(&rig).contains("the owner's next task")
-    });
-    assert!(!input(&rig).contains("queued before the route dropped it"));
-}
-
-/// A message's task whose route changed while its turn ran completes at the
-/// turn's end: a route change stops a task that hasn't started, never a
-/// running turn (host-work-v1 §11.6).
-#[test]
-fn a_messages_task_whose_route_changes_in_its_turn_completes() {
-    let rig = Rig::new("claude");
-    let mut r = Router::new(&rig.astation);
-    let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let rid = uuid();
-    dev.launch(&mut r, &rid, &rig.sandbox.home);
-    let launch = dev.launched(&mut r, &rid);
-    let sender = "service:svc-work";
-    let t = publish_to_agent(&mut dev, &mut r, &launch, sender, "awaits its result", 1);
-    within("the prompt", || input(&rig).contains("awaits its result"));
-    wait_stored(&rig, &t, "submitted", "in the agent's turn");
-    let path = rig.sandbox.config().join("runtime.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let route = "[[routes]]\nid = \"backend\"\nrevision = 1";
-    assert!(text.contains(route));
-    private(
-        &path,
-        &text.replace(route, "[[routes]]\nid = \"backend\"\nrevision = 2"),
-    );
-    // The runtime reads the file again (each second): a notice through the
-    // new revision is stored then. The running turn is left to its end.
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let through_two = json!({"kind":"project","route_id":"backend","route_revision":2});
-        let published = publish(
-            &mut dev,
-            &mut r,
-            &notice(sender, "read?", vec![through_two]),
-        );
-        if published["result"]["message"]["recipients"][0]["delivery"]["state"] == "stored" {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the new revision never loaded: {published}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(stored(&rig, &t)["state"], "submitted");
-    std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut dev, &mut r, &t, "completed");
-}
-
-/// A task needs no route (designs/messages-and-tasks.md §2), here with a
-/// `runtime.toml` that has none: a native holding `control` and a service
-/// in its scope send one over their own channels, the native's record
-/// naming no route; a native with `view` only is `forbidden`, and so is a
-/// task to another process generation.
-#[test]
-fn a_task_is_sent_with_no_route() {
-    let mut rig = Rig::prepared("claude", |_| {});
-    let path = rig.sandbox.config().join("runtime.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let (no_routes, _) = text.split_once("[[routes]]").unwrap();
-    private(&path, no_routes);
-    rig.start();
-    let mut r = Router::new(&rig.astation);
-    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
-    let rid = uuid();
-    owner.launch(&mut r, &rid, &rig.sandbox.home);
-    let launch = owner.launched(&mut r, &rid);
-    let t = task(&launch, "a task with no route");
+    let t = task(&launch, "the owner's task");
     let queued = enqueue(&mut owner, &mut r, &t);
     assert_eq!(queued["result"]["work"]["state"], "queued", "{queued}");
-    assert_eq!(stored_work(&rig, &t["task_id"])["route"], Value::Null);
-    within("the prompt", || {
-        input(&rig).contains("a task with no route")
-    });
+    within("the prompt", || input(&rig).contains("the owner's task"));
     let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
     let refused = enqueue(&mut viewer, &mut r, &task(&launch, "the viewer's"));
     assert_eq!(refused["code"], "forbidden", "{refused}");
@@ -4129,115 +3621,20 @@ fn a_projects_scoped_service_browses_lists_and_launches_nothing() {
     assert!(rig.sandbox.records().len() <= 1, "only the owner's launch");
 }
 
-/// Reviews M5 and M8 in the real runtime: a local session in a workspace
-/// root itself, and one outside every root, run in no workspace, and a
-/// message through a route reaches neither (it reaches one in a workspace
-/// under the root); a task, which has no route, is taken for each. A runtime
-/// that adopts them says so, once each, in runtime.log: they run in no
-/// workspace, and no route reaches them until launched again in one.
-#[test]
-fn sessions_in_no_workspace_are_in_no_route_and_said_so_at_adoption() {
-    let mut rig = Rig::new("claude");
-    let root = PathBuf::from(support::workspace_root(&rig.sandbox.home));
-    let outside = tempfile::Builder::new()
-        .prefix("atem-out")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let in_root = local_session_in(&rig, "in-root", &root);
-    let elsewhere = local_session_in(&rig, "elsewhere", outside.path());
-    let inside = local_session_in(&rig, "inside", &rig.sandbox.home);
-    let mut r = Router::new(&rig.astation);
-    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
-    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let process_gens = rig.sandbox.records();
-    let at = |sid: &String| {
-        let record = process_gens
-            .iter()
-            .find(|r| r["session_id"] == sid.as_str())
-            .unwrap();
-        json!({"session_id":sid,"process_gen":record["process_gen"]})
-    };
-    // `text` to `sid` as a message through the route: its delivery.
-    let mut message = |r: &mut Router, sid: &String| {
-        let target = task(&at(sid), "unused")["target"].clone();
-        let through =
-            json!({"kind":"agent","route_id":"backend","route_revision":1,"target":target});
-        let sent = notice("service:svc-work", "through a route", vec![through]);
-        let reply = publish(&mut service, r, &sent);
-        reply["result"]["message"]["recipients"][0]["delivery"].clone()
-    };
-    // Each session is reached once the host read its launch project.
-    let deadline = Instant::now() + WAIT;
-    for sid in [&in_root, &elsewhere, &inside] {
-        loop {
-            let reply = enqueue(&mut owner, &mut r, &task(&at(sid), "with no route"));
-            if reply["result"]["work"]["state"] == "queued" {
-                break;
-            }
-            assert!(Instant::now() < deadline, "never taken: {reply}");
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-    assert_eq!(message(&mut r, &inside)["state"], "work");
-    for sid in [&in_root, &elsewhere] {
-        let refused = message(&mut r, sid);
-        assert_eq!(refused["code"], "forbidden", "{refused}");
-    }
-    drop((r, owner, service));
-    rig.restart();
-    within("the adoptions said", || {
-        let log = runtime_log(&rig);
-        log.contains(&format!("adopted worker {in_root} runs in no workspace"))
-            && log.contains(&format!("adopted worker {elsewhere} runs in no workspace"))
-    });
-    let log = runtime_log(&rig);
-    for sid in [&in_root, &elsewhere] {
-        assert_eq!(
-            log.matches(&format!("adopted worker {sid} runs in no workspace"))
-                .count(),
-            1,
-            "{log}"
-        );
-    }
-    assert!(
-        !log.contains(&format!("adopted worker {inside} runs in no workspace")),
-        "{log}"
-    );
-    assert!(
-        log.contains("no route reaches it until it is launched again in a workspace"),
-        "{log}"
-    );
-}
-
-/// A local session launched in `cwd` from this host's terminal, its agent
-/// the fake of `name`: its session id, once the agent runs.
-fn local_session_in(rig: &Rig, name: &str, cwd: &Path) -> String {
-    let fake = rig.sandbox.dir.path().join(name);
-    std::fs::create_dir_all(&fake).unwrap();
-    let launched = local_request(
-        rig,
-        json!({"op":"launch","provider":"claude","cwd":cwd,
-            "env":agent_env(rig, &fake),"rows":24,"cols":80}),
-        "launched",
-    );
-    assert_eq!(launched["op"], "launched", "{launched}");
-    within("the local agent", || fake.join("events").exists());
-    launched["session"]["id"].as_str().unwrap().to_string()
-}
-
-/// A rig whose agents can send to `peer`, a route of the same profile that
-/// lists `local` (`tag:peer`).
+/// A rig whose sessions belong to a messaging project `pair`, their folder a
+/// checkout of its repo `site`.
 fn collab_rig() -> Rig {
-    let mut rig = Rig::prepared("claude", |_| {});
-    let path = rig.sandbox.config().join("runtime.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    private(
-        &path,
-        &format!(
-            "{text}\n[[routes]]\nid = \"peer\"\nrevision = 1\nprofile_id = \"backend\"\n\
-             labels = [\"tag:peer\"]\nprincipals = [\"local\"]\n"
-        ),
+    let repo = "github.com/agora-build/site";
+    let id = r9log::project_id("pair");
+    let document = atem_client::project_repos::ReposDocument::build(&id, &[repo]).unwrap();
+    let mut rig = Rig::prepared("claude", |log| {
+        log.set_project_repos("pair", &[HOST], true, Some(document.repos_hash()));
+    });
+    assert_eq!(
+        support::project_repos::checkout(&rig.sandbox.home, "site"),
+        repo
     );
+    support::project_repos::keep(&rig.sandbox.config(), &document);
     rig.start();
     rig
 }
@@ -4272,25 +3669,35 @@ fn agent_env(rig: &Rig, fake: &Path) -> Vec<(String, String)> {
     env
 }
 
-/// Security is at user authentication (agent collaboration, section 6): a
-/// principal a route lets reach an agent acts through it with the local
-/// user's permissions, so who prompted an agent doesn't matter. In the turn
-/// of a service's task its agent reads the directory and sends, and the
-/// send is a `local` task for another agent of this host, through a route
-/// that lists only `local`.
+/// Security is at user authentication: an agent acts with the local user's
+/// permissions, so who prompted it doesn't matter. In the turn of a
+/// service's task its agent reads the directory and sends, and the send is a
+/// `local` task for the other agent of the project on this host.
 #[test]
 fn an_agent_a_service_prompted_sends_as_local() {
     let rig = collab_rig();
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let other = local_session(&rig, "other");
-    task_in_its_turn(&rig, &mut r, &mut dev, "Ask tag:peer to relay this");
-    let directory = agent_run(&rig.fake, 1, &["message", "directory", "tag:peer"]);
+    task_in_its_turn(&rig, &mut r, &mut dev, "Ask the other agent to relay this");
+    let directory = agent_run(&rig.fake, 1, &["message", "directory"]);
     assert_eq!(directory["code"], 0, "{directory}");
+    let to = format!("pair/{HOST}");
+    assert!(
+        directory["stdout"].as_str().unwrap().contains(&to),
+        "{directory}"
+    );
     let sent = agent_run(
         &rig.fake,
         2,
-        &["message", "send", "--to", "tag:peer", "please relay this"],
+        &[
+            "message",
+            "send",
+            "--task",
+            "--to",
+            &to,
+            "please relay this",
+        ],
     );
     assert_eq!(sent["code"], 0, "{sent}");
     within("the local task in the other agent", || {
@@ -4314,7 +3721,8 @@ fn a_reply_is_redacted_before_it_is_stored_and_read() {
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let first = task_in_its_turn(&rig, &mut r, &mut dev, "Deploy and say what you used");
     let said = format!("deployed; used token {TOKEN}");
-    let run = agent_run(&rig.fake, 1, &["message", "reply", &said]);
+    let tid = first["task_id"].as_str().unwrap();
+    let run = agent_run(&rig.fake, 1, &["message", "reply", tid, &said]);
     assert_eq!(run["code"], 0, "{run}");
     let reply = reply_query(&mut dev, &mut r, &first["task_id"])["result"]["reply"].clone();
     let text = "deployed; used token [redacted]";
@@ -4326,7 +3734,7 @@ fn a_reply_is_redacted_before_it_is_stored_and_read() {
     );
     // An identical retry (the same text, redacted the same way) is the
     // recorded reply.
-    let again = agent_run(&rig.fake, 2, &["message", "reply", &said]);
+    let again = agent_run(&rig.fake, 2, &["message", "reply", tid, &said]);
     assert_eq!(again["stdout"], run["stdout"], "{again}");
     let db = std::fs::read(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
     assert!(

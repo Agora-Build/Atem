@@ -1496,9 +1496,8 @@ impl HostBridge {
     /// A session the runtime just added (launched or adopted), before any
     /// pass registered it: its repo key and its workspace are read
     /// now from its worker's record, written before the worker's `hello`,
-    /// so a message sent right after a launch resolves to it (routes match
-    /// on them); a pass would learn them only after requests handled in
-    /// between.
+    /// so a task sent right after a launch finds it by its project; a pass
+    /// would learn them only after requests handled in between.
     pub fn session_added(&mut self, sid: &SessionId) {
         if let Some(state) = self.dir.parent()
             && let Ok(record) =
@@ -1506,9 +1505,8 @@ impl HostBridge {
         {
             self.repos
                 .session(sid.as_str(), record.project_key, record.project_id);
-            // And where its workspace is: routes match on it.
             if let Some(id) = record.workspace_id {
-                self.note_workspace(&id);
+                self.workspace_used(&id);
             }
         }
     }
@@ -4016,9 +4014,6 @@ impl HostBridge {
             self.sync_state(&id, cx);
             self.sync_model(&sid, cx);
         }
-        // Where each session's workspace is, as recorded (routes match on
-        // it).
-        self.note_workspaces(cx.sessions);
     }
 
     fn register(&mut self, id: &SessionId, cx: &mut Cx) {

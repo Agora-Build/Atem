@@ -103,10 +103,9 @@
 //! senders'), each keeping a **reserve within the limit**
 //! ([`native_room`]): 1/16 of its objects and that many × 4 KiB of its
 //! bytes, which only an object of at most 4 KiB as received may take (a
-//! `cancel` or `interrupt`, or a `complete` whose result is small: the
-//! builder pads every task over 4 KiB, so a full queue of tasks never
-//! blocks them; Astation's reserve as its Station computes it, §2.3). Sync and done come
-//! only from the receiving host's own link and name one of its two
+//! `cancel` or `interrupt`: the builder pads every task over 4 KiB, so a
+//! full queue of tasks never blocks them; Astation's reserve as its Station
+//! computes it, §2.3). Sync and done come only from the receiving host's own link and name one of its two
 //! mailboxes. A put the reader refuses is dropped (on the phone's carrier:
 //! no frame, `too_large` HTTP 413).
 //!

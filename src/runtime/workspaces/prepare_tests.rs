@@ -142,9 +142,10 @@ fn branch(name: &str) -> RefName {
     RefName::Branch(name.into())
 }
 
-fn ready(prepared: Prepared) -> (String, Resolved, crate::runtime::workspace_launch::DirFacts) {
-    match prepared {
-        Prepared::Ready { id, at, facts } => (id, at, facts),
+/// `plan` run: the workspace's id, its directory and its facts.
+fn ready(plan: &CreatePlan) -> (String, Resolved, crate::runtime::workspace_launch::DirFacts) {
+    match run(plan) {
+        Prepared::Ready { at, facts } => (plan.id.clone(), at, facts),
         Prepared::Failed { reason } => panic!("failed: {reason}"),
     }
 }
@@ -152,7 +153,7 @@ fn ready(prepared: Prepared) -> (String, Resolved, crate::runtime::workspace_lau
 fn reason(prepared: Prepared) -> &'static str {
     match prepared {
         Prepared::Failed { reason, .. } => reason,
-        Prepared::Ready { id, .. } => panic!("{id} was made"),
+        Prepared::Ready { .. } => panic!("it was made"),
     }
 }
 
@@ -163,7 +164,7 @@ fn reason(prepared: Prepared) -> &'static str {
 fn an_empty_directory_is_made_with_its_marker_and_record() {
     let rig = Rig::new();
     let plan = rig.plan(CreateKind::Empty);
-    let (id, at, facts) = ready(run(&plan));
+    let (id, at, facts) = ready(&plan);
     assert_eq!(id, plan.id);
     assert_eq!(at.dir(), rig.fx.base.join("r").join(&id));
     assert_eq!(marker_id(at.dir()).as_deref(), Some(id.as_str()));
@@ -180,12 +181,12 @@ fn an_empty_directory_is_made_with_its_marker_and_record() {
 
     let mut named = rig.plan(CreateKind::Empty);
     named.name = Some("proj".into());
-    let (_, at, _) = ready(run(&named));
+    let (_, at, _) = ready(&named);
     assert_eq!(at.path(), "proj");
     rig.fx.dir("r/a");
     let mut placed = rig.plan(CreateKind::Empty);
     placed.at = Some(rp(&rig.root(), "a/new"));
-    let (_, at, facts) = ready(run(&placed));
+    let (_, at, facts) = ready(&placed);
     assert_eq!(at.dir(), rig.fx.base.join("r/a/new"));
     assert_eq!(facts.project.as_deref(), Some("local:new"));
 }
@@ -199,7 +200,7 @@ fn an_empty_directory_is_made_with_its_marker_and_record() {
 fn a_worktree_of_an_allowed_repo_is_made_at_its_ref() {
     let rig = Rig::new();
     let plan = rig.plan(rig.git(&["main", "release/*"], branch("main"), None));
-    let (id, at, facts) = ready(run(&plan));
+    let (id, at, facts) = ready(&plan);
     let bare = bare_name(REPO);
     assert_eq!(rig.clones(), vec![bare.clone()]);
     assert_eq!(at.path(), format!("repo-{id}"));
@@ -236,7 +237,7 @@ fn a_worktree_of_an_allowed_repo_is_made_at_its_ref() {
         branch("release/1"),
         Some("feature/x"),
     ));
-    let (id, at, _) = ready(run(&plan));
+    let (id, at, _) = ready(&plan);
     assert_eq!(rig.clones(), vec![bare]);
     assert_eq!(
         fixture_git(at.dir(), &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
@@ -261,7 +262,7 @@ fn refusals_before_anything_is_made() {
     assert!(rig.under_root().is_empty());
 
     let first = rig.plan(rig.git(&["*"], branch("main"), Some("feature/x")));
-    let (first_id, _, _) = ready(run(&first));
+    let (first_id, _, _) = ready(&first);
     let before = rig.under_root();
     let again = rig.plan(rig.git(&["*"], branch("v2/x"), Some("feature/x")));
     assert_eq!(
@@ -305,7 +306,7 @@ fn refusals_before_anything_is_made() {
 #[test]
 fn a_failed_worktree_removes_what_was_made() {
     let rig = Rig::new();
-    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+    ready(&rig.plan(rig.git(&["*"], branch("main"), None)));
     // A branch whose checkout runs a filter, and a clone whose filter fails.
     let src = rig.fx.base.join("src/fixture-src");
     fixture_git(&src, &["checkout", "-q", "-b", "filtered"]);
@@ -345,11 +346,11 @@ fn no_workspace_is_made_inside_another_or_over_a_path() {
     let checkout = rig.fx.dir("r/checkout");
     fixture_git(&checkout, &["init", "-q"]);
     rig.fx.dir("r/checkout/sub");
-    let (id, _, _) = ready(run(&{
+    let (id, _, _) = ready(&{
         let mut p = rig.plan(CreateKind::Empty);
         p.name = Some("made".into());
         p
-    }));
+    });
     rig.fx.dir("r/made/sub");
     rig.fx.dir("r/taken");
     for (path, refusal) in [
@@ -382,7 +383,7 @@ fn no_workspace_is_made_inside_another_or_over_a_path() {
 #[test]
 fn the_limits_refuse_a_new_workspace() {
     let rig = Rig::new();
-    ready(run(&rig.plan(CreateKind::Empty)));
+    ready(&rig.plan(CreateKind::Empty));
     let before = rig.under_root();
     let mut full = rig.plan(CreateKind::Empty);
     full.max = 1;
@@ -394,7 +395,7 @@ fn the_limits_refuse_a_new_workspace() {
     low.free_gb = Some(9);
     assert_eq!(reason(run(&low)), NO_ROOM);
     low.free_gb = Some(10);
-    ready(run(&low));
+    ready(&low);
     // The disk's own reading: a positive count of GiB on the temp dir.
     assert!(free_gb(&rig.fx.base.join("r/not/yet")).is_ok());
 }
@@ -442,7 +443,7 @@ fn creates_of_a_repo_queue_behind_one_job() {
         .collect();
     assert_eq!(order, ["a", "b"], "the repo's in order");
     for (_, prepared) in ended {
-        ready(prepared);
+        assert!(matches!(prepared, Prepared::Ready { .. }), "{prepared:?}");
     }
     assert_eq!(rig.clones(), vec![bare_name(REPO)], "one clone");
     assert!(preparing.ids().is_empty());
@@ -486,23 +487,19 @@ fn the_last_runs_preparations_are_settled_at_a_start() {
             .set_state(id, WorkspaceState::Preparing, None)
             .unwrap()
     };
-    let (empty, empty_at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+    let (empty, empty_at, _) = ready(&rig.plan(CreateKind::Empty));
     preparing(&empty);
-    let (unmarked, unmarked_at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+    let (unmarked, unmarked_at, _) = ready(&rig.plan(CreateKind::Empty));
     std::fs::remove_file(unmarked_at.dir().join(MARKER)).unwrap();
     preparing(&unmarked);
-    let (tree, tree_at, _) = ready(run(&rig.plan(rig.git(
-        &["*"],
-        branch("main"),
-        Some("feature/s"),
-    ))));
+    let (tree, tree_at, _) = ready(&rig.plan(rig.git(&["*"], branch("main"), Some("feature/s"))));
     preparing(&tree);
-    let (worked, worked_at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+    let (worked, worked_at, _) = ready(&rig.plan(CreateKind::Empty));
     std::fs::write(worked_at.dir().join("work.txt"), "x").unwrap();
     preparing(&worked);
     // Made last: no later directory takes its inode.
-    let (kept, _, _) = ready(run(&rig.plan(CreateKind::Empty)));
-    let (gone, gone_at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+    let (kept, _, _) = ready(&rig.plan(CreateKind::Empty));
+    let (gone, gone_at, _) = ready(&rig.plan(CreateKind::Empty));
     std::fs::remove_file(gone_at.dir().join(MARKER)).unwrap();
     std::fs::remove_dir(gone_at.dir()).unwrap();
     preparing(&gone);
@@ -577,7 +574,7 @@ fn a_clone_path_that_isnt_a_bare_clone_is_never_used() {
 #[test]
 fn a_start_removes_half_made_clones() {
     let rig = Rig::new();
-    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+    ready(&rig.plan(rig.git(&["*"], branch("main"), None)));
     let partial = rig.repos().join("other-0123abcd.git.partial");
     std::fs::create_dir_all(partial.join("objects")).unwrap();
     settle(&rig.state, &rig.roots, &Git::default(), &Holds::default());
@@ -596,11 +593,7 @@ fn a_start_keeps_a_preparing_worktree_that_holds_work() {
     let db = WorkspaceDb::open(&rig.state).unwrap();
     let store = db.store();
     let make = |branch: &str| {
-        let (id, at, _) = ready(run(&rig.plan(rig.git(
-            &["*"],
-            self::branch("main"),
-            Some(branch),
-        ))));
+        let (id, at, _) = ready(&rig.plan(rig.git(&["*"], self::branch("main"), Some(branch))));
         store
             .set_state(&id, WorkspaceState::Preparing, None)
             .unwrap();
@@ -649,7 +642,7 @@ fn a_start_keeps_a_preparing_worktree_that_holds_work() {
 #[test]
 fn a_start_keeps_a_directory_replaced_at_its_path() {
     let mut rig = Rig::new();
-    let (id, at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+    let (id, at, _) = ready(&rig.plan(CreateKind::Empty));
     WorkspaceDb::open(&rig.state)
         .unwrap()
         .store()
@@ -677,7 +670,7 @@ fn a_start_keeps_a_directory_replaced_at_its_path() {
 fn a_given_up_preparation_holds_its_repos_queue_until_it_ends() {
     use std::time::{Duration, Instant};
     let rig = Rig::new();
-    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+    ready(&rig.plan(rig.git(&["*"], branch("main"), None)));
     // The clone's transport hangs for a while, its pid in a file.
     let bare = rig.repos().join(bare_name(REPO));
     let pid = rig.fx.base.join("ssh.pid");
@@ -794,7 +787,7 @@ fn two_creates_at_once_never_nest() {
 #[test]
 fn a_preparation_a_stop_killed_is_left_to_the_next_start() {
     let rig = Rig::new();
-    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+    ready(&rig.plan(rig.git(&["*"], branch("main"), None)));
     rig.slow_branch("slow", 5);
     let groups = Groups::default();
     let mut plan = rig.plan(rig.git(&["*"], branch("slow"), None));
@@ -828,7 +821,7 @@ fn a_given_up_preparation_makes_nothing_more() {
     assert!(rig.under_root().is_empty());
     assert!(rig.record(&plan.id).is_none());
 
-    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+    ready(&rig.plan(rig.git(&["*"], branch("main"), None)));
     let before = rig.under_root();
     rig.slow_branch("slow", 2);
     let plan = rig.plan(rig.git(&["*"], branch("slow"), None));
@@ -890,7 +883,7 @@ fn a_repo_changed_in_runtime_toml_fails_its_preparation() {
     assert_eq!(loaded.problems, Vec::<String>::new());
     // No longer TOML: what was last loaded stays in use.
     write("not = [toml\n");
-    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+    ready(&rig.plan(rig.git(&["*"], branch("main"), None)));
 }
 
 /// Final review M2: the start's settling keeps a record left `preparing`
@@ -903,7 +896,7 @@ fn a_start_keeps_a_preparing_record_a_session_runs_in() {
     let db = WorkspaceDb::open(&rig.state).unwrap();
     let store = db.store();
     let make = || {
-        let (id, at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+        let (id, at, _) = ready(&rig.plan(CreateKind::Empty));
         store
             .set_state(&id, WorkspaceState::Preparing, None)
             .unwrap();

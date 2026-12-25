@@ -1,8 +1,8 @@
 //! A phone's native mail (designs/offline-tasks.md §1 and §7.3; host-work-v1
 //! §11.5, "Native envelopes"): the `atem-native-envelope` a native member
 //! seals to a host's `host_enc_key` and puts into that host's native mailbox
-//! at the Station, so a task (or a cancel, an interrupt or a complete of
-//! one) reaches the host while it is offline. A host announces
+//! at the Station, so a task (or a cancel or an interrupt of one)
+//! reaches the host while it is offline. A host announces
 //! `host.native_mail` and reads that mailbox only when it takes such mail.
 //!
 //! Phone role, in shipped packages:
@@ -16,9 +16,7 @@
 //!   UUID v4), never the app's, so it can be no id the plaintext names. A
 //!   task's plaintext is padded so its object is over 4 KiB, a stop's never
 //!   (the Station's reserve for objects of at most 4 KiB stays free for a
-//!   cancel, an interrupt and a complete whose result is small). The
-//!   provider signs with
-//!   the device's `auth_key` under purpose `NativeMail` (R9.6 rule 3's
+//!   cancel and an interrupt). The provider signs with the device's `auth_key` under purpose `NativeMail` (R9.6 rule 3's
 //!   routine class). Refused before anything is signed, `Invalid{malformed}`
 //!   whose `detail` names the reason: a host the list says can't take
 //!   offline tasks (`unknown_host`, `host_removed`, `no_host_enc_key`), a
@@ -102,9 +100,6 @@ data_enum! {
             task_id: String,
             rollback_task_id: Option<String>,
         },
-        /// `work_complete`, with `result_json`, a `memory` or `vault`
-        /// snapshot (`{kind, id, version, digest, text}`).
-        Complete { task_id: String, result_json: String },
     }
 }
 
@@ -221,10 +216,6 @@ fn stop_plain(stop: &NativeStopData) -> CoreResult<NativePlain> {
             task_id,
             rollback_task_id: Some(rollback),
         } => json!({"kind": "interrupt", "task_id": task_id, "rollback": {"task_id": rollback}}),
-        NativeStopData::Complete {
-            task_id,
-            result_json,
-        } => json!({"kind": "complete", "task_id": task_id, "result": strict(result_json)?}),
     })
 }
 
@@ -563,21 +554,8 @@ mod tests {
                 r#"{{"kind":"interrupt","rollback":{{"task_id":"{ROLLBACK}"}},"task_id":"{TASK}"}}"#
             )
         );
-        let digest = atem_client::session::host_work::digest(b"Done");
-        let result = format!(
-            r#"{{"text":"Done","version":1,"kind":"memory","id":"ctx-1","digest":"{digest}"}}"#
-        );
-        let result = result.as_str();
-        assert!(
-            bytes(NativeStopData::Complete {
-                task_id: TASK.into(),
-                result_json: result.into()
-            })
-            .starts_with(r#"{"kind":"complete","result":{"digest":"#)
-        );
-        // Refused as the receiver refuses them: a rollback naming the task,
-        // a v5 id, a result with an unknown field or a `null`, a result
-        // that isn't strict JSON.
+        // Refused as the receiver refuses them: a rollback naming the task
+        // and a v5 id.
         for stop in [
             NativeStopData::Interrupt {
                 task_id: TASK.into(),
@@ -585,18 +563,6 @@ mod tests {
             },
             NativeStopData::Cancel {
                 task_id: "34796763-3c02-5118-ab6a-370cbb88ebae".into(),
-            },
-            NativeStopData::Complete {
-                task_id: TASK.into(),
-                result_json: result.replace(r#""text""#, r#""more":1,"text""#),
-            },
-            NativeStopData::Complete {
-                task_id: TASK.into(),
-                result_json: result.replace(r#""Done""#, "null"),
-            },
-            NativeStopData::Complete {
-                task_id: TASK.into(),
-                result_json: r#"{"a":1,"a":2}"#.into(),
             },
         ] {
             assert!(stop_plain(&stop).is_err(), "{stop:?}");

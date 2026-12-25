@@ -10,10 +10,9 @@ use atem_client::session::host_work::{
 use atem_client::session::items::{
     ACTIVITY_FEATURE, Activity, ActivityChanged, Address, Aim, Content, Entry, EntryFrom, EntryTo,
     Item, Kind, MAX_ACTIVITY_ENTRIES, MAX_ADDRESS_BYTES, MAX_REASON_BYTES, MAX_RECEIPT_BYTES,
-    ProjectAddress, Reason, Receipt, Request, Response, ResultBody, Status, Target,
-    project_address_ok, replaces, repo_part_ok,
+    MESSAGES_FEATURE, ProjectAddress, Reason, Receipt, Request, Response, ResultBody, Status,
+    Target, project_address_ok, replaces, repo_part_ok,
 };
-use atem_client::session::messages::FEATURE as MESSAGES_FEATURE;
 use serde_json::{Map, Value, json};
 use support::*;
 

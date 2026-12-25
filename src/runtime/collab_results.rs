@@ -1,5 +1,6 @@
 //! Replies to tasks, one durable result row per task for every sender, and
-//! the narrow return grants that deliver them to local senders.
+//! the return grants that deliver them to the sessions of this host that sent
+//! the tasks.
 //!
 //! A row is committed when `atem message reply` is answered, bound to the
 //! task, session, process and turn it answers. Its state is `publishing`
@@ -10,73 +11,43 @@
 
 use super::*;
 use crate::runtime::collab_context::ContextSpec;
+use crate::runtime::host_work::session_target;
 use atem_client::session::{
-    host_work::{ContextKind, ContextSnapshot, ResultReply, WorkState},
-    wire::Target,
+    host_work::{ContextKind, ResultReply, WorkState},
+    wire,
 };
 use rusqlite::Connection;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct OriginRoute {
-    pub id: String,
-    pub revision: u64,
-    pub profile_id: String,
-    pub profile_revision: u64,
-    pub project: String,
-    pub results: bool,
-}
-
+/// The session of this host that sent a task, under `local`'s authority then.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Origin {
-    pub target: Target,
+    pub target: wire::Target,
     pub control_gen: u64,
-    pub route: Option<OriginRoute>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReturnGrant {
     pub task_id: String,
-    pub message_id: String,
     pub workflow_id: String,
     pub origin: Origin,
-    pub recipient: Target,
     pub expires_at: u64,
-    /// Why it ended before its deadline while its task went on, recorded
-    /// when it ended.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended: Option<EarlyEnd>,
-}
-
-/// Why a return grant ended early while its task goes on: its result is
-/// kept, never delivered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EarlyEnd {
-    /// The sending session ended, or its process was replaced.
-    SenderGone,
-    /// The sending session runs, but its route no longer takes the result.
-    SenderRouteChanged,
+    /// It ended before its deadline while its task went on: the sending
+    /// session ended, or its process was replaced. The result is kept, never
+    /// delivered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sender_gone: bool,
 }
 
 impl ReturnGrant {
-    /// The grant still permits its one delivery. A task whose outcome is
-    /// unknown after a restart keeps it: its agent may still reply.
-    pub fn live(
-        &self,
-        now: u64,
-        state: WorkState,
-        origin: &Target,
-        control: u64,
-        route_valid: bool,
-    ) -> bool {
+    /// The grant still permits its one delivery at `now`, its task in
+    /// `state`. A task whose outcome is unknown after a restart keeps it: its
+    /// agent may still reply.
+    pub fn live(&self, now: u64, state: WorkState) -> bool {
         now < self.expires_at
             && !matches!(
                 state,
                 WorkState::Cancelled | WorkState::Expired | WorkState::Failed
             )
-            && self.origin.target == *origin
-            && self.origin.control_gen == control
-            && route_valid
     }
 }
 
@@ -111,46 +82,27 @@ pub fn grant(store: &Store, task_id: &str) -> Result<Option<ReturnGrant>> {
 /// the one a client checks a reply against (host-work-v1 §11.5).
 pub use atem_client::session::host_work::result_id;
 
-/// The id of the task that delivers a reply to its local sender.
-pub fn delivery_id(task_id: &str) -> String {
-    uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_OID,
-        format!("delivery:{task_id}").as_bytes(),
-    )
-    .to_string()
-}
-
-/// The task that carries a reply to the sending agent: the reply's text and
-/// context. That it is data is rendered when it is dispatched
-/// (`delivery_frame`, `collab::task_prompt`).
-/// Its bounds, measured with that frame (the shared task rules), bound every
-/// reply, whoever sent the task.
+/// The task that carries a reply to the agent `to`: the reply's `text` and
+/// `context`. That it is data is rendered when it is dispatched
+/// (`Delivered`, `collab::task_prompt`). Its bounds (the shared task rules)
+/// bound every reply, whoever sent the task.
 pub fn delivery_task(
-    task_id: &str,
     workflow_id: &str,
-    origin: Target,
+    to: &wire::Target,
     expires_at: u64,
-    reply: &Reply,
+    text: &str,
     context: Vec<ContextSnapshot>,
-) -> atem_client::session::host_work::WorkTask {
-    atem_client::session::host_work::WorkTask {
-        task_id: delivery_id(task_id),
+) -> Result<WorkTask> {
+    Ok(WorkTask {
+        task_id: uuid::Uuid::new_v4().to_string(),
         workflow_id: workflow_id.into(),
-        target: origin,
+        target: session_target(to)?,
         expires_at,
-        prompt: reply.text.clone(),
+        prompt: text.to_owned(),
         context,
         attachments: vec![],
-    }
-}
-
-/// The frame of the task delivering `reply` to `task_id`'s sender: the
-/// result of that task, from the session that replied.
-pub(in crate::runtime) fn delivery_frame(task_id: &str, reply: &Reply) -> super::Frame {
-    super::Frame::Result {
-        task_id: task_id.into(),
-        from_session: reply.binding.session_id.clone(),
-    }
+        mark: None,
+    })
 }
 
 pub use atem_client::session::host_work::ReplyState;
@@ -436,15 +388,6 @@ pub fn delivered_by(db: &Connection, work_id: &str) -> Result<Option<ResultRow>>
     .transpose()
 }
 
-/// The tasks whose reply has `digest` (an identical retry's), through the
-/// `result_digest` index.
-pub fn replied_with(db: &Connection, digest: &str) -> Result<Vec<String>> {
-    let mut q = db.prepare("SELECT task_id FROM results WHERE digest=?1 ORDER BY rowid")?;
-    q.query_map([digest], |r| r.get(0))?
-        .map(|r| Ok(r?))
-        .collect()
-}
-
 /// Replies whose context is due for a publication attempt, oldest first,
 /// with their attempts so far; without replies to local tasks unless
 /// `local` (those wait out a local pause).
@@ -613,40 +556,12 @@ mod tests {
     }
 
     /// The runtime's `result_id` is the shared core's one derivation
-    /// (host-work-v1 §11.5, "`result_id`"), equal to what this runtime
-    /// derived before the move (`UUIDv5(NAMESPACE_OID, "result:" +
-    /// task_id)`) for a remote UUID v4 task, a selector's UUID v5 task and
-    /// §11.5's example, so no stored or reported `result_id` changes; and a
-    /// reply row's wire form answers a client's `reply_query` for its task
-    /// (the core's check), and no other task's.
+    /// (host-work-v1 §11.5, "`result_id`"), and a reply row's wire form
+    /// answers a client's `reply_query` for its task (the core's check), and
+    /// no other task's.
     #[test]
-    fn the_runtime_and_the_core_derive_the_same_result_id() {
+    fn the_runtimes_result_id_is_the_cores() {
         use atem_client::session::host_work::{self, HostTarget, Request, ResultBody};
-        let before = |task: &str| {
-            uuid::Uuid::new_v5(
-                &uuid::Uuid::NAMESPACE_OID,
-                format!("result:{task}").as_bytes(),
-            )
-            .to_string()
-        };
-        let selector_task = uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_OID,
-            &serde_json::to_vec(&(
-                uuid::Uuid::new_v4().to_string(),
-                uuid::Uuid::new_v4().to_string(),
-                "ses-ab23cd45ef67",
-            ))
-            .unwrap(),
-        )
-        .to_string();
-        for task in [
-            uuid::Uuid::new_v4().to_string(),
-            selector_task,
-            "22222222-2222-4222-8222-222222222222".into(),
-        ] {
-            assert_eq!(result_id(&task), host_work::result_id(&task), "{task}");
-            assert_eq!(host_work::result_id(&task), before(&task), "{task}");
-        }
         assert_eq!(
             result_id("22222222-2222-4222-8222-222222222222"),
             "005c9723-949b-57f6-bfb1-db9b896dcfed"
@@ -692,7 +607,6 @@ mod tests {
         assert_eq!(first.result_id, result_id(&task));
         let id = uuid::Uuid::parse_str(&first.result_id).unwrap();
         assert_eq!(id.get_version_num(), 5);
-        assert_ne!(first.result_id, delivery_id(&task));
         assert_eq!(first.state, ReplyState::Submitted);
         assert!(matches!(
             submit_now(&store, &first).unwrap(),
@@ -857,27 +771,31 @@ mod tests {
         let reply = reply("contract verified", vec![]);
         let task = reply.binding.task_id.clone();
         let carrier = delivery_task(
-            &task,
             &uuid::Uuid::new_v4().to_string(),
-            target("ses-aaaaaaaaaaaa"),
+            &target("ses-aaaaaaaaaaaa"),
             10_000,
-            &reply,
+            &reply.text,
             vec![],
-        );
+        )
+        .unwrap();
         // Only the reply is stored; Atem's lines come from the records.
         assert_eq!(carrier.prompt, "contract verified");
-        let record: crate::runtime::host_work::WorkRecord = serde_json::from_value(serde_json::json!({
-            "principal": "local", "project": "p", "digest": "", "task": carrier,
-            "delegated": crate::runtime::delegated::Admission::for_local(0),
-            "status": {"task_id": carrier.task_id, "receipt_id": uuid::Uuid::new_v4().to_string(),
-                "state": "queued", "detail": "", "result": null},
-        }))
-        .unwrap();
+        let record = crate::runtime::host_work::WorkRecord::new(
+            crate::runtime::delegated::Admission::for_local(0),
+            String::new(),
+            None,
+            carrier,
+            String::new(),
+            "",
+        );
         let tag = Tag::parse("7QK2-M9XD-4TPA").unwrap();
         let p = tag.prefix();
-        let frame = delivery_frame(&task, &reply);
+        let delivered = super::super::Delivered::Result {
+            task_id: task.clone(),
+            from_session: reply.binding.session_id.clone(),
+        };
         assert_eq!(
-            super::super::task_prompt(&record, Some(&frame), &[])
+            super::super::task_prompt(&record, Some(&delivered), &[])
                 .prompt()
                 .unwrap()
                 .render(&tag)
@@ -953,78 +871,32 @@ mod tests {
         assert_eq!(publishing_due(&store.db, 100, false).unwrap().len(), 1);
     }
 
+    /// A grant lasts until its deadline and while its task goes on: a
+    /// restart in the task's turn leaves its outcome unknown and the grant
+    /// live, so the agent's reply still reaches its sender.
     #[test]
-    fn a_grant_ends_with_cancel_expiry_process_end_and_control_change() {
-        let g = grant();
-        assert!(g.live(
-            100,
-            WorkState::AwaitingResult,
-            &g.origin.target,
-            g.origin.control_gen,
-            true
-        ));
-        // A restart in the task's turn leaves its outcome unknown: the
-        // grant stays, so the agent's reply still reaches its sender.
-        assert!(g.live(
-            100,
-            WorkState::OutcomeUnknown,
-            &g.origin.target,
-            g.origin.control_gen,
-            true
-        ));
-        for state in [WorkState::Cancelled, WorkState::Expired, WorkState::Failed] {
-            assert!(!g.live(100, state, &g.origin.target, g.origin.control_gen, true));
+    fn a_grant_ends_with_its_tasks_cancel_failure_or_expiry() {
+        let g = ReturnGrant {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            workflow_id: uuid::Uuid::new_v4().to_string(),
+            origin: Origin {
+                target: target("ses-aaaaaaaaaaaa"),
+                control_gen: 1,
+            },
+            expires_at: 10_000,
+            sender_gone: false,
+        };
+        for state in [WorkState::AwaitingResult, WorkState::OutcomeUnknown] {
+            assert!(g.live(100, state));
+            assert!(!g.live(g.expires_at, state));
         }
-        assert!(!g.live(
-            g.expires_at,
-            WorkState::AwaitingResult,
-            &g.origin.target,
-            g.origin.control_gen,
-            true
-        ));
-        let mut another = g.origin.target.clone();
-        another.process_gen = uuid::Uuid::new_v4().to_string();
-        assert!(!g.live(
-            100,
-            WorkState::AwaitingResult,
-            &another,
-            g.origin.control_gen,
-            true
-        ));
-        assert!(!g.live(
-            100,
-            WorkState::AwaitingResult,
-            &g.origin.target,
-            g.origin.control_gen + 1,
-            true
-        ));
-        assert!(!g.live(
-            100,
-            WorkState::AwaitingResult,
-            &g.origin.target,
-            g.origin.control_gen,
-            false
-        ));
+        for state in [WorkState::Cancelled, WorkState::Expired, WorkState::Failed] {
+            assert!(!g.live(100, state));
+        }
     }
 
-    fn grant() -> ReturnGrant {
-        let origin = Origin {
-            target: target("ses-aaaaaaaaaaaa"),
-            control_gen: 1,
-            route: None,
-        };
-        ReturnGrant {
-            task_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"task").to_string(),
-            message_id: uuid::Uuid::new_v4().to_string(),
-            workflow_id: uuid::Uuid::new_v4().to_string(),
-            origin,
-            recipient: target("ses-bbbbbbbbbbbb"),
-            expires_at: 10_000,
-            ended: None,
-        }
-    }
-    fn target(session: &str) -> Target {
-        Target {
+    fn target(session: &str) -> wire::Target {
+        wire::Target {
             account_id: "account".into(),
             atem_device_id: "host".into(),
             host_trust_gen: 1,

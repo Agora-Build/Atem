@@ -6,8 +6,11 @@
 use super::*;
 use crate::runtime::host_work::Store;
 use atem_client::encoding::Hash32;
-use atem_client::host_mail::{EnvelopePlain, MailFields, ResultPlain, seal_envelope, seal_result};
+use atem_client::host_mail::{
+    EnvelopePlain, MailFields, MailItem, ResultPlain, seal_envelope, seal_result,
+};
 use atem_client::membership::Head;
+use atem_client::session::items::Kind;
 use atem_client::{KeyId, KeyProvider, SoftwareKeys};
 
 const T0: u64 = 1_800_000_000_000;
@@ -47,6 +50,7 @@ fn fields(to: &str, id: &str, expires_at: u64) -> MailFields {
             seq: 3,
             hash: Hash32([2; 32]),
         },
+        item: None,
     }
 }
 
@@ -54,20 +58,20 @@ fn fields(to: &str, id: &str, expires_at: u64) -> MailFields {
 pub(crate) fn envelope(to: &str, id: &str, expires_at: u64) -> Vec<u8> {
     let keys = keys();
     let enc = keys.public_key(&KeyId::new("b-enc")).unwrap();
-    let plain = EnvelopePlain::Cancel {
-        task_id: uuid::Uuid::new_v4().to_string(),
+    let uuid = || uuid::Uuid::new_v4().to_string();
+    let plain = EnvelopePlain::Cancel { id: uuid() };
+    let fields = MailFields {
+        item: Some(MailItem {
+            kind: Kind::Task,
+            project_id: uuid(),
+        }),
+        ..fields(to, id, expires_at)
     };
-    seal_envelope(
-        &keys,
-        &KeyId::new("a"),
-        &fields(to, id, expires_at),
-        &plain,
-        &enc,
-    )
-    .unwrap()
-    .to_json()
-    .to_string()
-    .into_bytes()
+    seal_envelope(&keys, &KeyId::new("a"), &fields, &plain, &enc)
+        .unwrap()
+        .to_json()
+        .to_string()
+        .into_bytes()
 }
 
 /// A status result from `a` to `to` (a refusal of an object of `to`'s).

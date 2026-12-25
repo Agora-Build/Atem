@@ -32,9 +32,10 @@ use atem_client::control::{
 use atem_client::domain::{SignLabel, SigningInput};
 use atem_client::encoding::{Hash32, b64u, b64u_decode, enc, hex, u64_field};
 use atem_client::host_mail::{
-    EnvelopePlain, EnvelopeVerdict, ExpectedResult, HostRef, MailBody, MailFields, MailKind,
-    Recipient as MailRecipient, ResultPlain, ResultVerdict, accept_result, evidence_hash,
-    open_envelope, seal_envelope_with_ikm, seal_info, seal_result_with_ikm,
+    EnvelopePlain, EnvelopeVerdict, ExpectedResult, HostRef, ItemRequest, MailBody, MailFields,
+    MailItem, MailKind, Recipient as MailRecipient, ResultPlain, ResultVerdict, SealedTarget,
+    accept_result, evidence_hash, open_envelope, seal_envelope_with_ikm, seal_info,
+    seal_result_with_ikm,
 };
 use atem_client::hpke;
 use atem_client::keys::{Alg, PublicKey, ed25519_public_to_x25519, enc_kid};
@@ -50,6 +51,7 @@ use atem_client::push::{
     Refusal as PushRefusal, RelayLedger, Seen, Stage, Verdict, Verifier,
 };
 use atem_client::restore::restore;
+use atem_client::session::items::Kind;
 use atem_client::{Error, KeyId, KeyProvider, SignedObject, SoftwareKeys};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -3268,7 +3270,7 @@ fn outcome_unknown_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
                 "sender": "service:svc-discord",
                 "reason": "agent exited",
             }),
-            "a UUID v5 task of a service: only a host sender's selector task (sender host:) has a UUID v5 id (host-work-v1 §11.5); a channel sender's is a UUID v4",
+            "a UUID v5 task: a task's id is a UUID v4",
         ),
         (
             "ae6fb035-7182-4dac-b50d-4b2ca31e6f78",
@@ -3337,7 +3339,7 @@ fn outcome_unknown_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         (
             "outcome_unknown_note",
             json!(
-                "Hints of kind outcome_unknown (delegated host-work I.4.6): the body's type is atem-push-hint and its label atem-push-hint-v1 like an approval hint's, told apart by `kind` (no `state`, no session_id, process_gen or approval_id; `alert_id` instead). The task, session, sender and reason are only in the sealed part, jcs of {reason, sender, session_id, task_id}. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"outcome_unknown\", alert_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields; an approval's has 12). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Entries 0 and 1 are one alert for two recipients; entry 2 is another alert at the bounds. The sender is member:, service:, browser: or host: and an id; its task a UUID v4, or a host sender's selector task's UUID v5 (host-work-v1 §11.5; Atem's reading, for Astation). outcome_unknown_acks are the push_ack entries, one per hint. Each outcome_unknown_invalid carries the first hint's sealed envelope (except bad_sealed's, which is the point) so only its code refuses it; the runner checks the code with both verifiers. Each outcome_unknown_invalid_facts is well signed and well sealed (both verifiers take it, and its sealed_hash names its sealed part), but its sealed facts aren't a delegated task's, or its reason is blank (nothing but White_Space; for Astation, amended for step 4: the deferred blank-reason case, Astation's review of PR 2): the recipient refuses it at open (malformed)."
+                "Hints of kind outcome_unknown (delegated host-work I.4.6): the body's type is atem-push-hint and its label atem-push-hint-v1 like an approval hint's, told apart by `kind` (no `state`, no session_id, process_gen or approval_id; `alert_id` instead). The task, session, sender and reason are only in the sealed part, jcs of {reason, sender, session_id, task_id}. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"outcome_unknown\", alert_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields; an approval's has 12). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Entries 0 and 1 are one alert for two recipients; entry 2 is another alert at the bounds. The sender is member:, service:, browser: or host: and an id; its task a UUID v4. outcome_unknown_acks are the push_ack entries, one per hint. Each outcome_unknown_invalid carries the first hint's sealed envelope (except bad_sealed's, which is the point) so only its code refuses it; the runner checks the code with both verifiers. Each outcome_unknown_invalid_facts is well signed and well sealed (both verifiers take it, and its sealed_hash names its sealed part), but its sealed facts aren't a delegated task's, or its reason is blank (nothing but White_Space; for Astation, amended for step 4: the deferred blank-reason case, Astation's review of PR 2): the recipient refuses it at open (malformed)."
             ),
         ),
     ])
@@ -9615,17 +9617,6 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         case("receipt_provenance_member", true, with("member:dev-phone")),
         case("receipt_provenance_browser", true, with("browser:g-1")),
         case("receipt_provenance_host", true, with("host:host-b")),
-        // A host sender's selector task: its UUID v5 (host-work-v1 §11.5).
-        case(
-            "receipt_provenance_host_selector_task",
-            true,
-            receipt(
-                ReceiptKind::Prompt,
-                ReceiptState::Executing,
-                Some("80160896-4fcd-5e6e-adac-98bac5497321"),
-                Some("host:host-b"),
-            ),
-        ),
         case(
             "receipt_provenance_128_byte_id",
             true,
@@ -9656,17 +9647,6 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         (
             "receipt_provenance_task_id_is_uuid_v4",
             edit(&|m| m["data"]["task_id"] = json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")),
-        ),
-        // A UUID v5 is a host sender's selector task only: a channel
-        // sender's (a member's here, a service's above) is refused.
-        (
-            "receipt_provenance_selector_task_of_a_member",
-            receipt(
-                ReceiptKind::Prompt,
-                ReceiptState::Executing,
-                Some("80160896-4fcd-5e6e-adac-98bac5497321"),
-                Some("member:dev-phone"),
-            ),
         ),
         (
             "receipt_provenance_sender_not_local",
@@ -9709,7 +9689,7 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         "name": "r9-vectors-delegated-wire",
         "kind": "vectors",
         "requires": "r9",
-        "note": "Delegated host work's session-v1 shapes (R9.14): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, or for a host: sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, for Astation's agreement), and sender member:/service:/browser:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 3: the fourteen actions of designs/projects.md section 1); and the welcome's optional display_name (designs/atem-identity.md; Atem's proposal, for Astation's agreement): absent, or a string exactly in its canonical form (session/identity-v1's rule: NFC, trimmed, 1-64 scalar values, no Cc, Cf, Zl, Zp or Co character), else the welcome is refused. Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other. host_senders_status (host-work-v1 §11.5 \"Host sender status\"; every r9 welcome lists host.senders.status): exactly v (1), op and a lowercase UUID v4 id, read as strict JSON of at most 512 bytes as received (whitespace counts); its answer host_senders_status_result: exactly v (1), op, id and re (lowercase UUID v4s) and state, one of disabled, paused and enabled.",
+        "note": "Delegated host work's session-v1 shapes (R9.14): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, and sender member:/service:/browser:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 3: the fourteen actions of designs/projects.md section 1); and the welcome's optional display_name (designs/atem-identity.md; Atem's proposal, for Astation's agreement): absent, or a string exactly in its canonical form (session/identity-v1's rule: NFC, trimmed, 1-64 scalar values, no Cc, Cf, Zl, Zp or Co character), else the welcome is refused. Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other. host_senders_status (host-work-v1 §11.5 \"Host sender status\"; every r9 welcome lists host.senders.status): exactly v (1), op and a lowercase UUID v4 id, read as strict JSON of at most 512 bytes as received (whitespace counts); its answer host_senders_status_result: exactly v (1), op, id and re (lowercase UUID v4s) and state, one of disabled, paused and enabled.",
         "host_senders_status": status_requests,
         "host_senders_status_result": status_results,
         "host_enc_key_binding": {
@@ -13578,7 +13558,9 @@ impl<'a> MailVectors<'a> {
     }
 
     /// The body before the seal: `sender` to `recipient`, sealed to its key
-    /// `enc_name`, the id of `id_label`, signed at the head of L + `head`.
+    /// `enc_name`, the id of `id_label`, signed at the head of L + `head`; an
+    /// envelope's, of a task of the file's project (a result's names no
+    /// item: [`Self::seal`] and [`Self::seal_raw`] take it out).
     fn fields(
         &self,
         id_label: &str,
@@ -13597,6 +13579,10 @@ impl<'a> MailVectors<'a> {
             created_at: MAIL_T0,
             expires_at: MAIL_EXPIRES,
             signed_at_head: self.list(head).head(),
+            item: Some(MailItem {
+                kind: Kind::Task,
+                project_id: MAIL_PROJECT.into(),
+            }),
         }
     }
 
@@ -13658,10 +13644,13 @@ impl<'a> MailVectors<'a> {
         &mut self,
         label: &str,
         note: &str,
-        fields: MailFields,
+        mut fields: MailFields,
         plain: MailPlain,
         enc_name: &str,
     ) {
+        if matches!(plain, MailPlain::Result(_)) {
+            fields.item = None;
+        }
         let ikm_label = format!("host-envelope {label}");
         let ikm = mail_ikm(&ikm_label);
         let to = self.enc_pub(enc_name);
@@ -13696,10 +13685,13 @@ impl<'a> MailVectors<'a> {
         label: &str,
         note: &str,
         kind: MailKind,
-        fields: MailFields,
+        mut fields: MailFields,
         plaintext: &[u8],
         enc_name: &str,
     ) {
+        if kind == MailKind::Result {
+            fields.item = None;
+        }
         use atem_client::signed::SealedPart;
         let ikm_label = format!("host-envelope {label}");
         let to = self.enc_pub(enc_name);
@@ -13854,42 +13846,16 @@ fn mail_pending(host: MailHost) -> Value {
     serde_json::json!({"verdict": "pending", "host_id": host.0, "host_trust_gen": host.1})
 }
 
-/// The request Message of a host sender (`Message::valid_from_host`): from
-/// `fields`' sender, with its id and times, a notice for the recipient host.
-fn mail_message(fields: &MailFields) -> atem_client::session::messages::Message {
-    use atem_client::host_principal::host_principal;
-    use atem_client::session::host_work::HostTarget;
-    use atem_client::session::messages::{Destination, Message, MessageKind, Recipient};
-    Message {
-        message_id: fields.id.clone(),
+/// A request of an item for any agent of the project on the recipient host.
+fn mail_request() -> ItemRequest {
+    ItemRequest {
+        target: SealedTarget::default(),
         workflow_id: mail_id("workflow"),
-        sender: host_principal(&fields.sender.host_id),
-        kind: MessageKind::Request,
-        reply_to: None,
         from_session: None,
-        created_at: fields.created_at,
-        expires_at: fields.expires_at,
-        recipients: vec![Recipient {
-            recipient_id: mail_id("request recipient"),
-            host: HostTarget {
-                account_id: fields.account_id.clone(),
-                atem_device_id: fields.recipient.host_id.clone(),
-                host_trust_gen: fields.recipient.host_trust_gen,
-            },
-            destination: Destination::Host,
-        }],
         text: "Review the contract".into(),
         context: vec![],
-        mark: None,
+        reply_to: None,
     }
-}
-
-/// A `result` snapshot naming task `task`'s own reply (host-work-v1 §11.5):
-/// its id `result:<result_id>`, its text the reply's ids and digest.
-fn mail_naming(task: &str) -> atem_client::session::host_work::ContextSnapshot {
-    use atem_client::session::host_work::{ContextSnapshot, digest};
-    let reply = digest(b"Done: the client uses /v2/orders");
-    ContextSnapshot::naming_reply(task, Some(&reply))
 }
 
 /// A Memory snapshot of `text`.
@@ -13904,26 +13870,27 @@ fn mail_snapshot(id: &str, text: String) -> atem_client::session::host_work::Con
     }
 }
 
-/// `mail_message(fields)` with three snapshots, the last sized so the
-/// Message serializes to exactly `target` bytes.
-fn mail_message_of_size(
-    fields: &MailFields,
-    target: usize,
-) -> atem_client::session::messages::Message {
-    let build = |last: usize| {
-        let mut m = mail_message(fields);
-        m.context = vec![
+/// `mail_request` with three snapshots, the last sized so the plaintext is
+/// exactly `target` bytes, and those bytes.
+fn mail_request_of_size(target: usize) -> (ItemRequest, String) {
+    let build = |last: usize| ItemRequest {
+        context: vec![
             mail_snapshot("ctx-0", "a".repeat(80 * 1024)),
             mail_snapshot("ctx-1", "b".repeat(80 * 1024)),
             mail_snapshot("ctx-2", "c".repeat(last)),
-        ];
-        m
+        ],
+        ..mail_request()
     };
-    let len = |m: &atem_client::session::messages::Message| serde_json::to_vec(m).unwrap().len();
-    let probe = 80 * 1024;
-    let m = build(probe + target - len(&build(probe)));
-    assert_eq!(len(&m), target);
-    m
+    let text = |r: &ItemRequest| {
+        let mut v = serde_json::to_value(r).unwrap();
+        v["kind"] = "request".into();
+        jcs(&v).unwrap()
+    };
+    let probe = 40 * 1024;
+    let request = build(probe + target - text(&build(probe)).len());
+    let text = text(&request);
+    assert_eq!(text.len(), target);
+    (request, text)
 }
 
 /// A submitted reply to `task` (`dropped`: the host no longer keeps its
@@ -13944,7 +13911,7 @@ fn mail_reply(task: &str, dropped: bool) -> atem_client::session::host_work::Res
 
 /// The host-envelope vectors file, as `write_host_envelope_vectors` writes it.
 fn host_envelope_vectors(book: &Book) -> Value {
-    use atem_client::session::messages::{Delivery, RecipientReceipt};
+    use atem_client::host_mail::status::{Delivery, RecipientReceipt};
     let mut g = MailVectors::new(book);
     let b = MAIL_B;
     let on_b =
@@ -14077,114 +14044,81 @@ fn host_envelope_vectors(book: &Book) -> Value {
     // Envelopes from host-a to host-b, sealed to host-b-enc-1, signed at B's
     // head (but where the point is another).
     let ab = |g: &MailVectors, label: &str| g.fields(label, MAIL_A1, MAIL_B1, "host-b-enc-1", &b);
-    let task = mail_id("task");
-    let cancel = |task: &str| EnvelopePlain::Cancel {
-        task_id: task.into(),
-    };
+    let task = mail_id("request");
+    let cancel = |id: &str| EnvelopePlain::Cancel { id: id.into() };
     let f = ab(&g, "request");
-    let request = MailPlain::Envelope(EnvelopePlain::Request {
-        message: mail_message(&f),
-    });
     g.seal(
         "request",
-        "a request: a host-work-v1 §5 Message from host:host-a, a notice for host-b",
+        "a request: a task of host-a's for any agent of the project on host-b",
         f,
-        request,
+        MailPlain::Envelope(EnvelopePlain::Request(mail_request())),
+        "host-b-enc-1",
+    );
+    let f = ab(&g, "request_to_a_session");
+    g.seal(
+        "request_to_a_session",
+        "a request narrowed to one repo and one session, from a session of host-a's, with a context snapshot",
+        f,
+        MailPlain::Envelope(EnvelopePlain::Request(ItemRequest {
+            target: SealedTarget {
+                repo: Some("github.com/acme/api".into()),
+                session: Some("ses-ab23cd45ef67".into()),
+            },
+            from_session: Some("ses-abcdefghijkl".into()),
+            context: vec![mail_snapshot("ctx-0", "The contract.".into())],
+            ..mail_request()
+        })),
+        "host-b-enc-1",
+    );
+    let message = |mut f: MailFields| {
+        f.item.as_mut().unwrap().kind = Kind::Message;
+        f
+    };
+    let f = message(ab(&g, "message"));
+    g.seal(
+        "message",
+        "a message's request, answering another message",
+        f,
+        MailPlain::Envelope(EnvelopePlain::Request(ItemRequest {
+            reply_to: Some(mail_id("another message")),
+            ..mail_request()
+        })),
         "host-b-enc-1",
     );
     let f = ab(&g, "cancel");
     g.seal(
         "cancel",
-        "a cancel of the request's task",
+        "a cancel of the request's task: a fresh id of its own, the task's kind and project",
         f,
         MailPlain::Envelope(cancel(&task)),
         "host-b-enc-1",
     );
-    let f = ab(&g, "complete");
-    let complete = EnvelopePlain::Complete {
-        task_id: task.clone(),
-        result: mail_snapshot("ctx-result", "The contract reads well.".into()),
-    };
-    g.seal(
-        "complete",
-        "a complete of the request's task with a result snapshot",
-        f,
-        MailPlain::Envelope(complete),
-        "host-b-enc-1",
-    );
-    // A complete naming the reply the sending host got back: a `result`
-    // snapshot whose id is the task's own `result:<result_id>` (Atem's
-    // reading, for Astation); one naming another task's reply is refused.
-    let f = ab(&g, "complete_names_reply");
-    let complete = EnvelopePlain::Complete {
-        task_id: task.clone(),
-        result: mail_naming(&task),
-    };
-    g.seal(
-        "complete_names_reply",
-        "a complete of the request's task naming the reply it got back: a result snapshot whose id is the task's own result:<result_id>",
-        f,
-        MailPlain::Envelope(complete),
-        "host-b-enc-1",
-    );
-    let f = ab(&g, "complete_names_another_reply");
-    let text = jcs(&serde_json::json!({
-        "kind": "complete",
-        "result": serde_json::to_value(mail_naming(&mail_id("another task"))).unwrap(),
-        "task_id": task,
-    }))
-    .unwrap();
-    g.seal_raw(
-        "complete_names_another_reply",
-        "a complete of the request's task whose result snapshot names another task's reply; no builder seals it",
-        MailKind::Envelope,
-        f,
-        text.as_bytes(),
-        "host-b-enc-1",
-    );
-    // A `result` snapshot carrying the reply's text, not its naming
-    // (review L2): refused too.
-    let f = ab(&g, "complete_copies_the_reply");
-    let mut copied = mail_naming(&task);
-    copied.text = "Done: the client uses /v2/orders".into();
-    copied.digest = atem_client::session::host_work::digest(copied.text.as_bytes());
-    let text = jcs(&serde_json::json!({
-        "kind": "complete",
-        "result": serde_json::to_value(&copied).unwrap(),
-        "task_id": task,
-    }))
-    .unwrap();
-    g.seal_raw(
-        "complete_copies_the_reply",
-        "a complete whose result snapshot has the task's reply id but copies the reply's text instead of naming it; no builder seals it",
-        MailKind::Envelope,
-        f,
-        text.as_bytes(),
-        "host-b-enc-1",
-    );
-    let f = ab(&g, "request_max");
-    let message = mail_message_of_size(&f, 240 * 1024);
+    let f = message(ab(&g, "request_max"));
+    let (request, _) = mail_request_of_size(240 * 1024);
     g.seal(
         "request_max",
-        "a request whose Message is 245,760 bytes, host-work v1's bound: its plaintext is 29 bytes more, 245,789, and the sealed object fits a 512 KiB mailbox call",
+        "a message's request of 245,760 bytes, the plaintext's bound: the sealed object fits a 512 KiB mailbox call",
         f,
-        MailPlain::Envelope(EnvelopePlain::Request { message }),
+        MailPlain::Envelope(EnvelopePlain::Request(request)),
         "host-b-enc-1",
     );
-    let f = ab(&g, "request_over");
-    let message = mail_message_of_size(&f, 240 * 1024 + 1);
-    let plaintext = jcs(&serde_json::json!({
-        "kind": "request",
-        "message": serde_json::to_value(&message).unwrap(),
-    }))
-    .unwrap();
-    assert_eq!(plaintext.len(), 240 * 1024 + 30);
+    let f = message(ab(&g, "request_over"));
+    let (_, text) = mail_request_of_size(240 * 1024 + 1);
     g.seal_raw(
         "request_over",
-        "a request whose Message is one byte over host-work v1's bound (plaintext 245,790 bytes); no builder seals it",
+        "a request one byte over the plaintext's bound (245,761 bytes); no builder seals it",
         MailKind::Envelope,
         f,
-        plaintext.as_bytes(),
+        text.as_bytes(),
+        "host-b-enc-1",
+    );
+    let mut f = ab(&g, "another_project");
+    f.item.as_mut().unwrap().project_id = mail_id("another project");
+    g.seal(
+        "another_project",
+        "a request naming a project the list hasn't: that another project holds both hosts isn't enough",
+        f,
+        MailPlain::Envelope(EnvelopePlain::Request(mail_request())),
         "host-b-enc-1",
     );
     let mut f = ab(&g, "pin_mismatch");
@@ -14241,49 +14175,58 @@ fn host_envelope_vectors(book: &Book) -> Value {
         MailPlain::Envelope(cancel(&task)),
         "host-b-enc-1",
     );
-    let f = ab(&g, "ids_mismatch");
-    let mut message = mail_message(&f);
-    message.message_id = mail_id("another message");
-    g.seal(
-        "ids_mismatch",
-        "a request whose Message's message_id isn't the body's id",
+    for (label, note, request) in [
+        (
+            "task_with_reply_to",
+            "a task's request with reply_to, a message's member: not a task",
+            ItemRequest {
+                reply_to: Some(mail_id("another message")),
+                ..mail_request()
+            },
+        ),
+        (
+            "task_blank_text",
+            "a task's request whose text is blank: not a task",
+            ItemRequest {
+                text: "  ".into(),
+                ..mail_request()
+            },
+        ),
+    ] {
+        let f = ab(&g, label);
+        let plain = MailPlain::Envelope(EnvelopePlain::Request(request));
+        g.seal(label, note, f, plain, "host-b-enc-1");
+    }
+    let f = ab(&g, "complete");
+    let text = jcs(&serde_json::json!({
+        "kind": "complete",
+        "result": serde_json::to_value(mail_snapshot("ctx-result", "Done.".into())).unwrap(),
+        "task_id": task,
+    }))
+    .unwrap();
+    g.seal_raw(
+        "complete",
+        "a plaintext of a kind there isn't; no builder seals it",
+        MailKind::Envelope,
         f,
-        MailPlain::Envelope(EnvelopePlain::Request { message }),
+        text.as_bytes(),
         "host-b-enc-1",
     );
-    let f = ab(&g, "attachments");
-    let mut message = mail_message(&f);
-    message.mark = Some(atem_client::session::mark::MarkTask {
-        mark_id: "mark_123".into(),
-        url: "http://localhost:3000".into(),
-        title: "Page".into(),
-        screenshot: atem_client::session::attachments::Attachment {
-            attachment_id: mail_id("screenshot"),
-            digest: atem_client::session::host_work::digest(b"png"),
-            size: 68,
-            media_type: "image/png".into(),
-        },
-        annotations: vec![],
-    });
-    g.seal(
-        "attachments",
-        "a request whose Message carries a mark (an attachment): none in this version",
+    let f = ab(&g, "target_with_a_host");
+    let mut request = serde_json::to_value(mail_request()).unwrap();
+    request["kind"] = "request".into();
+    request["target"]["host"] = "host-b".into();
+    let text = jcs(&request).unwrap();
+    g.seal_raw(
+        "target_with_a_host",
+        "a request whose target names a host: the body's recipient and project say those; no builder seals it",
+        MailKind::Envelope,
         f,
-        MailPlain::Envelope(EnvelopePlain::Request { message }),
-        "host-b-enc-1",
-    );
-    let f = ab(&g, "from_session");
-    let mut message = mail_message(&f);
-    message.from_session = Some("ses-abcdefghijkl".into());
-    g.seal(
-        "from_session",
-        "a request whose Message carries from_session (local only): not a host sender's Message",
-        f,
-        MailPlain::Envelope(EnvelopePlain::Request { message }),
+        text.as_bytes(),
         "host-b-enc-1",
     );
     let f = ab(&g, "plaintext_null");
-    let text = format!(r#"{{"kind":"cancel","note":null,"task_id":"{task}"}}"#);
+    let text = format!(r#"{{"id":"{task}","kind":"cancel","note":null}}"#);
     g.seal_raw(
         "plaintext_null",
         "a cancel plaintext holding a null member; no builder seals it",
@@ -14293,7 +14236,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "host-b-enc-1",
     );
     let f = ab(&g, "plaintext_not_canonical");
-    let text = format!(r#"{{"task_id":"{task}","kind":"cancel"}}"#);
+    let text = format!(r#"{{"kind":"cancel","id":"{task}"}}"#);
     g.seal_raw(
         "plaintext_not_canonical",
         "a cancel plaintext whose members aren't in canonical order; the builder seals only the canonical form",
@@ -14476,14 +14419,16 @@ fn host_envelope_vectors(book: &Book) -> Value {
     let status = || ResultPlain::Status {
         message_id: mail_id("request"),
         recipients: vec![RecipientReceipt {
-            recipient_id: mail_id("request recipient"),
-            delivery: Delivery::Stored {},
+            recipient_id: mail_id("request"),
+            delivery: Delivery::Refused {
+                code: "forbidden".into(),
+            },
         }],
     };
     let f = ba(&g, "status");
     g.seal(
         "status",
-        "host-b's receipt for the request: stored",
+        "host-b's receipt for the request: refused",
         f,
         MailPlain::Result(status()),
         "host-a-enc-1",
@@ -14577,17 +14522,20 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "host-a-enc-1",
     );
 
-    // A selector's status forms (host-work-v1 §11.5, "Status forms of a
-    // selector's resolution"): the contract's two examples, as host-b seals
-    // them, and two resolutions no builder seals.
-    let resolved_text = r#"{"kind":"status","message_id":"3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b","recipients":[{"delivery":{"state":"resolved","tasks":[{"detail":"waiting for a ready agent","receipt_id":"79404b10-9aa1-4764-b3a2-b76e12f0af8c","state":"queued","task_id":"80160896-4fcd-5e6e-adac-98bac5497321"}]},"recipient_id":"7c6b5a49-3827-4e16-9d05-f4e3d2c1b0a9"}]}"#;
-    let no_match_text = r#"{"kind":"status","message_id":"3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b","recipients":[{"delivery":{"state":"no_match"},"recipient_id":"7c6b5a49-3827-4e16-9d05-f4e3d2c1b0a9"}]}"#;
-    // A task its host sender completed with the reply named (host-work-v1
-    // §11.5): its `work.result` names the task's own reply; one naming
-    // another task's reply isn't a status (review L1).
-    let completed = |task: &str| {
-        let named = mail_naming(task);
-        resolved_text
+    // A task's receipts, as host-b seals them, and statuses no builder
+    // seals.
+    let queued = format!(
+        r#"{{"kind":"status","message_id":"{task}","recipients":[{{"delivery":{{"state":"work","work":{{"detail":"waiting for a ready agent","receipt_id":"79404b10-9aa1-4764-b3a2-b76e12f0af8c","state":"queued","task_id":"{task}"}}}},"recipient_id":"{task}"}}]}}"#
+    );
+    // A completed task's `work.result` names the task's own reply; one
+    // naming another task's isn't a status.
+    let completed = |named_task: &str| {
+        let reply = atem_client::session::host_work::digest(b"Done: the client uses /v2/orders");
+        let named = atem_client::session::host_work::ContextSnapshot::naming_reply(
+            named_task,
+            Some(&reply),
+        );
+        queued
             .replace("waiting for a ready agent", "explicit correlated result published")
             .replace(
                 r#""receipt_id":"79404b10-9aa1-4764-b3a2-b76e12f0af8c","#,
@@ -14598,23 +14546,17 @@ fn host_envelope_vectors(book: &Book) -> Value {
             )
             .replace(r#""state":"queued""#, r#""state":"completed""#)
     };
-    let completed_text = completed("80160896-4fcd-5e6e-adac-98bac5497321");
-    let completed_other = completed(&mail_id("another task"));
+    let another = mail_id("another task");
     for (label, text, note) in [
         (
+            "status_work",
+            queued.clone(),
+            "host-b's status of the request's task: one recipient, whose id is the item's",
+        ),
+        (
             "status_completed_names_reply",
-            completed_text.as_str(),
-            "host-b's status of a select task its sender completed naming the reply: the work result's reference is the task's own reply (kind result, id result:<result_id>)",
-        ),
-        (
-            "status_resolved",
-            resolved_text,
-            "host-b's status for a select recipient it resolved: one task, named by its selector task id UUIDv5(NAMESPACE_OID, json([message_id, recipient_id, session_id])) of session ses-ab23cd45ef67 (host-work-v1 §11.5's example)",
-        ),
-        (
-            "status_no_match",
-            no_match_text,
-            "host-b's status for a select recipient whose selectors matched no agent it would take the sender's work for (host-work-v1 §11.5's example)",
+            completed(&task),
+            "host-b's status of the task completed: the work result's reference is the task's own reply (kind result, id result:<result_id>)",
         ),
     ] {
         let f = ba(&g, label);
@@ -14624,30 +14566,36 @@ fn host_envelope_vectors(book: &Book) -> Value {
     }
     for (label, text, note) in [
         (
-            "status_resolved_no_tasks",
-            resolved_text.replace(
-                r#"[{"detail":"waiting for a ready agent","receipt_id":"79404b10-9aa1-4764-b3a2-b76e12f0af8c","state":"queued","task_id":"80160896-4fcd-5e6e-adac-98bac5497321"}]"#,
-                "[]",
+            "status_another_recipient",
+            queued.replace(
+                &format!(r#""recipient_id":"{task}""#),
+                &format!(r#""recipient_id":"{another}""#),
             ),
-            "a resolution with no task (resolved holds 1 to the recipient's budget); no builder seals it",
+            "a status whose recipient isn't the item; no builder seals it",
         ),
         (
-            "status_resolved_v4_task",
-            resolved_text.replace(
-                "80160896-4fcd-5e6e-adac-98bac5497321",
-                "7c6b5a49-3827-4e16-9d05-f4e3d2c1b0a9",
+            "status_stored",
+            format!(
+                r#"{{"kind":"status","message_id":"{task}","recipients":[{{"delivery":{{"state":"stored"}},"recipient_id":"{task}"}}]}}"#
             ),
-            "a resolution whose task is named by the recipient's own UUID v4 id, not a selector task id; no builder seals it",
+            "a status in a state no item has; no builder seals it",
         ),
         (
             "status_completed_names_another_reply",
-            completed_other,
+            completed(&another),
             "a completed task whose work result's reference names another task's reply; no builder seals it",
         ),
     ] {
         assert!(ResultPlain::parse(text.as_bytes()).is_err(), "{label}");
         let f = ba(&g, label);
-        g.seal_raw(label, note, MailKind::Result, f, text.as_bytes(), "host-a-enc-1");
+        g.seal_raw(
+            label,
+            note,
+            MailKind::Result,
+            f,
+            text.as_bytes(),
+            "host-a-enc-1",
+        );
     }
 
     // The verdicts. Envelopes: host-b at generation 1 with its key.
@@ -14662,8 +14610,8 @@ fn host_envelope_vectors(book: &Book) -> Value {
     for (label, object) in [
         ("request_opens", "request"),
         ("cancel_opens", "cancel"),
-        ("complete_opens", "complete"),
-        ("complete_names_reply_opens", "complete_names_reply"),
+        ("request_to_a_session_opens", "request_to_a_session"),
+        ("message_opens", "message"),
         ("request_max_opens", "request_max"),
     ] {
         at(
@@ -14682,7 +14630,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "request_over",
         &b,
         e,
-        "the plaintext is over the request's bound",
+        "the plaintext is over its bound",
     );
     let e = g.refused("pin_mismatch", "pin_mismatch");
     at(
@@ -14867,6 +14815,15 @@ fn host_envelope_vectors(book: &Book) -> Value {
         let e = g.refused("request", "no_messaging_project");
         at(&mut g, label, "request", &on_b(&[entry]), e, note);
     }
+    let e = g.refused("another_project", "no_messaging_project");
+    at(
+        &mut g,
+        "another_project",
+        "another_project",
+        &b,
+        e,
+        "the project the envelope names isn't one of the list's, though Mail holds both hosts",
+    );
     let e = g.refused("request", "removed_sender");
     at(
         &mut g,
@@ -15118,33 +15075,13 @@ fn host_envelope_vectors(book: &Book) -> Value {
         e,
         "more than 24 h between created_at and expires_at",
     );
-    let e = g.refused_authenticated("ids_mismatch", "plaintext_mismatch");
-    at(
-        &mut g,
-        "plaintext_ids_mismatch",
-        "ids_mismatch",
-        &b,
-        e,
-        "the plaintext's ids don't match the body's",
-    );
-    let e = g.refused_authenticated("attachments", "attachments_not_allowed");
-    at(
-        &mut g,
-        "attachments",
-        "attachments",
-        &b,
-        e,
-        "a host sender's Message carries no attachments",
-    );
-    let e = g.refused_authenticated("from_session", "invalid_message");
-    at(
-        &mut g,
-        "invalid_message",
-        "from_session",
-        &b,
-        e,
-        "not a Message a host sender may send",
-    );
+    for (label, note) in [
+        ("task_with_reply_to", "a task answers nothing"),
+        ("task_blank_text", "a task says something"),
+    ] {
+        let e = g.refused_authenticated(label, "invalid_item");
+        at(&mut g, label, label, &b, e, note);
+    }
     let e = g.refused_authenticated("plaintext_null", "plaintext_null");
     at(
         &mut g,
@@ -15154,24 +15091,16 @@ fn host_envelope_vectors(book: &Book) -> Value {
         e,
         "a null in the plaintext",
     );
-    let e = g.refused_authenticated("complete_names_another_reply", "plaintext_malformed");
-    at(
-        &mut g,
-        "complete_names_another_reply",
-        "complete_names_another_reply",
-        &b,
-        e,
-        "a result snapshot names only its own task's reply",
-    );
-    let e = g.refused_authenticated("complete_copies_the_reply", "plaintext_malformed");
-    at(
-        &mut g,
-        "complete_copies_the_reply",
-        "complete_copies_the_reply",
-        &b,
-        e,
-        "a result snapshot names the reply, never copies it",
-    );
+    for (label, note) in [
+        ("complete", "a plaintext is a request or a cancel"),
+        (
+            "target_with_a_host",
+            "a sealed target is a repo and a session, each optional",
+        ),
+    ] {
+        let e = g.refused_authenticated(label, "plaintext_malformed");
+        at(&mut g, label, label, &b, e, note);
+    }
     let e = g.refused_authenticated("plaintext_not_canonical", "plaintext_malformed");
     at(
         &mut g,
@@ -15246,12 +15175,11 @@ fn host_envelope_vectors(book: &Book) -> Value {
     }
 
     // Results: host-a's outbox row for the request went to host-b.
-    let outbox = |message_id: &str| {
+    let outbox = |item_id: &str| {
         serde_json::json!({
             "recipient": {"host_id": "host-b", "host_trust_gen": 1},
-            "message_id": message_id,
-            "cancel_complete_ids": [mail_id("cancel"), mail_id("complete")],
-            "task_ids": [&task],
+            "item_id": item_id,
+            "cancel_ids": [mail_id("cancel")],
         })
     };
     let to_a: (MailHost, &[&str]) = (MAIL_A1, &["host-a-enc-1"]);
@@ -15260,6 +15188,11 @@ fn host_envelope_vectors(book: &Book) -> Value {
         ("status_accepted", "status"),
         ("refusal_accepted", "refusal"),
         ("result_accepted", "result"),
+        ("status_work_accepted", "status_work"),
+        (
+            "status_completed_names_reply_accepted",
+            "status_completed_names_reply",
+        ),
     ] {
         g.check(
             label,
@@ -15373,57 +15306,12 @@ fn host_envelope_vectors(book: &Book) -> Value {
         Some(outbox(&request_id)),
         e,
     );
-    // The selector forms answer the row of the select message: its id, and
-    // the resolution's task as the sending host records it from the status.
-    let select_row = |task_ids: &[&str]| {
-        serde_json::json!({
-            "recipient": {"host_id": "host-b", "host_trust_gen": 1},
-            "message_id": "3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b",
-            "cancel_complete_ids": [],
-            "task_ids": task_ids,
-        })
-    };
-    let resolved_row = select_row(&["80160896-4fcd-5e6e-adac-98bac5497321"]);
-    for (label, object, note, row) in [
-        (
-            "status_resolved_accepted",
-            "status_resolved",
-            "a status carrying a select recipient's resolution: accepted; the sending host records its task ids, in order",
-            resolved_row.clone(),
-        ),
-        (
-            "status_no_match_accepted",
-            "status_no_match",
-            "a status carrying a select recipient's no_match: accepted, final for that message",
-            select_row(&[]),
-        ),
-        (
-            "status_completed_names_reply_accepted",
-            "status_completed_names_reply",
-            "a status of a task completed with its reply named: accepted",
-            resolved_row.clone(),
-        ),
-    ] {
-        g.check(
-            label,
-            note,
-            object,
-            &b,
-            to_a,
-            MAIL_NOW,
-            Some(row),
-            accepted.clone(),
-        );
-    }
     for (label, note) in [
         (
-            "status_resolved_no_tasks",
-            "resolved with no task isn't a status plaintext",
+            "status_another_recipient",
+            "a status has one recipient, the item",
         ),
-        (
-            "status_resolved_v4_task",
-            "resolved naming a task by the recipient's own id isn't a status plaintext",
-        ),
+        ("status_stored", "a task is refused or it is work"),
         (
             "status_completed_names_another_reply",
             "a work result naming another task's reply isn't a status plaintext",
@@ -15437,7 +15325,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
             &b,
             to_a,
             MAIL_NOW,
-            Some(resolved_row.clone()),
+            Some(outbox(&request_id)),
             e,
         );
     }
@@ -15452,26 +15340,23 @@ fn host_envelope_vectors(book: &Book) -> Value {
         Some(outbox(&request_id)),
         e,
     );
-    // Both checks fail: the row's resolution doesn't list the task either.
-    // The `result_id` check comes first (host-work-v1 §11.5, Atem's reading
+    // Both checks fail: the row is another item's too. The `result_id` check comes first (host-work-v1 §11.5, Atem's reading
     // agreed with Astation 2026-11-16).
-    let mut off_row = outbox(&request_id);
-    off_row["task_ids"] = serde_json::json!([mail_id("another task")]);
     let e = g.refused_authenticated("result_id_mismatch", "result_id_mismatch");
     g.check(
         "result_id_mismatch_off_the_row",
-        "a result whose reply's result_id isn't its task's, for a task the outbox row's resolution doesn't list: it fails both checks and is refused result_id_mismatch, the check that runs first (with the plaintext, before the row's)",
+        "a result whose reply's result_id isn't its task's, for another item than the outbox row's: it fails both checks and is refused result_id_mismatch, the check that runs first (with the plaintext, before the row's)",
         "result_id_mismatch",
         &b,
         to_a,
         MAIL_NOW,
-        Some(off_row),
+        Some(outbox(&mail_id("another task"))),
         e,
     );
     let e = g.refused_authenticated("status", "does_not_answer_outbox_row");
     g.check(
         "does_not_answer_outbox_row",
-        "a status for another message than the row's",
+        "a status for another item than the row's",
         "status",
         &b,
         to_a,
@@ -15495,7 +15380,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "name": "r9-vectors-host-envelope",
         "kind": "vectors",
         "requires": "r9",
-        "note": "Envelopes and results between hosts (delegated host-work II.4.2, II.4.4; host-work-v1 §11.5). Each object is {body, sig, enc, ct}: the body signed by the sender's host_key (Ed25519) over enc([\"atem-envelope-v1\" or \"atem-result-v1\", jcs(body)]); the plaintext sealed with RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD, to the recipient's host encryption key, info = enc([\"atem-envelope-seal-v1\" or \"atem-result-seal-v1\", account_id, genesis_hash (32 bytes), sender.host_id, u64(sender.host_trust_gen), recipient.host_id, u64(recipient.host_trust_gen), enc_kid, id, u64(created_at), u64(expires_at)]); sealed_hash = SHA-256(enc([enc, ct])). The sender's ephemeral is DeriveKeyPair(ikmE), ikmE = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Device lists: log L of r9-vectors-membership-log followed by `chain`, labels of `entries` (signed by dev-mac); the objects are signed at B = L + M7..M11 (head 11; M11 is the project that holds the three hosts with messaging on) unless their signed_at_head says otherwise. Two hosts may send each other mail while one live project with messaging holds both at the receiver's own head (designs/projects.md section 6): else an envelope is refused no_messaging_project and a result kept as data. Objects: `signed_with` names the r9-vectors-keys host key whose signature `sig` is; `built` objects are what seal_envelope / seal_result make from the body's fields, `sealed.plaintext` and ikmE; `sealed` gives the seal's inputs and outputs (`plaintext`, or `plaintext_bytes` and `plaintext_sha256` over 4 KiB); `sealed_from` names the object whose sealed part it carries, `edited_from` the object it is after a change made after signing. Checks: `call` (open_envelope, or accept_result with `outbox`, the sending host's row) on L + `chain`, by `receiver` (its host_id, current host_trust_gen, the keys it accepts and every key it made at that generation, `generated`; r9-vectors-keys names), at `now`; `expect` is the verdict: open or accepted (with `sender`; the plaintext is the object's), not_delivered (with `sender` and the return grant's detail as `reason`), pending (the claimed host_id and host_trust_gen), refused (before the copy is shown to be the sender's, signed and intact (step 4): `reason` and `evidence` = SHA-256(enc([jcs(body), sig, enc, ct])), enc and ct empty when absent; it claims no id) or refused_authenticated (after it: the object's id, `reason` and `sender`, the {host_id, host_trust_gen} whose key verified it; it claims the id for that sender, (sender.host_id, id)). A key in neither `keys` nor `generated` is refused enc_key_not_accepted even beyond the receiver's head, after the checks that settle at any head, the times and a known generation's signature; one in `generated` only waits there. A result's reply carries its task's result_id = UUIDv5(NAMESPACE_OID 6ba7b812-9dad-11d1-80b4-00c04fd430c8, \"result:\" + task_id) (host-work-v1 §11.5, \"result_id\"): accept_result refuses another authenticated as result_id_mismatch, after the plaintext's strict reading and before the outbox row, whatever the sender's standing (Atem's reading, host-work-v1 §11.5). A status's select recipient may carry {\"state\":\"no_match\"} or {\"state\":\"resolved\",\"tasks\":[…]} (host-work-v1 §11.5, \"Status forms of a selector's resolution\"): 1 to 32 §5 work receipts, each named by a distinct selector task id (a UUID v5), `result` omitted while null; never the recipient's own id.",
+        "note": "Envelopes and results between hosts (delegated host-work II.4.2, II.4.4; host-work-v1 §11.5). Each object is {body, sig, enc, ct}: the body signed by the sender's host_key (Ed25519) over enc([\"atem-envelope-v1\" or \"atem-result-v1\", jcs(body)]); the plaintext sealed with RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD, to the recipient's host encryption key, info = enc([\"atem-envelope-seal-v1\" or \"atem-result-seal-v1\", account_id, genesis_hash (32 bytes), sender.host_id, u64(sender.host_trust_gen), recipient.host_id, u64(recipient.host_trust_gen), enc_kid, id, u64(created_at), u64(expires_at)]); sealed_hash = SHA-256(enc([enc, ct])). The sender's ephemeral is DeriveKeyPair(ikmE), ikmE = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Device lists: log L of r9-vectors-membership-log followed by `chain`, labels of `entries` (signed by dev-mac); the objects are signed at B = L + M7..M11 (head 11; M11 is the project that holds the three hosts with messaging on) unless their signed_at_head says otherwise. An envelope's project_id must name a live project with messaging that holds both hosts at the receiver's own head, and a result's hosts share one (designs/projects.md section 6): else an envelope is refused no_messaging_project and a result kept as data. Objects: `signed_with` names the r9-vectors-keys host key whose signature `sig` is; `built` objects are what seal_envelope / seal_result make from the body's fields, `sealed.plaintext` and ikmE; `sealed` gives the seal's inputs and outputs (`plaintext`, or `plaintext_bytes` and `plaintext_sha256` over 4 KiB); `sealed_from` names the object whose sealed part it carries, `edited_from` the object it is after a change made after signing. Checks: `call` (open_envelope, or accept_result with `outbox`, the sending host's row) on L + `chain`, by `receiver` (its host_id, current host_trust_gen, the keys it accepts and every key it made at that generation, `generated`; r9-vectors-keys names), at `now`; `expect` is the verdict: open or accepted (with `sender`; the plaintext is the object's), not_delivered (with `sender` and the return grant's detail as `reason`), pending (the claimed host_id and host_trust_gen), refused (before the copy is shown to be the sender's, signed and intact (step 4): `reason` and `evidence` = SHA-256(enc([jcs(body), sig, enc, ct])), enc and ct empty when absent; it claims no id) or refused_authenticated (after it: the object's id, `reason` and `sender`, the {host_id, host_trust_gen} whose key verified it; it claims the id for that sender, (sender.host_id, id)). A key in neither `keys` nor `generated` is refused enc_key_not_accepted even beyond the receiver's head, after the checks that settle at any head, the times and a known generation's signature; one in `generated` only waits there. A result's reply carries its task's result_id = UUIDv5(NAMESPACE_OID 6ba7b812-9dad-11d1-80b4-00c04fd430c8, \"result:\" + task_id) (host-work-v1 §11.5, \"result_id\"): accept_result refuses another authenticated as result_id_mismatch, after the plaintext's strict reading and before the outbox row, whatever the sender's standing (Atem's reading, host-work-v1 §11.5). An envelope's body also names its item's kind (task or message) and project_id; its plaintext is {kind: request, target: {repo?, session?}, workflow_id, from_session?, text, context, reply_to?} or {kind: cancel, id} (designs/messages-and-tasks.md §4.1), at most 245,760 bytes: a request's body id is the item's, a cancel's its own. A status has one recipient, whose recipient_id (and its work's task_id) is the item's id, `result` omitted while null.",
         "account_id": "acct-test-1",
         "genesis_hash": g.genesis.to_hex(),
         "now": MAIL_NOW,
@@ -15774,9 +15659,8 @@ fn host_envelope() {
                         host_id: s(&o["recipient"], "host_id").into(),
                         host_trust_gen: o["recipient"]["host_trust_gen"].as_u64().unwrap(),
                     },
-                    message_id: s(o, "message_id").into(),
-                    cancel_complete_ids: strs("cancel_complete_ids"),
-                    task_ids: strs("task_ids"),
+                    item_id: s(o, "item_id").into(),
+                    cancel_ids: strs("cancel_ids"),
                 };
                 mail_result_verdict(accept_result(
                     &object,
@@ -15837,11 +15721,7 @@ fn host_envelope() {
         let task = s(&plain, "task_id");
         let mismatch =
             s(&plain["reply"], "result_id") != atem_client::session::host_work::result_id(task);
-        let off_row = !c["outbox"]["task_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t == task);
+        let off_row = c["outbox"]["item_id"] != task;
         if mismatch && off_row {
             assert_eq!(
                 c["expect"]["reason"],

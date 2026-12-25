@@ -46,8 +46,7 @@ enum BotScope {
 /// `os`, the host's own Station's gate open): its list the Mac, this host,
 /// the phone, a viewer and the bot (scoped to the rig's session and
 /// [`OTHER_SESSION`], `message`, `notify`, `prompt`, `stop` and `view`,
-/// expiring at `bot_expiry`), routes `rm` (the phone) and `rs` (the bot),
-/// and the bot covered by a feed of the host's own Station.
+/// expiring at `bot_expiry`), and the bot covered by a feed of the host's own Station.
 fn with_bot(rig: &mut LocalRig, root: &Path, os: &ManualOs, bot_expiry: u64) -> Senders {
     delegated_host(rig, root, os, bot_expiry, BotScope::Sessions, &BOT_OPS)
 }
@@ -102,22 +101,6 @@ fn delegated_host(
         BotScope::Host => log.add_service("svc-bot", &["host"], None, ops, bot_expiry),
     };
     rig.pin(&root.join("profile"), &log, "delegated host");
-    for (id, principal) in [("rm", PHONE), ("rs", BOT)] {
-        rig.bridge
-            .work
-            .config
-            .routes
-            .push(crate::runtime::host_work::Route {
-                id: id.into(),
-                revision: 1,
-                profile_id: "p".into(),
-                principals: vec![principal.into()],
-                labels: vec![],
-                paths: vec![],
-                launch: Default::default(),
-                results: false,
-            });
-    }
     fresh_manual_clock(rig, os);
     // The control feeds load as at a runtime's first pass (the standings
     // below stand in for them).
@@ -155,13 +138,11 @@ fn bot_feed() -> FeedRef {
     }
 }
 
-/// A request about a task (or a message), built when it is asked.
+/// A request about a task, built when it is asked.
 enum Q<'a> {
     Query(&'a str),
     Reply(&'a str),
     Cancel(&'a str),
-    /// `message_query` of a `message_publish` request's message.
-    Message(&'a hw::Request),
     /// `work_interrupt` (`host.delegated`, host-work-v1 §11.2).
     Interrupt(&'a str),
     /// `work_interrupt` of a task with a rollback task of this id
@@ -207,17 +188,6 @@ impl Q<'_> {
                     task_id: rollback.into(),
                 }),
             },
-            Q::Message(publish) => {
-                let hw::Request::Publish { message, .. } = publish else {
-                    unreachable!()
-                };
-                hw::Request::MessageQuery {
-                    v: 1,
-                    id,
-                    host,
-                    message_id: message.message_id.clone(),
-                }
-            }
         }
     }
 }
@@ -394,7 +364,7 @@ fn attempt_behind_the_turn(rig: &mut LocalRig, task: &str, prompt: &str) -> Stri
     let (mut binding, _) = rig
         .bridge
         .host
-        .binding_for_work(&att, &record.task.target)
+        .binding_for_work(&att, &record.attempted_at().unwrap())
         .unwrap();
     // Sent with `acquire` (its own lease, unchanged), as host-work submits.
     binding.lease_epoch = None;
@@ -588,8 +558,6 @@ fn narrowing_fails_only_uncovered_unstarted_tasks() {
         rig.bridge.start_view().gates = Gates::default();
         let second = bot_task(&mut rig, &s, "NARROW_SECOND", start + HOUR);
         let bot = s.bot.clone();
-        let (message, message_task) = message_from(&rig, BOT, "rs", "NARROW_MESSAGE", None);
-        ask_req(&mut rig, &bot, &message).unwrap();
         let phone = s.phone.clone();
         let phones = phone_task(&mut rig, &phone, "NARROW_PHONE", start + HOUR);
         blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
@@ -617,10 +585,6 @@ fn narrowing_fails_only_uncovered_unstarted_tasks() {
             status(ask(&mut rig, &bot, Q::Query(&first))).state,
             WorkState::AwaitingResult
         );
-        assert!(matches!(
-            ask(&mut rig, &bot, Q::Message(&message)),
-            Ok(ResultBody::Message { .. })
-        ));
         // The session left out.
         let out = s
             .log
@@ -632,33 +596,10 @@ fn narrowing_fails_only_uncovered_unstarted_tasks() {
         assert_eq!(settled(&rig, &second).1, details::AUTHORIZATION_NARROWED);
         assert_eq!(settled(&rig, &first).0, WorkState::AwaitingResult);
         assert_eq!(ask(&mut rig, &bot, Q::Query(&first)), forbidden());
-        assert_eq!(settled(&rig, &message_task), outcome(Event::Narrowed));
-        assert_eq!(ask(&mut rig, &bot, Q::Message(&message)), forbidden());
         let mac = s.mac.clone();
         assert_eq!(
             status(ask(&mut rig, &mac, Q::Query(&first))).state,
             WorkState::AwaitingResult
-        );
-        assert!(matches!(
-            ask(&mut rig, &mac, Q::Message(&message)),
-            Ok(ResultBody::Message { .. })
-        ));
-        // A message's tasks decide all or nothing: one on a session the
-        // grant still covers and one off it, and the message isn't the
-        // bot's to read.
-        let mut covered = stored_record(&rig, &message_task);
-        covered.task.target.session_id = OTHER_SESSION.into();
-        let left_out = stored_record(&rig, &message_task);
-        let as_bot = Sender::Remote(Box::new(bot.clone()));
-        assert_eq!(
-            rig.bridge
-                .delegated_message_caller(&as_bot, std::slice::from_ref(&covered)),
-            Ok(Caller::Sender)
-        );
-        assert_eq!(
-            rig.bridge
-                .delegated_message_caller(&as_bot, &[covered, left_out]),
-            Err(crate::runtime::delegated::authority::Refused::NotCovered)
         );
         assert_eq!(settled(&rig, &phones).0, WorkState::Blocked);
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
@@ -715,71 +656,6 @@ fn widening_and_renewal_change_nothing() {
             status(ask(&mut rig, &bot, Q::Query(&second))).state,
             WorkState::Completed
         );
-    });
-}
-
-/// VII.A test 8 ("A route change fails unstarted tasks and keeps awaiting
-/// ones"), design I.3.3, I.4.5: a new revision of the route the phone's
-/// messages were accepted through fails its unstarted task (`route changed`, the dispatch's own text) and keeps
-/// the one awaiting its result and the one of unknown outcome, which the
-/// phone still reads (a route change hides nothing from its sender), with
-/// the reply, and completes.
-#[test]
-fn route_change_fails_unstarted_keeps_awaiting_and_unknown() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let (phone, _) = delegated(&mut rig, root, &os, true);
-        let first = phone_task(&mut rig, &phone, "ROUTE_FIRST", start + HOUR);
-        through_route(&rig, &first, "rm");
-        run_awaiting(&mut rig, &first, "ROUTE_FIRST", "ROUTE_REPLY").await;
-        rig.bridge.start_view().gates = Gates::default();
-        // Of unknown outcome (its agent exited mid-turn, say).
-        let unknown = phone_task(&mut rig, &phone, "ROUTE_UNKNOWN", start + HOUR);
-        through_route(&rig, &unknown, "rm");
-        let mut record = stored_record(&rig, &unknown);
-        record.status.state = WorkState::OutcomeUnknown;
-        record.status.detail = "agent exited".into();
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .save_work(&record)
-            .unwrap();
-        let second = phone_task(&mut rig, &phone, "ROUTE_SECOND", start + HOUR);
-        through_route(&rig, &second, "rm");
-        blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
-        // The owner approves a new revision of the route.
-        let route = rig
-            .bridge
-            .work
-            .config
-            .routes
-            .iter_mut()
-            .find(|r| r.id == "rm")
-            .unwrap();
-        route.revision = 2;
-        rig.until(|r| settled(r, &second).0 == WorkState::Failed)
-            .await;
-        assert_eq!(settled(&rig, &second), outcome(Event::RouteChanged));
-        assert_eq!(settled(&rig, &second).1, details::ROUTE_CHANGED);
-        passes(&mut rig, 3);
-        assert_eq!(settled(&rig, &first).0, WorkState::AwaitingResult);
-        assert_eq!(
-            settled(&rig, &unknown),
-            (WorkState::OutcomeUnknown, "agent exited".into())
-        );
-        assert_eq!(
-            status(ask(&mut rig, &phone, Q::Query(&unknown))).state,
-            WorkState::OutcomeUnknown
-        );
-        assert_eq!(
-            reply_text(ask(&mut rig, &phone, Q::Reply(&first))),
-            "ROUTE_REPLY"
-        );
-        assert!(!input(&rig).contains("ROUTE_SECOND"));
     });
 }
 
@@ -858,16 +734,14 @@ fn removal_cancels_unstarted_sender_revoked() {
     });
 }
 
-/// VII.A test 6 ("The same holds for … a narrowing and a route change
-/// while an attempt waits `accepted`"), design I.5.5: with the bot's turn
-/// running, an attempt of the phone's and one of the bot's wait `accepted`
-/// behind it. The route of the phone's (a message's) changes and the bot's grant is narrowed
-/// off the session: each attempt is withdrawn (`withdrawn by the host`) and
-/// its task fails with the dispatch's own detail, while the turn runs; the
-/// running task goes on and completes at its end (designs/task-results.md
-/// §1.4).
+/// VII.A test 6 ("The same holds for … a narrowing … while an attempt waits
+/// `accepted`"), design I.5.5: with the bot's turn running, another attempt
+/// of its waits `accepted` behind it. The bot's grant is narrowed off the
+/// session: the attempt is withdrawn (`withdrawn by the host`) and its task
+/// fails with the dispatch's own detail, while the turn runs; the running
+/// task goes on and completes at its end (designs/task-results.md §1.4).
 #[test]
-fn attempts_waiting_accepted_settle_from_their_withdrawal() {
+fn an_attempt_waiting_accepted_settles_from_its_withdrawal() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -875,66 +749,55 @@ fn attempts_waiting_accepted_settle_from_their_withdrawal() {
         let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let running = bot_task(&mut rig, &s, "WAITING_RUNNING", start + HOUR);
         rig.until(|r| input(r).contains("WAITING_RUNNING")).await;
-        let phone = s.phone.clone();
-        let routed = phone_task(&mut rig, &phone, "WAITING_ROUTED", start + HOUR);
-        through_route(&rig, &routed, "rm");
         let narrowed = bot_task(&mut rig, &s, "WAITING_NARROWED", start + HOUR);
-        for task in [&routed, &narrowed] {
-            blocked(
-                &mut rig,
-                task,
-                "waiting for an earlier task on this session",
-            )
-            .await;
-        }
-        let routed_attempt = attempt_behind_the_turn(&mut rig, &routed, "WAITING_ROUTED");
-        let narrowed_attempt = attempt_behind_the_turn(&mut rig, &narrowed, "WAITING_NARROWED");
-        passes(&mut rig, 3);
-        assert_eq!(settled(&rig, &routed).0, WorkState::Submitted, "still live");
-        rig.bridge
-            .work
-            .config
-            .routes
-            .iter_mut()
-            .find(|r| r.id == "rm")
-            .unwrap()
-            .revision = 2;
-        let out = s.log.narrow_service(
-            "svc-bot",
-            &ServiceScope::new(["host"])
-                .sessions(Some([OTHER_SESSION]))
-                .ops(["message", "notify", "prompt"]),
-            None,
-        );
-        carry(&mut rig, &s.log, out);
-        rig.until(|r| {
-            settled(r, &routed).0 == WorkState::Failed
-                && settled(r, &narrowed).0 == WorkState::Failed
-        })
+        blocked(
+            &mut rig,
+            &narrowed,
+            "waiting for an earlier task on this session",
+        )
         .await;
+        let attempt = attempt_behind_the_turn(&mut rig, &narrowed, "WAITING_NARROWED");
+        passes(&mut rig, 3);
+        assert_eq!(
+            settled(&rig, &narrowed).0,
+            WorkState::Submitted,
+            "still live"
+        );
+        narrowed_off(&mut rig, &mut s);
+        rig.until(|r| settled(r, &narrowed).0 == WorkState::Failed)
+            .await;
         assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
-        assert_eq!(settled(&rig, &routed), outcome(Event::RouteChanged));
         assert_eq!(settled(&rig, &narrowed), outcome(Event::Narrowed));
-        for (task, attempt) in [(&routed, &routed_attempt), (&narrowed, &narrowed_attempt)] {
-            let receipt = rig.bridge.host.attempt_receipt(attempt, task).unwrap();
-            assert_eq!(
-                (receipt.state, receipt.detail.as_deref()),
-                (
-                    wire::ReceiptState::Rejected,
-                    Some(details::WITHDRAWN_BY_THE_HOST)
-                )
-            );
-            assert_eq!(
-                attempts(&rig, task),
-                [(attempt.clone(), Some("withdrawn".into()), true)]
-            );
-        }
+        let receipt = rig
+            .bridge
+            .host
+            .attempt_receipt(&attempt, &narrowed)
+            .unwrap();
+        assert_eq!(
+            (receipt.state, receipt.detail.as_deref()),
+            (
+                wire::ReceiptState::Rejected,
+                Some(details::WITHDRAWN_BY_THE_HOST)
+            )
+        );
+        assert_eq!(
+            attempts(&rig, &narrowed),
+            [(attempt.clone(), Some("withdrawn".into()), true)]
+        );
         complete(&mut rig, &running).await;
         passes(&mut rig, 5);
         assert_eq!(settled(&rig, &running).0, WorkState::Completed);
-        let text = input(&rig);
-        assert!(!text.contains("WAITING_ROUTED") && !text.contains("WAITING_NARROWED"));
+        assert!(!input(&rig).contains("WAITING_NARROWED"));
     });
+}
+
+/// The bot's grant is narrowed off the rig's session, the entry carried.
+fn narrowed_off(rig: &mut LocalRig, s: &mut Senders) {
+    let scope = ServiceScope::new(["host"])
+        .sessions(Some([OTHER_SESSION]))
+        .ops(["message", "notify", "prompt"]);
+    let out = s.log.narrow_service("svc-bot", &scope, None);
+    carry(rig, &s.log, out);
 }
 
 /// Step 4's Decision 15, design I.4.5 ("The owner"): a native member
@@ -956,17 +819,11 @@ fn owner_reads_any_task() {
             s.mac.clone(),
             s.viewer.clone(),
         );
-        let (message, _) = message_from(&rig, BOT, "rs", "OWNER_MESSAGE", None);
-        ask_req(&mut rig, &bot, &message).unwrap();
         // A task of this host's own.
-        let own = rig.message();
-        rig.publish(&own);
-        let own = own.recipients[0].recipient_id.clone();
+        let own = rig.task();
+        rig.enqueue(&own);
+        let own = own.task_id;
         for owner in [&phone, &mac] {
-            assert!(matches!(
-                ask(&mut rig, owner, Q::Message(&message)),
-                Ok(ResultBody::Message { .. })
-            ));
             assert_eq!(
                 status(ask(&mut rig, owner, Q::Query(&task))).state,
                 WorkState::AwaitingResult
@@ -981,10 +838,7 @@ fn owner_reads_any_task() {
         }
         assert_eq!(ask(&mut rig, &viewer, Q::Query(&task)), forbidden());
         // Its sender reads its own, and none of another's.
-        assert!(matches!(
-            ask(&mut rig, &bot, Q::Message(&message)),
-            Ok(ResultBody::Message { .. })
-        ));
+        assert!(ask(&mut rig, &bot, Q::Query(&task)).is_ok());
         assert_eq!(ask(&mut rig, &bot, Q::Query(&own)), forbidden());
     });
 }
@@ -1027,137 +881,6 @@ fn revoked_senders_reply_readable_by_the_owner_not_the_sender() {
             status(ask(&mut rig, &phone, Q::Query(&second))).detail,
             details::SENDER_REVOKED
         );
-    });
-}
-
-/// The phone's `message_publish` with an agent recipient on this host, its
-/// text `text` (and `mark` when given): its request and the recipient's
-/// task id.
-fn phone_message(
-    rig: &LocalRig,
-    text: &str,
-    mark: Option<atem_client::session::mark::MarkTask>,
-) -> (hw::Request, String) {
-    message_from(rig, PHONE, "rm", text, mark)
-}
-
-/// `sender`'s `message_publish` with an agent recipient on this host
-/// through `route`, its text `text` (and `mark` when given): its request and
-/// the recipient's task id.
-fn message_from(
-    rig: &LocalRig,
-    sender: &str,
-    route: &str,
-    text: &str,
-    mark: Option<atem_client::session::mark::MarkTask>,
-) -> (hw::Request, String) {
-    let mut message = rig.message();
-    message.sender = sender.into();
-    message.from_session = None;
-    message.text = text.into();
-    message.mark = mark;
-    if let Destination::Agent { route_id, .. } = &mut message.recipients[0].destination {
-        *route_id = route.into();
-    }
-    let task = message.recipients[0].recipient_id.clone();
-    let req = hw::Request::Publish {
-        v: 1,
-        id: uuid::Uuid::new_v4().to_string(),
-        host: rig.bridge.work_host(),
-        message,
-    };
-    (req, task)
-}
-
-/// A `message_publish`'s tasks (a mark task's too) go through the one engine
-/// as an enqueued one does: they get an admission record when the message is
-/// accepted, wait behind the sender's earlier task (one sender's tasks keep
-/// their order) without holding the session, and run under `host-work` with
-/// no channel of the phone's. Their message stays readable with
-/// `message_query` under the same caller rule: a route change hides nothing.
-#[test]
-fn a_messages_tasks_run_as_an_enqueued_one() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let (phone, _) = delegated(&mut rig, root, &os, false);
-        let earlier = phone_task(&mut rig, &phone, "MESSAGE_EARLIER", start + HOUR);
-        blocked(&mut rig, &earlier, details::REVOCATIONS_NOT_YET_CHECKED).await;
-        let (mut publish, task) = phone_message(&rig, "MESSAGE_TASK", None);
-        // A notice to the route's project too (a stored recipient).
-        if let hw::Request::Publish { message, .. } = &mut publish {
-            message.recipients.push(Recipient {
-                recipient_id: uuid::Uuid::new_v4().to_string(),
-                host: rig.bridge.work_host(),
-                destination: Destination::Project {
-                    route_id: "rm".into(),
-                    route_revision: 1,
-                },
-            });
-        }
-        let Ok(ResultBody::Message { message: receipt }) = as_phone(&mut rig, &phone, &publish)
-        else {
-            panic!("a message result");
-        };
-        assert!(matches!(
-            receipt.recipients[1].delivery,
-            Delivery::Stored {}
-        ));
-        assert_eq!(stored_record(&rig, &task).delegated.principal, PHONE);
-        let route = stored_record(&rig, &task).route.expect("a message's route");
-        assert_eq!((route.route_id.as_str(), route.route_revision), ("rm", 1));
-        blocked(&mut rig, &task, details::REVOCATIONS_NOT_YET_CHECKED).await;
-        local_task_runs(&mut rig, "LOCAL_PAST_THE_MESSAGE").await;
-        // A mark task, the same way.
-        let mark = atem_client::session::mark::MarkTask {
-            mark_id: "mark_1".into(),
-            url: "http://localhost:3000/".into(),
-            title: "Page".into(),
-            screenshot: atem_client::session::attachments::Attachment {
-                attachment_id: uuid::Uuid::new_v4().to_string(),
-                digest: hw::digest(b"png"),
-                size: 68,
-                media_type: "image/png".into(),
-            },
-            annotations: vec![],
-        };
-        let (marked, mark_task) = phone_message(&rig, "", Some(mark));
-        as_phone(&mut rig, &phone, &marked).unwrap();
-        let mut record = stored_record(&rig, &mark_task);
-        assert_eq!(record.delegated.principal, PHONE);
-        record.status.state = WorkState::Cancelled;
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .save_work(&record)
-            .unwrap();
-        // The gate opens: the earlier task, then the message's.
-        rig.bridge.start_view().gates.open_own_station(ORIGIN);
-        rig.until(|r| input(r).contains("MESSAGE_EARLIER")).await;
-        assert!(!input(&rig).contains("MESSAGE_TASK"));
-        complete(&mut rig, &earlier).await;
-        run(&mut rig, &task, "MESSAGE_TASK").await;
-        let text = input(&rig);
-        assert!(text.find("MESSAGE_EARLIER") < text.find("MESSAGE_TASK"));
-        let attempt = stored_record(&rig, &task).status.receipt_id;
-        let receipt = rig.bridge.host.attempt_receipt(&attempt, &task).unwrap();
-        assert_eq!(receipt.sender.as_deref(), Some(PHONE));
-        // Its notice included: judged by its tasks' rule.
-        rig.bridge
-            .work
-            .config
-            .routes
-            .iter_mut()
-            .find(|r| r.id == "rm")
-            .unwrap()
-            .revision = 2;
-        assert!(matches!(
-            ask(&mut rig, &phone, Q::Message(&publish)),
-            Ok(ResultBody::Message { .. })
-        ));
     });
 }
 

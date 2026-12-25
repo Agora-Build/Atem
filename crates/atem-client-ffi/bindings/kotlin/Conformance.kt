@@ -2416,13 +2416,15 @@ fun main(args: Array<String>) {
     fun mailFields(b: Any?) = MailFieldsData(
         b["account_id"].s(), b["genesis_hash"].s(), mailHost(b["sender"]), mailHost(b["recipient"]),
         b["recipient"]["enc_kid"].s(), b["id"].s(), b["created_at"].l().toULong(), b["expires_at"].l().toULong(),
-        LogHead(b["signed_at_head"]["seq"].l().toULong(), b["signed_at_head"]["hash"].s()))
+        LogHead(b["signed_at_head"]["seq"].l().toULong(), b["signed_at_head"]["hash"].s()),
+        // An envelope's item; a result has none.
+        b["kind"]?.let { MailItemData(if (it == "task") ItemKind.TASK else ItemKind.MESSAGE, b["project_id"].s()) })
     // The keys it accepts, and every key it made (`generated`), by their key ids.
     fun mailRecipient(r: Any?) = MailRecipientData(
         r["host_id"].s(), r["host_trust_gen"].l().toULong(), r["keys"].arr().map { MailKeyData(it.s(), encKid(encKey(it.s()))) },
         r["generated"].arr().map { encKid(encKey(it.s())) })
     fun mailOutbox(o: Any?) = MailOutboxData(
-        mailHost(o["recipient"]), o["message_id"].s(), o["cancel_complete_ids"].arr().map { it.s() }, o["task_ids"].arr().map { it.s() })
+        mailHost(o["recipient"]), o["item_id"].s(), o["cancel_ids"].arr().map { it.s() })
     fun sha256(text: String) = hex(java.security.MessageDigest.getInstance("SHA-256").digest(utf8(text)))
     // A verdict as `expect` writes it; an open's plaintext against the object's.
     fun mailExpect(c: Any?, verdict: Map<String, Any?>, plain: String?) {
@@ -2607,8 +2609,7 @@ fun main(args: Array<String>) {
         val taskId = v["task_id"].s()
         return when (v["kind"].s()) {
             "cancel" -> NativeStopData.Cancel(taskId)
-            "interrupt" -> NativeStopData.Interrupt(taskId, v.obj()["rollback"]?.let { it["task_id"].s() })
-            else -> NativeStopData.Complete(taskId, Json.write(v["result"]))
+            else -> NativeStopData.Interrupt(taskId, v.obj()["rollback"]?.let { it["task_id"].s() })
         }
     }
     fun toHostB() = mailRecipient(mapOf("host_id" to "host-b", "host_trust_gen" to 1L, "keys" to listOf("host-b-enc-1"), "generated" to listOf("host-b-enc-1")))
@@ -2697,7 +2698,7 @@ fun main(args: Array<String>) {
         sameBody(task, "task")
         check(utf8(task.objectJson).size > 4096) { "a task over 4 KiB" }
         eq(opened(task), NativeVerdictInfo.Open(unpadded(natObject.getValue("task")["sealed"]["plaintext"].s()), "member:dev-phone"))
-        for (label in listOf("cancel", "interrupt", "interrupt_rollback", "complete")) {
+        for (label in listOf("cancel", "interrupt", "interrupt_rollback")) {
             val text = natObject.getValue(label)["sealed"]["plaintext"].s()
             val stop = nativeMailSealStop(phone, "dev-phone/auth", natList(natB), natMail(label), natStop(text))
             sameBody(stop, label)
@@ -3416,26 +3417,23 @@ fun main(args: Array<String>) {
         val replies = requests["answers"].arr().filter {
             it["result"]["result"]["kind"] == "reply" && it["request"]["data"]["op"] == "reply_query"
         }
-        eq(replies.size, 9)
+        eq(replies.size, 7)
         for (c in replies) {
             val reply = c["result"]["result"]["reply"]
             val ok = reply == null || reply["result_id"].s() == hostWorkResultId(c["request"]["data"]["task_id"].s())
             eq(ok, c["answers"] as Boolean, c["name"].s())
         }
     }
-    // Every request case read as the core reads it (what sendJson seals):
-    // the owner's work_query, reply_query, work_interrupt and work_resolve
-    // name a host sender's selector task (its UUID v5, host-work-v1 §11.2,
-    // §11.5), read as strictly as a UUID v4; the other task ops keep a UUID
-    // v4. And every answers case correlated as the connection correlates a
+    // Every request case read as the core reads it (what sendJson seals).
+    // And every answers case correlated as the connection correlates a
     // result it reads.
-    check("host work: request vectors and result correlation (§11.2, §11.5)") {
+    check("host work: request vectors and result correlation") {
         val cases = requests["cases"].arr()
         for (c in cases) {
             val text = if (c.obj().containsKey("raw")) c["raw"].s() else Json.write(c["message"])
             eq(hostWorkRequestValid(text), c["valid"] as Boolean, c["name"].s())
         }
-        for (name in listOf("work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model")) {
+        for (name in listOf("enqueue_to_a_project", "enqueue_with_a_mark", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model")) {
             eq(cases.any { it["name"] == name && it["valid"] == true }, true, name)
         }
         // A launch without its workspace isn't sealed any more (host.workspaces).
@@ -3444,7 +3442,7 @@ fun main(args: Array<String>) {
         }
         eq(hostWorkRequestValid("not json"), false)
         val answers = requests["answers"].arr()
-        eq(answers.size, 65)
+        eq(answers.size, 60)
         for (c in answers) {
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
         }
@@ -3455,69 +3453,69 @@ fun main(args: Array<String>) {
         eq(hostWorkResultAnswers(Json.write(answering["request"]), doubled), false, "a duplicate key")
     }
 
-    // The owner's reply_query of a host sender's selector task (host-work-v1
-    // §11.2; Astation's ask, #120 comment 7082465179): the request reads and
-    // its uppercase, version 3 and variant forms don't; no reply yet and a
-    // reply in each state answer it, each with the selector task's own
+    // A reply_query of a task (host-work-v1 §4 "Reply"): the request reads
+    // and its UUID v5, uppercase, version 3 and variant forms don't; no reply
+    // yet and a reply in each state answer it, each with the task's own
     // result_id; another task's reply, the same reply to a work_query and a
     // status to the reply_query answer nothing.
-    check("host work: the owner's reply_query of a selector task (§11.2)") {
+    check("host work: a task's replies answer its reply_query (§4)") {
         fun named(list: String, name: String) =
             requests[list].arr().firstOrNull { it["name"] == name } ?: throw AssertionError("$name missing")
         for ((name, valid) in listOf(
-            "reply_query_selector_task" to true,
-            "reply_query_selector_task_upper_case" to false,
+            "reply_query" to true,
+            "reply_query_task_id_version_5" to false,
+            "reply_query_task_id_upper_case" to false,
             "reply_query_task_id_version_3" to false,
             "reply_query_task_id_variant" to false,
         )) {
             eq(named("cases", name)["valid"], valid, name)
             eq(hostWorkRequestValid(Json.write(named("cases", name)["message"])), valid, name)
         }
-        val selector = named("cases", "reply_query_selector_task")["message"]["data"]["task_id"].s()
+        val task = named("cases", "reply_query")["message"]["data"]["task_id"].s()
         for ((name, state) in listOf(
-            "null_reply_answers_its_selector_task" to null,
-            "reply_publishing_answers_its_selector_task" to "publishing",
-            "reply_submitted_answers_its_selector_task" to "submitted",
-            "reply_refused_answers_its_selector_task" to "refused",
-            "reply_dropped_answers_its_selector_task" to "submitted",
+            "null_reply_answers" to null,
+            "reply_publishing_answers_its_task" to "publishing",
+            "reply_submitted_answers_its_task" to "submitted",
+            "reply_refused_answers_its_task" to "refused",
+            "reply_dropped_answers_its_task" to "submitted",
         )) {
             val c = named("answers", name)
             eq(c["request"]["data"]["op"], "reply_query", name)
-            eq(c["request"]["data"]["task_id"], selector, name)
+            eq(c["request"]["data"]["task_id"], task, name)
             val reply = c["result"]["result"]["reply"]
             if (state == null) {
                 eq(reply, null, name)
             } else {
                 eq(reply["state"], state, name)
-                eq(reply["result_id"], hostWorkResultId(selector), name)
+                eq(reply["result_id"], hostWorkResultId(task), name)
             }
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), true, name)
         }
-        eq(named("answers", "reply_dropped_answers_its_selector_task")["result"]["result"]["reply"]["dropped"], true)
+        eq(named("answers", "reply_dropped_answers_its_task")["result"]["result"]["reply"]["dropped"], true)
         for (name in listOf(
-            "another_tasks_reply_does_not_answer_a_selector_task",
+            "reply_for_another_task_does_not_answer",
             "a_reply_does_not_answer_a_work_query",
             "a_work_status_does_not_answer_a_reply_query",
         )) {
             val c = named("answers", name)
-            eq(c["request"]["data"]["task_id"], selector, name)
+            eq(c["request"]["data"]["task_id"], task, name)
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), false, name)
         }
     }
 
     // Every reply result of the vectors (results, host-work-v1 §4 "Reply")
-    // through hostWorkResultAnswers, as the answer to the owner's reply_query
-    // of the selector task (reply_query_selector_task, whose id and host every
+    // through hostWorkResultAnswers, as the answer to the reply_query of the
+    // task (reply_query, whose id and host every
     // result names): as written, a case answers exactly when it is valid and
-    // its result_id is the selector task's (reply_submitted's and
-    // reply_dropped's name no task, so they don't); moved to the selector
+    // its result_id is the task's (reply_submitted's and
+    // reply_dropped's name no task, so they don't); moved to the
     // task's result_id (each case whose own is a lowercase UUID v5: not the two
     // about the id's form), exactly when it is valid.
-    check("host work: reply results read as the core reads them (§4, §11.2)") {
-        val request = requests["cases"].arr().first { it["name"] == "reply_query_selector_task" }["message"]
+    check("host work: reply results read as the core reads them (§4)") {
+        val request = requests["cases"].arr().first { it["name"] == "reply_query" }["message"]
         val derived = hostWorkResultId(request["data"]["task_id"].s())
         val replies = requests["results"].arr().filter { it["result"]["result"]["kind"] == "reply" }
-        eq(replies.size, 15)
+        eq(replies.size, 13)
         val lowercaseV5 = Regex("[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
         var moved = 0
         for (c in replies) {
@@ -3527,11 +3525,11 @@ fun main(args: Array<String>) {
             if (lowercaseV5.matches(id)) {
                 val text = Json.write(c["result"]).replace("\"result_id\":\"$id\"", "\"result_id\":\"$derived\"")
                 eq(text.contains("\"result_id\":\"$derived\""), true, c["name"].s())
-                eq(hostWorkResultAnswers(Json.write(request), text), valid, "${c["name"].s()}: as the selector task's")
+                eq(hostWorkResultAnswers(Json.write(request), text), valid, "${c["name"].s()}: as the task's")
                 moved++
             }
         }
-        eq(moved, 13)
+        eq(moved, 11)
     }
 
     // Every work result of the vectors (results, host-work-v1 §4 "Status")
@@ -3539,7 +3537,7 @@ fun main(args: Array<String>) {
     // own task (work_query, whose id and host every result names, with the
     // result's task_id): it answers exactly when it is valid. Among them a
     // completed status whose result is the snapshot naming its task's own
-    // reply, with the reply's digest and without, a selector task's too
+    // reply, with the reply's digest and without
     // (designs/task-results.md §1.2, agreed with Astation, #120 7689758065),
     // and every other result snapshot refused.
     check("host work: work results read as the core reads them (task results)") {
@@ -3548,7 +3546,7 @@ fun main(args: Array<String>) {
         val asked = "\"task_id\":\"22222222-2222-4222-8222-222222222222\""
         eq(query.contains(asked), true, "work_query's task")
         val works = requests["results"].arr().filter { it["result"]["result"]["kind"] == "work" }
-        eq(works.size, 48)
+        eq(works.size, 46)
         var naming = 0
         for (c in works) {
             val valid = c["valid"] as Boolean
@@ -3558,7 +3556,7 @@ fun main(args: Array<String>) {
             val result = work["result"]
             if (valid && result != null && result["kind"] == "result") naming++
         }
-        eq(naming, 5)
+        eq(naming, 4)
         for (name in listOf("work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version")) {
             eq(works.any { it["name"] == name && it["valid"] == false }, true, name)
         }
@@ -3616,7 +3614,7 @@ fun main(args: Array<String>) {
             eq(named(name)["valid"], false, name)
         }
         val gates = requests["gates"].arr()
-        eq(gates.size, 11)
+        eq(gates.size, 9)
         for (g in gates) {
             val features = g["features"].arr().map { it.s() }
             eq(hostWorkRequestAvailable(Json.write(named(g["request"].s())["message"]), features), g["available"] as Boolean, g["name"].s())

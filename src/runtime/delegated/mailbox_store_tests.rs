@@ -158,9 +158,11 @@ fn the_inbox_names_its_senders_durably() {
 
 // ------------------------------------------------- the objects' decisions
 
-use crate::session_protocol::membership::r9log::{TestLog, secret};
+use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
 use atem_client::host_mail::receive::reason;
-use atem_client::host_mail::{EnvelopePlain, HostRef, MailFields, Recipient, seal_envelope};
+use atem_client::host_mail::{
+    EnvelopePlain, HostRef, MailFields, MailItem, Recipient, seal_envelope,
+};
 use atem_client::membership::Head;
 use atem_client::{KeyId, KeyProvider, PublicKey, SignedObject, SoftwareKeys};
 
@@ -252,11 +254,15 @@ impl Mail {
             created_at: now_ms() - 1_000,
             expires_at,
             signed_at_head: head,
+            item: Some(MailItem {
+                kind: atem_client::session::items::Kind::Task,
+                project_id: project_id("mail"),
+            }),
         }
     }
 
     fn seal(&self, fields: &MailFields) -> SignedObject {
-        let plain = EnvelopePlain::Cancel { task_id: uuid() };
+        let plain = EnvelopePlain::Cancel { id: uuid() };
         seal_envelope(
             &self.sender,
             &KeyId::new("host-b"),
@@ -613,7 +619,7 @@ fn a_waiting_object_is_judged_again_when_the_list_advances() {
         &sender,
         &KeyId::new("host-b"),
         &fields,
-        &EnvelopePlain::Cancel { task_id: uuid() },
+        &EnvelopePlain::Cancel { id: uuid() },
         &mail.enc_pub,
     )
     .unwrap();
@@ -661,7 +667,7 @@ fn waiting_from_c(mail: &mut Mail) -> (SignedObject, atem_client::membership::Me
         &sender,
         &KeyId::new("host-c"),
         &fields,
-        &EnvelopePlain::Cancel { task_id: uuid() },
+        &EnvelopePlain::Cancel { id: uuid() },
         &mail.enc_pub,
     )
     .unwrap();
@@ -896,7 +902,8 @@ fn a_result_is_kept_and_marked_done() {
     let mail = Mail::new();
     let mut b = Box::new();
     let result = |mail: &Mail| {
-        let fields = mail.fields("host-b", mail.log.log.head(), now_ms() + HOUR);
+        let mut fields = mail.fields("host-b", mail.log.log.head(), now_ms() + HOUR);
+        fields.item = None;
         let plain = ResultPlain::Refusal {
             object_id: uuid(),
             refused: "invalid_request".into(),
@@ -950,7 +957,8 @@ fn a_result_is_kept_and_marked_done() {
 /// A result from `sender` (claimed: kept results aren't verified here).
 fn result_from(mail: &Mail, sender: &str) -> SignedObject {
     use atem_client::host_mail::{ResultPlain, seal_result};
-    let fields = mail.fields(sender, mail.log.log.head(), now_ms() + HOUR);
+    let mut fields = mail.fields(sender, mail.log.log.head(), now_ms() + HOUR);
+    fields.item = None;
     let plain = ResultPlain::Refusal {
         object_id: uuid(),
         refused: "invalid_request".into(),
@@ -1073,7 +1081,7 @@ fn one_sender_filling_its_share_doesnt_block_another() {
         &c,
         &KeyId::new("host-c"),
         &fields,
-        &EnvelopePlain::Cancel { task_id: uuid() },
+        &EnvelopePlain::Cancel { id: uuid() },
         &mail.enc_pub,
     )
     .unwrap();
@@ -1269,7 +1277,7 @@ fn the_inbox_total_holds_every_sender() {
         &c,
         &KeyId::new("host-c"),
         &fields,
-        &EnvelopePlain::Cancel { task_id: uuid() },
+        &EnvelopePlain::Cancel { id: uuid() },
         &mail.enc_pub,
     )
     .unwrap();
@@ -1519,7 +1527,7 @@ fn a_skip_left_again_on_a_reread_still_holds_the_gate() {
             &c,
             &KeyId::new("host-c"),
             &fields,
-            &EnvelopePlain::Cancel { task_id: uuid() },
+            &EnvelopePlain::Cancel { id: uuid() },
             &mail.enc_pub,
         )
         .unwrap()
@@ -1604,7 +1612,7 @@ fn a_waiting_object_that_opens_with_no_room_holds_the_gate() {
         &c,
         &KeyId::new("host-c"),
         &mail.fields("host-c", mail.log.log.head(), now_ms() + HOUR),
-        &EnvelopePlain::Cancel { task_id: uuid() },
+        &EnvelopePlain::Cancel { id: uuid() },
         &mail.enc_pub,
     )
     .unwrap();

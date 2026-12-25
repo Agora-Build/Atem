@@ -1,36 +1,33 @@
-// The owner's channel ops on a host sender's selector task (host-work-v1
-// §11.2, §11.5; design I.4.5; Astation's asks, #120 comments 7028723996 and
+// The owner's channel ops on a host sender's task (host-work-v1 §11.2,
+// §11.5; design I.4.5; Astation's asks, #120 comments 7028723996 and
 // 7082465179, the second for `reply_query`), in the bridge: the receiving
 // host of the admission tests (`sp_host`: host B with an encryption key,
-// project `build` holding both hosts with messaging on), B's `select`
-// admitted through the mailbox into a task
-// whose id is the selector's UUID v5, and the phone (a native member
-// holding `control`: the owner) asking over its channel.
-// Every other caller, and every v5 id that names no host sender's selector
-// task, is answered exactly as a missing task is. Every name here starts
-// with `oo_`.
+// project `build` holding both hosts with messaging on), B's task admitted
+// through the mailbox, and the phone (a native member holding `control`: the
+// owner) asking over its channel. Every other caller is answered exactly as
+// a missing task is. Every name here starts with `oo_`.
 
-/// B's request to this host's agents (`atem:host`, one agent), its text
-/// `text`, admitted: the message and its one task's id (the selector's).
-fn oo_admitted(rig: &mut LocalRig, host: &mut MbHost, text: &str) -> (Message, String) {
-    let mut message = ad_message(rig, vec![ad_select(&["atem:host"], 1)]);
-    message.text = text.into();
-    let object = ad_request(rig, host, &message);
+/// B's task with the text `text` admitted: the item, its id the task's.
+fn oo_admitted(rig: &mut LocalRig, host: &mut MbHost, text: &str) -> WorkTask {
+    let mut item = ad_item(rig);
+    item.prompt = text.into();
+    let object = ad_request(rig, host, &item);
     ad_deliver(rig, host, &[object]);
     ad_admit(rig);
-    let tasks = ad_tasks(rig, &message);
-    assert_eq!(tasks.len(), 1);
-    let task = tasks[0].task.task_id.clone();
-    assert_eq!(
-        task,
-        atem_client::session::select::selector_task_id(
-            &message.message_id,
-            &message.recipients[0].recipient_id,
-            rig.sid.as_str()
-        )
-    );
-    assert!(atem_client::session::wire::is_uuid_v5(&task));
-    (message, task)
+    assert!(ad_work(rig, &item).is_some());
+    item
+}
+
+/// The task `task` running on the rig's session, its turn known: the agent
+/// may reply.
+fn oo_runs(rig: &LocalRig, task: &str) -> WorkRecord {
+    let mut record = stored_record(rig, task);
+    rig.bridge.record_agent(&mut record, rig.agent());
+    record.status.state = WorkState::Submitted;
+    record.turn_id = Some("turn-1".into());
+    let store = rig.bridge.work.store.as_ref().unwrap();
+    store.save_work(&record).unwrap();
+    record
 }
 
 /// `who` sends `req` as its channel hands it to the bridge: the bytes it
@@ -109,7 +106,7 @@ fn oo_callers(rig: &mut LocalRig, host: &mut MbHost) -> OoCallers {
         "svc-oo",
         &["host"],
         None,
-        &["message", "notify", "prompt", "view"],
+        &["notify", "prompt", "view"],
         expiry,
     );
     carry(rig, &host.s.log, entry);
@@ -166,20 +163,20 @@ fn oo_answers(
 }
 
 /// The owner (the phone, a native member holding `control`) queries a host
-/// sender's selector task over its channel, and resolves it once its
+/// sender's task over its channel, and resolves it once its
 /// outcome is unknown: `failed` with the detail, `resolved{by, at}` its own
 /// principal, the alert ended, durable before the answer; the same
 /// resolution again returns the recorded status, another is
 /// `request_id_reused`; `work_query` then shows the resolver. Each answer is
-/// read by the client core's strict reader as the answer to its request (a
-/// UUID v5 task id). The status owed to B shows the task `failed`.
+/// read by the client core's strict reader as the answer to its request. The status owed to B shows the task `failed`.
 #[test]
-fn the_owner_queries_and_resolves_a_host_senders_selector_task() {
+fn the_owner_queries_and_resolves_a_host_senders_task() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let (message, task) = oo_admitted(&mut rig, &mut host, "OO_RESOLVE");
+        let item = oo_admitted(&mut rig, &mut host, "OO_RESOLVE");
+        let task = item.task_id.clone();
         let owner = host.s.phone.clone();
         let req = Q::Query(&task).request(rig.bridge.work_host());
         let queued = oo_read(&req, oo_ask(&mut rig, &owner, &req));
@@ -232,24 +229,16 @@ fn the_owner_queries_and_resolves_a_host_senders_selector_task() {
         );
         let req = Q::Query(&task).request(rig.bridge.work_host());
         assert_eq!(oo_read(&req, oo_ask(&mut rig, &owner, &req)), resolved);
-        // B's status of the message shows the task failed.
+        // B's status of the item shows the task failed.
         rig.bridge.mail_statuses();
-        let receipts = ad_receipts(&rig, &message);
-        let progress = &ad_resolved(&receipts[0])[0];
-        assert_eq!(
-            (progress.task_id.as_str(), progress.state),
-            (task.as_str(), WorkState::Failed)
-        );
+        assert_eq!(ad_progress(&rig, &item).state, WorkState::Failed);
     });
 }
 
 /// A host sender's task completed at its turn's end is stored with the
 /// result that names its reply (the reply's digest; none when the turn
-/// wrote nothing), and the owner's `work_query` of it reads and answers,
-/// by the client core's strict reader: for B's selector task (its UUID v5)
-/// and for B's agent recipient's task (the recipient's UUID v4). Readers
-/// before the reader change of designs/task-results.md §1.2 refused such
-/// a status and dropped the owner's channel.
+/// wrote nothing), and the owner's `work_query` of it reads and answers, by
+/// the client core's strict reader.
 #[test]
 fn the_owner_reads_a_host_senders_task_completed_with_the_reply_named() {
     use crate::runtime::turn_results::{REPLY_IS_THE_RESULT, WITHOUT_AN_ANSWER};
@@ -257,32 +246,13 @@ fn the_owner_reads_a_host_senders_task_completed_with_the_reply_named() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let (_, selector) = oo_admitted(&mut rig, &mut host, "OO_NAMED");
-        let here = ad_here(&rig);
-        let message = ad_message(
-            &rig,
-            vec![Destination::Agent {
-                route_id: "rh".into(),
-                route_revision: 1,
-                target: wire::Target {
-                    account_id: here.account_id.clone(),
-                    atem_device_id: here.atem_device_id.clone(),
-                    host_trust_gen: here.host_trust_gen,
-                    session_id: rig.sid.to_string(),
-                    process_gen: rig.sessions[&rig.sid].process_gen.clone(),
-                },
-            }],
-        );
-        ad_inbox_request(&rig, &message);
-        ad_admit(&mut rig);
-        let recipient = message.recipients[0].recipient_id.clone();
-        assert_eq!(ad_tasks(&rig, &message)[0].task.task_id, recipient);
-        assert!(atem_client::session::wire::is_uuid_v4(&recipient));
+        let first = oo_admitted(&mut rig, &mut host, "OO_NAMED").task_id;
+        let second = oo_admitted(&mut rig, &mut host, "OO_SILENT").task_id;
         let owner = host.s.phone.clone();
         let reply = hw::digest(b"Done: /v2/orders is live");
         for (task, named, detail) in [
-            (&selector, Some(reply.as_str()), REPLY_IS_THE_RESULT),
-            (&recipient, None, WITHOUT_AN_ANSWER),
+            (&first, Some(reply.as_str()), REPLY_IS_THE_RESULT),
+            (&second, None, WITHOUT_AN_ANSWER),
         ] {
             let result = hw::ContextSnapshot::naming_reply(task, named);
             assert!(!result.valid(), "no memory or vault snapshot");
@@ -311,25 +281,27 @@ fn the_owner_reads_a_host_senders_task_completed_with_the_reply_named() {
     });
 }
 
-/// The owner interrupts a host sender's selector task's running turn over
+/// The owner interrupts a host sender's task's running turn over
 /// its channel, as §11.2 says: before its dispatch the answer is the
 /// status with `not running` (nothing written or stored); in its turn the
 /// answer is the status as it stood, one Esc is written at once on the
 /// host's authority (no intent), and the turn ends interrupted, the task
 /// `failed` (`turn interrupted`).
 #[test]
-fn the_owner_interrupts_a_host_senders_selector_task() {
+fn the_owner_interrupts_a_host_senders_task() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let (_, task) = oo_admitted(&mut rig, &mut host, "OO_INTERRUPT");
+        let task = oo_admitted(&mut rig, &mut host, "OO_INTERRUPT").task_id;
         let owner = host.s.phone.clone();
         let before = stored_record(&rig, &task).status;
         let req = Q::Interrupt(&task).request(rig.bridge.work_host());
         let idle = oo_read(&req, oo_ask(&mut rig, &owner, &req));
         assert_eq!(idle.detail, details::NOT_RUNNING);
         assert_eq!(stored_record(&rig, &task).status, before, "nothing stored");
+        let sid = rig.sid.clone();
+        rig.joins(&sid).await;
         // Host senders' gate open for the start (this rig's passes keep no
         // Station link).
         rig.bridge.start_view().gates.set_mailbox(true);
@@ -353,30 +325,22 @@ fn the_owner_interrupts_a_host_senders_selector_task() {
     });
 }
 
-/// No disclosure (Astation's asks): a host sender's selector task is
-/// answered to every caller but the owner exactly as a task the host
-/// doesn't have (the same code, no detail, nothing read or changed), for
-/// each of the owner's ops, `reply_query` included: a native member
-/// without `control`, a service, a browser grant. And to the owner too, a
-/// UUID v5 that names no task, one that names a task whose recorded
-/// provenance isn't a host sender's selector task (the phone's own task, a
-/// `local` one, or B's task under an id its message doesn't derive). A
-/// UUID v4 behaves as before: B's v4 task (a `work_enqueue`'s shape) is the
-/// owner's to query, read the reply of, interrupt and resolve, and nobody
-/// else's.
+/// No disclosure (Astation's asks): a host sender's task is answered to
+/// every caller but the owner exactly as a task the host doesn't have (the
+/// same code, no detail, nothing read or changed), for each of the owner's
+/// ops, `reply_query` included: a native member without `control`, a
+/// service, a browser grant.
 #[test]
-fn every_other_caller_and_id_is_answered_as_a_missing_task() {
+fn every_other_caller_is_answered_as_a_missing_task() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
+        let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let (message, task) = oo_admitted(&mut rig, &mut host, "OO_HIDDEN");
+        let task = oo_admitted(&mut rig, &mut host, "OO_HIDDEN").task_id;
         let record = stored_record(&rig, &task);
         ad_set_state(&rig, &record, WorkState::OutcomeUnknown);
         let record = stored_record(&rig, &task);
         let callers = oo_callers(&mut rig, &mut host);
-        let owner = host.s.phone.clone();
         let missing = uuid::Uuid::new_v4().to_string();
         // While this host's control state isn't read, a service is `busy`
         // whatever it names (ruling T32b): the missing task's answer too.
@@ -402,225 +366,19 @@ fn every_other_caller_and_id_is_answered_as_a_missing_task() {
                 assert_eq!(oo_answers(&mut rig, who, &task), absent, "{name}");
             }
         }
-        // The owner, naming a UUID v5 of no task.
-        let nothing = atem_client::session::select::selector_task_id(
-            &uuid::Uuid::new_v4().to_string(),
-            &uuid::Uuid::new_v4().to_string(),
-            rig.sid.as_str(),
-        );
-        assert_eq!(oo_answers(&mut rig, &owner, &nothing), vec![forbidden(); 4]);
-        // The owner, naming a UUID v5 task whose recorded provenance isn't
-        // a host sender's selector task: the phone's own (queued), the
-        // runtime's `local` task, and B's under an id its message doesn't
-        // derive (another recipient's), the others of unknown outcome.
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        let mut copies = Vec::new();
-        for kind in ["member", "local", "underived"] {
-            let mut r = record.clone();
-            let id = atem_client::session::select::selector_task_id(
-                &message.message_id,
-                &uuid::Uuid::new_v4().to_string(),
-                rig.sid.as_str(),
-            );
-            r.task.task_id = id.clone();
-            r.status.task_id = id.clone();
-            r.status.state = WorkState::Queued;
-            match kind {
-                "member" => {
-                    r.principal = PHONE.into();
-                    r.delegated.principal = PHONE.into();
-                    r.delegated.sender = DelegatedSender::Native {
-                        device_id: "dev-phone".into(),
-                    };
-                }
-                "local" => {
-                    r.principal = "local".into();
-                    r.delegated = Admission::for_local(0);
-                    r.message = None;
-                }
-                _ => {}
-            }
-            assert!(store.enqueue(&r).unwrap());
-            // Of unknown outcome, but the native's: the store
-            // raises no alert for a member's task under a UUID v5 (its
-            // alert couldn't be read), so it stays queued.
-            if kind != "member" {
-                r.status.state = WorkState::OutcomeUnknown;
-                store.save_work(&r).unwrap();
-            }
-            copies.push((kind, id));
-        }
-        for (kind, id) in &copies {
-            let before = stored_record(&rig, id).status;
-            assert_eq!(
-                oo_answers(&mut rig, &owner, id),
-                vec![forbidden(); 4],
-                "{kind}"
-            );
-            assert_eq!(stored_record(&rig, id).status, before, "{kind}");
-        }
-        // Nothing of the hidden task changed for any of them.
+        // The owner, naming no task of this host's.
+        let owner = host.s.phone.clone();
+        assert_eq!(oo_answers(&mut rig, &owner, &missing), vec![forbidden(); 4]);
+        // Nothing of the hidden task changed for any of them, and it is
+        // still the owner's: the Mac's as the phone's.
         assert_eq!(stored_record(&rig, &task).status, record.status);
         assert_eq!(escs(&rig), 0);
-
-        // The v4 path as before: B's task with a UUID v4 (a `work_enqueue`
-        // task's id, rewritten as B's) is the owner's, and nobody else's.
-        let v4 = host_task(&mut rig, &host.s, "OO_V4", start + HOUR);
-        assert!(atem_client::session::wire::is_uuid_v4(&v4));
-        assert_eq!(
-            status(oo_q(&mut rig, &owner, Q::Query(&v4))),
-            stored_record(&rig, &v4).status
-        );
-        assert_eq!(
-            oo_q(&mut rig, &owner, Q::Reply(&v4)),
-            Ok(ResultBody::Reply { reply: None })
-        );
-        for who in [&callers.viewer, &callers.service, &callers.browser] {
-            assert_eq!(oo_answers(&mut rig, who, &v4), vec![forbidden(); 4]);
-        }
-        let v4_record = stored_record(&rig, &v4);
-        ad_set_state(&rig, &v4_record, WorkState::OutcomeUnknown);
-        let (req, reply) = oo_resolve(&mut rig, &callers.mac, &v4, "stopped");
+        let (req, reply) = oo_resolve(&mut rig, &callers.mac, &task, "agent exited");
         let resolved = oo_read(&req, reply);
         assert_eq!(
             (resolved.state, resolved.resolved.unwrap().by.as_str()),
             (WorkState::Failed, "member:dev-mac")
         );
-        // And the hidden task is still the owner's.
-        let (req, reply) = oo_resolve(&mut rig, &owner, &task, "agent exited");
-        assert_eq!(oo_read(&req, reply).state, WorkState::Failed);
-    });
-}
-
-/// Review L2: each condition of the provenance gate (`host_selector_task`)
-/// on its own. B's selector task copied under a message of its own, stored
-/// as admission stores one (its id derived from that message, its recipient
-/// and the session, its receipt listing it): served to the owner. Then one
-/// condition broken at a time, everything else as in that copy: the
-/// admission's sender kind (a native's, the principals still B's), the
-/// record's principal, the stored message's sender, its receipt's sender,
-/// the recipient's host (this host at another trust generation), the
-/// recipient's destination (a host notice, not a `select`), and a receipt
-/// that doesn't list the task. Each is answered as a missing task, for all
-/// four of the owner's ops, and nothing of it changes.
-#[test]
-fn the_gate_checks_each_condition_of_a_host_senders_selector_task() {
-    use atem_client::session::messages::{Delivery, Destination};
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        let (message, task) = oo_admitted(&mut rig, &mut host, "OO_GATE");
-        let record = stored_record(&rig, &task);
-        let stored = rig
-            .bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .message(&message.message_id)
-            .unwrap()
-            .unwrap();
-        let owner = host.s.phone.clone();
-        let sid = rig.sid.as_str().to_owned();
-        // A copy of B's task under a message of its own, `broken` applied
-        // to its record and message as stored: its id.
-        let copy =
-            |rig: &mut LocalRig,
-             broken: &dyn Fn(&mut WorkRecord, &mut crate::runtime::host_work::MessageRecord)|
-             -> String {
-                let mut m = stored.clone();
-                let message_id = uuid::Uuid::new_v4().to_string();
-                m.message.message_id = message_id.clone();
-                m.receipt.message_id = message_id.clone();
-                let recipient = m.message.recipients[0].recipient_id.clone();
-                let id =
-                    atem_client::session::select::selector_task_id(&message_id, &recipient, &sid);
-                let mut r = record.clone();
-                r.task.task_id = id.clone();
-                r.status.task_id = id.clone();
-                r.status.state = WorkState::Queued;
-                r.message.as_mut().unwrap().message_id = message_id.clone();
-                m.receipt.recipients[0].delivery = Delivery::Resolved {
-                    tasks: vec![(&r.status).into()],
-                };
-                broken(&mut r, &mut m);
-                let store = rig.bridge.work.store.as_ref().unwrap();
-                store
-                    .db
-                    .execute(
-                        "INSERT INTO messages(id,record) VALUES(?1,?2)",
-                        rusqlite::params![message_id, serde_json::to_string(&m).unwrap()],
-                    )
-                    .unwrap();
-                assert!(store.enqueue(&r).unwrap());
-                id
-            };
-        // The construction is right: the copy itself is the owner's.
-        let whole = copy(&mut rig, &|_, _| {});
-        assert_eq!(
-            status(oo_q(&mut rig, &owner, Q::Query(&whole))),
-            stored_record(&rig, &whole).status
-        );
-        assert_eq!(
-            oo_q(&mut rig, &owner, Q::Reply(&whole)),
-            Ok(ResultBody::Reply { reply: None })
-        );
-        type Break<'a> =
-            Box<dyn Fn(&mut WorkRecord, &mut crate::runtime::host_work::MessageRecord) + 'a>;
-        let cases: Vec<(&str, Break<'_>)> = vec![
-            (
-                "the admission's sender is a native's",
-                Box::new(|r, _| {
-                    r.delegated.sender = DelegatedSender::Native {
-                        device_id: "dev-phone".into(),
-                    }
-                }),
-            ),
-            (
-                "the record's principal is another host's",
-                Box::new(|r, _| r.principal = "host:host-x".into()),
-            ),
-            (
-                "the admission's principal is another host's",
-                Box::new(|r, _| r.delegated.principal = "host:host-x".into()),
-            ),
-            (
-                "the stored message's sender is another host",
-                Box::new(|_, m| m.message.sender = "host:host-x".into()),
-            ),
-            (
-                "the stored receipt's sender is another host",
-                Box::new(|_, m| m.receipt.sender = "host:host-x".into()),
-            ),
-            (
-                "the recipient is this host at another trust generation",
-                Box::new(|_, m| m.message.recipients[0].host.host_trust_gen = 2),
-            ),
-            (
-                "the recipient is a host notice, not a select",
-                Box::new(|_, m| m.message.recipients[0].destination = Destination::Host),
-            ),
-            (
-                "the receipt doesn't list the task",
-                Box::new(|_, m| {
-                    m.receipt.recipients[0].delivery = Delivery::Resolved {
-                        tasks: vec![(&record.status).into()],
-                    }
-                }),
-            ),
-        ];
-        for (what, broken) in &cases {
-            let id = copy(&mut rig, broken.as_ref());
-            let before = stored_record(&rig, &id).status;
-            assert_eq!(
-                oo_answers(&mut rig, &owner, &id),
-                vec![forbidden(); 4],
-                "{what}"
-            );
-            assert_eq!(stored_record(&rig, &id).status, before, "{what}");
-        }
-        assert_eq!(escs(&rig), 0);
     });
 }
 
@@ -693,48 +451,35 @@ fn oo_store(rig: &LocalRig) -> std::collections::BTreeMap<String, Vec<String>> {
 
 /// Astation's ask (#120 comment 7082465179; host-work-v1 §11.2): the owner
 /// (the phone, a native member holding `control`) reads a host sender's
-/// selector task's reply over its channel with `reply_query`, naming its
-/// UUID v5, in each state the reply goes through on this host: none yet
+/// task's reply over its channel with `reply_query`, in each state the reply goes through on this host: none yet
 /// (`null`); `publishing` (its vault context being published: no context,
 /// no time); `refused` (that publication refused); `submitted` (the agent's
 /// corrected reply, through `atem message reply`'s path); and once the task
 /// settled and its 30 days passed, `dropped` (no text, no context, the same
 /// digest). Each answer is the reply as the store holds it (`row.wire()`),
-/// its `result_id` the selector task's own, read by the client core's
+/// its `result_id` the task's own, read by the client core's
 /// strict reader as the answer to its request.
 ///
 /// It is a read: after each query (twice, the owner and the Mac, both
 /// owners) every row of the host-work store is as it was: the task, its
-/// reply, the status and result owed to B, the outbox. And the phone's
-/// `reply_query` naming a UUID v5 of no task, or B's task under an id its
-/// message doesn't derive, is answered as a missing task.
+/// reply, the status and result owed to B, the outbox.
 #[test]
-fn the_owner_reads_a_host_senders_selector_tasks_reply() {
+fn the_owner_reads_a_host_senders_tasks_reply() {
     use crate::runtime::collab::results::{self, Binding, Reply, ResultRow};
     use atem_client::session::host_work::ReplyState;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let (message, task) = oo_admitted(&mut rig, &mut host, "OO_REPLY");
-        // Its turn runs, its turn known: the agent may reply.
-        let mut record = stored_record(&rig, &task);
-        record.status.state = WorkState::Submitted;
-        record.turn_id = Some("turn-1".into());
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .save_work(&record)
-            .unwrap();
+        let task = oo_admitted(&mut rig, &mut host, "OO_REPLY").task_id;
+        oo_runs(&rig, &task);
         rig.bridge.mail_statuses();
         let owner = host.s.phone.clone();
         let callers = oo_callers(&mut rig, &mut host);
         // Each owner reads `expected`; the store is as it was after both.
         let reads = |rig: &mut LocalRig, expected: Option<&ResultRow>| {
             let before = oo_store(rig);
-            assert!(["work", "messages"].iter().all(|t| !before[*t].is_empty()));
+            assert!(!before["work"].is_empty());
             assert_eq!(before["results"].is_empty(), expected.is_none());
             for who in [&owner, &callers.mac] {
                 let read = oo_reply(rig, who, &task);
@@ -760,7 +505,7 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply() {
                 binding: Binding {
                     task_id: task.clone(),
                     session_id: rig.sid.to_string(),
-                    process_gen: record.task.target.process_gen.clone(),
+                    process_gen: rig.agent().process_gen,
                     turn_id: "turn-1".into(),
                 },
                 text: "OO_WITH_A_VAULT_ENTRY".into(),
@@ -827,39 +572,12 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply() {
             (ReplyState::Submitted, current.digest.as_str(), true)
         );
         reads(&mut rig, Some(&current));
-
-        // Still a missing task's answer for a UUID v5 of no task, or B's
-        // task under an id its message doesn't derive.
-        let nothing = atem_client::session::select::selector_task_id(
-            &uuid::Uuid::new_v4().to_string(),
-            &uuid::Uuid::new_v4().to_string(),
-            rig.sid.as_str(),
-        );
-        assert_eq!(oo_q(&mut rig, &owner, Q::Reply(&nothing)), forbidden());
-        let underived = atem_client::session::select::selector_task_id(
-            &message.message_id,
-            &uuid::Uuid::new_v4().to_string(),
-            rig.sid.as_str(),
-        );
-        let mut copy = stored_record(&rig, &task);
-        copy.task.task_id = underived.clone();
-        copy.status.task_id = underived.clone();
-        assert!(
-            rig.bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .enqueue(&copy)
-                .unwrap()
-        );
-        assert_eq!(oo_q(&mut rig, &owner, Q::Reply(&underived)), forbidden());
     });
 }
 
 /// Review L1 (Astation's "a read, not `work_complete`, cancellation or
 /// authority to resend"): the owner's `reply_query` of a host sender's
-/// selector task of unknown outcome writes nothing. The task's agent exits
+/// task of unknown outcome writes nothing. The task's agent exits
 /// in its turn: its receipt ends `outcome_unknown` (`agent exited`), the
 /// task becomes so with its alert raised and its status owed to B (sealed
 /// by the status pass). Then, in each standing such a task has, the phone
@@ -880,7 +598,10 @@ fn the_owners_reply_query_of_an_unknown_outcome_writes_nothing() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let (message, task) = oo_admitted(&mut rig, &mut host, "OO_UNKNOWN");
+        let item = oo_admitted(&mut rig, &mut host, "OO_UNKNOWN");
+        let task = item.task_id.clone();
+        let sid = rig.sid.clone();
+        rig.joins(&sid).await;
         rig.bridge.start_view().gates.set_mailbox(true);
         turn_journaled(&mut rig, &task, "OO_UNKNOWN").await;
         // Its agent exits in its turn.
@@ -962,7 +683,7 @@ fn the_owners_reply_query_of_an_unknown_outcome_writes_nothing() {
                 binding: Binding {
                     task_id: task.clone(),
                     session_id: rig.sid.to_string(),
-                    process_gen: record.task.target.process_gen.clone(),
+                    process_gen: record.process_gen().into(),
                     turn_id: record.turn_id.clone().expect("its turn"),
                 },
                 text: "OO_UNKNOWN_REPLY".into(),
@@ -1004,10 +725,6 @@ fn the_owners_reply_query_of_an_unknown_outcome_writes_nothing() {
         assert!(stored_record(&rig, &task).deadline_passed);
         reads(&mut rig, Some(&refused), "past its deadline");
         // B was told the task's outcome is unknown, once: nothing more.
-        let receipts = ad_receipts(&rig, &message);
-        assert_eq!(
-            ad_resolved(&receipts[0])[0].state,
-            WorkState::OutcomeUnknown
-        );
+        assert_eq!(ad_progress(&rig, &item).state, WorkState::OutcomeUnknown);
     });
 }

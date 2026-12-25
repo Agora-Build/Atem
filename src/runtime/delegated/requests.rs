@@ -8,7 +8,7 @@
 //! `collab_cancel`).
 use super::*;
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
-use crate::runtime::delegated::authority::{Caller, Grounds, Refused, every_caller, interaction};
+use crate::runtime::delegated::authority::{Caller, Grounds, Refused, interaction};
 use crate::runtime::delegated::resolve::{ResolveRefusal, resolve};
 use crate::runtime::delegated::start::Event;
 use crate::session_protocol::host::{Immutable, Withdrawal};
@@ -18,67 +18,6 @@ use crate::session_protocol::wire::ReceiptState;
 pub(super) use crate::runtime::delegated::start::CANCELLED_BEFORE_SUBMISSION;
 
 impl HostBridge {
-    /// A request naming a UUID v5 task (`work_query`, `reply_query`,
-    /// `work_interrupt`, `work_resolve`; host-work-v1 §11.2, §11.5;
-    /// Astation's asks, #120 comments 7028723996 and 7082465179, the second
-    /// for `reply_query`): a host sender's selector task, which the owner
-    /// manages, and whose reply it reads, from a channel. Served on only
-    /// when both hold:
-    ///
-    /// - the caller is the owner (a native member holding `control` at the
-    ///   head of the open list, under its own key), decided before the
-    ///   task is looked for, so nobody else learns whether it exists;
-    /// - the task is on this host and its recorded provenance is a host
-    ///   sender's selector task ([`host_selector_task`]).
-    ///
-    /// Anything else is answered as a task the host doesn't have
-    /// (`forbidden`, no detail), whoever asks: a v5 id grants nothing. A
-    /// UUID v4 passes untouched, its rules today's. Then the op's own path
-    /// (the owner rule of `delegated_caller`, the op's effect) runs as for
-    /// any task: `reply_query`'s a read of the reply as stored,
-    /// nothing completed, cancelled or sent again. (`work_cancel` never
-    /// names a v5: the core's reader refuses one, and the owner may not
-    /// cancel one; its arm calls this all the same.)
-    pub(super) fn selector_task_named(
-        &self,
-        a: &Sender,
-        task_id: &str,
-    ) -> Result<(), HostWorkError> {
-        if !atem_client::session::wire::is_uuid_v5(task_id) {
-            return Ok(());
-        }
-        let missing = || HostWorkError::from("forbidden");
-        let is_owner = a
-            .remote()
-            .zip(self.open_list())
-            .is_some_and(|(caller, list)| {
-                crate::runtime::delegated::authority::owner(
-                    &caller.name(),
-                    caller.key.as_bytes(),
-                    list,
-                )
-            });
-        if !is_owner {
-            return Err(missing());
-        }
-        let store = self.work.store.as_ref().ok_or("busy")?;
-        let r = store
-            .work(task_id)
-            .map_err(crate::runtime::store_busy::store_busy("work"))?
-            .ok_or_else(missing)?;
-        let message = match &r.message {
-            Some(frame) => store
-                .message(&frame.message_id)
-                .map_err(crate::runtime::store_busy::store_busy("message"))?,
-            None => None,
-        };
-        if host_selector_task(&r, message.as_ref(), &self.work_host()) {
-            Ok(())
-        } else {
-            Err(missing())
-        }
-    }
-
     /// A service sender's requests while its control standing decides
     /// them (design I.5.5 step 2, ruling T32b): `busy` while the control state can't
     /// be read (its revocation and hold are unknown: I1's answer, before
@@ -147,7 +86,7 @@ impl HostBridge {
             .unwrap_or_default();
         let now_d = self.start_view().now_d_ms.unwrap_or(0);
         let host_id = self.host.context().atem_device_id.clone();
-        let session = r.task.target.session_id.as_str();
+        let session = r.session_id();
         let project = self.task_project(r);
         rule(
             &authority.name(),
@@ -164,20 +103,6 @@ impl HostBridge {
                 project: project.as_deref(),
             },
         )
-    }
-
-    /// Who `a` is to a message whose agent recipients became the tasks `tasks`,
-    /// for `message_query` and a `message_publish` retry: the tasks' caller
-    /// rule, every one of them (the owner, or the sender with current authority
-    /// over each); why not when it may not: a refusal that stands (`forbidden`)
-    /// before one that can't be decided yet (`busy`), whatever the recipients'
-    /// order (`every_caller`, Task 32 re-review N3).
-    pub(super) fn delegated_message_caller(
-        &self,
-        a: &Sender,
-        tasks: &[WorkRecord],
-    ) -> Result<Caller, Refused> {
-        every_caller(tasks.iter().map(|t| self.delegated_caller(a, t)))
     }
 
     /// The cancel of the task `r` by its sender (`work_cancel`; design I.4.5,
@@ -242,7 +167,7 @@ impl HostBridge {
                 // The request is in the journal (`accepted`), so the
                 // withdrawal finds it by its id: these values go nowhere.
                 let immutable = Immutable {
-                    target: r.task.target.clone(),
+                    target: r.attempted_at().map_err(|_| "busy")?,
                     payload_digest: String::new(),
                     provenance: self.provenance(&r),
                 };
@@ -290,8 +215,6 @@ impl HostBridge {
         task_id: &str,
         resolution: &hw::Resolution,
     ) -> Result<ResultBody, HostWorkError> {
-        // A UUID v5: a host sender's selector task, the owner's alone.
-        self.selector_task_named(a, task_id)?;
         let r = self
             .work
             .store
@@ -321,8 +244,7 @@ impl HostBridge {
 
     /// The capacity limits on unresolved outcomes (design I.4.6,
     /// host-work-v1 §11.6 "Capacity"), for a request of `a` that would make
-    /// a new task (`work_enqueue`, `message_publish` with an agent
-    /// recipient): at 64 of its own unresolved, or 256 on the host, a remote
+    /// a new task: at 64 of its own unresolved, or 256 on the host, a remote
     /// sender is refused `busy`, `too many unresolved outcomes`, until the
     /// owner resolves some. `local` never is.
     pub(super) fn unresolved_capacity(&self, a: &Sender) -> Result<(), HostWorkError> {
@@ -339,50 +261,4 @@ impl HostBridge {
             Err(_) => Err("busy".into()),
         }
     }
-}
-
-/// Whether `r` is a host sender's selector task as this host recorded it
-/// (host-work-v1 §11.5, "The selector task id" and "On the receiving
-/// host"): from host sender `host:<host_id>` (its principal and its
-/// admission's), from the stored message `message` of that sender (the one
-/// its record names), one of whose `select` recipients for this host
-/// (`host`) resolved to it: its id is `selector_task_id` of the message,
-/// that recipient and the task's session, and the recipient's recorded
-/// receipt lists it.
-pub(super) fn host_selector_task(
-    r: &WorkRecord,
-    message: Option<&crate::runtime::host_work::MessageRecord>,
-    host: &HostTarget,
-) -> bool {
-    use atem_client::session::messages::{Delivery, Destination};
-    use atem_client::session::select::selector_task_id;
-    let (Some(frame), Some(record)) = (&r.message, message) else {
-        return false;
-    };
-    let admission = &r.delegated;
-    let crate::runtime::delegated::DelegatedSender::Host { host_id, .. } = &admission.sender else {
-        return false;
-    };
-    let principal = atem_client::host_principal::host_principal(host_id);
-    let task_id = r.task.task_id.as_str();
-    r.principal == principal
-        && admission.principal == principal
-        && r.status.task_id == task_id
-        && record.message.message_id == frame.message_id
-        && record.message.sender == principal
-        && record.receipt.sender == principal
-        && record.message.recipients.iter().any(|recipient| {
-            &recipient.host == host
-                && matches!(recipient.destination, Destination::Select { .. })
-                && selector_task_id(
-                    &frame.message_id,
-                    &recipient.recipient_id,
-                    &r.task.target.session_id,
-                ) == task_id
-                && record.receipt.recipients.iter().any(|receipt| {
-                    receipt.recipient_id == recipient.recipient_id
-                        && matches!(&receipt.delivery,
-                            Delivery::Resolved { tasks } if tasks.iter().any(|t| t.task_id == task_id))
-                })
-        })
 }
