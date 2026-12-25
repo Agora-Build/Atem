@@ -655,13 +655,17 @@ fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
     std::thread::sleep(Duration::from_millis(1_100));
     let mac = Identity::native(MAC, auth(MAC));
     let mut mac_channel = r.connect("mac-1", &rig.log, HOST, &mac).unwrap();
-    // The state dump is written at the end of the pass that welcomed the
-    // Mac; its welcome can reach this test before that.
-    rig.within("the Mac's principal in the state dump", || {
-        rig.dump()["membership"]["control_gen"]
-            .get(format!("member:{MAC}"))
-            .is_some()
-    });
+    // The state dump (debug builds only) is written at the end of the pass
+    // that welcomed the Mac; its welcome can reach this test before that.
+    // A release build writes none: the snapshot's dump parts are null
+    // before and after.
+    if cfg!(debug_assertions) {
+        rig.within("the Mac's principal in the state dump", || {
+            rig.dump()["membership"]["control_gen"]
+                .get(format!("member:{MAC}"))
+                .is_some()
+        });
+    }
     let kept = rig.kept();
     r.send_raw(
         json!({"type": "channel", "event": "close", "channel": "ph-1",
