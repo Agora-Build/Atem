@@ -550,7 +550,7 @@ aren't gated. Task 1 starts now.
 ## 5. Open questions and readings
 
 **Settled for the owner** (Atem's readings of standing decisions; the owner can revisit either):
-1. **The result's form: no opt-in.** The SDK pin with the reader change ships before a host of this build (§1.10, §4 task 1), and an older SDK drops its channel on the first such status. This follows the owner's standing rule that Atem and Astation update together, with no compatibility knobs. A per-request opt-in, like `include_workspace`, would keep old SDKs safe, but it would make the rule not the default on the wire.
+1. **The result's form: no opt-in.** The SDK pin with the reader change ships before a host of this build (§1.10, §4 task 1), and an older SDK drops its channel on the first such status. This follows the owner's standing rule that Atem and Astation update together, with no compatibility knobs. A per-request opt-in would keep old SDKs safe, but it would make the rule not the default on the wire.
 2. **Messages from natives keep routes.** A native's `message_publish` to an agent still needs a route's consent. The owner's decision of 2026-12-13 named tasks, and messages are the collaboration path, where routes still mean something.
 
 **Answered by Astation, #120 7689758065:** every reading marked above is

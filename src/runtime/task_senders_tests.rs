@@ -8,6 +8,8 @@ use atem_client::principal::BrowserGrant;
 
 /// The browser grant the phone issues for this host.
 const GRANT: &str = "aaaaaaaa-1111-4111-8111-000000000001";
+/// Another of its grants, naming a session.
+const GRANT_OUT: &str = "aaaaaaaa-1111-4111-8111-000000000002";
 /// A session id no session on the rig has.
 const NO_SESSION: &str = "ses-zzzzzzzzzzzz";
 
@@ -16,8 +18,8 @@ const NO_SESSION: &str = "ses-zzzzzzzzzzzz";
 /// (`phone`) and one with `view` only (`viewer`); services with `notify`
 /// and `prompt` scoped to the rig's session (`svc_in`) or to another
 /// (`svc_out`); a service with `notify` but no `prompt` (`svc_notify`);
-/// and a browser grant of the phone's with `notify`, `prompt` and `view`, no
-/// session named (`browser`).
+/// and browser grants of the phone's with `notify`, `prompt` and `view`, no
+/// session named (`browser`) or another one (`browser_out`).
 struct Callers {
     phone: Authority,
     viewer: Authority,
@@ -25,6 +27,7 @@ struct Callers {
     svc_out: Authority,
     svc_notify: Authority,
     browser: Authority,
+    browser_out: Authority,
 }
 
 fn callers(rig: &LocalRig) -> Callers {
@@ -39,16 +42,12 @@ fn callers(rig: &LocalRig) -> Callers {
     log.add_service("svc-out", &["host"], Some(&[NO_SESSION]), &ops, expires);
     log.add_service("svc-notify", &["host"], None, &["notify", "view"], expires);
     let wall = now().wall_ms;
-    let (grant, _) = log.grant(
-        "dev-phone",
-        GRANT,
-        "host",
-        1,
-        None,
-        &["notify", "prompt", "view"],
-        wall,
-        wall + 600_000,
-    );
+    let mut grant = |id: &str, session: Option<&str>| {
+        let ends = wall + 600_000;
+        log.grant("dev-phone", id, "host", 1, session, &ops, wall, ends)
+            .0
+    };
+    let (any, out) = (grant(GRANT, None), grant(GRANT_OUT, Some(NO_SESSION)));
     let member = |principal: Principal| {
         Authority::resolve(&log.log, &principal, None, "host", 1, &now(), &|_| false).unwrap()
     };
@@ -62,21 +61,18 @@ fn callers(rig: &LocalRig) -> Callers {
             device_id: id.into(),
         })
     };
+    let browser = |grant| {
+        let grant = BrowserGrant::parse(grant).unwrap();
+        Authority::of_grant(&grant, &log.log, "host", 1, wall, &|_| false).unwrap()
+    };
     Callers {
         phone: native("dev-phone"),
         viewer: native("dev-viewer"),
         svc_in: service("svc-in"),
         svc_out: service("svc-out"),
         svc_notify: service("svc-notify"),
-        browser: Authority::of_grant(
-            &BrowserGrant::parse(grant).unwrap(),
-            &log.log,
-            "host",
-            1,
-            wall,
-            &|_| false,
-        )
-        .unwrap(),
+        browser: browser(any),
+        browser_out: browser(out),
     }
 }
 
@@ -149,6 +145,7 @@ fn a_task_is_taken_by_its_senders_authority_alone() {
             ("viewer", &c.viewer, false),
             ("svc-out", &c.svc_out, false),
             ("svc-notify", &c.svc_notify, false),
+            ("browser-out", &c.browser_out, false),
         ] {
             let expected = if taken {
                 Ok(WorkState::Queued)
@@ -177,6 +174,11 @@ fn a_browsers_task_ends_no_later_than_its_grant() {
             ask(&mut rig, &c.browser, &late),
             Err("invalid_request".into())
         );
+        let hw::Request::Enqueue { task, .. } = &late else {
+            unreachable!()
+        };
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        assert!(store.work(&task.task_id).unwrap().is_none());
         let last = request(&rig, grant_ends, "LAST");
         assert!(ask(&mut rig, &c.browser, &last).is_ok());
         let phones = request(&rig, grant_ends + 1, "PHONE");

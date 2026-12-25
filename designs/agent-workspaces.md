@@ -117,7 +117,7 @@ pairing is the consent to launch.
 |---|---|---|
 | Who sets it | the account's manager, through Astation, signed into the device list | the host's owner, in this host's file |
 | Where it applies | every host of the account | this host only |
-| What it says | what a member or integration may ever do: a native member's role, and an integration's ops (`launch`, `notify`, `prompt`, …), sessions and projects | what this machine allows: who may give work through which route, the folders, and the repos Atem may clone |
+| What it says | what a member or integration may ever do: a native member's role, and an integration's ops (`launch`, `notify`, `prompt`, …), sessions and projects | what this machine allows: who may send messages through which route, the folders, and the repos Atem may clone |
 
 **Launching an agent, and choosing or creating its workspace.** These need
 the signed `launch` op (a native member needs the `control` role), and

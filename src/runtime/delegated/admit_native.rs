@@ -160,7 +160,7 @@ enum Decision {
     Refused { reason: String, why: String },
     /// A closed record (§3.4).
     Closed(WorkRecord),
-    /// The task admitted (§3.3 step 7).
+    /// The task admitted (§3.3 step 6).
     Task(WorkRecord),
     /// A stop of a task not here yet: kept as an early stop, or held.
     Early { task_id: String, kind: &'static str },
@@ -185,7 +185,7 @@ struct After {
     line: Option<String>,
 }
 
-/// §3.5 step 5's answer about a task's target session.
+/// §3.3 step 4's answer about a task's target session.
 enum Target {
     Ok,
     Ended,
@@ -193,7 +193,7 @@ enum Target {
     Reading,
 }
 
-/// The mailbox provenance of a task from `row` (§3.3 step 7).
+/// The mailbox provenance of a task from `row` (§3.3 step 6).
 fn provenance(row: &NativeRow) -> MailboxProvenance {
     MailboxProvenance {
         object_id: row.object_id.clone(),
@@ -737,7 +737,7 @@ impl HostBridge {
                 }
                 // Its rollback task's session's project not read yet (after a
                 // restart): it can't be checked now but will be, so the row
-                // waits, uncounted, as a task's does at step 5, never
+                // waits, uncounted, as a task's does at step 4, never
                 // settled for it before the stop's own expiry; settled, it
                 // would lose the stop's Esc too (final review M3).
                 if rollback.is_some()

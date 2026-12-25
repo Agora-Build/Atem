@@ -515,6 +515,13 @@ fn task(launch: &Value, text: &str) -> Value {
 fn enqueue(dev: &mut Dev, r: &mut Router, task: &Value) -> Value {
     dev.request(r, json!({"op":"work_enqueue","host":host(),"task":task}))
 }
+/// The fake agent's first tool call asking permission, `request`: renamed
+/// into place, since the agent polls for the name.
+fn ask_approval(fake: &std::path::Path, request: &Value) {
+    let tmp = fake.join("tmp-ask-1");
+    std::fs::write(&tmp, request.to_string()).unwrap();
+    std::fs::rename(&tmp, fake.join("ask-1.json")).unwrap();
+}
 fn notice(sender: &str, text: &str, destinations: Vec<Value>) -> Value {
     let now = r9log::host_now().wall_ms;
     json!({"message_id":uuid(),"workflow_id":uuid(),"sender":sender,
@@ -1316,7 +1323,7 @@ fn each_viewer_gets_its_own_last_message() {
     // nobody's newest message, the control holder's included.
     let ask =
         json!({"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}, "quiet": true});
-    std::fs::write(rig.fake.join("ask-1.json"), ask.to_string()).unwrap();
+    ask_approval(&rig.fake, &ask);
     control.wait(&mut r, |v| v["op"] == "approval_request");
     std::fs::write(rig.fake.join("kill-1"), "").unwrap();
     control.wait(&mut r, |v| v["op"] == "approval_closed");
@@ -3055,11 +3062,10 @@ fn notification_waits_for_approval_without_answering_or_typing_into_it() {
     // the broker opens: only then does the broker hold this one (the fake
     // agent says `asked 1` before its hook has filed the request).
     dev.send(&mut r, json!({"op":"list"}));
-    std::fs::write(
-        rig.fake.join("ask-1.json"),
-        json!({"tool_name":"Bash","tool_input":{"command":"true"}}).to_string(),
-    )
-    .unwrap();
+    ask_approval(
+        &rig.fake,
+        &json!({"tool_name":"Bash","tool_input":{"command":"true"}}),
+    );
     dev.wait(&mut r, |v| v["op"] == "approval_request");
     let t = task(&launch, "do not answer approval");
     enqueue(&mut dev, &mut r, &t);
@@ -5336,7 +5342,7 @@ fn a_force_send_is_refused_where_its_enter_would_answer_something() {
     // An approval waits.
     let ask =
         json!({"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}, "quiet": true});
-    std::fs::write(rig.fake.join("ask-1.json"), ask.to_string()).unwrap();
+    ask_approval(&rig.fake, &ask);
     mac.wait(&mut r, |v| v["op"] == "approval_request");
     std::thread::sleep(Duration::from_millis(500));
     busy(

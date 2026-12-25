@@ -1209,8 +1209,7 @@ impl HostBridge {
         }
     }
 
-    /// The admission record of a task `a` enqueues through `route_id` at
-    /// `route_revision` to `session` (design I.4.1): only a delegated
+    /// The admission record of a task `a` sends (design I.4.1): only a delegated
     /// sender's ([`HostBridge::sender_class`]); none for `local` and every
     /// v1 sender; `busy` for a service while the control state can't be
     /// checked (ruling T32b), before anything is stored.
@@ -5504,7 +5503,7 @@ principals = ["local"]
     /// Design I.4.1, Decision 13: a native member's `work_enqueue`
     /// stores its admission record with the task,
     /// durable before the reply (another connection reads it then): the
-    /// sender, its key, the route and revision, the target, the ops and
+    /// sender, its key, the target, no route, the ops and
     /// scope it held, no grant expiry (a native's authority doesn't
     /// expire) and the device list's seq. The reply is `work`, `queued`.
     /// With no gate open
@@ -5512,7 +5511,7 @@ principals = ["local"]
     /// `revocations not yet checked`, never sent on the v1 path, and its
     /// admission doesn't change.
     #[test]
-    fn admission_record_freezes_route_target_grant_and_list_seq() {
+    fn admission_record_freezes_target_grant_and_list_seq() {
         use crate::runtime::delegated::{Admission, DelegatedSender, details};
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;

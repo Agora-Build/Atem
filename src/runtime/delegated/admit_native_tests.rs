@@ -281,7 +281,7 @@ fn an_sealed(
     .to_json()
 }
 
-/// designs/offline-tasks.md §3.3 step 7, §3.6: the phone's task from its
+/// designs/offline-tasks.md §3.3 step 6, §3.6: the phone's task from its
 /// native mailbox becomes its delegated task, as its channel's
 /// `work_enqueue` of the same request would: principal `member:dev-phone`,
 /// that request's digest, an admission record built from the committed
@@ -1722,7 +1722,7 @@ fn an_interrupt_is_one_across_transports() {
 /// row stays, a failing row counted (settled only after 8 tries and a
 /// minute), nothing written and no Esc. The task's session whose launch
 /// project isn't read yet (as after a restart; final review M3): the row
-/// waits uncounted, as a task's does at step 5, so it is never settled for
+/// waits uncounted, as a task's does at step 4, so it is never settled for
 /// it (which would lose the stop's Esc too). Once each clears, the stop and
 /// its rollback go.
 #[test]

@@ -1853,15 +1853,15 @@ fn track_open_records(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The columns of a `work_waits` row, from `{r}` (a task record's JSON; a
-/// record that isn't JSON gives NULLs, due at once) for task `{t}`. A
+/// The columns of a `work_waits` row for the triggers' task `NEW`, from `r`
+/// (its record's JSON; a record that isn't JSON gives NULLs, due at once). A
 /// delegated task (one with an admission record) is due at its deadline
 /// only: no authorization expiry ends it (design I.2), and its deadline is
 /// compared with the delegated clock (`settle_due`).
-fn wait_columns(t: &str, r: &str) -> String {
-    let field = |path: &str| format!("json_extract({r},'$.{path}')");
+fn wait_columns() -> String {
+    let field = |path: &str| format!("json_extract(r,'$.{path}')");
     format!(
-        "{t}.id,{t}.state,CASE WHEN {delegated} THEN coalesce({expires},0) \
+        "NEW.id,NEW.state,CASE WHEN {delegated} THEN coalesce({expires},0) \
         ELSE min(coalesce({expires},0),coalesce({auth},{expires},0)) END,\
         {expires},{auth},{session},{principal},{gen},{route},{project},\
         {delegated}",
@@ -1922,13 +1922,9 @@ fn waiting(values: Vec<rusqlite::types::Value>) -> Option<(u64, Accepted)> {
 /// `work_waits` holds one row per task awaiting its result or of unknown
 /// outcome: when it is next due (`due_ms`: its deadline, or its sender's
 /// authorization expiry if sooner), its target session, and what it was
-/// accepted under. Triggers on `work` keep it, whoever writes the task (a
-/// v0.8.2 binary too: they change no v0.8.2 table), so the scheduling
-/// passes read these columns through their indexes and never a task's
-/// record (`Store::settle_due`, `settle_lost`, `holds_unknown_outcome`). A
-/// database without the table, or with one of another shape (no `route`
-/// column, or triggers without [`WAITS_RULE`]), gets it made anew, filled
-/// once from the records.
+/// accepted under. Triggers on `work` keep it, so the scheduling passes read
+/// these columns through their indexes and never a task's record
+/// (`Store::settle_due`, `settle_lost`, `holds_unknown_outcome`).
 ///
 /// Its `delegated` column (a task with an admission record, step 4) has
 /// its own index with the due time, so `settle_due` reads v1 rows by the
@@ -1938,30 +1934,21 @@ fn waiting(values: Vec<rusqlite::types::Value>) -> Option<(u64, Accepted)> {
 /// (`WorkRecord::deadline_passed`, design I.4.6) has no row: it is due for
 /// nothing and holds no session, so no pass reads it again.
 fn track_waits(db: &Connection) -> Result<()> {
-    let current: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_waits') WHERE name='route')
-            AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger'
-                AND name='work_waits_changed' AND instr(sql,?1)>0)",
-        [WAITS_RULE],
+    let tracked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_waits')",
+        [],
         |r| r.get(0),
     )?;
-    if current {
+    if tracked {
         return Ok(());
     }
     let waiting = "('awaiting_result','outcome_unknown')";
     let checked = "(SELECT CASE WHEN json_valid(NEW.record) THEN NEW.record ELSE '{}' END AS r)";
-    let new = wait_columns("NEW", "r");
-    let existing_record = "(CASE WHEN json_valid(w.record) THEN w.record ELSE '{}' END)";
-    let existing = wait_columns("w", existing_record);
-    let held_new = holds_a_wait("NEW.state", "r");
-    let held_existing = holds_a_wait("w.state", existing_record);
+    let new = wait_columns();
+    let held = "NOT (NEW.state='outcome_unknown' AND json_extract(r,'$.deadline_passed') IS 1)";
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(&format!(
-        "DROP TRIGGER IF EXISTS work_waits_opened;
-        DROP TRIGGER IF EXISTS work_waits_changed;
-        DROP TRIGGER IF EXISTS work_waits_deleted;
-        DROP TABLE IF EXISTS work_waits;
-        CREATE TABLE work_waits (id TEXT PRIMARY KEY, state TEXT NOT NULL, due_ms INTEGER,
+        "CREATE TABLE work_waits (id TEXT PRIMARY KEY, state TEXT NOT NULL, due_ms INTEGER,
             expires_at INTEGER, authorization_expires_at INTEGER, session_id TEXT,
             principal TEXT, control_gen INTEGER, route TEXT, project TEXT,
             delegated INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
@@ -1973,30 +1960,16 @@ fn track_waits(db: &Connection) -> Result<()> {
         END;
         CREATE TRIGGER work_waits_opened AFTER INSERT ON work
             WHEN NEW.state IN {waiting} BEGIN
-            INSERT OR REPLACE INTO work_waits SELECT {new} FROM {checked} WHERE {held_new};
+            INSERT OR REPLACE INTO work_waits SELECT {new} FROM {checked} WHERE {held};
         END;
         CREATE TRIGGER work_waits_changed AFTER UPDATE ON work BEGIN
             DELETE FROM work_waits WHERE id=OLD.id;
             INSERT INTO work_waits SELECT {new} FROM {checked}
-                WHERE NEW.state IN {waiting} AND {held_new};
-        END;
-        INSERT INTO work_waits SELECT {existing} FROM work w
-            WHERE w.state IN {waiting} AND {held_existing};"
+                WHERE NEW.state IN {waiting} AND {held};
+        END;"
     ))?;
     tx.commit()?;
     Ok(())
-}
-
-/// The record field that keeps a task out of `work_waits`
-/// (`WorkRecord::deadline_passed`), as the triggers name it: their text
-/// says whether they know the rule ([`track_waits`]).
-const WAITS_RULE: &str = "$.deadline_passed";
-
-/// Whether a task in `state` (a column) with the record `r` (JSON) has a
-/// `work_waits` row, given its state is one that waits: not a delegated
-/// task of unknown outcome whose deadline passed (design I.4.6).
-fn holds_a_wait(state: &str, r: &str) -> String {
-    format!("NOT ({state}='outcome_unknown' AND json_extract({r},'{WAITS_RULE}') IS 1)")
 }
 
 // Tests: the step of a store's replacement (`Store::replace`, and what its
@@ -4209,41 +4182,6 @@ mod tests {
         assert_eq!(store.settle_due(1_500, None).unwrap(), 2);
     }
 
-    /// The `delegated` column is additive: a store whose `work_waits` has
-    /// none (a v0.8.5 store) gets it when it opens,
-    /// filled from the records, and its triggers keep it from then on.
-    #[test]
-    fn work_waits_gains_its_delegated_column_when_a_store_opens() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        let delegated = waiting_task(&store, true, 1_500, Some(900));
-        store
-            .db
-            .execute_batch(
-                "DROP INDEX work_waits_delegated;
-                DROP TRIGGER work_waits_opened;
-                DROP TRIGGER work_waits_changed;
-                ALTER TABLE work_waits DROP COLUMN delegated;
-                UPDATE work_waits SET due_ms=900;",
-            )
-            .unwrap();
-        drop(store);
-        let store = Store::open(dir.path()).unwrap();
-        let row = |id: &str| -> (i64, i64) {
-            store
-                .db
-                .query_row(
-                    "SELECT due_ms,delegated FROM work_waits WHERE id=?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap()
-        };
-        assert_eq!(row(&delegated), (1_500, 1));
-        let v1 = waiting_task(&store, false, 1_500, Some(900));
-        assert_eq!(row(&v1), (900, 0));
-    }
-
     /// A task whose outcome is unknown (a restart in its turn, a launch of
     /// unknown outcome) expires at its deadline too: it holds its session's
     /// queue until then, never for good, and nothing is resubmitted. Its
@@ -4384,47 +4322,6 @@ mod tests {
             .query_row("SELECT record FROM work WHERE id=?1", [&v1], |r| r.get(0))
             .unwrap();
         assert!(!v1_record.contains("deadline_passed"), "{v1_record}");
-    }
-
-    /// `work_waits`' triggers change additively too: a store whose triggers
-    /// keep a row for a delegated task of unknown outcome past its deadline
-    /// (a v0.8.5 store) gets them made again when it opens, and
-    /// its rows refilled from the records, once.
-    #[test]
-    fn work_waits_triggers_without_the_deadline_rule_are_made_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        let session = crate::session::SessionId::new().to_string();
-        let id = unknown_on(&store, &session, true, 1_500);
-        assert_eq!(store.settle_due(1_000, Some(1_500)).unwrap(), 1);
-        assert!(wait_rows(&store).is_empty());
-        // The update trigger as it was: every task awaiting its result or of
-        // unknown outcome gets a row.
-        store
-            .db
-            .execute_batch(
-                "DROP TRIGGER work_waits_changed;
-                CREATE TRIGGER work_waits_changed AFTER UPDATE ON work BEGIN
-                    DELETE FROM work_waits WHERE id=OLD.id;
-                    INSERT INTO work_waits(id,state,due_ms,session_id,delegated)
-                    SELECT NEW.id,NEW.state,1500,json_extract(NEW.record,'$.task.target.session_id'),1
-                    WHERE NEW.state IN ('awaiting_result','outcome_unknown');
-                END;",
-            )
-            .unwrap();
-        store.save_work(&store.work(&id).unwrap().unwrap()).unwrap();
-        assert_eq!(wait_rows(&store), vec![id.clone()]);
-        assert!(store.holds_unknown_outcome(&session).unwrap());
-        drop(store);
-        let store = Store::open(dir.path()).unwrap();
-        assert!(wait_rows(&store).is_empty());
-        assert!(!store.holds_unknown_outcome(&session).unwrap());
-        store.save_work(&store.work(&id).unwrap().unwrap()).unwrap();
-        assert!(wait_rows(&store).is_empty());
-        // Opened again: nothing to make again.
-        drop(store);
-        let store = Store::open(dir.path()).unwrap();
-        assert!(wait_rows(&store).is_empty());
     }
 
     /// Design I.4.6 ("Capacity"), host-work-v1 §11.6: a delegated task of
@@ -5903,254 +5800,6 @@ mod tests {
                 .unwrap();
             assert_eq!(open_records(&store.db, table).unwrap(), 0, "{table}");
         }
-    }
-
-    /// A v0.8.2 `host-work.sqlite` (its five tables and rows as v0.8.2
-    /// wrote them) opens and works unchanged: its records load and answer,
-    /// a retry is deduplicated, their payloads go a day past their deadline
-    /// with every key of each record kept, and no v0.8.2 table changes but
-    /// `work`'s nullable `hint_id`, which v0.8.2's statements never name.
-    #[test]
-    fn a_v082_database_opens_and_works_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("host-work.sqlite");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap();
-        // v0.8.2's `Store::open`, statement for statement.
-        const V082_OPEN: &str = "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), host TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS launches (id TEXT PRIMARY KEY, record TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, record TEXT NOT NULL, state TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS work_state ON work(state);
-            CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, record TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS attachments (
-                owner TEXT NOT NULL, id TEXT NOT NULL, descriptor TEXT NOT NULL,
-                size INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(owner,id));";
-        let v082 = Connection::open(&path).unwrap();
-        v082.execute_batch(V082_OPEN).unwrap();
-        let (task, message, launch, upload) = (
-            "11111111-1111-4111-8111-111111111111",
-            "22222222-2222-4222-8222-222222222222",
-            "33333333-3333-4333-8333-333333333333",
-            "44444444-4444-4444-8444-444444444444",
-        );
-        let owner = digest(b"sender");
-        let target = serde_json::json!({"account_id":"account","atem_device_id":"host",
-            "host_trust_gen":1,"session_id":"ses-aaaaaaaaaaaa",
-            "process_gen":"55555555-5555-4555-8555-555555555555"});
-        let attachment = serde_json::json!({"attachment_id":upload,"digest":digest(b"png"),
-            "size":68,"media_type":"image/png"});
-        let status = serde_json::json!({"task_id":task,"receipt_id":"66666666-6666-4666-8666-666666666666",
-            "state":"completed","detail":"explicit correlated result published",
-            "result":{"kind":"vault","id":"result","version":1,"digest":digest(b"done"),"text":"done"}});
-        let work = serde_json::json!({"principal":"member:phone","attachment_owner":owner,
-            "control_gen":1,"route_id":"backend","route_revision":1,"profile_id":"backend",
-            "profile_revision":1,"project":"local:home","digest":digest(b"task"),
-            "task":{"task_id":task,"workflow_id":"77777777-7777-4777-8777-777777777777",
-                "target":target,"expires_at":100,"prompt":"build the API",
-                "context":[{"kind":"vault","id":"contract","version":1,"digest":digest(b"API"),"text":"API"}],
-                "attachments":[attachment]},
-            "status":status});
-        let sent = serde_json::json!({"message_id":message,"workflow_id":"77777777-7777-4777-8777-777777777777",
-            "sender":"member:phone","created_at":1,"expires_at":100,
-            "recipients":[{"recipient_id":task,"host":host(),
-                "destination":{"kind":"agent","route_id":"backend","route_revision":1,"target":target}}],
-            "text":"build the API","context":[]});
-        let record = serde_json::json!({"sender_key":{"kty":"test"},"message":sent,
-            "receipt":{"message_id":message,"digest":digest(b"message"),"sender":"member:phone",
-                "recipients":[{"recipient_id":task,"delivery":{"state":"work","work":{
-                    "task_id":task,"receipt_id":status["receipt_id"],"state":"queued",
-                    "detail":"waiting for a ready agent","result":null}}}]}});
-        let launched = serde_json::json!({"principal":"member:phone","profile_id":"backend",
-            "profile_revision":1,"expires_at":100,"digest":digest(b"launch"),
-            "status":{"request_id":launch,"session_id":"ses-aaaaaaaaaaaa",
-                "process_gen":target["process_gen"],"state":"started"}});
-        v082.execute(
-            "INSERT INTO identity(id,host) VALUES(1,?1)",
-            [serde_json::to_string(&host()).unwrap()],
-        )
-        .unwrap();
-        for (sql, id, value) in [
-            (
-                "INSERT INTO work(id,record,state) VALUES(?1,?2,'completed')",
-                task,
-                &work,
-            ),
-            (
-                "INSERT INTO messages(id,record) VALUES(?1,?2)",
-                message,
-                &record,
-            ),
-            (
-                "INSERT INTO launches(id,record) VALUES(?1,?2)",
-                launch,
-                &launched,
-            ),
-        ] {
-            v082.execute(sql, params![id, value.to_string()]).unwrap();
-        }
-        v082.execute(
-            "INSERT INTO attachments(owner,id,descriptor,size,bytes) VALUES(?1,?2,?3,68,x'00')",
-            params![owner, upload, attachment.to_string()],
-        )
-        .unwrap();
-        let schema = |db: &Connection| -> Vec<(String, String)> {
-            db.prepare(
-                "SELECT name,sql FROM sqlite_master WHERE name IN
-                ('identity','launches','work','work_state','messages','attachments') ORDER BY name",
-            )
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-        };
-        let before = schema(&v082);
-        assert_eq!(before.len(), 6);
-        drop(v082);
-
-        let store = Store::open(dir.path()).unwrap();
-        store.bind(&host()).unwrap();
-        // What it holds counts toward the caps until it is closed.
-        let open = |db: &Connection| -> Vec<usize> {
-            ["work", "messages", "outbox", "launches"]
-                .iter()
-                .map(|t| open_records(db, t).unwrap())
-                .collect()
-        };
-        assert_eq!(open(&store.db), [1, 1, 0, 1]);
-        let stored = store.work(task).unwrap().unwrap();
-        assert_eq!(stored.task.prompt, "build the API");
-        let receipt = store
-            .message_receipt(&store.message(message).unwrap().unwrap())
-            .unwrap();
-        assert!(matches!(&receipt.recipients[0].delivery,
-            Delivery::Work { work } if work.state == WorkState::Completed));
-        assert_eq!(
-            store.launch(launch).unwrap().unwrap().status.state,
-            LaunchState::Started
-        );
-        // A retry: the same task is the recorded one; another is refused.
-        assert!(!store.enqueue(&stored).unwrap());
-        let mut other = stored.clone();
-        other.digest = digest(b"another task");
-        assert!(store.enqueue(&other).is_err());
-        assert_eq!(
-            counts(store.drop_payloads(100 + PAYLOAD_RETENTION_MS).unwrap()),
-            (1, 1, 1)
-        );
-        // Each record keeps every key it had, but the route a task of that
-        // build named beside it; only the payloads are empty.
-        let raw = |sql: &str, id: &str| -> serde_json::Value {
-            serde_json::from_str(
-                &store
-                    .db
-                    .query_row(sql, [id], |r| r.get::<_, String>(0))
-                    .unwrap(),
-            )
-            .unwrap()
-        };
-        let mut expected = work.clone();
-        for key in [
-            "route_id",
-            "route_revision",
-            "profile_id",
-            "profile_revision",
-        ] {
-            expected.as_object_mut().unwrap().remove(key).unwrap();
-        }
-        expected["task"]["prompt"] = "".into();
-        expected["task"]["context"][0]["text"] = "".into();
-        assert_eq!(raw("SELECT record FROM work WHERE id=?1", task), expected);
-        let mut expected = record.clone();
-        expected["message"]["text"] = "".into();
-        assert_eq!(
-            raw("SELECT record FROM messages WHERE id=?1", message),
-            expected
-        );
-        assert_eq!(
-            raw("SELECT record FROM launches WHERE id=?1", launch),
-            launched
-        );
-        assert!(!store.enqueue(&stored).unwrap());
-        assert!(store.enqueue(&other).is_err());
-        assert_eq!(open(&store.db), [0, 0, 0, 0], "closed");
-        // Its tables as v0.8.2 made them, but for `work`'s added `hint_id`
-        // (designs/offline-tasks.md §4.4: a nullable column v0.8.2's own
-        // statements never name, so they work unchanged below).
-        let mut upgraded = before.clone();
-        for (name, sql) in upgraded.iter_mut() {
-            if name == "work" {
-                *sql = sql.replacen(
-                    "state TEXT NOT NULL)",
-                    "state TEXT NOT NULL, hint_id TEXT)",
-                    1,
-                );
-            }
-        }
-        assert_ne!(upgraded, before);
-        assert_eq!(schema(&store.db), upgraded);
-        drop(store);
-        // v0.8.2 still opens, reads and writes it with its own statements,
-        // and what it writes is counted (the insert triggers).
-        let v082 = Connection::open(&path).unwrap();
-        v082.execute_batch(V082_OPEN).unwrap();
-        let mut later = work.clone();
-        later["task"]["task_id"] = "88888888-8888-4888-8888-888888888888".into();
-        later["status"]["task_id"] = later["task"]["task_id"].clone();
-        let id = later["task"]["task_id"].as_str().unwrap();
-        let writes: [(&str, &[&dyn rusqlite::ToSql]); 6] = [
-            (
-                "INSERT INTO work(id,record,state) VALUES(?1,?2,?3)",
-                params![id, later.to_string(), "queued"],
-            ),
-            (
-                "UPDATE work SET record=?2,state=?3 WHERE id=?1",
-                params![id, later.to_string(), "completed"],
-            ),
-            (
-                "INSERT INTO messages(id,record) VALUES(?1,?2)",
-                params!["99999999-9999-4999-8999-999999999999", record.to_string()],
-            ),
-            (
-                "INSERT INTO launches(id,record) VALUES(?1,?2)",
-                params!["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", launched.to_string()],
-            ),
-            (
-                "UPDATE launches SET record=?2 WHERE id=?1",
-                params!["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", launched.to_string()],
-            ),
-            (
-                "INSERT INTO attachments(owner,id,descriptor,size,bytes) VALUES(?1,?2,?3,68,x'00')",
-                params![owner, upload, attachment.to_string()],
-            ),
-        ];
-        for (sql, params) in writes {
-            assert_eq!(v082.execute(sql, params).unwrap(), 1, "{sql}");
-        }
-        let read: String = v082
-            .query_row("SELECT record FROM work WHERE id=?1", [id], |r| r.get(0))
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&read).unwrap(),
-            later
-        );
-        let check: String = v082
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(check, "ok");
-        assert_eq!(schema(&v082), upgraded);
-        drop(v082);
-        let store = Store::open(dir.path()).unwrap();
-        assert_eq!(open(&store.db), [1, 1, 0, 1]);
-        assert_eq!(
-            store.work(id).unwrap().unwrap().task.prompt,
-            "build the API"
-        );
     }
 
     #[test]

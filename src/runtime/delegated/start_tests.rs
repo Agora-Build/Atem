@@ -100,7 +100,7 @@ fn feed() -> FeedRef {
     }
 }
 
-/// `principal`'s task, admitted on `log`'s head through route `rm`.
+/// `principal`'s task, admitted on `log`'s head, with no route.
 fn task(log: &TestLog, principal: &str, deadline: u64) -> StartTask {
     let (who, controls): (Principal, Covers) = match principal.strip_prefix("member:") {
         Some(id) => (

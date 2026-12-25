@@ -173,14 +173,14 @@ pub struct Admission {
     pub device_list_seq: u64,
     /// A native's task admitted from its native mailbox, or a rollback task
     /// a native's `interrupt` from there queued (designs/offline-tasks.md
-    /// §3.3 step 7): the object it came in, for logs. None for every other
+    /// §3.3 step 6): the object it came in, for logs. None for every other
     /// task (written as before: no field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<MailboxProvenance>,
 }
 
 /// The native mailbox object a task came in (designs/offline-tasks.md
-/// §3.3 step 7): its object id and the head its sender signed at
+/// §3.3 step 6): its object id and the head its sender signed at
 /// (`signed_at_head.seq`). For logs: nothing decides on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailboxProvenance {
@@ -237,7 +237,7 @@ impl Admission {
     }
 
     /// The record of native member `device_id`'s task admitted from its
-    /// native mailbox (designs/offline-tasks.md §3.3 step 7),
+    /// native mailbox (designs/offline-tasks.md §3.3 step 6),
     /// on `list`: what its channel's
     /// `work_enqueue` would freeze ([`Admission::freeze`]: principal
     /// `member:<id>`, its key's digest, every op for a native holding
@@ -506,7 +506,7 @@ mod tests {
         );
     }
 
-    /// designs/offline-tasks.md §3.3 step 7: a native's task from its
+    /// designs/offline-tasks.md §3.3 step 6: a native's task from its
     /// native mailbox is admitted as its channel's `work_enqueue` would
     /// freeze it (`Admission::freeze` of the native's authority on the list,
     /// at its head), with the object it came in; none for a device that

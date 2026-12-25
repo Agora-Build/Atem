@@ -427,10 +427,7 @@ while True:
             n = int(name[4:-5])
             if n in asks:
                 continue
-            try:
-                request = json.load(open(os.path.join(ctl, name)))
-            except ValueError:
-                continue  # still being written: read on the next pass
+            request = json.load(open(os.path.join(ctl, name)))
             quiet = request.pop("quiet", False)
             if not quiet:
                 log({"type": "assistant", "uuid": "t-%d" % n, "promptId": turn_id(),
