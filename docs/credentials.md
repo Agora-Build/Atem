@@ -152,6 +152,7 @@ atem cred run NPM_TOKEN -- npm publish    # a command with it, for that command 
 atem cred default Agora:prod         # what "Agora" alone means here
 atem cred default Agora              # the choices, and the default in force
 atem cred default Agora --clear
+atem cred request PROD_KEY --why "Run the release"    # ask for one that doesn't work here
 ```
 
 A credential is for one repo, one project, one host or every host.
@@ -177,16 +178,29 @@ code says what happened:
 | 0 | Found |
 | 1 | Anything else: the Station can't be reached or refuses, a service has no default here, the repos of one of this host's projects aren't read yet, Atem's runtime can't be started |
 | 2 | `No such credential`: not in the account's list |
-| 3 | `No access here`: it is for other repos, projects or hosts (named), or a scope on the way to it has a key this host hasn't been given |
+| 3 | `No access here`: it is for other repos, projects or hosts (named), or a scope on the way to it has a key this host hasn't been given. `Denied`: you denied this session's request for it |
 | 4 | `Locked`: it asked for the unlock and got none. An agent session asks for itself alone, `atem cred unlock` in it included, and not again once you denied it; a script outside a session doesn't ask |
 | 5 | `Not paired`: or not verified, or no usable device list |
 | 6 | A check of what the Station sent failed |
 
-`atem cred list` and `atem cred default` still work while this host is locked
-or the Station can't be reached: they show the list as this host last read
-it, and say so. That copy (names, services and descriptions, no value) and
+`atem cred list`, `atem cred default` and `atem cred request` still work while
+this host is locked or the Station can't be reached: they use the list as this
+host last read it, and say so. That copy (names, services and descriptions, no value) and
 the defaults set here are plain files under `~/.config/atem/cred/`, removed by
 `atem unpair`.
+
+### Ask for a credential
+
+An agent that needs a listed credential it can't use runs `atem cred request
+NAME --why "…"`. The request goes to your Mac and phones, end-to-end
+encrypted: the Station sees neither the name nor the reason. You approve it
+there for that session, its repo, its project, the host or every host, or deny
+it, and the agent gets the answer as one line in its session. After a denial
+`atem cred get` says `Denied` in that session, and it can't ask for that
+credential again. A request ends after 24 hours, or with its session.
+
+`NAME` can be a credential, a service or an Agora App ID. The command prints
+the request's id.
 
 ### Run a command with credentials
 

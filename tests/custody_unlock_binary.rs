@@ -20,7 +20,9 @@
 //! a manager's app reads it: `unlock_begin`; `host_lock`, in force over a
 //! restart and until a statement clears it; `atem cred lock`; the unlock an
 //! agent's own `atem cred get`, `atem cred run` or `atem cred unlock` opens
-//! for its session alone, and its denial.
+//! for its session alone, and its denial. And an agent's `atem cred request`
+//! (designs/credentials.md "Requests"), hinted to the custodians and
+//! answered over a channel, up to the line the agent reads.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -28,18 +30,20 @@ use atem_client::credentials::Scope;
 use atem_client::credentials::verify::Device;
 use atem_client::custody::unlock::{Ask, AskedBy};
 use atem_client::membership::Action;
-use atem_client::push::UnlockReason;
-use atem_client::session::creds::{CREDS_FEATURE, CredCause, CredState, LockState};
+use atem_client::push::{CredRequestHintState, CredRequestReason, UnlockReason};
+use atem_client::session::creds::{
+    CREDS_FEATURE, CredAnswer, CredAnswerOutcome, CredCause, CredState, LockState,
+};
 use atem_client::session::unlock::{AnswerBody, Denied, DeniedCode, HeldKid, UnlockPending};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::PathBuf;
-use support::cred_station::scenario::{Account, Books, put_value};
+use support::cred_station::scenario::{Account, Books, for_sessions, put_value};
 use support::custodian::{Channel, Cli, Custodian, Link, locked_host, wall_ms};
 use support::custody::{ACCOUNT, HOST, OLD_KID, Rig};
 use support::r9::{Router, client_ms};
-use support::r9log::{MAC, secret};
+use support::r9log::{MAC, enc, secret};
 
 const KEEPER: &str = "dev-keeper";
 const PHONE: &str = "dev-phone";
@@ -744,7 +748,7 @@ done"
 }
 
 /// `API_KEY` for every host, as the Station answers this one.
-fn write_credentials(rig: &Rig) {
+fn write_credentials(rig: &Rig) -> Books {
     let trust = support::profile::CredPaths::in_dir(&rig.sandbox.config()).trust;
     let trust: serde_json::Value = serde_json::from_slice(&std::fs::read(trust).unwrap()).unwrap();
     let pinned = &trust["astations"][support::astation::ASTATION]["device_pub"];
@@ -760,8 +764,16 @@ fn write_credentials(rig: &Rig) {
     let account = Account::for_list(rig.log.log.clone(), ACCOUNT, MAC, &manager, device);
     let mut books = Books::new(account);
     books.commit(vec![put_value(&Scope::Global, "API_KEY", "sk-1")]);
+    publish(rig, &books);
+    books
+}
+
+/// What the Station holds from now on.
+fn publish(rig: &Rig, books: &Books) {
     let station = rig.sandbox.config().join("station.json");
-    std::fs::write(station, books.doc().to_string()).unwrap();
+    let next = station.with_extension("next");
+    std::fs::write(&next, books.doc().to_string()).unwrap();
+    std::fs::rename(next, station).unwrap();
 }
 
 /// On a locked host an agent's `atem cred get` asks for its session, even
@@ -865,6 +877,193 @@ fn a_sessions_read_opens_the_keys_for_it_alone() {
     let locked = keeper.cred_when(&mut router, is(LockState::Locked));
     assert_eq!(why(&locked), (CredCause::SessionEnd, None, 0));
     second.end();
+}
+
+/// The approval tests' fake Claude in a session, which reads what it is
+/// prompted with and runs commands as its children.
+struct FakeClaude {
+    _frontend: support::Frontend,
+    dir: PathBuf,
+    asked: usize,
+}
+
+impl FakeClaude {
+    fn start(rig: &Rig) -> FakeClaude {
+        let dir = rig.sandbox.dir.path().join("fake");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/approvals/fake-agent.py");
+        let station = rig.sandbox.config().join("station.json");
+        let frontend = rig.sandbox.spawn(
+            &["agent", "launch", "claude"],
+            &rig.sandbox.home,
+            &[
+                ("CLAUDE_CLI_BIN", script.to_str().unwrap()),
+                ("FAKE_DIR", dir.to_str().unwrap()),
+                ("ATEM_TEST_CRED_STATION", station.to_str().unwrap()),
+            ],
+        );
+        support::within("the fake agent", || dir.join("events").exists());
+        FakeClaude {
+            _frontend: frontend,
+            dir,
+            asked: 0,
+        }
+    }
+
+    /// `atem ARGS` by the agent's child: its exit code, stdout and stderr.
+    fn runs(&mut self, args: &[&str]) -> (i64, String, String) {
+        self.asked += 1;
+        let file = |what: &str| self.dir.join(format!("run-{}.{what}", self.asked));
+        let bin = support::atem_bin();
+        let argv: Vec<&str> = [bin.to_str().unwrap()]
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect();
+        std::fs::write(file("tmp"), json!({ "argv": argv }).to_string()).unwrap();
+        std::fs::rename(file("tmp"), file("json")).unwrap();
+        support::within("the agent's command", || file("out").exists());
+        let got: Value = serde_json::from_slice(&std::fs::read(file("out")).unwrap()).unwrap();
+        let text = |what: &str| got[what].as_str().unwrap().to_string();
+        (
+            got["code"].as_i64().unwrap(),
+            text("stdout"),
+            text("stderr"),
+        )
+    }
+
+    /// Waits for `line` as Atem's own in what the agent was prompted with,
+    /// then ends that turn.
+    fn reads(&self, line: &str) {
+        let input = self.dir.join("input");
+        let line = format!("] {line}\n[atem ");
+        support::within(&line, || {
+            std::fs::read_to_string(&input).is_ok_and(|text| text.contains(&line))
+        });
+        std::fs::write(self.dir.join("complete"), "").unwrap();
+    }
+}
+
+/// An agent asks for a credential it can't use. Every custodian is hinted;
+/// one reads the request on its channel, writes the credential for the
+/// session and answers. The host reads it again, the agent gets one line,
+/// and the credential is there for it. A denial is told the same way, and
+/// ends that session's asking. The runtime's log says neither what was asked
+/// for nor why.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_CRED_STATION, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_custodian_answers_an_agents_request() {
+    const WHY: &str = "Run the audio test";
+    let mut rig = locked_host(vec![KEEPER], false);
+    let mut books = write_credentials(&rig);
+    let there = Scope::host("dev-other").unwrap();
+    books.commit(vec![
+        put_value(&there, "FISH_KEY", "sk-elsewhere"),
+        put_value(&there, "PROD_KEY", "sk-prod"),
+    ]);
+    publish(&rig, &books);
+    // The runtime reads that Station too.
+    rig.restart_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut link = Link::default();
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+    keeper.cred_when(&mut router, is(LockState::Unlocked));
+
+    let mut agent = FakeClaude::start(&rig);
+    let session = rig.sandbox.list()[0][0].clone();
+    let (code, _, err) = agent.runs(&["cred", "get", "FISH_KEY"]);
+    assert_eq!(code, 3, "{err}");
+    let (code, out, err) = agent.runs(&["cred", "request", "NO_KEY", "--why", WHY]);
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+    let (code, out, err) = agent.runs(&["cred", "request", "FISH_KEY", "--why", WHY]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let id = out.trim().to_string();
+    let again = agent.runs(&["cred", "request", "fish_key", "--why", "Again"]);
+    assert_eq!(again, (0, out, String::new()), "the open one");
+
+    let hint = link.until(&mut router, &rig, "the request's hints", |link| {
+        let to = |device: &str| {
+            let mine = |h: &&atem_client::push::CredRequestHint| {
+                matches!(h.state(), CredRequestHintState::Open { device_id, .. } if device_id == device)
+            };
+            link.cred_requests.iter().find(mine).cloned()
+        };
+        to(MAC).and(to(KEEPER))
+    });
+    let sealed = hint
+        .open(&rig.log.keys, &enc(KEEPER), KEEPER)
+        .expect("the keeper's own");
+    assert_eq!((&hint.key().id, &sealed.request_id), (&id, &id));
+    assert_eq!(keeper.cred_requests(&mut router), [sealed.clone()]);
+    assert_eq!(
+        (sealed.reference.as_str(), sealed.why.as_str()),
+        ("FISH_KEY", WHY)
+    );
+    assert_eq!(sealed.session_id.as_ref(), Some(&session));
+
+    let here = Scope::host(HOST).unwrap();
+    let kept = for_sessions(put_value(&here, "FISH_KEY", "sk-fish"), &[&session]);
+    books.commit(vec![kept]);
+    publish(&rig, &books);
+    let fetches = || {
+        let log = rig.sandbox.config().join("station.json.fetches");
+        let text = std::fs::read_to_string(log).unwrap();
+        text.lines().filter(|l| l.starts_with("row ")).count()
+    };
+    let before = fetches();
+    let answered = keeper.cred_answer(&mut router, &id, CredAnswer::Session);
+    assert_eq!(answered, CredAnswerOutcome::Recorded);
+    let late = keeper.cred_answer(&mut router, &id, CredAnswer::Denied);
+    assert_eq!(late, CredAnswerOutcome::Ended);
+    // The list's row and its own, with no command running.
+    support::within("the host's read", || fetches() >= before + 2);
+    agent.reads("FISH_KEY: approved for this session");
+    let (code, out, err) = agent.runs(&["cred", "list", "FISH_KEY"]);
+    assert_eq!(code, 0, "{err}");
+    let row: Vec<&str> = out.lines().nth(1).unwrap().split_whitespace().collect();
+    assert_eq!(row, ["FISH_KEY", "-", "host", "dev-other", "yes"]);
+    let (code, out, err) = agent.runs(&["cred", "get", "FISH_KEY"]);
+    assert_eq!((code, out.as_str()), (0, "sk-fish"), "{err}");
+
+    let (code, out, err) = agent.runs(&["cred", "request", "PROD_KEY", "--why", WHY]);
+    assert_eq!(code, 0, "{err}");
+    let second = out.trim().to_string();
+    let denied = keeper.cred_answer(&mut router, &second, CredAnswer::Denied);
+    assert_eq!(denied, CredAnswerOutcome::Recorded);
+    agent.reads("PROD_KEY: denied");
+    for args in [
+        &["cred", "request", "PROD_KEY", "--why", WHY][..],
+        &["cred", "get", "PROD_KEY"],
+    ] {
+        let (code, out, err) = agent.runs(args);
+        assert_eq!((code, out.as_str()), (3, ""), "{err}");
+        assert!(err.contains("Denied: "), "{err}");
+    }
+    assert!(keeper.cred_requests(&mut router).is_empty());
+    for (request, reason) in [
+        (&id, CredRequestReason::Approved),
+        (&second, CredRequestReason::Denied),
+    ] {
+        let resolved = link.until(&mut router, &rig, "the resolved hint", |link| {
+            link.cred_requests.iter().find_map(|h| match h.state() {
+                CredRequestHintState::Resolved { reason, .. } if h.key().id == *request => {
+                    Some(*reason)
+                }
+                _ => None,
+            })
+        });
+        assert_eq!(resolved, reason);
+    }
+    let log = rig.runtime_log();
+    assert!(log.contains(&format!("cred request {id}: answered (session)")));
+    for secret in ["FISH_KEY", "PROD_KEY", WHY] {
+        assert!(!log.contains(secret), "{secret}");
+    }
 }
 
 /// A host that reads its own removal in the device list locks, whatever
