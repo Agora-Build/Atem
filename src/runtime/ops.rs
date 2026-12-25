@@ -104,7 +104,43 @@ struct Waiter {
 struct Waiting {
     /// Every line the operation printed, for a command that comes later.
     said: Vec<(PrintLevel, String)>,
+    /// How it ended, for a command that comes before the broker took it off.
+    done: Option<Done>,
     waiters: Vec<Waiter>,
+}
+
+#[derive(Clone)]
+struct Done {
+    ok: bool,
+    error: Option<String>,
+    custody_gen: Option<u64>,
+}
+
+impl Done {
+    fn to(&self, request_id: &str) -> RuntimeMsg {
+        RuntimeMsg::Done {
+            request_id: request_id.to_string(),
+            ok: self.ok,
+            error: self.error.clone(),
+            custody_gen: self.custody_gen,
+        }
+    }
+}
+
+fn printed(request_id: &str, level: PrintLevel, text: &str) -> RuntimeMsg {
+    RuntimeMsg::Print {
+        request_id: request_id.to_string(),
+        level,
+        text: text.to_string(),
+    }
+}
+
+impl Waiting {
+    fn tell(&self, message: impl Fn(&str) -> RuntimeMsg) {
+        for waiter in &self.waiters {
+            (waiter.out)(message(&waiter.request_id));
+        }
+    }
 }
 
 /// The commands that wait for one operation: each is told what it prints,
@@ -120,11 +156,10 @@ impl Waiters {
     pub(super) fn join(&self, client: u64, request_id: String, out: Out) {
         let mut waiting = self.lock();
         for (level, text) in &waiting.said {
-            out(RuntimeMsg::Print {
-                request_id: request_id.clone(),
-                level: *level,
-                text: text.clone(),
-            });
+            out(printed(&request_id, *level, text));
+        }
+        if let Some(done) = &waiting.done {
+            out(done.to(&request_id));
         }
         waiting.waiters.push(Waiter {
             client,
@@ -150,18 +185,19 @@ impl Waiters {
     }
 
     fn tell(&self, message: impl Fn(&str) -> RuntimeMsg) {
-        for waiter in &self.lock().waiters {
-            (waiter.out)(message(&waiter.request_id));
-        }
+        self.lock().tell(message);
     }
 
     fn print(&self, level: PrintLevel, text: &str) {
-        self.lock().said.push((level, text.to_string()));
-        self.tell(|request_id| RuntimeMsg::Print {
-            request_id: request_id.to_string(),
-            level,
-            text: text.to_string(),
-        });
+        let mut waiting = self.lock();
+        waiting.said.push((level, text.to_string()));
+        waiting.tell(|request_id| printed(request_id, level, text));
+    }
+
+    fn done(&self, done: Done) {
+        let mut waiting = self.lock();
+        waiting.tell(|request_id| done.to(request_id));
+        waiting.done = Some(done);
     }
 }
 
@@ -196,10 +232,9 @@ impl ClientUi {
         let custody_gen = ok
             .then(|| *self.custody_gen.lock().unwrap_or_else(|e| e.into_inner()))
             .flatten();
-        self.waiters.tell(|request_id| RuntimeMsg::Done {
-            request_id: request_id.to_string(),
+        self.waiters.done(Done {
             ok,
-            error: error.clone(),
+            error,
             custody_gen,
         });
     }
@@ -1476,5 +1511,48 @@ mod pairing_bootstrap_tests {
         assert!(!valid_astation_id(&"a".repeat(129)));
         assert!(!valid_astation_id("a b"));
         assert!(!valid_astation_id("a/b"));
+    }
+}
+
+#[cfg(test)]
+mod waiters_tests {
+    use super::*;
+
+    /// Whenever a command joins, it hears every line once and how the
+    /// operation ended, also after the end.
+    #[test]
+    fn a_command_that_joins_late_hears_it_all() {
+        let waiters = Waiters::default();
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let join = |client: u64| {
+            let heard = heard.clone();
+            let out = Arc::new(move |message: RuntimeMsg| {
+                let line = match message {
+                    RuntimeMsg::Print { text, .. } => text,
+                    RuntimeMsg::Done { ok, .. } => format!("done {ok}"),
+                    other => format!("{other:?}"),
+                };
+                heard.lock().unwrap().push((client, line));
+            });
+            waiters.join(client, format!("r-{client}"), out);
+        };
+        join(1);
+        waiters.print(PrintLevel::Info, "asking");
+        join(2);
+        waiters.print(PrintLevel::Info, "granted");
+        waiters.done(Done {
+            ok: true,
+            error: None,
+            custody_gen: None,
+        });
+        join(3);
+        for client in 1..=3 {
+            let heard = heard.lock().unwrap();
+            let lines = heard.iter().filter(|(to, _)| *to == client);
+            let lines: Vec<&str> = lines.map(|(_, line)| line.as_str()).collect();
+            assert_eq!(lines, ["asking", "granted", "done true"], "{client}");
+        }
+        assert!(!waiters.leave(1) && !waiters.leave(2) && !waiters.leave(9));
+        assert!(waiters.leave(3), "the last one");
     }
 }
