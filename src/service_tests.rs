@@ -105,14 +105,68 @@ fn the_unit_text() {
          [Install]\n\
          WantedBy=default.target\n"
     );
-    let odd = "/o/\"q\" 100% \\b $x/atem";
-    let text = unit(odd, "/h", "/p", "/l%");
+    // What systemd takes in a program's path: spaces, `%` (doubled) and
+    // `$` (behind `:`).
+    let odd = "/o/q 100% b $x/atem";
+    let text = unit(odd, "/h \"q\" \\b", "/p", "/l%");
     assert!(
-        text.contains("ExecStart=:\"/o/\\\"q\\\" 100%% \\\\b $x/atem\" runtime\n"),
+        text.contains("ExecStart=:\"/o/q 100%% b $x/atem\" runtime\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Environment=\"HOME=/h \\\"q\\\" \\\\b\"\n"),
         "{text}"
     );
     assert!(text.contains("StandardError=append:/l%%\n"), "{text}");
     assert_eq!(program_of(Platform::Linux, &text), Some(odd.into()));
+}
+
+/// M1: systemd runs no program whose path holds `"`, `'` or `\`, however
+/// it is escaped, so no unit is written for one; a LaunchAgent takes them.
+#[test]
+fn a_program_path_systemd_refuses_is_never_written() {
+    for odd in ["at\"em", "at'em", "at\\em"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mac = service(Platform::Macos, dir.path());
+        let mut service = service(Platform::Linux, dir.path());
+        service.exe = dir.path().join("bin").join(odd);
+        let error = service.definition().unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "systemd runs no program whose path holds a quote or a backslash: {}",
+                service.exe.display()
+            )
+        );
+        let runner = Recorder::default().of(&service);
+        let line = after_pair(Some(&Lookup::Here(service.clone())), &runner).unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "Warning: couldn't install the Atem service ({error}); the runtime is started when a command needs it, as before."
+            )
+        );
+        assert!(runner.take().is_empty(), "{odd}");
+        assert!(!service.installed(), "{odd}");
+        // A unit of another build is never moved to such a program either.
+        let mut installed = service.clone();
+        installed.exe = dir.path().join("bin/atem");
+        after_pair(Some(&Lookup::Here(installed.clone())), &runner);
+        runner.take();
+        let before = std::fs::read_to_string(&service.file).unwrap();
+        let lookup = Lookup::Here(service.clone());
+        assert_eq!(
+            start(Some(&lookup), &runner, Start::ThisBuild),
+            Some(Err(error.clone()))
+        );
+        assert_eq!(follow(Some(&lookup), &runner), Err(error));
+        assert!(runner.take().is_empty(), "{odd}");
+        assert_eq!(std::fs::read_to_string(&service.file).unwrap(), before);
+
+        mac.exe = dir.path().join("bin").join(odd);
+        let text = mac.definition().unwrap();
+        assert_eq!(program_of(Platform::Macos, &text), Some(mac.exe.clone()));
+    }
 }
 
 #[test]
@@ -196,16 +250,22 @@ fn install_and_uninstall_on_linux() {
     assert!(runner.take().is_empty());
     assert_eq!(status(), "installed (starts at boot)");
 
-    // The status goes by the files.
+    // The status goes by the files. Lingering turned off after the
+    // install: the unit is still enabled, so it starts, but only at login.
+    std::fs::remove_file(service.linger_dir.join("ada")).unwrap();
+    assert_eq!(
+        status(),
+        "installed (starts only at login: lingering is off; run atem pair again)"
+    );
+    // Not used to start the runtime (it would end at the last logout).
+    for how in [Start::Installed, Start::ThisBuild, Start::Restart] {
+        assert_eq!(start(Some(&lookup), &runner, how), None);
+    }
+    assert!(runner.take().is_empty());
     std::fs::remove_file(&service.exe).unwrap();
     assert_eq!(
         status(),
         "installed, but its program is missing: run atem runtime restart"
-    );
-    std::fs::remove_file(service.linger_dir.join("ada")).unwrap();
-    assert_eq!(
-        status(),
-        "not installed: run atem pair again (lingering is off)"
     );
     std::fs::remove_file(service.enable_link()).unwrap();
     assert_eq!(
@@ -213,9 +273,14 @@ fn install_and_uninstall_on_linux() {
         "not installed: run atem pair again (the unit isn't enabled)"
     );
     // Not used to start the runtime, and `atem pair` repairs it.
-    assert_eq!(start(Some(&lookup), &runner, false), None);
+    assert_eq!(start(Some(&lookup), &runner, Start::ThisBuild), None);
     assert!(runner.take().is_empty());
-    assert!(install_if_missing(Some(&lookup), &runner).is_some());
+    std::fs::write(&service.exe, "").unwrap();
+    assert_eq!(
+        install_if_missing(Some(&lookup), &runner).unwrap(),
+        "Installed the Atem service: the runtime starts when this machine boots."
+    );
+    assert_eq!(status(), "installed (starts at boot)");
     runner.take();
 
     assert_eq!(
@@ -255,7 +320,7 @@ fn without_lingering_there_is_no_service() {
             ]
         );
         assert!(!service.installed() && !service.enabled());
-        assert_eq!(start(Some(&lookup), &runner, false), None);
+        assert_eq!(start(Some(&lookup), &runner, Start::ThisBuild), None);
     }
 }
 
@@ -303,6 +368,51 @@ fn a_failed_install_leaves_nothing() {
     );
 }
 
+/// M3: an install over a service that works keeps its file when the new
+/// one doesn't get in place.
+#[test]
+fn a_failed_install_over_a_working_service_keeps_its_file() {
+    for platform in [Platform::Linux, Platform::Macos] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service(platform, dir.path());
+        let working = Recorder::default().of(&service);
+        after_pair(Some(&Lookup::Here(service.clone())), &working);
+        let old = std::fs::read_to_string(&service.file).unwrap();
+        // Another build pairs again, and the service manager refuses.
+        service.exe = dir.path().join("bin/atem-new");
+        assert_ne!(service.definition().unwrap(), old);
+        let refusing = Recorder {
+            failing: vec![" enable ", "bootstrap"],
+            ..Recorder::default()
+        }
+        .of(&service);
+        let line = after_pair(Some(&Lookup::Here(service.clone())), &refusing).unwrap();
+        assert!(line.starts_with("Warning: couldn't install"), "{line}");
+        assert_eq!(std::fs::read_to_string(&service.file).unwrap(), old);
+        let mode = std::fs::metadata(&service.file)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        if platform == Platform::Linux {
+            assert_eq!(
+                status_line(Some(&Lookup::Here(service.clone()))).unwrap(),
+                "installed (starts at boot)"
+            );
+            assert_eq!(
+                refusing.take().last().unwrap(),
+                "systemctl --user daemon-reload"
+            );
+        }
+        // The next install that goes through replaces it.
+        after_pair(Some(&Lookup::Here(service.clone())), &working);
+        assert_eq!(
+            std::fs::read_to_string(&service.file).unwrap(),
+            service.definition().unwrap()
+        );
+    }
+}
+
 #[test]
 fn a_failed_stop_still_removes_the_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -321,22 +431,29 @@ fn start_and_restart_on_linux() {
     let runner = Recorder::default().of(&service);
     let here = |service: &Service| Lookup::Here(service.clone());
     // Not installed: the caller starts it itself.
-    assert_eq!(start(Some(&here(&service)), &runner, false), None);
+    for how in [Start::Installed, Start::ThisBuild, Start::Restart] {
+        assert_eq!(start(Some(&here(&service)), &runner, how), None);
+    }
     assert!(runner.take().is_empty());
     after_pair(Some(&here(&service)), &runner);
     runner.take();
 
-    assert_eq!(start(Some(&here(&service)), &runner, false), Some(Ok(())));
+    for how in [Start::Installed, Start::ThisBuild] {
+        assert_eq!(start(Some(&here(&service)), &runner, how), Some(Ok(())));
+        assert_eq!(
+            runner.take(),
+            ["systemctl --user start atem-runtime.service"]
+        );
+    }
     assert_eq!(
-        runner.take(),
-        ["systemctl --user start atem-runtime.service"]
+        start(Some(&here(&service)), &runner, Start::Restart),
+        Some(Ok(()))
     );
-    assert_eq!(start(Some(&here(&service)), &runner, true), Some(Ok(())));
     assert_eq!(
         runner.take(),
         ["systemctl --user restart atem-runtime.service"]
     );
-    assert_eq!(follow(Some(&here(&service)), &runner), Ok(()));
+    assert_eq!(follow(Some(&here(&service)), &runner), Ok(false));
     assert!(runner.take().is_empty());
 
     // Another build: a plain start, a restart and `follow` all move the unit
@@ -345,9 +462,9 @@ fn start_and_restart_on_linux() {
     let new = old.replace("bin/atem\"", "bin/atem-new\"");
     service.exe = dir.path().join("bin/atem-new");
     service.path_env = "/another".into();
-    for restart in [false, true] {
+    for how in [Start::ThisBuild, Start::Restart] {
         std::fs::write(&service.file, &old).unwrap();
-        start(Some(&here(&service)), &runner, restart);
+        start(Some(&here(&service)), &runner, how);
         assert_eq!(
             runner.take(),
             [
@@ -358,14 +475,50 @@ fn start_and_restart_on_linux() {
         assert_eq!(std::fs::read_to_string(&service.file).unwrap(), new);
     }
     std::fs::write(&service.file, &old).unwrap();
-    assert_eq!(follow(Some(&here(&service)), &runner), Ok(()));
+    // systemd starts nothing as it reads the new file.
+    assert_eq!(follow(Some(&here(&service)), &runner), Ok(false));
     assert_eq!(runner.take(), ["systemctl --user daemon-reload"]);
     assert_eq!(std::fs::read_to_string(&service.file).unwrap(), new);
 
     assert!(matches!(
-        start(Some(&here(&service)), &Recorder::failing("start"), false),
+        start(
+            Some(&here(&service)),
+            &Recorder::failing("start"),
+            Start::ThisBuild
+        ),
         Some(Err(_))
     ));
+}
+
+/// A frontend's reconnect after a restart starts the service as installed:
+/// another build's unit is neither rewritten nor restarted, so a frontend
+/// of an older build never stops the runtime a newer client just started.
+#[test]
+fn a_reconnect_starts_the_service_as_installed() {
+    for platform in [Platform::Linux, Platform::Macos] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service(platform, dir.path());
+        let runner = Recorder::default().of(&service);
+        after_pair(Some(&Lookup::Here(service.clone())), &runner);
+        runner.take();
+        let installed = std::fs::read_to_string(&service.file).unwrap();
+        // This process is another build than the unit's.
+        service.exe = dir.path().join("bin/atem-older");
+        std::fs::write(&service.exe, "").unwrap();
+        let lookup = Lookup::Here(service.clone());
+        assert_eq!(
+            start(Some(&lookup), &runner, Start::Installed),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            runner.take(),
+            [match platform {
+                Platform::Linux => "systemctl --user start atem-runtime.service",
+                Platform::Macos => "launchctl kickstart gui/501/build.agora.atem.runtime",
+            }]
+        );
+        assert_eq!(std::fs::read_to_string(&service.file).unwrap(), installed);
+    }
 }
 
 #[test]
@@ -393,12 +546,47 @@ fn every_action_on_macos() {
         "installed (starts at login)"
     );
     let runner = Recorder::default();
-    start(Some(&lookup), &runner, false);
+    start(Some(&lookup), &runner, Start::ThisBuild);
     assert_eq!(runner.take(), [format!("launchctl kickstart {target}")]);
-    start(Some(&lookup), &runner, true);
+    start(Some(&lookup), &runner, Start::Restart);
     assert_eq!(runner.take(), [format!("launchctl kickstart -k {target}")]);
+    assert_eq!(follow(Some(&lookup), &runner), Ok(false));
+    assert!(runner.take().is_empty());
+    // M2: launchd holds no such job (a `bootstrap` right after a `bootout`
+    // failed and left nothing loaded), so `kickstart` fails: `bootstrap`
+    // again, which starts it.
+    let unloaded = Recorder::failing("kickstart");
+    for (how, kick) in [
+        (Start::Installed, "kickstart"),
+        (Start::ThisBuild, "kickstart"),
+        (Start::Restart, "kickstart -k"),
+    ] {
+        assert_eq!(start(Some(&lookup), &unloaded, how), Some(Ok(())));
+        assert_eq!(
+            unloaded.take(),
+            [
+                format!("launchctl {kick} {target}"),
+                format!("launchctl bootstrap gui/501 {plist}"),
+            ]
+        );
+    }
+    // Neither works: the error is the bootstrap's.
+    let refusing = Recorder {
+        failing: vec!["kickstart", "bootstrap"],
+        ..Recorder::default()
+    };
+    assert_eq!(
+        start(Some(&lookup), &refusing, Start::ThisBuild),
+        Some(Err(format!(
+            "`launchctl bootstrap gui/501 {plist}`: refused"
+        )))
+    );
     service.exe = dir.path().join("bin/atem-new");
-    start(Some(&Lookup::Here(service.clone())), &runner, true);
+    start(
+        Some(&Lookup::Here(service.clone())),
+        &runner,
+        Start::Restart,
+    );
     assert_eq!(
         runner.take(),
         [
@@ -410,6 +598,34 @@ fn every_action_on_macos() {
     assert_eq!(
         std::fs::read_to_string(&service.file).unwrap(),
         service.definition().unwrap()
+    );
+    // `atem runtime restart` with no runtime running: the plist moves to
+    // this build, and launchd starts the runtime as `bootstrap` loads it,
+    // which the command then says.
+    service.exe = dir.path().join("bin/atem-newer");
+    assert_eq!(
+        follow(Some(&Lookup::Here(service.clone())), &runner),
+        Ok(true)
+    );
+    assert_eq!(
+        runner.take(),
+        [
+            format!("launchctl bootout {target}"),
+            format!("launchctl bootstrap gui/501 {plist}"),
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&service.file).unwrap(),
+        service.definition().unwrap()
+    );
+    // A `bootstrap` that fails started nothing.
+    service.exe = dir.path().join("bin/atem-newest");
+    assert!(
+        follow(
+            Some(&Lookup::Here(service.clone())),
+            &Recorder::failing("bootstrap")
+        )
+        .is_err()
     );
     after_unpair(Some(&Lookup::Here(service.clone())), &runner);
     assert_eq!(runner.take(), [format!("launchctl bootout {target}")]);
@@ -446,8 +662,10 @@ fn the_off_switch_and_other_profiles() {
     assert_eq!(after_pair(off.as_ref(), &runner), None);
     assert_eq!(install_if_missing(off.as_ref(), &runner), None);
     assert_eq!(after_unpair(off.as_ref(), &runner), None);
-    assert_eq!(start(off.as_ref(), &runner, false), None);
-    assert_eq!(start(off.as_ref(), &runner, true), None);
+    for how in [Start::Installed, Start::ThisBuild, Start::Restart] {
+        assert_eq!(start(off.as_ref(), &runner, how), None);
+    }
+    assert_eq!(follow(off.as_ref(), &runner), Ok(false));
     assert!(runner.take().is_empty());
     assert_eq!(status_line(off.as_ref()).unwrap(), "off (ATEM_SERVICE=off)");
 

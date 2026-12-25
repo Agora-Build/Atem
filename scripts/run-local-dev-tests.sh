@@ -29,6 +29,11 @@
 
 set -u
 
+# This build never touches the boot service (src/service.rs): run against
+# the default profile, it would otherwise point the installed unit at
+# ./target, a directory that is later deleted.
+export ATEM_SERVICE=off
+
 ATEM="${ATEM:-./target/debug/atem}"
 PASS=0
 FAIL=0
