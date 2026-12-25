@@ -468,9 +468,7 @@ pub async fn run_server(cfg: ServeWebhooksConfig) -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            ..Default::default()
         };
         crate::rtc_test_server::register_server(&entry)?;
         println!("atem serv webhooks");

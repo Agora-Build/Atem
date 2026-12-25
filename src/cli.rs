@@ -1058,6 +1058,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                     port, no_browser, background,
                     _daemon: _serv_daemon,
                     attach: false,
+                    app_id: None,
                 }).await
             }
             ServCommands::Webhooks {
@@ -1095,13 +1096,9 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                 // `atem serv list`), validate it's a convo agent, then
                 // spawn a foreground UI bound to its channel.
                 let id = crate::rtc_test_server::resolve_id_or_index(&id)?;
-                let entry_path = crate::rtc_test_server::servers_dir()
-                    .join(format!("{}.json", id));
-                if !entry_path.exists() {
+                let Some(entry) = crate::rtc_test_server::read_entry(&id)? else {
                     anyhow::bail!("No server with id '{}'. Run `atem serv list`.", id);
-                }
-                let data = std::fs::read_to_string(&entry_path)?;
-                let entry: crate::rtc_test_server::ServerEntry = serde_json::from_str(&data)?;
+                };
                 if entry.kind != "convo" {
                     anyhow::bail!(
                         "Server '{}' is kind='{}'; attach only works for kind='convo'.",
@@ -1118,6 +1115,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                     background: false,
                     _daemon: false,
                     attach: true,
+                    app_id: entry.app_id,
                 }).await
             }
         },

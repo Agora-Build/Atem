@@ -472,12 +472,15 @@ pub fn run_wizard(config_path: &Path, known: &[Entry]) -> Result<()> {
     if !projects.is_empty() {
         projects.push(agora::DEFAULT.to_string());
     }
-    a.app_id = pick(
-        "Agora project (an App ID, or credential:Agora:<name>)",
-        existing_atem.and_then(|x| x.app_id.as_deref()).unwrap_or(""),
-        false,
-        projects,
-    )?;
+    // Required: `serv convo` refuses a file without it.
+    while a.app_id.trim().is_empty() {
+        a.app_id = pick(
+            "Agora project (an App ID, or credential:Agora:<name>)",
+            existing_atem.and_then(|x| x.app_id.as_deref()).unwrap_or(""),
+            false,
+            projects.clone(),
+        )?;
+    }
 
     // Step 1: Channel & User (writes under [atem] in convo.toml)
     println!("\n── Channel & User ──");

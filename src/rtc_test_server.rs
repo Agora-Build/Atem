@@ -32,7 +32,7 @@ pub struct RtcTestConfig {
 }
 
 /// A registered background server tracked via a JSON file.
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 pub struct ServerEntry {
     pub id: String,
     pub pid: u32,
@@ -42,6 +42,10 @@ pub struct ServerEntry {
     pub local_url: String,
     pub network_url: String,
     pub started_at: u64,
+    /// The App ID the voice agent was started with (convo only):
+    /// `atem serv attach` joins that project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
     /// Last status returned by Agora's GET /agents/{id} (convo only).
     /// Polled by the daemon every 60s. None on initial registration
     /// before the first poll completes.
@@ -50,6 +54,10 @@ pub struct ServerEntry {
     /// Unix seconds when last_status was last updated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<u64>,
+    /// Why the voice agent couldn't be told to leave (convo only), written by
+    /// a daemon that ends: `atem serv kill` says it and removes the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_told: Option<String>,
     /// The page's other URLs as printed at start (`Cloudflared`, `Ngrok`,
     /// `Custom`), each with the access code, filled in once the daemon's
     /// tunnels reported.
@@ -112,9 +120,36 @@ pub fn unregister_server(id: &str) -> Result<()> {
     }
 }
 
-/// Check if a PID is still alive using kill(pid, 0).
+/// The entry of server `id`, `None` when there is none.
+pub fn read_entry(id: &str) -> Result<Option<ServerEntry>> {
+    match std::fs::read(servers_dir().join(format!("{id}.json"))) {
+        Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Changes the entry of server `id`, if it has one: for its daemon, its only
+/// writer.
+pub fn update_entry(id: &str, change: impl FnOnce(&mut ServerEntry)) {
+    if let Ok(Some(mut entry)) = read_entry(id) {
+        change(&mut entry);
+        let _ = register_server(&entry);
+    }
+}
+
+/// What is said when the voice agent of server `id` couldn't be told to
+/// leave.
+pub fn not_told(id: &str, why: &str) -> String {
+    format!("The voice agent of '{id}' wasn't told to leave ({why}); it ends at its idle timeout.")
+}
+
+/// Whether process `pid` runs. On Linux one that ended and is never reaped
+/// (a container without an init) doesn't.
 fn is_pid_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+    let ended = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| stat.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')));
+    !ended && unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
 /// List all registered servers, filtering out dead PIDs.
@@ -149,30 +184,36 @@ fn list_servers() -> Vec<ServerEntry> {
     servers
 }
 
-/// Kill a single server by ID.
-fn kill_server(id: &str) -> Result<()> {
-    let path = servers_dir().join(format!("{}.json", id));
-    if !path.exists() {
-        anyhow::bail!("No server with id '{}'", id);
+/// Ends `servers` and removes their entries. A ConvoAI daemon first tells its
+/// voice agent to leave; one that couldn't is said.
+fn kill_servers(servers: &[ServerEntry]) -> Result<()> {
+    for s in servers.iter().filter(|s| is_pid_alive(s.pid)) {
+        unsafe { libc::kill(s.pid as i32, libc::SIGTERM); }
     }
-    let data = std::fs::read_to_string(&path)?;
-    let server: ServerEntry = serde_json::from_str(&data)?;
-    if is_pid_alive(server.pid) {
-        unsafe { libc::kill(server.pid as i32, libc::SIGTERM); }
+    for s in servers {
+        if s.kind == "convo" && let Some(why) = daemon_ended(s) {
+            println!("{}", not_told(&s.id, &why));
+        }
+        // The daemon may have removed it itself.
+        unregister_server(&s.id)?;
     }
-    // The daemon may unregister itself as soon as SIGTERM is delivered.
-    unregister_server(id)?;
     Ok(())
 }
 
-/// Kill all registered servers.
-fn kill_all_servers() -> Result<()> {
-    let servers = list_servers();
-    for s in &servers {
-        unsafe { libc::kill(s.pid as i32, libc::SIGTERM); }
-        let _ = unregister_server(&s.id);
+/// Waits until the ConvoAI daemon of `server` is done with its voice agent:
+/// it removed its entry, or wrote there why the agent wasn't told to leave,
+/// or it ended before it had an agent.
+fn daemon_ended(server: &ServerEntry) -> Option<String> {
+    loop {
+        let alive = is_pid_alive(server.pid);
+        match read_entry(&server.id) {
+            Ok(None) => return None,
+            Ok(Some(entry)) if entry.not_told.is_some() => return entry.not_told,
+            // Unchanged, or read while it was written.
+            _ if !alive => return None,
+            _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
     }
-    Ok(())
 }
 
 // ── CLI command handlers ────────────────────────────────────────────────
@@ -325,6 +366,9 @@ fn server_info(s: &ServerEntry, now: u64, dir: &std::path::Path) -> String {
     if !s.channel.is_empty() {
         line("Channel:", s.channel.clone());
     }
+    if let Some(app_id) = &s.app_id {
+        line("App ID:", app_id.clone());
+    }
     if !s.local_url.is_empty() {
         line("Local:", s.local_url.clone());
     }
@@ -358,8 +402,8 @@ fn server_info(s: &ServerEntry, now: u64, dir: &std::path::Path) -> String {
 
 pub fn cmd_kill_server(id: &str) -> Result<()> {
     let id = resolve_id_or_index(id)?;
-    let id = id.as_str();
-    kill_server(id)?;
+    let server = read_entry(&id)?.ok_or_else(|| anyhow::anyhow!("No server with id '{id}'"))?;
+    kill_servers(&[server])?;
     println!("Killed server '{}'", id);
     Ok(())
 }
@@ -370,9 +414,8 @@ pub fn cmd_kill_all_servers() -> Result<()> {
         println!("No running servers.");
         return Ok(());
     }
-    let count = servers.len();
-    kill_all_servers()?;
-    println!("Killed {} server(s).", count);
+    kill_servers(&servers)?;
+    println!("Killed {} server(s).", servers.len());
     Ok(())
 }
 
@@ -486,9 +529,7 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            ..Default::default()
         };
         register_server(&entry)?;
 
@@ -524,9 +565,7 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            ..Default::default()
         };
         register_server(&entry)?;
     }
@@ -1608,9 +1647,7 @@ mod tests {
             local_url: local.into(),
             network_url: lan.into(),
             started_at: 1_000_000,
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1715,7 +1752,7 @@ mod tests {
             started_at: 1700000000,
             last_status: Some("RUNNING".into()),
             last_checked_at: Some(1700000060),
-            links: Vec::new(),
+            ..Default::default()
         };
         let json = serde_json::to_string(&e).unwrap();
         let back: ServerEntry = serde_json::from_str(&json).unwrap();

@@ -122,16 +122,27 @@ impl Choices {
 }
 
 /// A start request ready to send. What convo.toml names by reference is in
-/// `body` and `sent_env` only; the rest is as the file writes it, and is
-/// what the page, the log and the history show.
+/// `body` and in `agent`'s `sent_env` and `values` only; the rest is as the
+/// file writes it, and is what the page, the log and the history show.
 struct Start {
-    name:     String,
-    token:    String,
-    env:      EnvDef,
-    sent_env: EnvDef,
-    shown:    serde_json::Value,
-    body:     serde_json::Value,
-    values:   Values,
+    name:  String,
+    agent: Agent,
+    shown: serde_json::Value,
+    body:  serde_json::Value,
+}
+
+/// What the requests about one agent take, its start's and those that
+/// follow, kept while it runs.
+struct Agent {
+    /// The environment it is started in, as convo.toml writes it and as its
+    /// requests use it: all of them go to the one it was started in.
+    env:         EnvDef,
+    sent_env:    EnvDef,
+    /// The start's token, valid until `token_until` (unix seconds).
+    token:       String,
+    token_until: u64,
+    /// Hides the values in every answer that is shown or logged.
+    values:      Values,
 }
 
 impl Convo {
@@ -186,6 +197,7 @@ impl Convo {
             .unwrap_or(3600)
             .max(3600)
             .saturating_mul(2);
+        let token_until = unix_secs() + u64::from(expire);
         let token = self.agent_token(expire).await?;
         let avatar_uid = gen_avatar_uid();
         let avatar_token = match choices.include_avatar {
@@ -226,7 +238,8 @@ impl Convo {
             headers: env.headers.iter().map(|(k, v)| (k.clone(), of(v))).collect(),
             ..env.clone()
         };
-        Ok(Start { name, token, env, sent_env, shown, body, values })
+        let agent = Agent { env, sent_env, token, token_until, values };
+        Ok(Start { name, agent, shown, body })
     }
 
     /// The REST path of `suffix` under the project.
@@ -234,28 +247,33 @@ impl Convo {
         format!("v2/projects/{}/{suffix}", self.project.app_id())
     }
 
-    /// Sends `start`.
-    async fn join(&self, start: &Start) -> reqwest::Result<reqwest::Response> {
-        let env = &start.sent_env;
+    /// Sends `start`; the error is why it couldn't be sent.
+    async fn join(&self, start: &Start) -> Result<reqwest::Response, String> {
+        let Agent { sent_env: env, token, values, .. } = &start.agent;
         let url = convoai_url(env, &self.path("join"));
-        convoai_request(&reqwest::Client::new(), reqwest::Method::POST, &url, env, &start.token)
+        convoai_request(&reqwest::Client::new(), reqwest::Method::POST, &url, env, token)
             .header("Content-Type", "application/json")
             .json(&start.body)
             .send()
             .await
+            .map_err(|e| values.hide(&e.to_string()))
     }
 
-    /// Ends agent `agent_id`, started in `env`, with a new token.
-    async fn leave(
-        &self,
-        env: &EnvDef,
-        agent_id: &str,
-    ) -> Result<reqwest::Result<reqwest::Response>, Failure> {
-        let token = self.agent_token(3600).await?;
+    /// Tells the agent `agent_id` to leave: with its start's token while
+    /// that is valid, which needs neither the keys nor the Station, then
+    /// with a new one. The error is why it couldn't be sent.
+    async fn leave(&self, agent: &Agent, agent_id: &str) -> Result<reqwest::Response, String> {
+        let Agent { sent_env: env, values, .. } = agent;
+        let token = if unix_secs() < agent.token_until {
+            agent.token.clone()
+        } else {
+            self.agent_token(3600).await.map_err(|failure| message(&failure))?
+        };
         let url = convoai_url(env, &self.path(&format!("agents/{agent_id}/leave")));
-        Ok(convoai_request(&reqwest::Client::new(), reqwest::Method::POST, &url, env, &token)
+        convoai_request(&reqwest::Client::new(), reqwest::Method::POST, &url, env, &token)
             .send()
-            .await)
+            .await
+            .map_err(|e| values.hide(&e.to_string()))
     }
 }
 
@@ -272,20 +290,18 @@ pub struct ServeConvoConfig {
     /// `atem serv attach <id>` so the user can join a channel that
     /// already has a daemon-owned agent in it.
     pub attach:        bool,
+    /// The App ID the attached agent was started with, its registry entry's:
+    /// the project to join, whatever this convo.toml names.
+    pub app_id:        Option<String>,
 }
 
-/// Process-local state. One agent at a time.
-#[derive(Default, Debug, Clone)]
-pub struct AgentState {
-    pub running:    bool,
-    pub agent_id:   Option<String>,
-    pub name:       Option<String>,
-    pub started_at: Option<u64>,
-    /// The environment the active agent was started in, as convo.toml
-    /// writes it and as its requests use it. `/leave` and `/stop` must reuse
-    /// it so their URL + headers match `/start`'s.
-    pub env:        EnvDef,
-    pub sent_env:   EnvDef,
+/// The agent the page started. One at a time.
+#[derive(Clone)]
+struct Running {
+    agent_id:   String,
+    name:       String,
+    started_at: u64,
+    agent:      Arc<Agent>,
 }
 
 /// One entry in the ConvoAI REST history log. Captures exactly what
@@ -340,6 +356,10 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn unix_secs() -> u64 {
+    unix_ms() / 1000
+}
+
 pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
     let toml_path = cfg.config_path.clone().unwrap_or_else(default_config_path);
     let convo = if toml_path.exists() {
@@ -355,7 +375,11 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
     convo.check_references(!cfg.background)?;
     let exit = |failure: Failure| Exit::of("atem serv convo", &failure);
     let lookups = Arc::new(if cfg._daemon { Lookups::handed() } else { Lookups::default() });
-    let project = Project::resolve(&lookups, convo.app_id()?).await.map_err(exit)?;
+    let project = match &cfg.app_id {
+        Some(app_id) => Project::of_agent(&lookups, app_id).await,
+        None => Project::resolve(&lookups, convo.app_id()?).await,
+    }
+    .map_err(exit)?;
     let app_id = project.app_id().to_string();
 
     // Auto-generate channel when neither CLI nor TOML provides one.
@@ -440,13 +464,9 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
             channel: resolved.channel.clone(),
             local_url: String::new(),
             network_url: String::new(),
-            started_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            started_at: unix_secs(),
+            app_id: Some(app_id.clone()),
+            ..Default::default()
         };
         crate::rtc_test_server::register_server(&entry)?;
 
@@ -522,7 +542,7 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
 
     println!("Convo AI Engine running:");
 
-    let state: Arc<Mutex<AgentState>> = Arc::new(Mutex::new(AgentState::default()));
+    let state: Arc<Mutex<Option<Running>>> = Arc::default();
     let history: Arc<Mutex<std::collections::VecDeque<HistoryEntry>>> =
         Arc::new(Mutex::new(std::collections::VecDeque::new()));
     let convo = Arc::new(convo);
@@ -625,7 +645,7 @@ fn spawn_status_poller(
     agent_token: String,
     env: EnvDef,
     interval_secs: u64,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let url = convoai_url(&env, &format!("v2/projects/{}/agents/{}", app_id, agent_id));
         let client = reqwest::Client::new();
@@ -645,25 +665,12 @@ fn spawn_status_poller(
                 Ok(r) => format!("HTTP_{}", r.status().as_u16()),
                 Err(_) => "ERR".into(),
             };
-            // Read-modify-write the registry JSON. We're the only writer
-            // for this id so there's no contention.
-            let path = crate::rtc_test_server::servers_dir().join(format!("{}.json", channel));
-            if let Ok(data) = std::fs::read_to_string(&path) {
-                if let Ok(mut entry) = serde_json::from_str::<crate::rtc_test_server::ServerEntry>(&data) {
-                    entry.last_status = Some(status);
-                    entry.last_checked_at = Some(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0)
-                    );
-                    if let Ok(json) = serde_json::to_string_pretty(&entry) {
-                        let _ = std::fs::write(&path, json);
-                    }
-                }
-            }
+            crate::rtc_test_server::update_entry(&channel, |entry| {
+                entry.last_status = Some(status);
+                entry.last_checked_at = Some(unix_secs());
+            });
         }
-    });
+    })
 }
 
 async fn run_background(convo: &Convo) -> Result<()> {
@@ -676,8 +683,8 @@ async fn run_background(convo: &Convo) -> Result<()> {
         .prepare(Choices::of_file(resolved))
         .await
         .map_err(|failure| Exit::of("atem serv convo", &failure))?;
-    println!("  env:       {}", start.env.name);
-    println!("  /join URL: {}", convoai_url(&start.env, &convo.path("join")));
+    println!("  env:       {}", start.agent.env.name);
+    println!("  /join URL: {}", convoai_url(&start.agent.env, &convo.path("join")));
     // Log the request body with secrets masked. Useful for diagnosing
     // mismatches (encryption_key present? geofence area? avatar shape?).
     {
@@ -688,14 +695,11 @@ async fn run_background(convo: &Convo) -> Result<()> {
             Err(_) => println!("  /join body: <serialization failed>"),
         }
     }
-    let resp = convo
-        .join(&start)
-        .await
-        .map_err(|e| anyhow::anyhow!("{}", start.values.hide(&e.to_string())))?;
+    let resp = convo.join(&start).await.map_err(anyhow::Error::msg)?;
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = start.values.hide(&resp.text().await.unwrap_or_default());
+        let body = start.agent.values.hide(&resp.text().await.unwrap_or_default());
         anyhow::bail!("agora /join failed: {} {}", status, body);
     }
 
@@ -709,12 +713,12 @@ async fn run_background(convo: &Convo) -> Result<()> {
     // `atem serv list` show whether each agent is RUNNING/IDLE/STOPPED
     // without each list call having to make a network round-trip.
     // Cadence comes from [atem].poll_interval_secs (default 60).
-    spawn_status_poller(
+    let poller = spawn_status_poller(
         resolved.channel.clone(),
         convo.project.app_id().to_string(),
         agent_id.clone(),
-        start.token.clone(),
-        start.sent_env.clone(),
+        start.agent.token.clone(),
+        start.agent.sent_env.clone(),
         resolved.poll_interval_secs,
     );
 
@@ -730,20 +734,28 @@ async fn run_background(convo: &Convo) -> Result<()> {
         }
     }
     println!("\nStopping agent...");
+    // Its entry is this task's alone from here.
+    poller.abort();
+    let _ = poller.await;
 
-    let leave_url = convoai_url(&start.env, &convo.path(&format!("agents/{agent_id}/leave")));
+    let leave_url = convoai_url(&start.agent.env, &convo.path(&format!("agents/{agent_id}/leave")));
     println!("/leave URL: {}", leave_url);
-    if let Err(failure) = convo.leave(&start.sent_env, &agent_id).await {
-        println!(
-            "The agent wasn't told to leave ({}); it ends at its idle timeout.",
-            message(&failure)
-        );
+    match convo.leave(&start.agent, &agent_id).await {
+        Ok(resp) => {
+            println!("/leave:     {}", resp.status());
+            // Best-effort cleanup of the registry entry so `atem serv list`
+            // doesn't show a dead daemon. Id matches what the parent registered
+            // (the channel name itself).
+            let _ = crate::rtc_test_server::unregister_server(&resolved.channel);
+        }
+        // `serv kill` reads it, says it and removes the entry.
+        Err(why) => {
+            println!("{}", crate::rtc_test_server::not_told(&resolved.channel, &why));
+            crate::rtc_test_server::update_entry(&resolved.channel, |entry| {
+                entry.not_told = Some(why);
+            });
+        }
     }
-
-    // Best-effort cleanup of the registry entry so `atem serv list`
-    // doesn't show a dead daemon. Id matches what the parent registered
-    // (the channel name itself).
-    let _ = crate::rtc_test_server::unregister_server(&resolved.channel);
 
     println!("Stopped.");
     Ok(())
@@ -754,7 +766,7 @@ async fn handle_connection(
     mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     access:     &crate::web_server::access::AccessCode,
     convo:      &Convo,
-    state:      Arc<Mutex<AgentState>>,
+    state:      Arc<Mutex<Option<Running>>>,
     history:    Arc<Mutex<std::collections::VecDeque<HistoryEntry>>>,
     attach_mode: bool,
 ) -> Result<()> {
@@ -850,10 +862,10 @@ async fn handle_connection(
             // Only one agent at a time per process.
             {
                 let st = state.lock().await;
-                if st.running {
+                if let Some(running) = &*st {
                     let err = serde_json::json!({
                         "error": "agent already running",
-                        "agent_id": st.agent_id,
+                        "agent_id": running.agent_id,
                     });
                     crate::web_server::request::send_response(
                         &mut stream, 409, "application/json", err.to_string().as_bytes()
@@ -881,7 +893,7 @@ async fn handle_connection(
                 }
             };
 
-            let url = convoai_url(&start.env, &convo.path("join"));
+            let url = convoai_url(&start.agent.env, &convo.path("join"));
             history_push(&history, HistoryEntry {
                 ts_ms: unix_ms(), kind: "request".into(),
                 method: Some("POST".into()), url: url.clone(), status: None,
@@ -893,32 +905,26 @@ async fn handle_connection(
             match resp {
                 Ok(r) if r.status().is_success() => {
                     let status_u16 = r.status().as_u16();
-                    let raw = start.values.hide(&r.text().await.unwrap_or_default());
+                    let raw = r.text().await.unwrap_or_default();
                     history_push(&history, HistoryEntry {
                         ts_ms: unix_ms(), kind: "response".into(),
                         method: None, url: url.clone(), status: Some(status_u16),
-                        body: raw.clone(),
+                        body: start.agent.values.hide(&raw),
                     }).await;
                     let body_json: serde_json::Value =
                         serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
                     let agent_id = body_json["agent_id"].as_str().unwrap_or("").to_string();
-                    let started = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    {
-                        let mut st = state.lock().await;
-                        st.running    = true;
-                        st.agent_id   = Some(agent_id.clone());
-                        st.name       = Some(start.name.clone());
-                        st.started_at = Some(started);
-                        st.env        = start.env.clone();
-                        st.sent_env   = start.sent_env.clone();
-                    }
+                    let started = unix_secs();
                     let out = serde_json::json!({
                         "agent_id":   agent_id,
                         "name":       start.name,
                         "started_at": started,
+                    });
+                    *state.lock().await = Some(Running {
+                        agent_id,
+                        name: start.name,
+                        started_at: started,
+                        agent: Arc::new(start.agent),
                     });
                     crate::web_server::request::send_response(
                         &mut stream, 200, "application/json", out.to_string().as_bytes()
@@ -926,7 +932,7 @@ async fn handle_connection(
                 }
                 Ok(r) => {
                     let status = r.status().as_u16();
-                    let body = start.values.hide(&r.text().await.unwrap_or_default());
+                    let body = start.agent.values.hide(&r.text().await.unwrap_or_default());
                     history_push(&history, HistoryEntry {
                         ts_ms: unix_ms(), kind: "response".into(),
                         method: None, url: url.clone(), status: Some(status),
@@ -939,8 +945,7 @@ async fn handle_connection(
                         &mut stream, status, "application/json", err.to_string().as_bytes()
                     ).await?;
                 }
-                Err(e) => {
-                    let why = start.values.hide(&e.to_string());
+                Err(why) => {
                     let err = serde_json::json!({ "error": format!("request failed: {}", why) });
                     crate::web_server::request::send_response(
                         &mut stream, 502, "application/json", err.to_string().as_bytes()
@@ -950,10 +955,8 @@ async fn handle_connection(
         }
 
         ("POST", "/api/convo/stop") => {
-            // Read under one lock — keep them consistent.
-            let AgentState { agent_id, env, sent_env, .. } = state.lock().await.clone();
-            let agent_id = match agent_id {
-                Some(id) => id,
+            let Running { agent_id, agent, .. } = match state.lock().await.clone() {
+                Some(running) => running,
                 None => {
                     crate::web_server::request::send_response(
                         &mut stream, 200, "application/json",
@@ -963,37 +966,31 @@ async fn handle_connection(
                 }
             };
 
-            // Re-use the env from /start so the URL + headers match the
-            // agent's origin endpoint.
-            let resp = match convo.leave(&sent_env, &agent_id).await {
+            // Not told: it runs on, and Stop can be pressed again.
+            let resp = match convo.leave(&agent, &agent_id).await {
                 Ok(resp) => resp,
-                Err(failure) => {
-                    let err = serde_json::json!({ "error": message(&failure) });
+                Err(why) => {
+                    let err = serde_json::json!({ "error": why });
                     return send_response(
                         &mut stream, 500, "application/json", err.to_string().as_bytes()
                     ).await;
                 }
             };
-            let url = convoai_url(&env, &convo.path(&format!("agents/{agent_id}/leave")));
+            let url = convoai_url(&agent.env, &convo.path(&format!("agents/{agent_id}/leave")));
             history_push(&history, HistoryEntry {
                 ts_ms: unix_ms(), kind: "request".into(),
                 method: Some("POST".into()), url: url.clone(), status: None,
                 body: "".into(),
             }).await;
-            if let Ok(r) = resp {
-                let status_u16 = r.status().as_u16();
-                let raw = r.text().await.unwrap_or_default();
-                history_push(&history, HistoryEntry {
-                    ts_ms: unix_ms(), kind: "response".into(),
-                    method: None, url: url.clone(), status: Some(status_u16),
-                    body: raw,
-                }).await;
-            }
+            let status_u16 = resp.status().as_u16();
+            let raw = resp.text().await.unwrap_or_default();
+            history_push(&history, HistoryEntry {
+                ts_ms: unix_ms(), kind: "response".into(),
+                method: None, url: url.clone(), status: Some(status_u16),
+                body: agent.values.hide(&raw),
+            }).await;
 
-            {
-                let mut st = state.lock().await;
-                *st = AgentState::default();
-            }
+            *state.lock().await = None;
             crate::web_server::request::send_response(
                 &mut stream, 200, "application/json", b"{\"stopped\":true}"
             ).await?;
@@ -1002,10 +999,10 @@ async fn handle_connection(
         ("GET", "/api/convo/status") => {
             let st = state.lock().await.clone();
             let body = serde_json::json!({
-                "running":           st.running,
-                "agent_id":          st.agent_id,
-                "name":              st.name,
-                "started_at":        st.started_at,
+                "running":           st.is_some(),
+                "agent_id":          st.as_ref().map(|st| &st.agent_id),
+                "name":              st.as_ref().map(|st| &st.name),
+                "started_at":        st.as_ref().map(|st| st.started_at),
                 "avatar_configured": resolved.avatar_configured,
             });
             crate::web_server::request::send_response(
@@ -1891,7 +1888,7 @@ async function doLeave() {{
     document.getElementById('agentCell').style.display = 'none';
 
     setRtcDot('disconnected', 'Disconnected');
-    setAgentDot('idle', 'idle');
+    if (!agentRunning) setAgentDot('idle', 'idle');
     document.getElementById('joinBtn').style.display  = '';
     document.getElementById('leaveBtn').style.display = 'none';
     logEvent('Left channel');
@@ -2309,15 +2306,22 @@ async function startAgent() {{
 
 async function stopAgent() {{
   setAgentDot('transitioning', 'stopping...');
-  if (avatarWatchdog) {{ clearTimeout(avatarWatchdog); avatarWatchdog = null; }}
+  let refused = null;
   try {{
     const resp = await fetch('/api/convo/stop', {{ method: 'POST' }});
     const data = await resp.json().catch(() => ({{}}));
-    if (data.error) logEvent('Stop error: ' + data.error, 'error');
-    else logEvent('Agent stopped', 'success');
+    if (!resp.ok || data.error) refused = data.error || ('HTTP ' + resp.status);
   }} catch (err) {{
-    logEvent('Stop request failed: ' + err.message, 'error');
+    refused = err.message;
   }}
+  if (refused) {{
+    // The agent runs on: Stop stays, to be pressed again.
+    logEvent('Stop failed: ' + refused, 'error');
+    setAgentDot('connected', 'connected');
+    return;
+  }}
+  logEvent('Agent stopped', 'success');
+  if (avatarWatchdog) {{ clearTimeout(avatarWatchdog); avatarWatchdog = null; }}
   if (convoApi) {{
     try {{ convoApi.destroy(); }} catch (_) {{}}
     convoApi = null;
@@ -2542,6 +2546,70 @@ mod tests {
     }
     use super::*;
 
+    fn resolved() -> ResolvedConfig {
+        ResolvedConfig {
+            channel: "c".into(), rtc_user_id: "1".into(), agent_user_id: "2".into(),
+            idle_timeout_secs: None, avatar_configured: false, avatar_summary: None,
+            models: vec![],
+            presets: vec![],
+            env: "ga".into(), environments: crate::convo_config::default_environments(),
+            geofence: String::new(),
+            encryption_mode: 0, encryption_key: String::new(), encryption_salt: String::new(),
+            enable_avatar: false,
+            pipeline: crate::convo_config::Pipeline::Cascaded,
+            poll_interval_secs: 60,
+        }
+    }
+
+    /// `/leave` goes with the start's token while that is valid, and with a
+    /// new one after it.
+    #[tokio::test]
+    async fn an_agent_leaves_with_its_starts_token_while_it_is_valid() {
+        use crate::creds::fake_http::{Answer, FakeHttp};
+        let agora = FakeHttp::start(|_| Some(Answer::json(200, "{}")));
+        let certificate = "fedcba9876543210fedcba9876543210";
+        let convo = Convo {
+            project: Project::given("0123456789abcdef0123456789abcdef", certificate),
+            lookups: Arc::default(),
+            file: ConvoConfig::default(),
+            resolved: resolved(),
+        };
+        let env = EnvDef { host: agora.base.clone(), prefix: "api".into(), ..Default::default() };
+        let mut agent = Agent {
+            sent_env: env.clone(),
+            env,
+            token: "the start's".into(),
+            token_until: unix_secs() + 3600,
+            values: Values::default(),
+        };
+        convo.leave(&agent, "ag-1").await.unwrap();
+        agent.token_until = unix_secs();
+        convo.leave(&agent, "ag-1").await.unwrap();
+        let sent: Vec<String> = agora.asked().iter()
+            .map(|asked| asked.header("authorization").unwrap().to_string())
+            .collect();
+        assert_eq!(sent[0], "agora token=the start's");
+        let new = sent[1].strip_prefix("agora token=").unwrap();
+        assert!(atem_core::token::verify_token_signature(new, certificate).unwrap());
+    }
+
+    /// A Stop that is refused leaves the page as it was, with Stop on it:
+    /// nothing of the agent is given up before the server said it is told.
+    #[test]
+    fn a_refused_stop_keeps_the_agent_on_the_page() {
+        let _profile = crate::test_profile::temp();
+        let page = build_html_page(&Project::given("a", ""), &resolved(), false);
+        let (_, stop) = page.split_once("async function stopAgent() {").unwrap();
+        let (stop, _) = stop.split_once("\n}\n").unwrap();
+        let (before, after) = stop.split_once("    return;\n").unwrap();
+        assert!(before.contains("if (!resp.ok || data.error) refused ="), "{before}");
+        assert!(before.contains("setAgentDot('connected', 'connected');"), "{before}");
+        for given_up in ["agentRunning = false", "convoApi.destroy()", "'stopAgentBtn'"] {
+            assert!(!before.contains(given_up), "{given_up} in {before}");
+            assert!(after.contains(given_up), "{given_up} not in {after}");
+        }
+    }
+
     #[test]
     fn html_emits_toml_default_constants() {
         let _profile = crate::test_profile::temp();
@@ -2583,18 +2651,7 @@ mod tests {
     #[test]
     fn html_attach_mode_flag_propagates() {
         let _profile = crate::test_profile::temp();
-        let resolved = ResolvedConfig {
-            channel: "c".into(), rtc_user_id: "1".into(), agent_user_id: "2".into(),
-            idle_timeout_secs: None, avatar_configured: false, avatar_summary: None,
-            models: vec![],
-            presets: vec![],
-            env: "ga".into(), environments: crate::convo_config::default_environments(),
-            geofence: String::new(),
-            encryption_mode: 0, encryption_key: String::new(), encryption_salt: String::new(),
-            enable_avatar: false,
-            pipeline: crate::convo_config::Pipeline::Cascaded,
-            poll_interval_secs: 60,
-        };
+        let resolved = resolved();
         let off = build_html_page(&Project::given("a", ""), &resolved, false);
         let on  = build_html_page(&Project::given("a", ""), &resolved, true);
         assert!(off.contains("const ATTACH_MODE      = false;"));

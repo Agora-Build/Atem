@@ -62,8 +62,24 @@ impl Project {
     /// connection with that App ID; else what `named` names
     /// ([`Project::of_setting`]). Said in one line on stderr.
     pub async fn resolve(lookups: &Arc<Lookups>, named: &str) -> Result<Self, Failure> {
+        Self::chosen(lookups, named, |_| true).await
+    }
+
+    /// The project with App ID `app_id`, a running agent's: the environment
+    /// counts only when it names that one.
+    pub async fn of_agent(lookups: &Arc<Lookups>, app_id: &str) -> Result<Self, Failure> {
+        Self::chosen(lookups, app_id, |given| given == app_id).await
+    }
+
+    /// `named`'s project, unless the environment names one that `counts`.
+    async fn chosen(
+        lookups: &Arc<Lookups>,
+        named: &str,
+        counts: impl Fn(&str) -> bool,
+    ) -> Result<Self, Failure> {
         let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let (project, source) = match (var("AGORA_APP_ID"), var("AGORA_APP_CERTIFICATE")) {
+        let app_id = var("AGORA_APP_ID").filter(|app_id| counts(app_id));
+        let (project, source) = match (app_id, var("AGORA_APP_CERTIFICATE")) {
             (Some(app_id), Some(certificate)) => {
                 let source = "AGORA_APP_ID and AGORA_APP_CERTIFICATE".to_string();
                 (Self::given(&app_id, &certificate), source)
@@ -175,7 +191,8 @@ fn another_answer() -> Failure {
 
 /// What a settings file's references stand for, read for one start request:
 /// a named value's value, an Agora connection's App ID, another
-/// connection's `api_key`. Kept no longer than the request needs them.
+/// connection's `api_key`. Kept while the agent runs, to hide them in the
+/// answers about it.
 #[derive(Default)]
 pub struct Values(BTreeMap<String, Zeroizing<String>>);
 
@@ -225,27 +242,59 @@ impl Values {
 
     /// Puts the values in place of their references in `json`.
     pub fn fill(&self, json: &mut serde_json::Value) {
-        match json {
-            serde_json::Value::String(text) => *text = self.of(text).to_string(),
-            serde_json::Value::Array(all) => all.iter_mut().for_each(|v| self.fill(v)),
-            serde_json::Value::Object(all) => all.values_mut().for_each(|v| self.fill(v)),
-            _ => {}
+        change_strings(json, &|text| self.of(text).to_string());
+    }
+
+    /// An answer or an error as it is shown and logged: each value repeated
+    /// in it is replaced by its reference. In a JSON answer only the strings
+    /// are changed, never a member's name or a number, so it stays the JSON
+    /// it was.
+    pub fn hide(&self, answer: &str) -> String {
+        match serde_json::from_str(answer) {
+            Ok(mut json) => {
+                change_strings(&mut json, &|text| self.hide_in_text(text));
+                json.to_string()
+            }
+            Err(_) => self.hide_in_text(answer),
         }
     }
 
     /// `text` with every value in it, as it is or in a JSON string, replaced
-    /// by its reference: the longest first, one may be part of another.
-    pub fn hide(&self, text: &str) -> String {
-        let mut values: Vec<_> = self.0.iter().filter(|(_, v)| !v.is_empty()).collect();
-        values.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
-        let mut out = text.to_string();
-        for (reference, value) in values {
+    /// by its reference: the longest where one is part of another, and none
+    /// looked for in a reference put there.
+    fn hide_in_text(&self, text: &str) -> String {
+        let mut values = Vec::new();
+        for (reference, value) in self.0.iter().filter(|(_, v)| !v.is_empty()) {
             let json = Zeroizing::new(serde_json::json!(value.as_str()).to_string());
-            out = out
-                .replace(value.as_str(), reference)
-                .replace(json.trim_matches('"'), reference);
+            values.push((value.clone(), reference));
+            values.push((json[1..json.len() - 1].to_string().into(), reference));
+        }
+        values.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+        let (mut out, mut rest) = (String::new(), text);
+        while let Some(next) = rest.chars().next() {
+            let here = values.iter().find(|(v, _)| rest.starts_with(v.as_str()));
+            rest = match here {
+                Some((value, reference)) => {
+                    out.push_str(reference);
+                    &rest[value.len()..]
+                }
+                None => {
+                    out.push(next);
+                    &rest[next.len_utf8()..]
+                }
+            };
         }
         out
+    }
+}
+
+/// Every string in `json` that isn't a member's name, changed by `change`.
+fn change_strings(json: &mut serde_json::Value, change: &impl Fn(&str) -> String) {
+    match json {
+        serde_json::Value::String(text) => *text = change(text),
+        serde_json::Value::Array(all) => all.iter_mut().for_each(|v| change_strings(v, change)),
+        serde_json::Value::Object(all) => all.values_mut().for_each(|v| change_strings(v, change)),
+        _ => {}
     }
 }
 
@@ -279,6 +328,27 @@ mod tests {
         );
         assert_eq!(values.hide(&body.to_string()), shown.to_string());
         assert_eq!(values.hide("bad key sk-1\"x\n"), "bad key credential:B");
+    }
+
+    /// A JSON answer that repeats a value stays the JSON it was, whatever
+    /// the value is: member names and numbers are no place for one.
+    #[test]
+    fn a_short_value_damages_no_answer() {
+        let values = Values(
+            [("credential:SPEED", "1"), ("credential:LANG", "en")]
+                .map(|(r, v)| (r.to_string(), Zeroizing::new(v.to_string())))
+                .into(),
+        );
+        let answer = r#"{"agent_id":"x","code":11,"sent":["en",{"speed":"1"}]}"#;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&values.hide(answer)).unwrap(),
+            serde_json::json!({
+                "agent_id": "x",
+                "code": 11,
+                "sent": ["credential:LANG", {"speed": "credential:SPEED"}],
+            })
+        );
+        assert_eq!(values.hide("1 end"), "credential:SPEED credential:LANGd");
     }
 
     /// A project given with its certificate signs here, with no lookup.

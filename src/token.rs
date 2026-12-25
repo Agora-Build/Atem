@@ -981,8 +981,6 @@ mod tests {
         assert_eq!(rtc.privileges.len(), 1);
     }
 
-    // ── Empty-cert paths ──────────────────────────────────────────────────
-
     // ── Decode display + payload round-trip ───────────────────────────────
 
     #[test]

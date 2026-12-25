@@ -4,8 +4,9 @@
 //! Agora project signs a token and what each source says when it can't; the
 //! servers' token endpoint, which asks the cred agent for every token; and
 //! `convo.toml`'s `credential:` references, sent to a fake ConvoAI server and
-//! shown nowhere, and the wizard that writes them. The Station is a fake one over HTTP, so all of it runs in
-//! every build. No test calls Agora: its hosts are behind a proxy that isn't
+//! shown nowhere; how a voice agent is told to leave; `serv attach`; and the
+//! wizard. The Station is a fake one over HTTP, so all of it runs in every
+//! build. No test calls Agora: its hosts are behind a proxy that isn't
 //! there, and the App IDs and certificates are made up here.
 #![cfg(unix)]
 mod support;
@@ -14,7 +15,8 @@ use atem_client::credentials::Scope;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use support::cred_station::fake_http::{Answer, FakeHttp};
+use std::sync::{Arc, Mutex};
+use support::cred_station::fake_http::{Answer, Asked, FakeHttp};
 use support::cred_station::scenario::{Books, entry, put_connection, put_names, put_value};
 use support::cred_station::{self as cs, Ran, project_host, station_over_http};
 use support::{Sandbox, within};
@@ -32,11 +34,13 @@ const PROD: (&str, &str) = (
 const BARE_APP_ID: &str = "11111111111111111111111111111111";
 const LLM_KEY: &str = "sk-llm-1";
 const ASR_KEY: &str = "asr-key-1";
+/// A value that is part of nearly every text.
+const SPEED: &str = "1";
 
 /// The credentials of these tests: `Agora:dev` for the repo's project,
 /// `Agora:prod` for every host and its default there, `Agora:bare` with no
-/// certificate, `OpenAI:main` with a key, `ASR_KEY`; and `ELSEWHERE` on
-/// another host.
+/// certificate, `OpenAI:main` with a key, `ASR_KEY` and `SPEED`; and
+/// `ELSEWHERE` on another host.
 fn write_books(books: &mut Books) {
     let global = Scope::Global;
     let project = Scope::project(&support::r9log::project_id(cs::PROJECT)).unwrap();
@@ -51,6 +55,7 @@ fn write_books(books: &mut Books) {
         put_connection(&global, "Agora:bare", &[("app_id", BARE_APP_ID)], &[]),
         put_connection(&global, "OpenAI:main", &[], &[("api_key", LLM_KEY)]),
         put_value(&global, "ASR_KEY", ASR_KEY),
+        put_value(&global, "SPEED", SPEED),
         put_value(&other, "ELSEWHERE", "sk-elsewhere"),
         put_names(
             vec![
@@ -59,6 +64,7 @@ fn write_books(books: &mut Books) {
                 entry("Agora:bare", None, "", &[&global]),
                 entry("OpenAI:main", None, "", &[&global]),
                 entry("ASR_KEY", None, "", &[&global]),
+                entry("SPEED", None, "", &[&global]),
                 entry("ELSEWHERE", None, "", &[&other]),
             ],
             &[("Agora", "Agora:prod", None)],
@@ -392,22 +398,66 @@ fn a_server_asks_for_every_token() {
     assert!(shown.contains("Agora:prod") && !shown.contains(PROD.1));
 }
 
-/// A fake ConvoAI server; `refuse` answers a start with an error that
-/// repeats the key it got.
-fn convo_ai(refuse: bool) -> FakeHttp {
-    FakeHttp::start(move |asked| {
-        Some(match asked.path.rsplit('/').next() {
-            Some("join") if refuse => Answer::json(400, format!("{{\"bad_key\":\"{LLM_KEY}\"}}")),
-            Some("join") => Answer::json(200, r#"{"agent_id":"ag-1"}"#),
-            _ => Answer::json(200, r#"{"status":"RUNNING"}"#),
-        })
-    })
+/// A fake ConvoAI server whose answers repeat what it was sent.
+struct ConvoAi {
+    http: FakeHttp,
+    does: Arc<Mutex<Does>>,
+}
+
+#[derive(Clone, Copy)]
+enum Does {
+    Accept,
+    RefuseStarts,
+    /// Every connection closes with no answer.
+    NotAnswer,
+}
+
+impl ConvoAi {
+    fn new() -> Self {
+        let does = Arc::new(Mutex::new(Does::Accept));
+        let now = does.clone();
+        let http = FakeHttp::start(move |asked| {
+            let does = *now.lock().unwrap();
+            let refused = json!({"bad_key": LLM_KEY, "code": 11, "api_key": "sk-typed"});
+            match (does, asked.path.rsplit('/').next()) {
+                (Does::NotAnswer, _) => None,
+                (Does::RefuseStarts, Some("join")) => Some(Answer::json(400, refused.to_string())),
+                (_, Some("join")) => Some(Answer::json(200, r#"{"agent_id":"ag-1"}"#)),
+                (_, Some("leave")) => {
+                    let header = asked.header("x-extra").unwrap_or_default();
+                    Some(Answer::json(200, json!({"seen": header}).to_string()))
+                }
+                _ => Some(Answer::json(200, r#"{"status":"RUNNING"}"#)),
+            }
+        });
+        Self { http, does }
+    }
+
+    fn does(&self, does: Does) {
+        *self.does.lock().unwrap() = does;
+    }
+
+    /// The last start's token.
+    fn start_token(&self) -> String {
+        let asked = self.http.asked();
+        let start = asked.iter().rfind(|a| a.path.ends_with("/join")).unwrap();
+        let body: Value = serde_json::from_slice(&start.body).unwrap();
+        body["properties"]["token"].as_str().unwrap().to_string()
+    }
+
+    /// The last request that tells the agent to leave.
+    fn leave(&self) -> Option<Asked> {
+        let asked = self.http.asked();
+        asked
+            .into_iter()
+            .rfind(|a| a.path.ends_with("/agents/ag-1/leave"))
+    }
 }
 
 /// The settings of these tests: the line `app_id` under `[atem]`, the
 /// language model's key `key`, and references in a table, a list, a header
 /// and the avatar's project.
-fn convo_toml(host: &Host, convo_ai: &FakeHttp, app_id: &str, key: &str) -> String {
+fn convo_toml(host: &Host, convo_ai: &ConvoAi, app_id: &str, key: &str) -> String {
     let path = host.sandbox.dir.path().join("convo.toml");
     let text = format!(
         r#"
@@ -434,12 +484,13 @@ keys = ["credential:ASR_KEY"]
 vendor = "minimax"
 [agent.tts.params.voice]
 project = "credential:Agora"
+speed = "credential:SPEED"
 [agent.avatar]
 vendor = "akool"
 [agent.avatar.params]
 agora_appid = "credential:Agora:prod"
 "#,
-        convo_ai.base
+        convo_ai.http.base
     );
     std::fs::write(&path, text).unwrap();
     path.to_str().unwrap().to_string()
@@ -451,22 +502,19 @@ const KEY: &str = "credential:OpenAI:main";
 /// `serv convo --background`: the start request has the values of the
 /// references, its tokens are signed by the connections the file names, and
 /// the log, the output and `serv list` show the references only, also when
-/// the answer repeats a value. `serv kill` ends the agent with a new token.
+/// the answer repeats a value. `serv kill` tells the agent to leave, on a
+/// locked host too: with the token of its start.
 #[test]
 fn a_voice_agent_starts_with_the_files_credentials() {
     let host = Host::new();
     let checkout = host.checkout();
-    let agora = convo_ai(false);
+    let agora = ConvoAi::new();
     let config = convo_toml(&host, &agora, APP_ID, KEY);
     let background = ["serv", "convo", "--background", "--config", &config];
-    let started = ran(host.command(&background, &checkout));
-    assert_eq!(started.code, 0, "{started:?}");
-    let log = host.sandbox.config().join("servers").join("room-1.log");
-    let log_text = || std::fs::read_to_string(&log).unwrap_or_default();
-    within("the agent to start", || {
-        log_text().contains("Agent running")
-    });
-    let joined = &agora.asked()[0];
+    let log_text = || log_text(&host);
+    let started = start_agent(&host, &config);
+    let token = format!("agora token={}", agora.start_token());
+    let joined = &agora.http.asked()[0];
     assert_eq!(
         joined.path,
         format!("/api/conversational-ai-agent/v2/projects/{}/join", DEV.0)
@@ -477,7 +525,8 @@ fn a_voice_agent_starts_with_the_files_credentials() {
     assert_eq!(sent["llm"]["api_key"], LLM_KEY);
     assert_eq!(sent["asr"]["params"]["keys"], json!([ASR_KEY]));
     // The file's default connection, the caller's.
-    assert_eq!(sent["tts"]["params"]["voice"]["project"], PROD.0);
+    let voice = &sent["tts"]["params"]["voice"];
+    assert_eq!(*voice, json!({"project": PROD.0, "speed": SPEED}));
     check_signed(sent["token"].as_str().unwrap(), DEV);
     let avatar = &sent["avatar"]["params"];
     assert_eq!(avatar["agora_appid"], PROD.0);
@@ -489,25 +538,90 @@ fn a_voice_agent_starts_with_the_files_credentials() {
     for value in [LLM_KEY, ASR_KEY, DEV.1, PROD.1] {
         assert!(!shown.contains(value), "{value} in {shown}");
     }
-    let killed = ran(host.command(&["serv", "kill", "room-1"], &checkout));
-    assert_eq!(killed.code, 0, "{killed:?}");
-    let left = || {
-        let asked = agora.asked();
-        asked.into_iter().find(|a| a.path.ends_with("/ag-1/leave"))
-    };
-    within("the agent to be told to leave", || left().is_some());
-    let token = left().unwrap();
-    let token = token.header("authorization").unwrap();
-    check_signed(token.strip_prefix("agora token=").unwrap(), DEV);
-    assert_eq!(left().unwrap().header("x-extra"), Some(ASR_KEY));
-
-    let agora = convo_ai(true);
-    convo_toml(&host, &agora, APP_ID, KEY);
+    agora.does(Does::RefuseStarts);
+    let other = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, other.replace("room-1", "room-2")).unwrap();
     assert_eq!(ran(host.command(&background, &checkout)).code, 0);
-    within("the refusal", || log_text().contains("/join failed"));
-    let refused = log_text();
-    assert!(refused.contains(&format!(r#"{{"bad_key":"{KEY}"}}"#)));
+    let log = host.sandbox.config().join("servers").join("room-2.log");
+    let mut refused = String::new();
+    within("the refusal", || {
+        refused = std::fs::read_to_string(&log).unwrap_or_default();
+        refused.contains("/join failed")
+    });
+    let answer = format!(r#""bad_key":"{KEY}","code":11"#);
+    assert!(refused.contains(&answer), "{refused}");
     assert!(!refused.contains(LLM_KEY), "{refused}");
+
+    let (_, _, locked) = host.sandbox.atem(&["cred", "lock"]);
+    assert!(locked);
+    let killed = ran(host.command(&["serv", "kill", "room-1"], &checkout));
+    let done = (killed.code, killed.stdout.as_str());
+    assert_eq!(done, (0, "Killed server 'room-1'\n"), "{killed:?}");
+    let left = agora.leave().expect("the agent is told before `kill` ends");
+    assert_eq!(left.header("authorization"), Some(token.as_str()));
+    assert_eq!(left.header("x-extra"), Some(ASR_KEY));
+}
+
+/// The log of the background agent on the channel `room-1`.
+fn log_text(host: &Host) -> String {
+    let log = host.sandbox.config().join("servers").join("room-1.log");
+    std::fs::read_to_string(log).unwrap_or_default()
+}
+
+/// `serv convo --background` with the settings `config`, in the checkout,
+/// once its agent runs.
+fn start_agent(host: &Host, config: &str) -> Ran {
+    let background = ["serv", "convo", "--background", "--config", config];
+    let started = ran(host.command(&background, &host.checkout()));
+    assert_eq!(started.code, 0, "{started:?}");
+    within("the agent to start", || {
+        log_text(host).contains("Agent running")
+    });
+    started
+}
+
+/// `serv kill` says when the voice agent couldn't be told to leave.
+#[test]
+fn a_kill_says_when_the_agent_wasnt_told() {
+    let host = Host::new();
+    let agora = ConvoAi::new();
+    start_agent(&host, &convo_toml(&host, &agora, APP_ID, KEY));
+    agora.does(Does::NotAnswer);
+    let killed = ran(host.command(&["serv", "kill", "--all"], &host.checkout()));
+    let said = &killed.stdout;
+    assert!(
+        said.starts_with("The voice agent of 'room-1' wasn't told to leave (")
+            && said.ends_with("); it ends at its idle timeout.\nKilled 1 server(s).\n"),
+        "{killed:?}"
+    );
+    assert!(log_text(&host).contains("wasn't told to leave ("));
+    let listed = ran(host.command(&["serv", "list"], &host.checkout()));
+    assert_eq!(listed.stdout, "No running servers.\n");
+}
+
+/// `serv attach` joins the project its agent was started in, whatever the
+/// default `convo.toml` and the environment name.
+#[test]
+fn attach_joins_the_agents_project() {
+    let host = Host::new();
+    let checkout = host.checkout();
+    let agora = ConvoAi::new();
+    start_agent(&host, &convo_toml(&host, &agora, APP_ID, KEY));
+    let other = "[atem]\napp_id = \"credential:Agora:prod\"\n[agent]\nuser_id = \"1001\"\n";
+    std::fs::write(host.sandbox.config().join("convo.toml"), other).unwrap();
+    let args = ["serv", "attach", "1", "--port", "0", "--no-browser"];
+    let mut command = host.command(&args, &checkout);
+    command.env("AGORA_APP_ID", PROD.0);
+    command.env("AGORA_APP_CERTIFICATE", PROD.1);
+    let server = Server::start(&host, command);
+    let page = server.page();
+    let (status, body) = page.token();
+    assert_eq!((status, &body["app_id"]), (200, &json!(DEV.0)), "{body}");
+    check_signed(body["token"].as_str().unwrap(), DEV);
+    assert!(page.get("/").contains("room-1"));
+    let shown = ran(host.command(&["serv", "list", "1"], &checkout));
+    assert_eq!(link(&shown.stdout, "App ID:").as_deref(), Some(DEV.0));
+    assert_eq!(ran(host.command(&["serv", "kill", "1"], &checkout)).code, 0);
 }
 
 /// What stops `serv convo`: no `[atem] app_id`, also with a project in the
@@ -517,7 +631,7 @@ fn a_voice_agent_starts_with_the_files_credentials() {
 fn a_voice_agent_that_cant_have_its_credentials_doesnt_start() {
     let host = Host::new();
     let checkout = host.checkout();
-    let agora = convo_ai(false);
+    let agora = ConvoAi::new();
     let start = |app_id: &str, key: &str, env: &[(&str, &str)]| {
         let config = convo_toml(&host, &agora, app_id, key);
         let args = ["serv", "convo", "--background", "--config", &config];
@@ -554,19 +668,22 @@ fn a_voice_agent_that_cant_have_its_credentials_doesnt_start() {
         code == 4 && said.contains("atem serv convo: Locked: "),
         "{said}"
     );
-    assert_eq!(agora.asked().len(), 0);
+    assert_eq!(agora.http.asked().len(), 0);
     let listed = ran(host.command(&["serv", "list"], &checkout));
     assert!(!listed.stdout.contains("room-1"), "{listed:?}");
 }
 
-/// The page: its start request has the values, its history the references;
-/// a credential that can't be had is the page's message, and the server
-/// goes on.
+/// The page: its start request has the values, its history the references,
+/// also in answers that repeat a value, whose agent id and code stay what
+/// they were and whose other keys stay masked. Stop goes out on a locked
+/// host too; one that can't be sent is refused and the agent stays. A
+/// credential that can't be had is the page's message, and the server goes
+/// on.
 #[test]
 fn the_page_shows_references_only() {
     let host = Host::new();
     let checkout = host.checkout();
-    let agora = convo_ai(false);
+    let agora = ConvoAi::new();
     let config = convo_toml(&host, &agora, APP_ID, KEY);
     let args = [
         "serv",
@@ -579,20 +696,49 @@ fn the_page_shows_references_only() {
     ];
     let server = Server::start(&host, host.command(&args, &checkout));
     let page = server.page();
+    // The last answer in the history the page shows.
+    let answered = |path: &str| -> Value {
+        let history: Value = serde_json::from_str(&page.get(path)).unwrap();
+        let last = history["entries"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["kind"], "response");
+        serde_json::from_str(last["body"].as_str().unwrap()).unwrap()
+    };
+    agora.does(Does::RefuseStarts);
+    let (status, refused) = page.post("/api/convo/start", json!({}));
+    let error = refused["error"].as_str().unwrap();
+    assert!(status == 400 && error.contains(KEY), "{refused}");
+    assert!(!error.contains(LLM_KEY), "{refused}");
+    let masked = json!({"bad_key": "***<22 chars>", "code": 11, "api_key": "***<8 chars>"});
+    assert_eq!(answered("/api/convo/history"), masked);
+
+    agora.does(Does::Accept);
     let (status, started) = page.post("/api/convo/start", json!({}));
     assert_eq!((status, &started["agent_id"]), (200, &json!("ag-1")));
-    let sent: Value = serde_json::from_slice(&agora.asked()[0].body).unwrap();
+    let sent: Value = serde_json::from_slice(&agora.http.asked()[1].body).unwrap();
     assert_eq!(sent["properties"]["llm"]["api_key"], LLM_KEY);
-    let history = page.get("/api/convo/history?full=1");
-    assert!(history.contains(KEY), "{history}");
+    let (_, _, locked) = host.sandbox.atem(&["cred", "lock"]);
+    assert!(locked);
+    agora.does(Does::NotAnswer);
+    let (status, refused) = page.post("/api/convo/stop", json!({}));
+    assert!(status == 500 && refused["error"].is_string(), "{refused}");
+    assert!(
+        page.get("/api/convo/status")
+            .contains(r#""agent_id":"ag-1""#)
+    );
+    agora.does(Does::Accept);
     let (status, stopped) = page.post("/api/convo/stop", json!({}));
     assert_eq!((status, &stopped["stopped"]), (200, &json!(true)));
+    let token = format!("agora token={}", agora.start_token());
+    let left = agora.leave().unwrap();
+    assert_eq!(left.header("authorization"), Some(token.as_str()));
+    let full = "/api/convo/history?full=1";
+    assert_eq!(answered(full), json!({"seen": "credential:ASR_KEY"}));
+    let history = page.get(full);
+    assert!(history.contains(KEY), "{history}");
     let shown = history + &page.get("/") + &server.text();
     for value in [LLM_KEY, ASR_KEY, DEV.1, PROD.1] {
         assert!(!shown.contains(value), "{value} is shown");
     }
-    let (_, _, locked) = host.sandbox.atem(&["cred", "lock"]);
-    assert!(locked);
     let (status, refused) = page.post("/api/convo/start", json!({}));
     let error = refused["error"].as_str().unwrap();
     assert!(status == 500 && error.starts_with("Locked: "), "{refused}");
@@ -653,7 +799,7 @@ while IFS= read -r line; do :; done",
 
 /// `serv convo --setup` offers the credentials of the service it asks
 /// about, and writes the reference of the one picked; every other answer
-/// is typed as before.
+/// is typed as before. It asks for the Agora project until there is one.
 #[test]
 fn the_setup_picks_from_the_list() {
     let host = Host::new();
@@ -669,8 +815,14 @@ fn the_setup_picks_from_the_list() {
         &host.checkout(),
         &[("ASTATION_RELAY_URL", &host.station.base)],
     );
-    let (down, enter) = ("\x1b[B", "\r");
+    let (up, down, enter) = ("\x1b[A", "\x1b[B", "\r");
     for (prompt, keys) in [
+        ("> credential:Agora:dev", up),
+        ("> Type it", enter),
+        (
+            "Agora project (an App ID, or credential:Agora:<name>): ",
+            enter,
+        ),
         ("> credential:Agora:dev", enter),
         ("Channel (empty", enter),
         ("RTC User", enter),

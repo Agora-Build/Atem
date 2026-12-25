@@ -1067,3 +1067,20 @@ fn a_session_looks_in_its_own_scopes() {
     let place = caller.place.unwrap();
     assert_eq!(Target::at(&place), Target::Session(SESSION.into()));
 }
+
+/// A server's lookups ask who their caller is until its place can be told,
+/// then never again.
+#[tokio::test]
+async fn a_caller_that_cant_be_told_is_asked_for_again() {
+    let lookups = super::cmd::Lookups::default();
+    let untold = Caller::in_session(SESSION, Err("not read yet".into()));
+    let told = Caller::in_session(SESSION, Ok(in_repo()));
+    let refused = lookups.caller(async { Err(Failure::new(1, place::UNTOLD, "no runtime")) });
+    assert!(refused.await.is_err());
+    for caller in [&untold, &told] {
+        let got = lookups.caller(async { Ok(caller.clone()) }).await.unwrap();
+        assert_eq!(&got, caller);
+    }
+    let kept = lookups.caller(async { panic!("asked again") });
+    assert_eq!(kept.await.unwrap(), told);
+}

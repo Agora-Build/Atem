@@ -340,11 +340,11 @@ fn exit(failure: Failure) -> anyhow::Error {
 }
 
 /// How one command looks credentials up: from the session it is in, asked of
-/// the runtime once (the running one, else one started here), else from the
-/// current folder.
+/// the runtime (the running one, else one started here) until it could tell,
+/// else from the current folder.
 #[derive(Default)]
 pub struct Lookups {
-    caller: tokio::sync::OnceCell<Caller>,
+    caller: std::sync::OnceLock<Caller>,
 }
 
 /// The environment variable a server's command hands its background process
@@ -355,11 +355,11 @@ pub const CALLER_ENV: &str = "ATEM_SERV_CALLER";
 impl Lookups {
     /// A background server's: its command's ([`CALLER_ENV`]).
     pub fn handed() -> Self {
-        let caller = std::env::var(CALLER_ENV)
+        let caller: Option<Caller> = std::env::var(CALLER_ENV)
             .ok()
             .and_then(|json| serde_json::from_str(&json).ok());
         Self {
-            caller: tokio::sync::OnceCell::new_with(caller),
+            caller: caller.map(Into::into).unwrap_or_default(),
         }
     }
 
@@ -375,6 +375,22 @@ impl Lookups {
         }
     }
 
+    /// The caller, from `ask` until it could tell: one whose repo or project
+    /// isn't known yet is asked for again at the next read.
+    pub(super) async fn caller(
+        &self,
+        ask: impl Future<Output = Result<Caller, Failure>>,
+    ) -> Result<Caller, Failure> {
+        if let Some(caller) = self.caller.get() {
+            return Ok(caller.clone());
+        }
+        let caller = ask.await?;
+        if caller.untold.is_none() {
+            let _ = self.caller.set(caller.clone());
+        }
+        Ok(caller)
+    }
+
     /// Step 1, then where from. A session that ended (a server may outlive
     /// it) no longer counts: what is kept to a session is for it while it
     /// runs.
@@ -385,8 +401,8 @@ impl Lookups {
             let src = src.clone();
             Arc::new(off_runtime(move || local(&src)).await?)
         };
-        let ask = || async { place::of_session(RuntimeClient::reconnect().await).await };
-        let mut caller = self.caller.get_or_try_init(ask).await?.clone();
+        let ask = async { place::of_session(RuntimeClient::reconnect().await).await };
+        let mut caller = self.caller(ask).await?;
         if let Some(place) = &mut caller.place
             && !place.session.as_ref().is_some_and(|sid| local.runs(sid))
         {

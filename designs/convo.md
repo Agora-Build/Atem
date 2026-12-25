@@ -38,12 +38,15 @@ default). It stands for a named value's value, an Agora connection's App ID, or 
 text around it.
 
 - Atem reads those the start request sends when a voice agent starts, just before the request, in one
-  lookup of the caller of `serv convo`. A value is only in the request: the log, the page and the history
-  show the reference, and a response that repeats a value shows the reference in its place.
+  lookup of the caller of `serv convo`. A value is only in the requests: the log, the page and the history
+  show the reference. A response that repeats a value as it is shows the reference in its place (in a JSON
+  response inside its strings only, so ids and codes stay what they were); one that repeats it in another
+  encoding, or a part of it, isn't recognised.
 - One that can't be used stops the start and is named. `--background` exits with `atem cred get`'s code;
   the page shows the message, and the server goes on.
-- Refused where the value would be shown: `[atem].channel`, `[atem].rtc_user_id` and `[agent].user_id`;
-  and, except in the background, `[atem.encryption]`'s `key` and `salt`, which the page needs itself.
+- Refused where Atem reads the text itself and shows it: `[atem]`'s `channel`, `rtc_user_id`, `env`,
+  `envs` and `geofence`, `[agent].user_id`, an environment's `name` and `force_geofence`; and, except in
+  the background, `[atem.encryption]`'s `key` and `salt`, which the page needs itself.
 - Text typed on the page names no credential.
 
 ### `[atem]` (read by Atem, not forwarded as is)
@@ -167,7 +170,7 @@ and opens the browser. Every route below needs the code (see Access and masking)
 | `GET /`, `/vendor/agora-rtm-sdk.js`, `/vendor/conversational-ai-api.js` | The page, the RTM SDK, the ConvoAI toolkit. |
 | `POST /api/token` | RTC+RTM token, 1 h. The page sends its own `rtm_user_id`. |
 | `POST /api/convo/start` | Mint token, build body, `POST .../join`. Returns `{agent_id, name, started_at}`. |
-| `POST /api/convo/stop` | `POST .../agents/<id>/leave` with a fresh 1 h token, then clears local state. 500, with the agent still shown, when no token can be made (the host is locked). |
+| `POST /api/convo/stop` | `POST .../agents/<id>/leave` with the start's token while that is valid (twice `idle_timeout_secs`, at least 2 h), also on a locked host, then with a new 1 h one; then clears local state. 500 when it can't be sent: the agent stays, on the page too, with Stop to press again. |
 | `GET /api/convo/status`, `/api/convo/history` | `{running, agent_id, name, started_at, avatar_configured}`; the last 200 REST requests and responses (in memory), credentials masked; `?full=1` keeps them. |
 
 Start body (all optional): `avatar`, `preset`, `env`, `geofence_area`, `encryption_mode`,
@@ -206,8 +209,9 @@ without waiting for `/join`. The daemon:
 3. Polls `GET .../agents/<id>` every `poll_interval_secs` with the join token and writes
    `last_status` (the response's `status`, `HTTP_<code>` or `ERR`) and `last_checked_at` to its
    registry file.
-4. On SIGTERM or SIGINT posts `/leave` with a fresh token (failure ignored; with no token, on a locked
-   host, it logs that the agent ends at its idle timeout), removes its registry file and exits. If `/join` fails the daemon exits and the error is in its log.
+4. On SIGTERM or SIGINT posts `/leave`, with the token `/api/convo/stop` would use, removes its registry
+   file and exits. When that can't be sent it writes why in `not_told` and leaves the file. If `/join`
+   fails the daemon exits and the error is in its log.
 
 An environment that forces encryption (HIPAA) is refused in the background unless
 `[atem.encryption]` is set, because a headless run cannot generate a key. The use case is an
@@ -218,19 +222,21 @@ external client (phone, device) that joins the channel by itself while Atem keep
 
 Every background server writes `<servers dir>/<id>.json` (`~/.config/atem/servers/`) with `id`,
 `pid`, `kind`, `port`, `channel`, URLs, `started_at`, `last_status` and `last_checked_at`. A convo
-daemon has `kind = "convo"`, `port = 0`, empty URLs and the channel name as `id`; its log is beside it.
+daemon has `kind = "convo"`, `port = 0`, empty URLs, the channel name as `id` and the `app_id` its agent
+was started with; its log is beside it.
 
 | Command | Behaviour |
 |---|---|
 | `atem serv list` | Columns `#`, `ID`, `PID`, `PORT`, `STATUS` (`—` before the first poll). Entries whose pid is dead are deleted. |
-| `atem serv kill <id\|#>` | SIGTERM, and removes the registry file at once. The daemon then sends `/leave`. |
+| `atem serv kill <id\|#>` | SIGTERM, and removes the registry file. For a voice agent it waits until the daemon is done with `/leave`, and says when the agent wasn't told to leave and ends at its idle timeout. |
 | `atem serv kill --all` | The same for every registered server, of any kind. |
 
 ### Attach
 
 `atem serv attach <id|#> [--port N] [--no-browser]` works for `kind = "convo"` only. It runs the
-interactive server on the daemon's channel, with uids from the default `convo.toml` (attach has no
-`--config`, so a daemon started with another file is not matched). The page hides Start and Stop and
+interactive server on the daemon's channel, in the project of its registry entry's `app_id` (that App
+ID's connection, or the environment's pair when it names the same one), with uids from the default
+`convo.toml` (attach has no `--config`, so another file's uids are not matched). The page hides Start and Stop and
 locks the settings fixed at `/join` (environment, presets, avatar, encryption, geofence, audio
 dump). You join with your own RTC uid and talk to the agent. End it with `atem serv kill`.
 
@@ -297,7 +303,7 @@ in the menu (for example `openai_gpt_live`) can be written by hand.
 
 The wizard edits the file through `toml_edit`, so comments, key order and parked blocks survive:
 
-- Always written: `[atem]` `app_id` (when answered), `channel` (removed when empty), `rtc_user_id`, `pipeline`; `[agent]`
+- Always written: `[atem]` `app_id` (asked until there is one), `channel` (removed when empty), `rtc_user_id`, `pipeline`; `[agent]`
   `user_id`, `idle_timeout_secs`, `preset` (removed when empty); `[advanced_features]`, `[vad]`,
   `[sal]`, `[parameters]` (with `transcript` and `turn_detector`).
 - Written only when collected this run: `[agent.llm]`, `asr`, `tts`, `mllm`, `avatar`. A provider's
@@ -320,7 +326,7 @@ Warnings do not fail it. It never writes and does not require a channel.
 
 | Errors | Warnings |
 |---|---|
-| `[agent].user_id` or `[atem].app_id` missing; a credential where the value would be shown | `enable_avatar` with encryption on, or without `[agent.avatar]` |
+| `[agent].user_id` or `[atem].app_id` missing; a credential where one is refused (above) | `enable_avatar` with encryption on, or without `[agent.avatar]` |
 | `geofence` not in the list above | `[agent.llm]` with neither `api_key` nor `url` |
 | encryption `mode` over 8; `mode > 0` without `key` | `advanced_features.enable_rtm` not true |
 | mode 7 or 8 without `salt`, or a salt that is not 32 bytes of base64 | `parameters.data_channel` not `rtm` |

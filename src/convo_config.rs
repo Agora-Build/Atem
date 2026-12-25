@@ -244,19 +244,29 @@ impl ConvoConfig {
             )
     }
 
-    /// Refuses a reference where its value would be shown: the channel and
-    /// the users are on the page, in the log and in `atem serv list`; and
-    /// `page`, the page needs the encryption key itself to join.
+    /// Refuses a reference where Atem reads the text itself and shows it: the
+    /// channel, the users, the environments and the geofence are on the page,
+    /// in the log and in `atem serv list`; and `page`, the page needs the
+    /// encryption key itself to join.
     pub fn check_references(&self, page: bool) -> Result<()> {
         let atem = self.atem.as_ref();
         let encryption = atem.and_then(|a| a.encryption.as_ref()).filter(|_| page);
-        let shown = [
+        let mut shown = vec![
             ("[atem].channel", atem.and_then(|a| a.channel.as_deref())),
             ("[atem].rtc_user_id", atem.and_then(|a| a.rtc_user_id.as_deref())),
+            ("[atem].env", atem.and_then(|a| a.env.as_deref())),
+            ("[atem].geofence", atem.and_then(|a| a.geofence.as_deref())),
             ("[agent].user_id", self.agent.as_ref().and_then(|a| a.user_id.as_deref())),
             ("[atem.encryption].key", encryption.map(|e| e.key.as_str())),
             ("[atem.encryption].salt", encryption.map(|e| e.salt.as_str())),
         ];
+        if let Some(atem) = atem {
+            shown.extend(atem.envs.iter().map(|name| ("[atem].envs", Some(name.as_str()))));
+            for env in &atem.environments {
+                shown.push(("[[atem.environments]].name", Some(env.name.as_str())));
+                shown.push(("[[atem.environments]].force_geofence", env.force_geofence.as_deref()));
+            }
+        }
         for (name, value) in shown {
             if value.and_then(crate::creds::agora::reference).is_some() {
                 anyhow::bail!("{name} in convo.toml is shown on the page, so it can't be a credential");
@@ -2042,8 +2052,8 @@ keys = ["credential:TTS:one", "credential:TTS:one"]
         }
     }
 
-    /// The channel and the users are shown, and the page needs the
-    /// encryption key itself.
+    /// The channel, the users, the environments and the geofence are read
+    /// by Atem itself and shown, and the page needs the encryption key.
     #[test]
     fn a_shown_value_is_no_reference() {
         let refused = |text: &str, page| {
@@ -2054,6 +2064,17 @@ keys = ["credential:TTS:one", "credential:TTS:one"]
             ("[atem]\nchannel = \"credential:A\"", "[atem].channel"),
             ("[atem]\nrtc_user_id = \"credential:A\"", "[atem].rtc_user_id"),
             ("[agent]\nuser_id = \"credential:A\"", "[agent].user_id"),
+            ("[atem]\nenv = \"credential:A\"", "[atem].env"),
+            ("[atem]\nenvs = [\"ga\", \"credential:A\"]", "[atem].envs"),
+            ("[atem]\ngeofence = \"credential:A\"", "[atem].geofence"),
+            (
+                "[[atem.environments]]\nname = \"credential:A\"",
+                "[[atem.environments]].name",
+            ),
+            (
+                "[[atem.environments]]\nname = \"a\"\nforce_geofence = \"credential:A\"",
+                "[[atem.environments]].force_geofence",
+            ),
         ] {
             assert!(refused(text, false).unwrap().starts_with(name));
         }
@@ -2061,6 +2082,8 @@ keys = ["credential:TTS:one", "credential:TTS:one"]
         assert_eq!(refused(key, false), None);
         assert!(refused(key, true).unwrap().starts_with("[atem.encryption].key"));
         assert_eq!(refused("[agent.llm]\napi_key = \"credential:A\"", true), None);
+        let host = "[[atem.environments]]\nname = \"a\"\nhost = \"credential:A\"";
+        assert_eq!(refused(host, true), None);
     }
 
     #[test]

@@ -86,7 +86,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Account Credentials (`atem cred get`, `list`, `default`), Agora connections (`agora.rs`) | `src/creds/` | `credentials.md`, `e2e-encryption.md` |
 | Vault | `src/vault_client.rs` | `vault.md`, `memory-and-vault-scopes.md` |
 | Identity, config, the profile's layout | `src/identity.rs`, `config.rs`, `paths.rs`, `profile.rs`, `records.rs`, `machine_key.rs` | `atem-identity.md` |
-| Tier gate, tokens | `src/auth.rs`, `token.rs` | `credentials.md` |
+| Pairing gate, tokens | `src/auth.rs`, `token.rs` | `credentials.md` |
 | `atem serv` (rtc, convo, webhooks, files), the ConvoAI wizard | `src/web_server/`, `*_server.rs`, `convo_*.rs` | `convo.md` |
 | Token library and its C ABI | `crates/atem-core`, `crates/atem-core-ffi` | `atem-core.md` |
 | Shared client core (sans-I/O) and its Swift, Kotlin and WASM bindings | `crates/atem-client`, `crates/atem-client-ffi` | `protocol/atem-client-bindings.md` |

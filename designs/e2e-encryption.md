@@ -3455,7 +3455,7 @@ pass (every v2 host's runtime runs one while it holds the key under
 - **The store:** a reserved vault per account, one whose summary opens to
   `atem.projects` (sealed under the current kid, like every vault summary;
   vault ids are the Station's). Each entry is one project key
-  (`project_names.json`'s keys, never the labels), sealed as the vault
+  (`project_names.json`'s keys), sealed as the vault
   seals its entries (`e1.`, record the vault's id, field `content`). Only
   the names are hidden: the relay sees which vault every host reads, how
   many entries it holds and how long each is, and entries arrive in bursts
