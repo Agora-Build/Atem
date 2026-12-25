@@ -800,17 +800,16 @@ fn outcome_unknown_hint_seal_open() {
         "not blank in Unicode white space either"
     );
     assert!(edit(&|p| p.sender = "phone".into()).is_err());
-    // Only a delegated sender's UUID v4 task raises an alert:
-    // `local` and browser grants keep v1, and a local selector's UUID v5
-    // task is never one.
+    // The sender is one a receipt names, never `local`; a UUID v5 task is a
+    // host's only.
     assert!(edit(&|p| p.sender = "local".into()).is_err());
-    assert!(edit(&|p| p.sender = "browser:grant-1".into()).is_err());
+    assert!(edit(&|p| p.sender = "browser:grant-1".into()).is_ok());
     assert!(edit(&|p| p.sender = "host:host-b".into()).is_ok());
     assert!(edit(&|p| p.session_id = "ses-A".into()).is_err());
     assert!(edit(&|p| p.task_id = "x".into()).is_err());
     assert!(
         edit(&|p| p.task_id = "6ba7b810-9dad-51d1-80b4-00c04fd430c8".into()).is_err(),
-        "a local selector's UUID v5 task"
+        "a service's UUID v5 task"
     );
     // One hint per native member with control, as for an approval.
     let all = push::alert_hints(

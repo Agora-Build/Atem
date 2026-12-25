@@ -1,12 +1,11 @@
-//! Host senders on the receiving host (designs/projects.md §6;
-//! host-work-v1 §11.5, §11.6):
-//! another Atem host of the account, `host:<host_id>`, sending work through
-//! the Station mailbox.
+//! Host senders on the receiving host (designs/projects.md §6; host-work-v1
+//! §11.5, §11.6): another Atem host of the account, `host:<host_id>`, sending
+//! work through the Station mailbox; and what the device list's entries do to
+//! the tasks they end, those of browser grants included.
 //!
-//! - **Who it is** ([`classify_host`]): a current host of the device list
+//! - **Who it is** ([`host_standing`]): a current host of the device list
 //!   (an `add_host`, no `remove_host` since), with the membership epoch it
-//!   has now, which its tasks record at admission. Otherwise refused: it
-//!   has no v1 path.
+//!   has now, which its tasks record at admission. Otherwise refused.
 //! - **What it may do** ([`host_sender_permits`], designs/projects.md §6):
 //!   it may send to this host while both are current hosts in one live
 //!   project whose `messaging` is `true`. Nothing else is read: no route's
@@ -14,52 +13,35 @@
 //!   consent). A task also needs the membership epoch its admission
 //!   recorded. Mailbox admission asks it, and the start check again before
 //!   every attempt.
-//! - **What the device list's entries do to its tasks** ([`list_effects`]):
-//!   a `remove_host` of the sender, and a `project_set` or `project_remove`
-//!   after which it may no longer send to this host (it or this host left
-//!   the project, the project was removed, `messaging` was turned off),
-//!   stop its unstarted tasks admitted before the entry and interrupt its
-//!   running ones (an interrupt intent each); per entry, on the list as of
-//!   that entry, so a later entry revives none. They are written in one
-//!   transaction with host-work's own applied device-list `seq`
-//!   ([`applied_seq`], in `host-work.sqlite`), so a crash between an entry's
-//!   commit and its effects loses none: the next pass, and the start before
-//!   its recovery, replay every entry after it, keyed by the entry's `seq`.
+//! - **What the device list's entries do to tasks** ([`list_effects`];
+//!   designs/messages-and-tasks.md §10): an entry after which the sender may
+//!   no longer send to this host stops its unstarted tasks admitted before
+//!   the entry and interrupts its running ones (an interrupt intent each).
+//!   For a host sender: its `remove_host`, and a `project_set` or
+//!   `project_remove` after which it or this host left the project, the
+//!   project is gone or its `messaging` is off. For a browser grant: its
+//!   issuer's `remove`, or a `set_roles` without `control`. Each entry is
+//!   judged on the list as of that entry, so a later one revives nothing.
+//!   They are written in one transaction with host-work's own applied
+//!   device-list `seq` ([`applied_seq`], in `host-work.sqlite`), so a crash
+//!   between an entry's commit and its effects loses none: the next pass,
+//!   and the start before its recovery, replay every entry after it, keyed
+//!   by the entry's `seq`.
 use super::effects::{self, Followup};
 use super::start::Event;
-use super::{DelegatedSender, SenderClass};
+use super::{Admission, DelegatedSender};
 use crate::runtime::host_work::{Store, WorkRecord};
 use anyhow::{Result, bail};
 use atem_client::encoding::Hash32;
-use atem_client::host_principal::{host_principal, parse_host_principal};
-use atem_client::membership::entry::Action;
+use atem_client::membership::entry::{Action, Role, RolesChange};
 use atem_client::membership::{HostRecord, ListAsOf, Membership};
-use atem_client::session::wire::is_delegated_sender;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 /// Host-work's applied device-list `seq` ("Crash safety"): one row, naming
-/// the list it counts in. Made by the first pass that writes it.
-const APPLIED_TABLE: &str = "CREATE TABLE IF NOT EXISTS host_senders_applied (
-    id INTEGER PRIMARY KEY CHECK (id = 1), genesis TEXT NOT NULL, seq INTEGER NOT NULL)";
-
-/// [`super::classify`] of a `host:` principal (see there).
-pub fn classify_host(principal: &str, list: &Membership) -> SenderClass {
-    if !is_delegated_sender(principal) {
-        return SenderClass::Refused;
-    }
-    let Some(host_id) = parse_host_principal(principal) else {
-        return SenderClass::Refused;
-    };
-    match host_standing(list, host_id, None) {
-        Ok(epoch) => SenderClass::Delegated(DelegatedSender::Host {
-            host_id: host_id.to_owned(),
-            epoch,
-        }),
-        Err(_) => SenderClass::Refused,
-    }
-}
+/// the list it counts in.
+pub(crate) const TABLES: &str = "CREATE TABLE IF NOT EXISTS host_senders_applied (
+    id INTEGER PRIMARY KEY CHECK (id = 1), genesis TEXT NOT NULL, seq INTEGER NOT NULL);";
 
 /// Whether host `sender` may send messages and tasks to `this_host` on the
 /// device list `list` (designs/projects.md §6), in the start check's order:
@@ -147,20 +129,11 @@ pub fn host_standing(
     Ok(epoch)
 }
 
-/// Host-work's applied device-list `seq` in `db` for the list whose genesis
-/// is `genesis`: the last entry whose effects on host senders' tasks are
-/// durable; 0 when none was written (the table not made yet). A row of
-/// another list is damage (a store is one identity's, its list's): an
-/// error, never a count restarted.
+/// Host-work's applied device-list `seq` in `db` for the list whose genesis is
+/// `genesis`: the last entry whose effects on tasks are durable; 0 when none
+/// was written. A row of another list is damage (a
+/// store is one identity's, its list's): an error, never a count restarted.
 pub fn applied_seq(db: &Connection, genesis: &Hash32) -> Result<u64> {
-    let made: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_senders_applied')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !made {
-        return Ok(0);
-    }
     let row: Option<(String, u64)> = db
         .query_row(
             "SELECT genesis, seq FROM host_senders_applied WHERE id=1",
@@ -178,7 +151,6 @@ pub fn applied_seq(db: &Connection, genesis: &Hash32) -> Result<u64> {
 /// Writes `seq` as host-work's applied device-list `seq` for the list of
 /// `genesis`, in `tx` (the effects' own transaction).
 pub fn set_applied_seq(tx: &Transaction, genesis: &Hash32, seq: u64) -> Result<()> {
-    tx.execute_batch(APPLIED_TABLE)?;
     tx.execute(
         "INSERT INTO host_senders_applied(id, genesis, seq) VALUES(1, ?1, ?2)
         ON CONFLICT(id) DO UPDATE SET genesis=excluded.genesis, seq=excluded.seq",
@@ -187,44 +159,30 @@ pub fn set_applied_seq(tx: &Transaction, genesis: &Hash32, seq: u64) -> Result<(
     Ok(())
 }
 
-/// A device-list entry's stop of a host sender's task whose attempt was
-/// live when the entry reached it (`WorkRecord::list_stop`): the entry's
-/// `seq` and the event, written in [`list_effects`]' transaction, the first
-/// stopping entry's only.
+/// A device-list entry's stop of a task whose attempt was live when the entry
+/// reached it (`WorkRecord::list_stop`): the entry's `seq` and the event,
+/// written in [`list_effects`]' transaction, the first stopping entry's only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListStop {
     pub seq: u64,
     pub event: Event,
 }
 
-/// The effects on host senders' tasks of `list`'s entries after `after`
-/// (host-work's applied `seq`) up to its head, in `tx`, entry by entry
-/// (designs/projects.md §6); what must wait for the commit is returned. The
-/// caller writes the new applied `seq` in the same transaction.
+/// The effects on tasks of `list`'s entries after `after` (host-work's
+/// applied `seq`) up to its head, in `tx`, entry by entry; what must wait
+/// for the commit is returned. The caller writes the new applied `seq` in
+/// the same transaction.
 ///
-/// - **`remove_host`** of a sender at `seq`: its tasks admitted before it
-///   (their epoch below `seq`) stop (`Removed`: unstarted ones `cancelled`,
-///   `sender revoked`; a live attempt's withdrawal asked, the task settling
-///   from it), and each of them whose turn may run gets an interrupt intent
-///   (`effects::interrupt`, the entry's `seq` in decimal naming it). This
-///   host's own removal is the device list's (every principal fenced, a new
-///   identity's store).
-/// - **`project_set`, `project_remove`** at `seq`, per entry: each host
-///   sender's task that waits or runs, admitted on a list before `seq`
-///   (`Admission::device_list_seq` below it), is judged on the list as of
-///   `seq` ([`Membership::prefixes`], [`host_sender_permits`]): one whose
-///   sender may no longer send to this host (it or this host left the
-///   project, the project was removed, `messaging` was turned off) stops
-///   with the event (`Narrowed`: `failed`, `sender's authorization
-///   narrowed`), its running turn interrupted the same way, and stays
-///   stopped whatever a later entry restores: a live attempt's task gets
-///   the stop on its record first ([`ListStop`]), for removals too. Tasks
-///   awaiting their result or of unknown outcome are kept.
-/// - **`add_host`**: nothing (a new key changes nothing here).
+/// Each entry is judged by [`ended`], on the list as of that entry, so a
+/// task it stops stays stopped whatever a later entry restores. A task it
+/// reaches that waits (`queued`, `blocked`) takes the event's state; a live
+/// attempt's withdrawal is asked, the task settling from it (its record
+/// gets the stop first, [`ListStop`]); a turn that may run gets an interrupt
+/// intent (`effects::interrupt`, the entry's `seq` in decimal naming it).
+/// Tasks awaiting their result or of unknown outcome are kept.
 ///
 /// Entries go in `seq` order, so a task two entries reach takes the first
-/// one's outcome: an unstarted task is settled by it in `tx`, and of the
-/// withdrawals asked for one live attempt only the first is kept.
+/// one's outcome.
 ///
 /// Idempotent, keyed by the entry's `seq`: a task already in the state
 /// the entry gives is left, an intent already written isn't written again,
@@ -238,122 +196,93 @@ pub fn list_effects(
 ) -> Result<Vec<Followup>> {
     let mut out = Vec::new();
     // The list as of each project entry (`ListAsOf`), read forward once
-    // from the first one; host senders' tasks a project entry may stop,
-    // read at the first one.
+    // from the first one; the tasks an entry may stop, read once, at the
+    // first entry that may stop one.
     let mut prefixes = None;
-    let mut reachable: Option<Vec<WorkRecord>> = None;
+    let mut waiting: Option<Vec<WorkRecord>> = None;
     for seq in after.saturating_add(1)..=list.head().seq {
         let Some(entry) = list.entry(seq) else {
             continue;
         };
-        match &entry.action {
-            Action::RemoveHost { host_id } if host_id != this_host => {
-                let principal = host_principal(host_id);
-                let mut tasks = admitted_before(store, &principal, seq)?;
-                stop(store, tx, &mut tasks, Event::Removed, seq, &mut out)?;
-                effects::interrupt(store, tx, &principal, &tasks, &seq.to_string(), &mut out)?;
-            }
+        let then = match &entry.action {
+            Action::RemoveHost { host_id } if host_id != this_host => None,
+            Action::Remove { .. } | Action::SetRoles { .. } => None,
             Action::ProjectSet { .. } | Action::ProjectRemove { .. } => {
                 let walk = prefixes.get_or_insert_with(|| list.prefixes());
                 let Some(then) = walk.as_of(seq) else {
                     bail!("the device list has no position {seq}");
                 };
-                let tasks = match &mut reachable {
-                    Some(tasks) => tasks,
-                    None => reachable.insert(host_senders_tasks(store)?),
-                };
-                narrowed(store, tx, tasks, then, seq, this_host, &mut out)?;
+                Some(then)
             }
-            _ => {}
+            _ => continue,
+        };
+        let tasks = match &mut waiting {
+            Some(tasks) => tasks,
+            None => waiting.insert(store.active_tasks()?),
+        };
+        let mut reached = Vec::new();
+        tasks.retain(
+            |r| match ended(&r.delegated, &entry.action, seq, then, this_host) {
+                Some(event) => {
+                    reached.push((r.task.task_id.clone(), event));
+                    false
+                }
+                None => true,
+            },
+        );
+        for (task_id, event) in reached {
+            let Some(r) = store.work(&task_id)? else {
+                continue;
+            };
+            let live = store.live_attempt(&task_id)?;
+            let principal = r.principal.clone();
+            let mut one = [(r, live)];
+            stop(store, tx, &mut one, event, seq, &mut out)?;
+            effects::interrupt(store, tx, &principal, &one, &seq.to_string(), &mut out)?;
         }
     }
-    first_withdrawals(&mut out);
     Ok(out)
 }
 
-/// Of the withdrawals `out` asks for one attempt, the first: a task's
-/// first stop, in `seq` order, is its outcome.
-fn first_withdrawals(out: &mut Vec<Followup>) {
-    let mut asked = BTreeSet::new();
-    out.retain(|followup| match followup {
-        Followup::Withdraw { attempt_id, .. } => asked.insert(attempt_id.clone()),
-        _ => true,
-    });
-}
-
-/// `principal`'s (a host sender's) tasks that wait or run, each with its
-/// live attempt, admitted in a membership epoch before `seq`.
-fn admitted_before(store: &Store, principal: &str, seq: u64) -> Result<Vec<effects::Task>> {
-    let mut tasks = effects::tasks_of(store, principal)?;
-    tasks.retain(|(r, _)| {
-        r.delegated
-            .as_ref()
-            .and_then(|a| a.host_admitted())
-            .is_some_and(|(_, epoch)| epoch < seq)
-    });
-    Ok(tasks)
-}
-
-/// Host senders' tasks that wait or run (`queued`, `blocked`,
-/// `submitting`, `submitted`): what a project entry may stop. One read of
-/// the active tasks a catch-up.
-fn host_senders_tasks(store: &Store) -> Result<Vec<WorkRecord>> {
-    let mut tasks = store.active_tasks()?;
-    tasks.retain(|r| {
-        r.delegated
-            .as_ref()
-            .and_then(|a| a.host_admitted())
-            .is_some()
-    });
-    Ok(tasks)
-}
-
-/// The effect of the project entry at `seq`, `then` the list as of it, on
-/// `tasks` (those no entry of this catch-up reached yet): every one
-/// admitted on a list before `seq` whose sender `then` no longer lets send
-/// to this host is reached, and leaves `tasks`. As `tx` has it now (an
-/// entry before this one, a removal, may have settled it), it stops with
-/// the event [`host_sender_permits`] gives (a narrowing) if it still waits
-/// or its attempt is live, and its turn, if one may run, gets an interrupt
-/// intent. A task admitted at `seq` or after was judged on a list that had
-/// the entry.
-fn narrowed(
-    store: &Store,
-    tx: &Transaction,
-    tasks: &mut Vec<WorkRecord>,
-    then: &ListAsOf,
+/// Why the device-list entry `action` at `seq` ends the task admitted as
+/// `adm`, if it does (designs/messages-and-tasks.md §10): after it, the
+/// task's sender may not send to this host any more. `then`: the list as of
+/// a project entry. A task admitted at `seq` or after was judged on a list
+/// that had the entry.
+///
+/// - A host sender: its `remove_host` (`Removed`: the task's epoch is below
+///   `seq`), or a project entry after which it may not message this host
+///   ([`host_sender_permits`], `Narrowed`). A newer `add_host` (a new key)
+///   changes nothing. This host's own removal is the device list's (every
+///   principal fenced, a new identity's store).
+/// - A browser grant: its issuer's `remove`, or its `set_roles` without
+///   `control` (`Removed`).
+/// - A member's own task: nothing here. The start check stops it on the
+///   head, unstarted, and its running turn goes on (design I.3.3).
+fn ended(
+    adm: &Admission,
+    action: &Action,
     seq: u64,
+    then: Option<&ListAsOf>,
     this_host: &str,
-    out: &mut Vec<Followup>,
-) -> Result<()> {
-    let mut reached = Vec::new();
-    tasks.retain(|r| {
-        let event = r.delegated.as_ref().and_then(|admission| {
-            let (host_id, epoch) = admission.host_admitted()?;
-            if admission.device_list_seq >= seq {
-                return None;
-            }
-            host_sender_permits(then, this_host, host_id, Some(epoch)).err()
-        });
-        match event {
-            Some(event) => {
-                reached.push((r.task.task_id.clone(), event));
-                false
-            }
-            None => true,
+) -> Option<Event> {
+    match (&adm.sender, action) {
+        (DelegatedSender::Host { host_id, epoch }, Action::RemoveHost { host_id: removed }) => {
+            (host_id == removed && *epoch < seq).then_some(Event::Removed)
         }
-    });
-    for (task_id, event) in reached {
-        let Some(r) = store.work(&task_id)? else {
-            continue;
-        };
-        let live = store.live_attempt(&task_id)?;
-        let principal = r.principal.clone();
-        let mut one = [(r, live)];
-        stop(store, tx, &mut one, event, seq, out)?;
-        effects::interrupt(store, tx, &principal, &one, &seq.to_string(), out)?;
+        (DelegatedSender::Host { host_id, epoch }, _) if adm.device_list_seq < seq => {
+            host_sender_permits(then?, this_host, host_id, Some(*epoch)).err()
+        }
+        (DelegatedSender::Browser { issuer, .. }, Action::Remove { device_id }) => {
+            (issuer == device_id && adm.device_list_seq < seq).then_some(Event::Removed)
+        }
+        (DelegatedSender::Browser { issuer, .. }, Action::SetRoles { device_id, change }) => {
+            let control =
+                matches!(change, RolesChange::Native(roles) if roles.contains(&Role::Control));
+            (issuer == device_id && !control && adm.device_list_seq < seq).then_some(Event::Removed)
+        }
+        _ => None,
     }
-    Ok(())
 }
 
 /// `tasks` stop for the entry at `seq` with `event` (`effects::stop`: an
@@ -490,24 +419,20 @@ mod tests {
     }
 
     /// Every host id the device list allows (1 to 128 characters) is one a
-    /// receipt's `sender` can name too (`is_opaque_id`, the same bound):
-    /// the longest classifies; a host the list doesn't hold is refused.
+    /// receipt's `sender` can name too (`is_opaque_id`, the same bound): the
+    /// longest gets an admission record; a host the list doesn't hold none.
     #[test]
-    fn the_longest_host_id_classifies() {
+    fn the_longest_host_id_is_admitted() {
+        use atem_client::session::wire::is_delegated_sender;
         let mut log = list();
         let longest = "h".repeat(128);
         log.add_host(&longest, 1, &secret("hs longest"));
-        let epoch = add_seq(&log, &longest);
-        assert_eq!(
-            classify_host(&host_principal(&longest), &log.log),
-            SenderClass::Delegated(DelegatedSender::Host {
-                host_id: longest.clone(),
-                epoch,
-            })
-        );
-        assert_eq!(
-            classify_host(&host_principal("host-z"), &log.log),
-            SenderClass::Refused
-        );
+        let epoch = host_standing(&log.log, &longest, None).unwrap();
+        assert_eq!(epoch, add_seq(&log, &longest));
+        let a = Admission::for_host(&log.log, &longest, epoch).unwrap();
+        assert!(is_delegated_sender(&a.principal));
+        assert_eq!(a.host_admitted(), Some((longest.as_str(), epoch)));
+        assert_eq!(host_standing(&log.log, "host-z", None), Err(Event::Removed));
+        assert_eq!(Admission::for_host(&log.log, "host-z", epoch), None);
     }
 }

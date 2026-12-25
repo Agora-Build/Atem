@@ -1,8 +1,7 @@
 // Task turns in the chat history (`chat.task_turns`,
 // designs/task-results.md §3): the rig's session and its fake agent, a
-// local task (v1, as every channel sender's) and a delegated one. Included
-// into the delegated tests (`include!`), beside the rig and the delegated
-// helpers they share.
+// local task and a native's. Included into the delegated tests
+// (`include!`), beside the rig and the delegated helpers they share.
 
 use crate::chat::session::{ChatMessage, ChatSession, Role as ChatRole, TaskMark};
 use crate::runtime::host_work::TaskTurn;
@@ -21,14 +20,27 @@ fn mark_of(rig: &LocalRig, id: &str) -> Option<TaskMark> {
     rig.sessions[&rig.sid].chat.task_mark(id).cloned()
 }
 
-/// A local message to the rig's session, published: the message, its
-/// task's id and the receipt id of its prompt (fixed at its enqueue).
-fn local_task(rig: &mut LocalRig) -> (Message, String, String) {
+/// A local message to the rig's session, published, and passes until its
+/// prompt is pasted (the work pass dispatches it on its own cadence): the
+/// message, its task's id and its prompt's receipt id. None of the passes
+/// reads the agent's answer to the paste: they end with the one that pasted.
+async fn local_task(rig: &mut LocalRig) -> (Message, String, String) {
     let message = rig.message();
     rig.publish(&message);
     let task = message.recipients[0].recipient_id.clone();
-    let receipt = rig.work(&message).status.receipt_id.clone();
-    (message, task, receipt)
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let receipt = rig.work(&message).status.receipt_id;
+        if rig.bridge.prompts.contains_key(&receipt) {
+            return (message, task, receipt);
+        }
+        assert!(Instant::now() < deadline, "the prompt pasted");
+        for s in rig.sessions.values_mut() {
+            s.pump();
+        }
+        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// The mark of the rig's local task `task` (its text as `rig.message`
@@ -115,7 +127,7 @@ fn messages_of<'a>(seen: &'a [Value], id: &str) -> Vec<&'a Value> {
 fn a_tasks_user_message_carries_its_task_and_a_typed_one_none() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let (message, task, receipt) = local_task(&mut rig);
+        let (message, task, receipt) = local_task(&mut rig).await;
         rig.until(|r| prompt_message(r, &receipt).is_some()).await;
         let user = prompt_message(&rig, &receipt).unwrap();
         assert_eq!(user.task, Some(local_mark(&task)), "marked as it came");
@@ -215,7 +227,7 @@ fn a_tasks_user_message_carries_its_task_and_a_typed_one_none() {
 fn a_replaced_history_is_marked_again_and_a_drop_keeps_the_id() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let (message, task, receipt) = local_task(&mut rig);
+        let (message, task, receipt) = local_task(&mut rig).await;
         rig.until(|r| {
             prompt_message(r, &receipt)
                 .is_some_and(|u| r.work(&message).user_message_id.as_ref() == Some(&u.message_id))
@@ -278,29 +290,6 @@ fn a_replaced_history_is_marked_again_and_a_drop_keeps_the_id() {
     });
 }
 
-/// Passes while the prompt `receipt` hasn't been pasted (the work pass
-/// dispatches it on its own cadence): what the phone's conversation got
-/// meanwhile. None reads the agent's answer to the paste: the loop ends
-/// with the pass that pasted.
-async fn until_pasted(
-    rig: &mut LocalRig,
-    ch: &mut atem_client::connect::Attached,
-    receipt: &str,
-) -> Vec<Value> {
-    let mut seen = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !rig.bridge.prompts.contains_key(receipt) {
-        assert!(Instant::now() < deadline, "the prompt pasted");
-        for s in rig.sessions.values_mut() {
-            s.pump();
-        }
-        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
-        seen.extend(chat_seen(rig, ch, "ph-1"));
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    seen
-}
-
 /// Passes until the prompt `receipt`'s user message is retained, the work
 /// pass held (`held`: its next run an hour away) or run in every pass
 /// (`!held`: as on a host whose passes take over 100 ms): what the
@@ -344,8 +333,8 @@ fn sent_unmarked_then_marked(seen: &[Value], user: &str, task: &str) {
     assert!(sent[1]["sequence"].as_u64() > sent[0]["sequence"].as_u64());
 }
 
-/// §3.2: a prompt whose receipt wasn't noted (a v1 prompt dispatched
-/// after a broker restart, the noted receipts lost with it) goes out
+/// §3.2: a prompt whose receipt isn't noted (a broker restart after it was
+/// pasted loses the noted receipts) goes out
 /// unmarked; once the work pass stores its user message, it is marked and
 /// goes again, whole, to the open conversations (here the phone's). The
 /// prompt pasted, its note is dropped and the work pass held until the
@@ -357,8 +346,8 @@ fn a_task_turn_seen_unnoted_is_marked_once_stored_and_sent_again() {
         let os = ManualOs::at(host_now().wall_ms);
         let (_, log) = delegated(&mut rig, root, &os, true);
         let mut ch = phone_chat(&mut rig, &log, "ph-1");
-        let (message, task, receipt) = local_task(&mut rig);
-        let mut seen = until_pasted(&mut rig, &mut ch, &receipt).await;
+        let (message, task, receipt) = local_task(&mut rig).await;
+        let mut seen = chat_seen(&mut rig, &mut ch, "ph-1");
         // As a restart loses it: the prompt's receipt isn't noted.
         rig.bridge.task_turns.forget();
         seen.extend(until_its_message(&mut rig, &mut ch, &receipt, true).await);
@@ -388,8 +377,8 @@ fn a_task_turn_seen_unnoted_goes_unmarked_first_when_the_pass_runs_with_it() {
         let os = ManualOs::at(host_now().wall_ms);
         let (_, log) = delegated(&mut rig, root, &os, true);
         let mut ch = phone_chat(&mut rig, &log, "ph-1");
-        let (message, task, receipt) = local_task(&mut rig);
-        let mut seen = until_pasted(&mut rig, &mut ch, &receipt).await;
+        let (message, task, receipt) = local_task(&mut rig).await;
+        let mut seen = chat_seen(&mut rig, &mut ch, "ph-1");
         rig.bridge.task_turns.forget();
         seen.extend(until_its_message(&mut rig, &mut ch, &receipt, false).await);
         let user = prompt_message(&rig, &receipt).unwrap();
@@ -411,16 +400,8 @@ fn a_task_turn_seen_unnoted_goes_unmarked_first_when_the_pass_runs_with_it() {
 fn a_prompt_paired_after_the_chats_timeout_is_marked_and_stored() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let (message, task, receipt) = local_task(&mut rig);
-        // Passes that read nothing from the worker: the prompt is pasted,
-        // the agent's record of it waits unread.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !rig.bridge.prompts.contains_key(&receipt) {
-            assert!(Instant::now() < deadline, "the prompt pasted");
-            rig.bridge.work.scheduled = Instant::now();
-            rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let (message, task, receipt) = local_task(&mut rig).await;
+        // The agent's record of the pasted prompt waits unread.
         // The chat's 10 s go by without its acceptance.
         let late = Instant::now() + Duration::from_secs(11);
         let outs = rig.sessions.get_mut(&rig.sid).unwrap().chat.tick(late);
@@ -464,7 +445,7 @@ fn a_result_delivery_carries_no_mark() {
         // The rig's session sends to itself, through a route that takes
         // results.
         rig.bridge.work.config.routes[0].results = true;
-        let (message, task, receipt) = local_task(&mut rig);
+        let (message, task, receipt) = local_task(&mut rig).await;
         let record = rig.work(&message);
         {
             let store = rig.bridge.work.store.as_ref().unwrap();
@@ -551,7 +532,7 @@ fn a_gap_reloads_recovered_message_is_marked_from_the_store() {
         let os = ManualOs::at(host_now().wall_ms);
         let (_, log) = delegated(&mut rig, root, &os, true);
         let mut ch = phone_chat(&mut rig, &log, "ph-1");
-        let (message, task, receipt) = local_task(&mut rig);
+        let (message, task, receipt) = local_task(&mut rig).await;
         rig.until(|r| {
             prompt_message(r, &receipt)
                 .is_some_and(|u| r.work(&message).user_message_id.as_ref() == Some(&u.message_id))

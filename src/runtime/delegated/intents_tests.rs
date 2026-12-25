@@ -1,6 +1,6 @@
 // Interrupt intents and the deadline interrupt in the bridge (design I.4.4,
 // I.5.7, I.6.2 step 3; session-v1 R9.14 item 5; host-work-v1 §11.6): the
-// rig's host with a pinned device list, the phone's delegated tasks on the
+// rig's host with a pinned device list, the phone's tasks on the
 // fake agent, the delegated clock on a manual OS (deadlines move only with
 // it, never with real time). Included beside the dispatch's, the
 // lifecycle's and the recovery's tests, whose helpers and imports it
@@ -686,6 +686,35 @@ fn a_host_whose_list_stopped_opening_still_interrupts_a_turn_at_its_deadline() {
         rig.until(|r| input(r).contains("PAUSED_NEXT")).await;
         complete(&mut rig, &next).await;
         assert_eq!(escs(&rig), 1);
+    });
+}
+
+/// host-work-v1 §11.6: a task that waits when the device list stops opening
+/// ends at its deadline, `expired`, without a list too; one not past its
+/// deadline goes on waiting.
+#[test]
+fn a_waiting_task_expires_at_its_deadline_without_a_list() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let running = phone_task(&mut rig, &phone, "LISTLESS_RUNNING", start + 3 * HOUR);
+        turn_journaled(&mut rig, &running, "LISTLESS_RUNNING").await;
+        let behind = "waiting for an earlier task on this session";
+        let short = phone_task(&mut rig, &phone, "LISTLESS_SHORT", start + 10 * MIN);
+        blocked(&mut rig, &short, behind).await;
+        let long = phone_task(&mut rig, &phone, "LISTLESS_LONG", start + 2 * HOUR);
+        blocked(&mut rig, &long, behind).await;
+        rig.list_fails();
+        passes(&mut rig, 1);
+        assert_eq!(settled(&rig, &short).0, WorkState::Blocked);
+        os.pass(10 * MIN);
+        passes(&mut rig, 1);
+        assert_eq!(settled(&rig, &short), outcome(Event::Expired));
+        assert_eq!(settled(&rig, &long).0, WorkState::Blocked);
+        assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
+        assert!(!input(&rig).contains("LISTLESS_SHORT"));
     });
 }
 

@@ -661,7 +661,9 @@ fn no_unlock_is_asked_when_nothing_can_be_fetched() {
 /// Inside an agent session, from the session's terminal, `get` asks the
 /// runtime for the unlock as the owner's own (`owner_only`), and the
 /// runtime refuses it: the caller has an agent of its in its process
-/// ancestry. Exit 4, nothing unlocked.
+/// ancestry. Exit 4, nothing unlocked. That holds for an agent's very first
+/// command too, asked before its worker said which process the agent is: it
+/// waits for that and is never taken for the owner's.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -672,17 +674,23 @@ fn the_runtime_refuses_an_unlock_asked_inside_an_agent_session() {
     support::profile::write_pairing(&sandbox.config(), cs::ASTATION, 1);
     write_trust(&sandbox.config(), None);
     write_list(&sandbox.config());
-    let _host = [start_agent(&sandbox), start_runtime(&sandbox)];
+    let out = sandbox.dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let hold = out.join("hold_record");
+    std::fs::write(&hold, "").unwrap();
+    let _host = [
+        start_agent(&sandbox),
+        cs::start_runtime_with(&sandbox, &[("ATEM_TEST_PTY_FAULTS", &out)]),
+    ];
     let (doc, _) = openai_doc();
     let station = sandbox.config().join("station.json");
     std::fs::write(&station, doc.to_string()).unwrap();
-    let out = sandbox.dir.path().join("out");
-    std::fs::create_dir_all(&out).unwrap();
     // The agent: `atem cred get` on the session's terminal (stdin and
-    // stdout), its stderr and exit code kept.
+    // stdout), its stderr and exit code kept. Its worker says nothing of it
+    // for the first second.
     let agent = sandbox.script(
         "agent",
-        "\"$CRED_ATEM\" cred get OPENAI_API_KEY 2> \"$CRED_OUT/stderr\"\necho $? > \"$CRED_OUT/code.partial\"\nmv \"$CRED_OUT/code.partial\" \"$CRED_OUT/code\"\necho AGENT_READY\nwhile IFS= read -r line; do :; done",
+        "(sleep 1; rm \"$CRED_OUT/hold_record\") &\n\"$CRED_ATEM\" cred get OPENAI_API_KEY 2> \"$CRED_OUT/stderr\"\necho $? > \"$CRED_OUT/code.partial\"\nmv \"$CRED_OUT/code.partial\" \"$CRED_OUT/code\"\necho AGENT_READY\nwhile IFS= read -r line; do :; done",
     );
     let atem = support::atem_bin();
     let mut frontend = sandbox.spawn(

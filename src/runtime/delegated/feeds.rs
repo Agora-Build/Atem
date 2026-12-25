@@ -34,16 +34,11 @@
 //! - **Loading** ([`FeedStore::load`]) reads the parts of the host's pinned
 //!   device list ([`ControlState::from_parts`]): a part of another list (an
 //!   unexpected mismatch under this pairing), or a part of the current list
-//!   that doesn't read, fails the load, and the caller keeps delegated work
-//!   stopped (never an empty state in its place: [`Feeds::Damaged`]). A
-//!   store starts empty only when it is new, which a new host identity (a
-//!   new pairing or verification, the only pairing change that permits a
-//!   fresh state: Astation on #120, 2026-11-13) makes it: the old one is
-//!   moved aside.
-//!   The `control_*` tables are made by the first load on a host with a
-//!   pinned device list (and by a new identity's store replacing one that
-//!   kept a control state); without a pinned list only a store that has
-//!   them is loaded (its load adds a later build's tables beside them).
+//!   that doesn't read, fails the load, and the caller keeps remote senders'
+//!   work stopped (never an empty state in its place: [`Feeds::Damaged`]). A
+//!   store starts empty only when it is new, which a new host identity (a new
+//!   pairing or verification, the only pairing change that permits a fresh
+//!   state: Astation on #120, 2026-11-13) makes it: the old one is moved aside.
 //! - **Pending records** (I.5.4) wait, written with the record's
 //!   transaction (a stop past the cursor survives a crash), and are applied
 //!   again by [`FeedStore::reverify_pending`] after every device-list
@@ -57,12 +52,12 @@
 //!   most one line an hour per source ([`ALERT_EVERY_MS`]), a feed's
 //!   origin; what came within the hour is reported with its count when the
 //!   hour has passed.
-//! - **The standings** ([`ControlView`]) are the committed state's, and go
-//!   to the start view's publisher at each commit (Decision 16), whatever
+//! - **The standings** ([`FeedStore::standing`]) are the committed state's, and
+//!   go to the start view's publisher at each commit (Decision 16), whatever
 //!   host-work's pass does.
 use super::acks::{AckBook, Acked, Claim, DueAck};
 use super::station::StationLink;
-use super::{ControlView, FeedRef, SenderStanding};
+use super::{FeedRef, SenderStanding};
 use crate::runtime::host_work::Store;
 use crate::session_protocol::membership::ListState;
 use anyhow::{Context, Result, anyhow, bail};
@@ -91,9 +86,7 @@ pub const ACK_RETRY_MS: u64 = 10_000;
 const MAX_PART_BYTES: usize = 1 << 20;
 /// A record kept as evidence keeps at most this much of its text.
 const MAX_KEPT_TEXT: usize = 16 * 1024;
-/// The feeds' tables, made by their first load (Task 32 review m8): a store
-/// whose feeds never load (hosting never on) has none. Additive, as every
-/// host-work table.
+/// The feeds' tables ([`make_tables`]).
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS control_feeds (
         origin TEXT NOT NULL, feed_id TEXT NOT NULL, cursor INTEGER NOT NULL,
@@ -113,6 +106,23 @@ const TABLES: &str = "
         origin TEXT PRIMARY KEY, restarted TEXT NOT NULL) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS control_unread (
         one INTEGER PRIMARY KEY CHECK (one = 1)) WITHOUT ROWID;";
+
+/// The feeds' tables, made if missing in `tx`, the transaction that makes
+/// the store's. A store that had none is marked "never read" with them
+/// (ruling T35d, B): its control state is unchecked until its first complete
+/// read.
+pub(crate) fn make_tables(tx: &Transaction) -> Result<()> {
+    let marked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='control_unread')",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute_batch(TABLES)?;
+    if !marked {
+        tx.execute("INSERT INTO control_unread(one) VALUES(1)", [])?;
+    }
+    Ok(())
+}
 
 /// A run's count of control alerts and the latest one's text with when it
 /// came, shared by whatever counts into it (`atem status`).
@@ -400,10 +410,9 @@ impl FeedStore {
     /// The control feeds `store` holds for `list`, the host's pinned device
     /// list (see the module docs). Parts of another list are logged and
     /// deleted; anything of the current list that doesn't read is an
-    /// error: the caller keeps delegated work stopped.
+    /// error: the caller keeps remote senders' work stopped.
     pub fn load(store: &Store, list: &Membership) -> Result<FeedStore> {
         let db = &store.db;
-        Self::prepare(store)?;
         let rows: Vec<(String, String)> = {
             let mut st = db.prepare("SELECT principal, part FROM control_principals")?;
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -519,38 +528,7 @@ impl FeedStore {
         })
     }
 
-    /// The control tables of `store`, made if it has none yet, in one
-    /// transaction with the durable "never read" mark (ruling T35d, B): a
-    /// fresh store's control state is unchecked until its first complete
-    /// read. A store that has them keeps its mark as it is (one from before
-    /// the mark existed reads as read).
-    pub fn prepare(store: &Store) -> Result<()> {
-        let tx = store.immediate()?;
-        let fresh = !Self::kept_in_db(&tx)?;
-        tx.execute_batch(TABLES)?;
-        if fresh {
-            tx.execute("INSERT INTO control_unread(one) VALUES(1)", [])?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Whether `store` keeps a control state: its control tables exist
-    /// (ruling T35d, A). Read only.
-    pub fn kept_in(store: &Store) -> Result<bool> {
-        Self::kept_in_db(&store.db)
-    }
-
-    fn kept_in_db(db: &Connection) -> Result<bool> {
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_principals')",
-            [],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// The store's acknowledgments (Task 36): its
-    /// table made if missing, the results it holds read.
+    /// The store's acknowledgments (Task 36): the results it holds read.
     pub fn with_acks(mut self, store: &Store) -> Result<FeedStore> {
         self.mem.acks = Some(AckBook::load(&store.db)?);
         Ok(self)
@@ -1097,9 +1075,9 @@ impl FeedStore {
     }
 }
 
-impl ControlView for FeedStore {
-    /// As committed.
-    fn standing(&self, principal: &str) -> SenderStanding {
+impl FeedStore {
+    /// What the control state says of `principal`, as committed.
+    pub fn standing(&self, principal: &str) -> SenderStanding {
         let s = self.mem.state.standing(principal);
         SenderStanding {
             revoked: s.revoked,
@@ -1460,7 +1438,7 @@ pub enum Feeds {
     Unloaded,
     Loaded(Box<FeedStore>),
     /// The stored control state of the pinned list couldn't be read: no
-    /// delegated task starts until it is repaired (fail closed).
+    /// remote sender's task starts until it is repaired (fail closed).
     Damaged,
 }
 

@@ -4,7 +4,7 @@
 //! bridge's own entries, so the chat's half of the turn check always runs
 //! (Task 15's rulings T15a, T15c).
 //!
-//! - **The deadline** (I.4.4): a delegated task whose attempt waits to start
+//! - **The deadline** (I.4.4): a task whose attempt waits to start
 //!   or runs (`submitting`, `submitted`) when the delegated clock's `D`
 //!   reaches its deadline gets an intent with reason `deadline` for its
 //!   current attempt, committed in its own `BEGIN IMMEDIATE` transaction
@@ -32,14 +32,15 @@
 //!   ruling T26a): the stops still run (`stops_without_a_list`), on the
 //!   scheduling pass's 100 ms cadence, once the store was recovered and
 //!   with no receipt-database fault. Each such pass takes a fresh `D`,
-//!   writes the deadline's intents and carries every pending intent out. A
+//!   writes the deadline's intents, ends the tasks that wait past their
+//!   deadline and carries every pending intent out. A
 //!   deadline interrupt only takes execution away (a stop always wins,
 //!   ruling T4d), and the turn's own lease goes on renewing meanwhile.
 //!   Nothing else of the scheduling pass runs: nothing is dispatched,
-//!   reconciled, settled or launched, so host-work starts nothing new. The
-//!   one record a stop changes: an attempt still waiting `accepted` at its
-//!   deadline is withdrawn and its task expires (`expired before
-//!   submission`). An attempt already `accepted` behind another turn
+//!   reconciled or launched, so host-work starts nothing new. The records a
+//!   deadline changes: a task that waits expires (`expired before
+//!   submission`), and so does one whose attempt still waits `accepted`,
+//!   which is withdrawn. An attempt already `accepted` behind another turn
 //!   follows the session host's queue and its start check (PR 8 review
 //!   n2). No request is served meanwhile (no channel is open without a
 //!   pinned list), and both mailboxes' stops wait: no list says who sent
@@ -56,15 +57,14 @@
 //!   again by `carry_out_intents`, and by `work_interrupt` before it
 //!   decides (Task 27 review m3): the stream never grows. The drive
 //!   hook reads a copy of its own (Task 16b review m7).
-//! - **`work_interrupt`** (feature `host.delegated`; design I.4.5;
-//!   host-work-v1 §11.2): the task's sender holding `interrupt`, or the
-//!   owner, interrupts a delegated task's turn while it is the session's
-//!   current turn, through the same entries and the same record of this
-//!   run's writes (`Runs`), so a turn gets one Esc from it and a pending
-//!   intent together (ruling T27a: one Esc per attempt and turn, from any
-//!   source). A one-shot request: no intent, nothing repeated, and the
-//!   turn it ends reads `turn interrupted`. Not served after a
-//!   receipt-database fault or with the session journal halted (`busy`).
+//! - **`work_interrupt`** (feature `host.delegated`; design I.4.5; host-work-v1
+//!   §11.2): the task's sender holding `interrupt`, or the owner, interrupts a
+//!   task's turn while it is the session's current turn, through the same
+//!   entries and the same record of this run's writes (`Runs`), so a turn gets
+//!   one Esc from it and a pending intent together (ruling T27a: one Esc per
+//!   attempt and turn, from any source). A one-shot request: no intent, nothing
+//!   repeated, and the turn it ends reads `turn interrupted`. Not served after
+//!   a receipt-database fault or with the session journal halted (`busy`).
 //! - **`work_interrupt` with `rollback`** (feature `host.interrupt_rollback`;
 //!   owner decision 2026-12-15, for Astation's agreement; host-work-v1
 //!   §11.2): a task that started gets, besides the Esc of a turn still
@@ -83,20 +83,21 @@
 //!   running yet gets that durable stop intent too (`InterruptPlan::stop`):
 //!   a mailbox object can't be asked again. Its answer goes nowhere
 //!   (`admit_native.rs`).
+use super::delegated_recovery::unstarted;
 use super::*;
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::authority::interrupter;
 use crate::runtime::delegated::intents::{
     AttemptNow, Decision, Intent, IntentReason, intents_pass,
 };
-use crate::session_protocol::host::{HostInterrupt, Immutable, Provenance, Withdrawal};
+use crate::runtime::delegated::start::Event;
+use crate::session_protocol::host::{HostInterrupt, Immutable, Withdrawal};
 
-/// Design I.4.4: the delegated task `r` waits to start or runs
+/// Design I.4.4: the task `r` waits to start or runs
 /// (`submitting`, `submitted`: an attempt `accepted`, or its turn) at its
 /// deadline on `D` (`now_d`; none: no reading, nothing compared).
 pub(super) fn past_deadline(r: &WorkRecord, now_d: Option<u64>) -> bool {
-    r.delegated.is_some()
-        && matches!(r.status.state, WorkState::Submitting | WorkState::Submitted)
+    matches!(r.status.state, WorkState::Submitting | WorkState::Submitted)
         && now_d.is_some_and(|d| d >= r.task.expires_at)
 }
 
@@ -233,7 +234,8 @@ impl HostBridge {
 
     /// Ruling T26a: the host's device list stopped being pinned while it
     /// ran, and the stops still run (see the module doc):
-    /// a fresh `D`, the deadline's intents of tasks past it, every pending
+    /// a fresh `D`, the deadline's intents of tasks past it, a task that
+    /// waits past its deadline settled (`expired`), every pending
     /// intent carried out. Only once the store was recovered, with no
     /// receipt-database fault; on the
     /// scheduling pass's cadence, whose time the caller took.
@@ -252,9 +254,12 @@ impl HostBridge {
         }
         let now_d = self.take_reading();
         let stopped = (|| -> anyhow::Result<()> {
-            for r in self.work.store.as_ref().unwrap().active_tasks()? {
+            for mut r in self.work.store.as_ref().unwrap().active_tasks()? {
                 if past_deadline(&r, now_d) {
                     self.deadline_intent(&r)?;
+                } else if unstarted(&r) && now_d.is_some_and(|d| d >= r.task.expires_at) {
+                    let (state, detail) = Event::Expired.outcome();
+                    self.settle_task(&mut r, state, detail)?;
                 }
             }
             self.carry_out_intents(cx).map(|_| ())
@@ -264,7 +269,7 @@ impl HostBridge {
         }
     }
 
-    /// Design I.4.4: the delegated task `r`, unstarted or running
+    /// Design I.4.4: the task `r`, unstarted or running
     /// (`submitting`, `submitted`), reached its deadline on `D`: an
     /// interrupt intent with reason `deadline` for its current attempt
     /// (`receipt_id`), committed before anything acts on it. Once per
@@ -435,15 +440,14 @@ impl HostBridge {
         })
     }
 
-    /// `work_interrupt` of `task_id` from `a` (feature `host.delegated`;
-    /// design I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only a
-    /// delegated task, and only its sender holding `interrupt` with current
-    /// authority or the owner ([`interrupter`]): anything else is `forbidden`
-    /// (a v1 task, one the host doesn't have, `local`), or `busy` while the
-    /// rule can't be decided yet (a service while the control state doesn't
-    /// read, ruling T32b; a `projects` comparison not made yet, its launch
-    /// project registered first, ruling T20c), as for the task's other
-    /// requests.
+    /// `work_interrupt` of `task_id` from `a` (feature `host.delegated`; design
+    /// I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only the task's
+    /// sender holding `interrupt` with current authority or the owner
+    /// ([`interrupter`]): anything else is `forbidden` (a task the host doesn't
+    /// have, `local`), or `busy` while the rule can't be decided yet (a service
+    /// while the control state doesn't read, ruling T32b; a `projects`
+    /// comparison not made yet, its launch project registered first, ruling
+    /// T20c), as for the task's other requests.
     ///
     /// When the task's current attempt (`receipt_id`) runs the session's
     /// current turn (`attempt_state`'s `Running`: executing, rebound, and
@@ -532,9 +536,6 @@ impl HostBridge {
             .work(task_id)
             .map_err(crate::runtime::store_busy::store_busy("work"))?
             .ok_or("forbidden")?;
-        if r.delegated.is_none() {
-            return Err("forbidden".into());
-        }
         let plan = match self
             .interrupt_plan(a, host, r, rollback, wall, cx)
             .map_err(|refused| refused.error)?
@@ -543,7 +544,7 @@ impl HostBridge {
             Interrupt::Go(plan) => plan,
         };
         let answer = self.interrupt_now(&plan, cx)?;
-        if let Some(record) = &plan.rollback {
+        if plan.rollback.is_some() {
             let store = self.work.store.as_ref().ok_or("busy")?;
             let stored = (|| -> anyhow::Result<()> {
                 let tx = store.immediate()?;
@@ -555,27 +556,24 @@ impl HostBridge {
             // It may have taken a native's early stop: a held one gets its
             // place on the next admission pass.
             self.work.native_held_due = true;
-            self.new_task_kept(record);
         }
         Ok(ResultBody::Work { work: answer })
     }
 
-    /// `work_interrupt`'s checks of `a`'s request about the delegated task
-    /// `r` (its launch project already kept, `keep_task_project`), with
-    /// `rollback` asked of `host` (the request's), each as
-    /// [`HostBridge::work_interrupt`] makes them, before anything is
-    /// written: the rule (`interrupter`'s code, `busy` while it can't be
-    /// decided yet, ruling T32b), a rollback of a
-    /// rollback task, the same request again (a plain interrupt then), one
-    /// rollback task per task,
-    /// the attempt now, a task that never started (answered `not running`,
-    /// nothing done: [`Interrupt::NotRunning`]), and the rollback task
-    /// checked as a `work_enqueue` of `a` ([`HostBridge::rollback_task`])
-    /// with room for it. Shared by a channel's `work_interrupt` and a
-    /// native's `interrupt` from its native mailbox (designs/offline-tasks.md
-    /// §3.5), which differ only in their order: a channel's Esc goes first
-    /// and its rollback task is stored after; a mailbox's rollback task is
-    /// stored with the row's removal, and its Esc goes after that commits.
+    /// `work_interrupt`'s checks of `a`'s request about the task `r` (its
+    /// launch project already kept, `keep_task_project`), with `rollback` asked
+    /// of `host` (the request's), each as [`HostBridge::work_interrupt`] makes
+    /// them, before anything is written: the rule (`interrupter`'s code, `busy`
+    /// while it can't be decided yet, ruling T32b), a rollback of a rollback
+    /// task, the same request again (a plain interrupt then), one rollback task
+    /// per task, the attempt now, a task that never started (answered `not
+    /// running`, nothing done: [`Interrupt::NotRunning`]), and the rollback
+    /// task checked as a `work_enqueue` of `a` ([`HostBridge::rollback_task`])
+    /// with room for it. Shared by a channel's `work_interrupt` and a native's
+    /// `interrupt` from its native mailbox (designs/offline-tasks.md §3.5),
+    /// which differ only in their order: a channel's Esc goes first and its
+    /// rollback task is stored after; a mailbox's rollback task is stored with
+    /// the row's removal, and its Esc goes after that commits.
     pub(super) fn interrupt_plan(
         &mut self,
         a: &Sender,
@@ -587,10 +585,9 @@ impl HostBridge {
     ) -> Result<Interrupt, PlanRefused> {
         use crate::runtime::delegated::authority::Refused;
         let task_id = r.task.task_id.clone();
-        let adm = r.delegated.as_ref().ok_or("forbidden")?;
         // The rule's own code, `busy` while it can't be decided yet (ruling
         // T32b); with no list serving, a fault too.
-        self.delegated_caller_by(a, &r, adm, interrupter)
+        self.delegated_caller_by(a, &r, interrupter)
             .map_err(|refused| PlanRefused {
                 error: refused.code().into(),
                 transient: matches!(refused, Refused::Unchecked | Refused::NoList),
@@ -865,9 +862,9 @@ impl HostBridge {
     /// `work_enqueue` of `a` to that session would be
     /// ([`HostBridge::admit_new_task`], among the live `sessions`), nothing
     /// stored: to the same session and process generation, in the same
-    /// workflow; its deadline the longest a
-    /// `work_enqueue` may ask for from `wall` (`MAX_LIFETIME_MS`: a
-    /// rollback is never cut off half done by its own deadline); no context
+    /// workflow; its deadline the longest a `work_enqueue` of `a` may ask
+    /// for from `wall` (`MAX_LIFETIME_MS`, a browser grant's never past the
+    /// grant: a rollback is never cut off half done sooner); no context
     /// or attachments. Its stored prompt is Atem's instruction only
     /// (`framing::rollback_line`), the task's own prompt read at dispatch
     /// (`render_task_prompt`). Its refusal is the check's own: its caller
@@ -881,20 +878,24 @@ impl HostBridge {
         wall: u64,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Result<WorkRecord, HostWorkError> {
+        let admission = self.admission(a)?;
+        let grant_ends = admission.grant_expires_at.filter(|_| a.is_browser());
         let task = hw::WorkTask {
             task_id: rb.task_id.clone(),
             workflow_id: of.task.workflow_id.clone(),
             target: of.task.target.clone(),
-            expires_at: wall.saturating_add(hw::MAX_LIFETIME_MS),
+            expires_at: wall
+                .saturating_add(hw::MAX_LIFETIME_MS)
+                .min(grant_ends.unwrap_or(u64::MAX)),
             prompt: atem_client::session::framing::rollback_line(&of.task.task_id, false),
             context: vec![],
             attachments: vec![],
         };
-        let mut record = self.new_work_record(a, digest, &task);
+        let mut record = self.new_work_record(a, admission, digest, &task);
         record.rollback_of = Some(crate::runtime::host_work::RollbackOf {
             task_id: of.task.task_id.clone(),
         });
-        self.admit_new_task(&mut record, a, sessions, wall)?;
+        self.admit_new_task(&record, a, sessions, wall)?;
         Ok(record)
     }
 
@@ -934,10 +935,7 @@ impl HostBridge {
                 let immutable = Immutable {
                     target: r.task.target.clone(),
                     payload_digest: String::new(),
-                    provenance: Provenance {
-                        task_id: task.to_string(),
-                        sender: r.principal.clone(),
-                    },
+                    provenance: self.provenance(&r),
                 };
                 let withdrawal = self.host.withdraw(attempt, &immutable);
                 let effects = self.host.take_effects();

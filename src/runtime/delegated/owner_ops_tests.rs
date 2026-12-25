@@ -149,16 +149,6 @@ fn oo_callers(rig: &mut LocalRig, host: &mut MbHost) -> OoCallers {
     }
 }
 
-/// A control state that reads (standing in for the host's feeds): no
-/// sender covered or revoked.
-struct OoChecked;
-
-impl crate::runtime::delegated::ControlView for OoChecked {
-    fn standing(&self, _: &str) -> SenderStanding {
-        SenderStanding::default()
-    }
-}
-
 /// What every owner's request naming a task (`work_query`, `reply_query`,
 /// `work_interrupt`, `work_resolve`) of `who` naming `task` is answered
 /// with.
@@ -393,7 +383,7 @@ fn every_other_caller_and_id_is_answered_as_a_missing_task() {
         // Once it reads, `forbidden`, as a missing task is.
         for checked in [false, true] {
             if checked {
-                rig.bridge.work.controls = Some(Box::new(OoChecked));
+                rig.bridge.work.controls_stood_in = true;
             }
             for (name, who) in [
                 ("viewer", &callers.viewer),
@@ -420,13 +410,12 @@ fn every_other_caller_and_id_is_answered_as_a_missing_task() {
         );
         assert_eq!(oo_answers(&mut rig, &owner, &nothing), vec![forbidden(); 4]);
         // The owner, naming a UUID v5 task whose recorded provenance isn't
-        // a host sender's selector task: the phone's own v1 task (not
-        // delegated), its own delegated task (queued), the runtime's
-        // `local` task, and B's task under an id its message doesn't derive
-        // (another recipient's), the others of unknown outcome.
+        // a host sender's selector task: the phone's own (queued), the
+        // runtime's `local` task, and B's under an id its message doesn't
+        // derive (another recipient's), the others of unknown outcome.
         let store = rig.bridge.work.store.as_ref().unwrap();
         let mut copies = Vec::new();
-        for kind in ["member", "delegated member", "local", "underived"] {
+        for kind in ["member", "local", "underived"] {
             let mut r = record.clone();
             let id = atem_client::session::select::selector_task_id(
                 &message.message_id,
@@ -439,28 +428,23 @@ fn every_other_caller_and_id_is_answered_as_a_missing_task() {
             match kind {
                 "member" => {
                     r.principal = PHONE.into();
-                    r.delegated = None;
-                }
-                "delegated member" => {
-                    r.principal = PHONE.into();
-                    let admission = r.delegated.as_mut().unwrap();
-                    admission.principal = PHONE.into();
-                    admission.sender = DelegatedSender::Native {
+                    r.delegated.principal = PHONE.into();
+                    r.delegated.sender = DelegatedSender::Native {
                         device_id: "dev-phone".into(),
                     };
                 }
                 "local" => {
                     r.principal = "local".into();
-                    r.delegated = None;
+                    r.delegated = Admission::for_local(0);
                     r.message = None;
                 }
                 _ => {}
             }
             assert!(store.enqueue(&r).unwrap());
-            // Of unknown outcome, but the delegated native's: the store
+            // Of unknown outcome, but the native's: the store
             // raises no alert for a member's task under a UUID v5 (its
             // alert couldn't be read), so it stays queued.
-            if kind != "delegated member" {
+            if kind != "member" {
                 r.status.state = WorkState::OutcomeUnknown;
                 store.save_work(&r).unwrap();
             }
@@ -588,7 +572,7 @@ fn the_gate_checks_each_condition_of_a_host_senders_selector_task() {
             (
                 "the admission's sender is a native's",
                 Box::new(|r, _| {
-                    r.delegated.as_mut().unwrap().sender = DelegatedSender::Native {
+                    r.delegated.sender = DelegatedSender::Native {
                         device_id: "dev-phone".into(),
                     }
                 }),
@@ -599,7 +583,7 @@ fn the_gate_checks_each_condition_of_a_host_senders_selector_task() {
             ),
             (
                 "the admission's principal is another host's",
-                Box::new(|r, _| r.delegated.as_mut().unwrap().principal = "host:host-x".into()),
+                Box::new(|r, _| r.delegated.principal = "host:host-x".into()),
             ),
             (
                 "the stored message's sender is another host",

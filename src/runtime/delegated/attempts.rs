@@ -1,5 +1,5 @@
 //! Attempts (design I.6.4; host-work-v1 §11.6 "Attempts and
-//! `receipt_id`"): each dispatch of a delegated task is an attempt, with a
+//! `receipt_id`"): each dispatch of a task is an attempt, with a
 //! fresh UUID v4 that is the session-v1 `request_id` of its prompt,
 //! committed in its row (`attempts`, in `host-work.sqlite`) before the
 //! submit, in a `BEGIN IMMEDIATE` transaction ([`Store::immediate`]).
@@ -103,8 +103,6 @@ impl AttemptEnd {
 /// Why [`Store::new_attempt`] made none (the error it returns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptRefused {
-    /// A v1 task: it has no admission record, so no attempts.
-    NotDelegated,
     /// The task doesn't wait to run (not `queued` or `blocked`).
     NotWaiting,
     /// Its current attempt has no end yet.
@@ -118,7 +116,6 @@ pub enum AttemptRefused {
 impl std::fmt::Display for AttemptRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            AttemptRefused::NotDelegated => "not a delegated task",
             AttemptRefused::NotWaiting => "the task doesn't wait to run",
             AttemptRefused::Live => "the task's current attempt hasn't ended",
             AttemptRefused::Started => "an attempt of the task started",
@@ -203,19 +200,15 @@ impl Store {
         )?)
     }
 
-    /// A new attempt of the delegated task `task_id`, in `tx` (the store's
-    /// own `BEGIN IMMEDIATE` transaction: [`Store::immediate`]); the task's
-    /// `receipt_id` becomes its id. It is durable once `tx` commits, before
-    /// its submit. Refused ([`AttemptRefused`]): a v1 task, an attempt
-    /// that started, one still live, [`MAX_ATTEMPTS`] counted, or a task
-    /// that doesn't wait to run.
+    /// A new attempt of the task `task_id`, in `tx` (the store's own `BEGIN
+    /// IMMEDIATE` transaction: [`Store::immediate`]); the task's `receipt_id`
+    /// becomes its id. It is durable once `tx` commits, before its submit.
+    /// Refused ([`AttemptRefused`]): an attempt that started, one still live,
+    /// [`MAX_ATTEMPTS`] counted, or a task that doesn't wait to run.
     pub fn new_attempt(&self, tx: &Transaction, task_id: &str) -> Result<Attempt> {
         let mut record = self
             .work(task_id)?
             .ok_or_else(|| anyhow!("no task {task_id}"))?;
-        if record.delegated.is_none() {
-            return Err(AttemptRefused::NotDelegated.into());
-        }
         let (started, live, counted, all): (u32, u32, u32, u32) = tx.query_row(
             r#"SELECT coalesce(sum("end"='started'),0), coalesce(sum("end" IS NULL),0),
             coalesce(sum(counted),0), count(*) FROM attempts WHERE task_id=?1"#,
@@ -407,13 +400,12 @@ mod tests {
         }
     }
 
-    /// A native member's task, delegated (an admission record) or not.
-    fn record(delegated: bool) -> WorkRecord {
+    /// A native member's task.
+    fn record() -> WorkRecord {
         let task_id = uuid();
         WorkRecord {
             principal: "member:dev-phone".into(),
             attachment_owner: String::new(),
-            control_gen: 1,
             route: None,
             project: "local:project".into(),
             named: None,
@@ -443,25 +435,23 @@ mod tests {
             },
             turn_id: None,
             user_message_id: None,
-            authorization_expires_at: None,
             message: None,
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
-            delegated: delegated.then(|| Admission {
+            delegated: Admission {
                 principal: "member:dev-phone".into(),
                 principal_key: "ab".repeat(32),
                 sender: DelegatedSender::Native {
                     device_id: "dev-phone".into(),
                 },
-                feed: None,
                 ops_at_admission: vec!["notify".into(), "prompt".into()],
                 scope_at_admission: serde_json::Value::Null,
                 grant_expires_at: None,
                 device_list_seq: 3,
                 mailbox: None,
-            }),
+            },
         }
     }
 
@@ -472,9 +462,9 @@ mod tests {
         (dir, store)
     }
 
-    /// A delegated task, enqueued: its id.
+    /// A task, enqueued: its id.
     fn task(store: &Store) -> String {
-        let r = record(true);
+        let r = record();
         store.enqueue(&r).unwrap();
         r.task.task_id
     }
@@ -595,8 +585,8 @@ mod tests {
 
     /// A new attempt only once the previous one is proven side-effect-free
     /// (never admitted, withdrawn, rejected, or `request_id_reused`); one
-    /// that started ends the task's attempts for good. Only a delegated
-    /// task that waits to run has attempts.
+    /// that started ends the task's attempts for good. Only a task that
+    /// waits to run has attempts.
     #[test]
     fn a_new_attempt_only_after_proof_of_no_effect() {
         let (_dir, store) = store();
@@ -616,13 +606,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(refused(new(&store, &task)), AttemptRefused::Started);
         }
-        // A v1 task has no attempts, nor does one that doesn't wait to run.
-        let v1 = record(false);
-        store.enqueue(&v1).unwrap();
-        assert_eq!(
-            refused(new(&store, &v1.task.task_id)),
-            AttemptRefused::NotDelegated
-        );
+        // One that doesn't wait to run has no new attempt.
         let done = self::task(&store);
         let mut r = store.work(&done).unwrap().unwrap();
         r.status.state = WorkState::Cancelled;

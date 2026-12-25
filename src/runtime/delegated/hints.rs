@@ -1,6 +1,6 @@
 //! The tasks' push hints, in the bridge (session-v1 R9.9, `task_status`,
 //! feature `host.task_hints`; designs/offline-tasks.md §4.4): at each pass
-//! the delegated native tasks admitted or settled since the last look
+//! the natives' tasks admitted or settled since the last look
 //! (`delegated::task_hints`), as committed, go to the r9 side, which signs
 //! one hint to each task's sender device and resends it until the relay
 //! acknowledges it.
@@ -8,7 +8,7 @@ use super::*;
 
 impl HostBridge {
     /// One look, after the pass's host work and before its relay flush: the
-    /// delegated native tasks admitted or settled since
+    /// natives' tasks admitted or settled since
     /// ([`Store::task_hint_changes`]) are handed to the r9 side
     /// (`R9Host::task_status`, which sends nothing while push is suppressed
     /// or its welcome lists no `host.task_hints`). Nothing is read while

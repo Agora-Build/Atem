@@ -1433,7 +1433,9 @@ fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
     rig.advance(1000);
     rig.connect("bot-1", bot());
     let lines = rig.engine.input_lines_written();
-    let gens = rig.rt.host.control_gens();
+    let gens =
+        |rig: &Rig| ["member:dev-phone", "service:svc-bot"].map(|p| rig.rt.host.control_gen(p));
+    let before = gens(&rig);
     rig.envelope_in(&envelope::close(
         "phone",
         Some(envelope::reason::SERVICE_SUSPENDED),
@@ -1442,7 +1444,7 @@ fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
     assert_eq!(rig.list("bot-1"), vec![SID.to_string()]);
     assert_eq!(rig.engine.input_lines_written(), lines + 1);
     // Nothing else moved: no principal fenced.
-    assert_eq!(rig.rt.host.control_gens(), gens);
+    assert_eq!(gens(&rig), before);
     rig.advance(1000);
     rig.connect("phone-2", phone());
     assert_eq!(rig.list("phone-2").len(), 2);

@@ -57,6 +57,7 @@ fn aa_fixture(name: &str) -> PathBuf {
 /// `member:other` (the runtime's own attachment launches any). The two with `oauth` take their CLI and
 /// its state from a dotenv file: the fake CLIs, signed out
 /// (`<root>/claude-auth`, `<root>/codex-auth`), HOME `<root>/home`.
+/// Its own Station's gate is open, so a native's launch spawns.
 fn aa_configure(rig: &mut LocalRig) {
     aa_configure_with(rig, "");
 }
@@ -107,7 +108,7 @@ fn aa_configure_with(rig: &mut LocalRig, extra: &str) {
     );
     let path = root.join("runtime.toml");
     aa_private(&path, &text);
-    rig.bridge.work.config = Config::loaded(&root);
+    rig.launches_spawn(Config::loaded(&root));
 }
 
 fn aa_ask(rig: &mut LocalRig, a: &Sender, req: &hw::Request) -> Result<ResultBody, HostWorkError> {
@@ -403,6 +404,14 @@ fn aa_phone(rig: &mut LocalRig) -> Sender {
     let phone = Sender::Remote(Box::new(aa_native("dev-phone")));
     aa_open(rig, "att-aa", &phone);
     phone
+}
+
+/// A service no feed covers, its channel open on `att-aa`: its launch keeps
+/// to its channel, where a native's is checked at the spawn boundary.
+fn aa_bot(rig: &mut LocalRig) -> Sender {
+    let bot = Sender::Remote(Box::new(rig_service("svc-rig")));
+    aa_open(rig, "att-aa", &bot);
+    bot
 }
 
 /// [`aa_signs_in`] with the login's environment `env`.
@@ -891,13 +900,10 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
 
         // Each refresh's check: a pinned list (hosting on) and the profile
         // still listing `credentials`.
-        rig.bridge.list_pinned_in_test = true;
         assert!(rig.bridge.credentials_allowed(Some("keyed")));
         assert!(!rig.bridge.credentials_allowed(Some("claude")));
         assert!(!rig.bridge.credentials_allowed(Some("gone")));
         assert!(!rig.bridge.credentials_allowed(None));
-        rig.bridge.list_pinned_in_test = false;
-        assert!(!rig.bridge.credentials_allowed(Some("keyed")));
 
         // The guard refusing at the preparation but passing by the spawn
         // (it re-reads `runtime.toml`): prepared again, the key read then.
@@ -995,6 +1001,10 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
                 Some("auth mode is not approved by the profile")
             ))
         );
+
+        // No pinned list: no credential for any profile.
+        rig.unpin();
+        assert!(!rig.bridge.credentials_allowed(Some("keyed")));
     });
 }
 
@@ -1926,18 +1936,18 @@ fn aa_a_fenced_or_expired_launch_stops_waiting() {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
         let script = aa_scripted(&mut rig);
-        let phone = aa_phone(&mut rig);
-        let fenced = aa_launch(&mut rig, &phone, "claude", None, None);
+        let bot = aa_bot(&mut rig);
+        let fenced = aa_launch(&mut rig, &bot, "claude", None, None);
         aa_signs_in(&mut rig, &fenced, Some("/fake/claude"));
-        let expired = aa_launch(&mut rig, &phone, "claude", None, None);
+        let expired = aa_launch(&mut rig, &bot, "claude", None, None);
         aa_signs_in(&mut rig, &expired, Some("/fake/claude"));
-        let kept = aa_launch(&mut rig, &phone, "claude", None, None);
+        let kept = aa_launch(&mut rig, &bot, "claude", None, None);
         aa_signs_in(&mut rig, &kept, Some("/fake/claude"));
         let soon = host_now().wall_ms + 60_000;
         rig.bridge.work.pending.get_mut(&kept).unwrap().expires_at = soon;
-        let report = aa_report(&mut rig, &phone, &kept);
+        let report = aa_report(&mut rig, &bot, &kept);
         assert_eq!(report.sign_in.unwrap().expires_at, soon);
-        let report = aa_report(&mut rig, &phone, &fenced);
+        let report = aa_report(&mut rig, &bot, &fenced);
         let sign_in_ends = report.sign_in.unwrap().expires_at;
         assert!(sign_in_ends > soon && sign_in_ends <= host_now().wall_ms + 10 * 60_000);
         rig.bridge.work.pending[&fenced]
@@ -1954,15 +1964,15 @@ fn aa_a_fenced_or_expired_launch_stops_waiting() {
             (&fenced, Refusal::SignInCanceled),
             (&expired, Refusal::SignInExpired),
         ] {
-            let report = aa_report(&mut rig, &phone, id);
+            let report = aa_report(&mut rig, &bot, id);
             assert_eq!(report.refusal, Some(refusal));
             assert_eq!(aa_state(&rig, id), LaunchState::Failed);
         }
-        let report = aa_report(&mut rig, &phone, &kept);
+        let report = aa_report(&mut rig, &bot, &kept);
         assert_eq!(aa_sign_in_state(&report), Some(ao::SignInState::Choose));
         assert!(script.lock().unwrap().starts.is_empty());
-        // The phone fenced through §H: `kept` fails at once.
-        let effects = rig.bridge.host.fence_principal("member:dev-phone", 0);
+        // The service fenced through §H: `kept` fails at once.
+        let effects = rig.bridge.host.fence_principal("service:svc-rig", 0);
         rig.bridge.exec(
             effects,
             &mut Cx {
@@ -1998,24 +2008,24 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
         let script = aa_scripted(&mut rig);
-        let phone = aa_phone(&mut rig);
-        let other = Sender::Remote(Box::new(aa_native("other")));
-        let id = aa_launch(&mut rig, &phone, "claude", None, None);
+        let bot = aa_bot(&mut rig);
+        let other = Sender::Remote(Box::new(rig_service("svc-rig-2")));
+        let id = aa_launch(&mut rig, &bot, "claude", None, None);
         aa_signs_in(&mut rig, &id, Some("/fake/claude"));
         // The channel closes: still signing in, fences and passes after.
         aa_close(&mut rig, "att-aa");
         rig.bridge.work_fence_launches();
         rig.bridge.sign_in_pass();
         assert!(rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
-        let report = aa_report(&mut rig, &phone, &id);
+        let report = aa_report(&mut rig, &bot, &id);
         assert_eq!(report.auth.check, AuthCheck::SigningIn);
-        // Another channel of the phone drives it on.
-        aa_open(&mut rig, "att-aa-2", &phone);
+        // Another channel of the service drives it on.
+        aa_open(&mut rig, "att-aa-2", &bot);
         rig.bridge.work_fence_launches();
         assert_eq!(rig.bridge.work.pending[&id].attachment, "att-aa-2");
         aa_sign_in(
             &mut rig,
-            &phone,
+            &bot,
             &id,
             SignInAction::Start,
             Some(SignInKind::Claudeai),
@@ -2031,12 +2041,12 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
                 user_code: None,
             },
         );
-        aa_until(&mut rig, &phone, &id, |r| {
+        aa_until(&mut rig, &bot, &id, |r| {
             aa_sign_in_state(r) == Some(ao::SignInState::Open)
         });
         aa_sign_in(
             &mut rig,
-            &phone,
+            &bot,
             &id,
             SignInAction::Code,
             None,
@@ -2044,13 +2054,13 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         )
         .unwrap();
         aa_codes(&script, 1);
-        // Signed in with no channel of the phone open (another principal's
+        // Signed in with no channel of the service open (another principal's
         // is): held, `verifying`, its record still `signing_in`.
         aa_close(&mut rig, "att-aa-2");
         aa_open(&mut rig, "att-other", &other);
         aa_set(&script, SignInState::Exited { success: true });
         aa_until_held(&mut rig, &id);
-        let report = aa_report(&mut rig, &phone, &id);
+        let report = aa_report(&mut rig, &bot, &id);
         assert_eq!(aa_sign_in_state(&report), Some(ao::SignInState::Verifying));
         for _ in 0..3 {
             rig.bridge.work_fence_launches();
@@ -2061,8 +2071,8 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         let stored = store.launch(&id).unwrap().unwrap().report.unwrap();
         assert_eq!(stored.check, AuthCheck::SigningIn);
         assert_eq!(aa_state(&rig, &id), LaunchState::Starting);
-        // A channel of the phone opens: handed on over it.
-        aa_open(&mut rig, "att-aa-3", &phone);
+        // A channel of the service opens: handed on over it.
+        aa_open(&mut rig, "att-aa-3", &bot);
         aa_until_through(&mut rig, &id);
         assert_eq!(rig.bridge.work.pending[&id].attachment, "att-aa-3");
         let launch = aa_take(&mut rig, &id);
@@ -2076,7 +2086,7 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         assert!(!rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
 
         // Another one, signed in while no channel opens until its expiry.
-        let late = aa_launch(&mut rig, &phone, "codex", None, None);
+        let late = aa_launch(&mut rig, &bot, "codex", None, None);
         aa_signs_in(&mut rig, &late, Some("/fake/codex"));
         aa_close(&mut rig, "att-aa");
         aa_close(&mut rig, "att-aa-3");
@@ -2085,7 +2095,7 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         rig.bridge.work.pending.get_mut(&late).unwrap().expires_at = 0;
         rig.bridge.sign_in_pass();
         assert_eq!(aa_state(&rig, &late), LaunchState::Failed);
-        let report = aa_report(&mut rig, &phone, &late);
+        let report = aa_report(&mut rig, &bot, &late);
         assert_eq!(report.refusal, Some(Refusal::SignInExpired));
     });
 }
@@ -2338,8 +2348,8 @@ fn aa_a_launch_fenced_by_its_closing_channel_still_signs_in() {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
         let _script = aa_scripted(&mut rig);
-        let phone = aa_phone(&mut rig);
-        let id = aa_launch(&mut rig, &phone, "claude", None, None);
+        let bot = aa_bot(&mut rig);
+        let id = aa_launch(&mut rig, &bot, "claude", None, None);
         let launch = aa_take(&mut rig, &id);
         // Its status check runs; its channel closes meanwhile.
         aa_close(&mut rig, "att-aa");
@@ -2358,10 +2368,10 @@ fn aa_a_launch_fenced_by_its_closing_channel_still_signs_in() {
             rig.bridge.work_fence_launches();
             rig.bridge.sign_in_pass();
         }
-        let report = aa_report(&mut rig, &phone, &id);
+        let report = aa_report(&mut rig, &bot, &id);
         assert_eq!(aa_sign_in_state(&report), Some(ao::SignInState::Choose));
-        // The phone fenced through §H while away.
-        let effects = rig.bridge.host.fence_principal("member:dev-phone", 0);
+        // The service fenced through §H while away.
+        let effects = rig.bridge.host.fence_principal("service:svc-rig", 0);
         rig.bridge.exec(
             effects,
             &mut Cx {
@@ -2393,14 +2403,14 @@ fn aa_a_busy_service_keeps_waiting_and_a_revoked_one_fails() {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
         let _script = aa_scripted(&mut rig);
-        let phone = aa_phone(&mut rig);
-        let id = aa_launch(&mut rig, &phone, "claude", None, None);
+        let bot = aa_bot(&mut rig);
+        let id = aa_launch(&mut rig, &bot, "claude", None, None);
         aa_signs_in(&mut rig, &id, Some("/fake/claude"));
         rig.bridge
             .work
             .sign_ins
             .refused
-            .insert("member:dev-phone".into(), "busy");
+            .insert("service:svc-rig".into(), "busy");
         for _ in 0..3 {
             rig.bridge.work_fence_launches();
             rig.bridge.sign_in_pass();
@@ -2411,11 +2421,11 @@ fn aa_a_busy_service_keeps_waiting_and_a_revoked_one_fails() {
             .work
             .sign_ins
             .refused
-            .insert("member:dev-phone".into(), "forbidden");
+            .insert("service:svc-rig".into(), "forbidden");
         rig.bridge.work_fence_launches();
         rig.bridge.sign_in_pass();
         assert_eq!(aa_state(&rig, &id), LaunchState::Failed);
-        let report = aa_report(&mut rig, &phone, &id);
+        let report = aa_report(&mut rig, &bot, &id);
         assert_eq!(report.refusal, Some(Refusal::SignInCanceled));
     });
 }

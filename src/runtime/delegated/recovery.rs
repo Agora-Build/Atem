@@ -1,4 +1,4 @@
-//! Recovery of delegated tasks at a start (design I.6.2, I.6.3;
+//! Recovery of the tasks at a start (design I.6.2, I.6.3;
 //! host-work-v1 §11.6 "Restart"; session-v1 R9.14 item 6): before
 //! host-work dispatches anything, once per store, in the design's order.
 //!
@@ -19,7 +19,7 @@
 //!    one still being reconciled keeps its intent pending (its chat hasn't
 //!    arrived: the next passes carry it out once it is rebound), and a turn
 //!    that ended (or was settled `outcome_unknown`) makes it do nothing.
-//! 4. **Reconcile** every delegated task, the start view made current first
+//! 4. **Reconcile** every task, the start view made current first
 //!    (the device list, `runtime.toml`, the standings, the project scopes,
 //!    a reading of the delegated clock), so a task takes the event that
 //!    settles it, not `queued` (Task 20's note):
@@ -45,9 +45,9 @@
 //! 6. **Deadlines**, on a fresh reading of the delegated clock (none: none
 //!    compared, as the dispatch waits): an unstarted task past its deadline
 //!    expires (`expired before submission`), and so does one awaiting its
-//!    result. A task of unknown outcome is left as it is (design I.4.6: it
-//!    stays unresolved; past its deadline `settle_due` only stops it
-//!    holding its session).
+//!    result. A task of unknown outcome past its deadline only stops
+//!    holding its session (`Store::settle_due`; design I.4.6: it stays
+//!    unresolved).
 //! 7. **Gates closed**: every Station's revocation gate. A native's own
 //!    caught-up channel was carried in this run, so it still opens its own.
 use super::delegated_dispatch::WAITING_FOR_A_READY_AGENT;
@@ -96,7 +96,7 @@ pub(super) enum RecoveryStep {
 }
 
 impl HostBridge {
-    /// The start's recovery of delegated tasks (see the module doc): its
+    /// The start's recovery of the tasks (see the module doc): its
     /// steps. Run once a store is bound, after the session journal's
     /// recovery and before anything is dispatched; an error is a receipt
     /// database fault.
@@ -116,14 +116,14 @@ impl HostBridge {
         self.refresh_start_view();
         self.take_reading();
         let mut reconciled = Vec::new();
-        for mut r in self.delegated_active()? {
+        for mut r in self.work.store.as_ref().unwrap().active_tasks()? {
             if self.recover_task(&mut r, cx)? {
                 reconciled.push(Recovered::of(&r));
             }
         }
         steps.push(RecoveryStep::Reconcile(reconciled));
         let mut routed = Vec::new();
-        for mut r in self.delegated_active()? {
+        for mut r in self.work.store.as_ref().unwrap().active_tasks()? {
             if unstarted(&r) && self.work.config.route_changed(&r.accepted()) {
                 self.settle_task(&mut r, WorkState::Failed, details::ROUTE_CHANGED)?;
                 routed.push(r.task.task_id);
@@ -133,29 +133,19 @@ impl HostBridge {
         // A fresh reading of the delegated clock.
         let mut expired = Vec::new();
         if let Some(d) = self.take_reading() {
-            for mut r in self.delegated_active()? {
+            for mut r in self.work.store.as_ref().unwrap().active_tasks()? {
                 if unstarted(&r) && d >= r.task.expires_at {
                     self.settle_task(&mut r, WorkState::Expired, EXPIRED_BEFORE_SUBMISSION)?;
                     expired.push(r.task.task_id);
                 }
             }
             let store = self.work.store.as_ref().unwrap();
-            expired.extend(store.settle_awaiting_delegated(d)?);
+            expired.extend(store.settle_due(d)?);
         }
         steps.push(RecoveryStep::Deadlines(expired));
         self.feeds_restart();
         steps.push(RecoveryStep::GatesClosed);
         Ok(steps)
-    }
-
-    /// The delegated tasks that wait or run (`queued`, `blocked`,
-    /// `submitting`, `submitted`), oldest first.
-    fn delegated_active(&self) -> anyhow::Result<Vec<WorkRecord>> {
-        let tasks = self.work.store.as_ref().unwrap().active_tasks()?;
-        Ok(tasks
-            .into_iter()
-            .filter(|r| r.delegated.is_some())
-            .collect())
     }
 
     /// Step 4 for `r`: true when it was reconciled by a receipt or settled.
@@ -229,10 +219,8 @@ impl HostBridge {
     /// `queued` (its waits are the
     /// dispatch's; a route change and the deadline are later steps).
     fn unstarted_state(&self, r: &WorkRecord) -> (WorkState, &'static str) {
-        let event =
-            StartTask::of(r).and_then(|task| may_start(&self.start_view(), &task, None).err());
-        match event {
-            Some(
+        match may_start(&self.start_view(), &StartTask::of(r), None) {
+            Err(
                 e @ (Event::AuthorityChanged
                 | Event::Removed
                 | Event::Revoked
@@ -245,6 +233,6 @@ impl HostBridge {
 }
 
 /// Not started: `queued` or `blocked`.
-fn unstarted(r: &WorkRecord) -> bool {
+pub(super) fn unstarted(r: &WorkRecord) -> bool {
     matches!(r.status.state, WorkState::Queued | WorkState::Blocked)
 }

@@ -1665,8 +1665,8 @@ impl CredCommit {
     /// `changes` is a list of `{type: "put", scope, reference, content}`,
     /// `{type: "delete", scope, reference}`, `{type: "add_scope", scope,
     /// key}`, `{type: "delete_scope", scope}`, `{type: "new_key", scope,
-    /// key}`, `{type: "names", list}` and `{type: "remove_sessions", scope,
-    /// reference, sessions}`.
+    /// key}`, `{type: "new_index_key", key}`, `{type: "names", list}` and
+    /// `{type: "remove_sessions", scope, reference, sessions}`.
     #[wasm_bindgen(constructor)]
     pub fn new(
         log: &MembershipLog,
@@ -1724,7 +1724,10 @@ impl CredCommit {
         js_byte_arrays(self.0.manifests())
     }
 
-    /// The `scope_hmac`s of the scopes deleted with their rows.
+    /// The `scope_hmac`s the new directory no longer holds, their rows gone
+    /// with them: the scopes deleted, and with a new index key every one of
+    /// the directory before (the scopes that stay are written under their
+    /// new `scope_hmac`).
     #[wasm_bindgen(js_name = deletedScopes)]
     pub fn deleted_scopes(&self) -> Vec<String> {
         self.0.deleted_scopes()
@@ -1739,6 +1742,12 @@ impl CredCommit {
     /// dirCounter}]`.
     pub fn grants(&self) -> JsResult<JsValue> {
         to_js_big(&self.0.grants())
+    }
+
+    /// What the commit puts into the Station's request, in bytes, its
+    /// grants to every host they may go to included: at most 15 MiB.
+    pub fn size(&self) -> u32 {
+        self.0.size()
     }
 
     /// Every statement to sign (`Uint8Array`s), in order: the rows, the

@@ -91,12 +91,8 @@ fn stored(store: &Store) -> ClockState {
     }
 }
 
-/// The copies kept aside (none while the table doesn't exist: it is made
-/// with the first copy).
+/// The copies kept aside.
 fn aside(store: &Store) -> Vec<Value> {
-    if !table_exists(store, "clock_aside") {
-        return Vec::new();
-    }
     let mut q = store
         .db
         .prepare("SELECT state FROM clock_aside ORDER BY rowid")
@@ -105,17 +101,6 @@ fn aside(store: &Store) -> Vec<Value> {
         .unwrap()
         .map(Result::unwrap)
         .collect()
-}
-
-fn table_exists(store: &Store, name: &str) -> bool {
-    store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [name],
-            |r| r.get(0),
-        )
-        .unwrap()
 }
 
 /// Writes to `table` fail until `fail_writes(.., false)`.
@@ -866,20 +851,6 @@ fn a_station_start_keeps_the_station_time_out_of_h_and_the_cap() {
     );
 }
 
-/// PR 4 is inert on main (T11b): a store gains only the `clock` table;
-/// `clock_aside` is made with the first copy kept aside.
-#[test]
-fn the_store_makes_clock_aside_only_to_keep_a_copy() {
-    let (_dir, store) = open_store();
-    assert!(table_exists(&store, "clock"));
-    assert!(!table_exists(&store, "clock_aside"));
-    assert_eq!(aside(&store), Vec::<Value>::new());
-    let os = Os::new(T, 100 * SEC, "boot-a", Synced::No);
-    let (_dir, store, _clock, torn) = damaged_clock(&os);
-    assert!(table_exists(&store, "clock_aside"));
-    assert_eq!(aside(&store), vec![torn]);
-}
-
 /// The retire's crash window (PR 4, M2): the old store is moved aside before
 /// the clock writes into the new one. A new store with no row takes the
 /// newest retired store's record, read only, and writes it at once, a
@@ -967,10 +938,6 @@ fn a_damaged_record_not_kept_aside_retries_at_each_reading() {
     let (_dir, store) = open_store();
     let torn = Value::Text("{".into());
     store.put_clock(&torn).unwrap();
-    store
-        .db
-        .execute_batch("CREATE TABLE clock_aside (at_ms INTEGER NOT NULL, state)")
-        .unwrap();
     fail_writes(&store, "clock_aside", true);
     let mut clock = HostClock::with_reader(&store, os.reader());
     assert!(clock.damaged());
@@ -1111,10 +1078,6 @@ fn a_damaged_record_not_kept_aside_takes_no_station_time() {
     let os = Os::new(T, 100 * SEC, "boot-a", Synced::No);
     let (_dir, store) = open_store();
     store.put_clock(&Value::Text("{".into())).unwrap();
-    store
-        .db
-        .execute_batch("CREATE TABLE clock_aside (at_ms INTEGER NOT NULL, state)")
-        .unwrap();
     fail_writes(&store, "clock_aside", true);
     let mut clock = HostClock::with_reader(&store, os.reader());
     assert_eq!(clock.status_line().as_deref(), Some(DAMAGED_UNKEPT));

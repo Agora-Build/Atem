@@ -14,7 +14,7 @@ Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken
 
 | Item | Choice |
 |---|---|
-| Which tasks complete at the turn's end | Every task with an agent turn: `work_enqueue` tasks of every channel sender (natives, services, browser grants), v1 and delegated, a message's agent recipients, local tasks and host senders' tasks. A result delivery is no task with an answer: its turn's end settles it |
+| Which tasks complete at the turn's end | Every task with an agent turn: `work_enqueue` tasks of every channel sender (natives, services, browser grants), a message's agent recipients, local tasks and host senders' tasks. A result delivery is no task with an answer: its turn's end settles it |
 | The answer | The turn's last assistant text in the retained chat history, redacted, control characters dropped, cut to 16 KiB at a character boundary, stored as the task's one reply (a `results` row) |
 | `work.result` | The snapshot that names the task's own reply, `ContextSnapshot::naming_reply` (§11.5's form, already in the core). No new field anywhere |
 | The answer's reader | `reply_query`, unchanged |
@@ -33,7 +33,7 @@ released before this change refuses it and drops the channel. With no opt-in
 
 | Task | Rule | Why |
 |---|---|---|
-| `work_enqueue`, any channel sender (`member:`, `service:`, `browser:`), v1 or delegated | Completes at the turn's end; its answer read with `reply_query` | The owner's decision |
+| `work_enqueue`, any channel sender (`member:`, `service:`, `browser:`) | Completes at the turn's end; its answer read with `reply_query` | The owner's decision |
 | A message's agent recipient (`message_publish`) | Completes at the turn's end; its answer read with `reply_query` | The owner's decision of 2026-12-24 |
 | Local collaboration (`local`) | Completes at the turn's end; its answer delivered once, as data, into the sending session under the reply delivery's conditions (its return grant, the route's `results`), else kept and shown by `atem message status` | Same |
 | Host senders' tasks (`host:`) | Completes at the turn's end; its answer the task's one result, sent back to the sending host (§11.5), which delivers it into the sending session | Same |
@@ -135,20 +135,18 @@ may match it to hide Stop.
   whose agent ended send none, and are never waited on: a worker adopted
   after its agent exited sends no snapshot, so a capture a crash cut off
   there reads `turn done; its answer could not be read`.
-- **The wait is bounded by the task's deadline** (as built; Atem's
-  reading, for Astation's agreement): once the deadline passes (on `D` for
-  a delegated task), the task is decided. A history still settling then
-  isn't read (while a reload is in flight it may lack the turn's last text,
-  so an older one would pass for the answer): the task completes `turn
-  done; its answer could not be read`, with no reply. So a worker that never
-  answers holds neither the task nor its session's queue past its
-  deadline.
+- **The wait is bounded by the task's deadline** (as built; Atem's reading,
+  for Astation's agreement): once the deadline passes (on `D`), the task is
+  decided. A history still settling then isn't read (while a reload is in
+  flight it may lack the turn's last text, so an older one would pass for
+  the answer): the task completes `turn done; its answer could not be read`,
+  with no reply. So a worker that never answers holds neither the task nor
+  its session's queue past its deadline.
 - **Chat not available.** A task is dispatched only to a session with chat
-  that is `ready` (`host_work_bridge.rs:3437-3442`; delegated,
-  `delegated/dispatch.rs:626-628`), and a prompt receipt without chat is
-  rejected. A chat withdrawn or an agent that exited mid-turn leaves the
-  turn `unavailable` or the receipt `outcome_unknown`; the rows below cover
-  both.
+  that is `ready` (`delegated/dispatch.rs`), and a prompt receipt without
+  chat is rejected. A chat withdrawn or an agent that exited mid-turn leaves
+  the turn `unavailable` or the receipt `outcome_unknown`; the rows below
+  cover both.
 - **Late content.** chat-v1 says a late `message` for an ended turn is
   possible. The adapters read the log before a tick's turn end, so the final
   text precedes `complete`. A message that still comes later is in the
@@ -160,14 +158,13 @@ may match it to hide Stop.
 |---|---|
 | Receipt `completed`, outcome `done` | `completed`, its reply as §1.8 says |
 | Receipt `completed`, outcome `interrupted` (session-v1 `interrupt`, Esc, a deny at the agent's prompt, `work_interrupt`) | `failed`, `turn interrupted`. No automatic reply; an explicit one stays readable |
-| The same, the deadline's interrupt (delegated, design I.4.4) | `expired`, `interrupted at deadline` |
+| The same, the deadline's interrupt (design I.4.4) | `expired`, `interrupted at deadline` |
 | Receipt `rejected` | `failed`, the receipt's detail |
-| Receipt `outcome_unknown` | `outcome_unknown`. A submitted explicit reply makes it `completed` with that reply; else it expires (v1) or waits for its resolution (delegated, I.4.6) |
-| A `submitted` task's receipt gone | `outcome_unknown`, `receipt no longer available`, then the row above |
-| A broker restart mid-turn, v1 sender | The session host makes the receipt `outcome_unknown` (r8 §I), then the row above |
-| A broker restart mid-turn, delegated | Reconciled from the adopted worker's chat (`host_bridge.rs:3060-3093`): a turn that ended completes its receipt with its outcome and turn ids, then the rows above; a turn still running goes on; else `outcome_unknown` |
+| Receipt `outcome_unknown` | `outcome_unknown`. A submitted explicit reply makes it `completed` with that reply; else it waits for its resolution (I.4.6) |
+| A `submitted` task's receipt gone | `outcome_unknown`, `outcome could not be established`, then the row above |
+| A broker restart mid-turn | Reconciled from the adopted worker's chat (`host_bridge.rs:3060-3093`): a turn that ended completes its receipt with its outcome and turn ids, then the rows above; a turn still running goes on; else `outcome_unknown` |
 | A crash after the receipt completed, before the capture | The next pass captures from the history as it is then (restored from the worker's snapshot); unreadable gives `completed` without a reply |
-| A delegated attempt withdrawn | A withdrawal happens only before the turn starts |
+| An attempt withdrawn | A withdrawal happens only before the turn starts |
 | `work_resolve` | `done` keeps the resolver's `memory`/`vault` snapshot |
 | A result delivery's receipt `completed` | `completed`, `explicit result delivered to the originating agent`, its result the reply it carried: nothing captured, nothing sent back |
 
@@ -200,12 +197,11 @@ texts: clients may match them, and the vectors pin them, §1.12):
 - **`outcome_unknown` with an explicit reply.** A reply proves the prompt
   ran, not that the turn ended. It completes the task all the same: the
   owner's rule says an explicit reply takes precedence, and a submitted
-  reply is final. A delegated task past its deadline unresolved is moved by
+  reply is final. A task past its deadline unresolved is moved by
   no reply, as today (`collab_bridge.rs:67-82`).
 - **A turn that ends `done` after the task's deadline** (Atem's reading, for
   Astation's agreement) completes the task as any turn done does: the work
-  finished and its answer is valid. A v1 turn isn't interrupted at its
-  deadline; a delegated one is, but a turn that ends `done` before the
+  finished and its answer is valid. A turn that ends `done` before the
   deadline's Esc reaches it (or with the Esc never delivered) is `done`,
   not `interrupted at deadline`.
 
@@ -264,12 +260,11 @@ A client can check that the reply is the result: the naming snapshot's
 - **One transaction.** A new `Store::complete_task(record, reply)` writes the
   row and the task's `completed` in one `BEGIN IMMEDIATE`. A crash before it
   leaves the task `submitted` and the next pass decides again.
-- **Retention.** A v1 task's reply goes with its payloads, a day after the
-  task settled past its deadline (`host_work.rs:2927-2981`). A delegated
-  task's reply is kept 30 days after the task settles, in the 64 MiB budget:
-  `write_work` sets `retain_until_ms` when the task settles with a row
-  present (`host_work.rs:3144-3162`), and `drop_payloads` keeps it
-  (`host_work.rs:2957-2981`). Written together, the row gets its 30 days.
+- **Retention.** A task's reply is kept 30 days after the task settles, in
+  the 64 MiB budget: `write_work` sets `retain_until_ms` when the task
+  settles with a row present (`host_work.rs:3144-3162`), and `drop_payloads`
+  keeps it (`host_work.rs:2957-2981`). Written together, the row gets its 30
+  days.
 - Host senders' triggers fire only for `host:` principals' tasks
   (host-work-v1 §11.5), so a row for a channel sender's task sends nothing,
   and a host sender's task's automatic answer is owed back as its one

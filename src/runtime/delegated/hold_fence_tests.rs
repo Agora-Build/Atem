@@ -59,13 +59,10 @@ fn fed_bot_ops(
     ops: &[&str],
 ) -> Senders {
     let s = with_bot_ops(rig, root, os, start + 3 * HOUR, ops);
-    rig.bridge.work.controls = None;
+    rig.bridge.work.controls_stood_in = false;
     rig.bridge.start_view().standings.clear();
     feed(rig, &s.log, &[&bot_record(&s.log, ControlAction::Cover, 1)]);
-    assert!(matches!(
-        rig.bridge.sender_class(BOT),
-        SenderClass::Delegated(_)
-    ));
+    assert!(!rig.bridge.controls_unchecked());
     s
 }
 
@@ -234,9 +231,9 @@ fn a_release_admits_a_fresh_hello_and_restores_no_lease_or_command() {
 /// written. At the next start the loaded control state shows the bot held
 /// while the session host still grants it `control`: the fence is written
 /// at the load, before any service is admitted (its `hello` is `busy`,
-/// `paused`), once; it ends the bot's pre-cover v1 task as any §H fence
-/// does (`failed`, `sender's authority changed`, host-work-v1 §11.1), and
-/// a later task on that session runs. Another start writes no fence more.
+/// `paused`), once. The bot's pre-cover task is paused with the record's own
+/// transaction, and a later task on that session runs. Another start writes
+/// no fence more.
 #[test]
 fn a_holds_fence_lost_to_a_crash_is_written_at_the_next_load() {
     local_test(async |root| {
@@ -244,7 +241,7 @@ fn a_holds_fence_lost_to_a_crash_is_written_at_the_next_load() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        let (busy, v1) = a_v1_task_behind_the_phones_turn(&mut rig, &s, start).await;
+        let (busy, waits) = a_pre_cover_task(&mut rig, &s, start).await;
         let before = rig.bridge.host.control_gen(BOT);
         assert!(rig.bridge.host.grants_control(BOT));
         feed(
@@ -266,7 +263,8 @@ fn a_holds_fence_lost_to_a_crash_is_written_at_the_next_load() {
             paused_refusal()
         );
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
-        ended_by_the_fence(&mut rig, &s, &busy, &v1, start).await;
+        assert_eq!(settled(&rig, &waits), outcome(Event::Held));
+        the_phone_goes_on(&mut rig, &s, &busy, start).await;
         // Once: another start writes no fence more.
         restart(&mut rig, root, &os, false, true);
         passes(&mut rig, 2);

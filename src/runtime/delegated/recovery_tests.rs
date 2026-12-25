@@ -1,4 +1,4 @@
-// The recovery of delegated tasks at a start (design I.6.2, I.6.3;
+// The recovery of tasks at a start (design I.6.2, I.6.3;
 // host-work-v1 §11.6 "Restart"; session-v1 R9.14 item 6), in the bridge: the
 // rig's broker goes with no clean close (a crash) and the next one opens
 // over the same journal, store, device list and `runtime.toml`, adopting
@@ -136,7 +136,7 @@ fn committed_attempt(rig: &mut LocalRig, task: &str) -> String {
     tx.commit().unwrap();
     rig.bridge.start_view().register(
         &attempt.attempt_id,
-        crate::runtime::delegated::start::StartTask::of(&record).unwrap(),
+        crate::runtime::delegated::start::StartTask::of(&record),
     );
     attempt.attempt_id
 }
@@ -749,15 +749,14 @@ fn a_control_state_that_doesnt_read_starts_no_delegated_task() {
     });
 }
 
-/// Ruling T32b (Task 32 review I1): a damaged control state never makes a
-/// service a v1 sender. The bot, covered and since revoked by records the
+/// Ruling T32b (Task 32 review I1): a damaged control state never reads as
+/// a service no feed covers. The bot, covered and since revoked by records the
 /// feeds committed, is refused `busy` while a part of the state doesn't
 /// read: its `work_enqueue` and its `message_publish` with an agent
 /// recipient store nothing, and its query, `message_query` and completion
 /// of its own work are refused while the owner still reads; a native's
 /// task is still admitted, and waits `revocations not yet checked`. Once
-/// the store is repaired, after a restart, the bot is delegated and
-/// revoked.
+/// the store is repaired, after a restart, the bot is revoked.
 #[test]
 fn a_damaged_control_state_never_makes_a_service_v1() {
     use crate::runtime::delegated::feeds::Feeds;
@@ -805,7 +804,7 @@ fn a_damaged_control_state_never_makes_a_service_v1() {
         );
         restart(&mut rig, root, &os, false, true);
         assert!(matches!(rig.bridge.work.feeds, Feeds::Damaged));
-        assert_eq!(rig.bridge.sender_class(BOT), SenderClass::Unchecked);
+        assert!(rig.bridge.controls_unchecked());
         let stored = |rig: &LocalRig, id: &str| {
             rig.bridge
                 .work
@@ -842,21 +841,17 @@ fn a_damaged_control_state_never_makes_a_service_v1() {
         assert!(ask(&mut rig, &s.mac, Q::Message(&earlier)).is_ok());
         // A native's task is admitted, and waits.
         let phone = phone_task(&mut rig, &s.phone, "PHONE_WHILE_DAMAGED", start + 2 * HOUR);
-        assert!(stored_record(&rig, &phone).delegated.is_some());
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
         blocked(&mut rig, &phone, details::REVOCATIONS_NOT_YET_CHECKED).await;
 
-        // Repaired, the next start: delegated, and revoked.
+        // Repaired, the next start: read again, and revoked.
         db(
             &rig,
             "DELETE FROM control_principals WHERE principal='service:svc-x'",
         );
         restart(&mut rig, root, &os, false, true);
         assert!(matches!(rig.bridge.work.feeds, Feeds::Loaded(_)));
-        assert!(matches!(
-            rig.bridge.sender_class(BOT),
-            SenderClass::Delegated(crate::runtime::delegated::DelegatedSender::Service { .. })
-        ));
+        assert!(!rig.bridge.controls_unchecked());
         assert!(rig.bridge.start_view().standings[BOT].revoked.is_some());
         assert_eq!(ask(&mut rig, &s.bot, Q::Query(&task)), forbidden());
     });

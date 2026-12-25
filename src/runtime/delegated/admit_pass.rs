@@ -305,9 +305,8 @@ impl HostBridge {
         })
     }
 
-    /// Each pass while hosting runs (and the store
-    /// this identity's, its tables made): the refusals to report,
-    /// then every inbox row decided (the module docs). The senders whose
+    /// Each pass while hosting runs, the store this identity's: the refusals
+    /// to report, then every inbox row decided (the module docs). The senders whose
     /// task starts the inbox holds follow it as it now stands. Debug
     /// builds: held while a test says (`<pty faults>/hold_admission`).
     pub(super) fn admit_mail(&mut self, cx: &mut Cx) {
@@ -1046,7 +1045,6 @@ impl HostBridge {
         let admission = Admission::for_host(list, sender, epoch)?;
         let principal = host_principal(sender);
         Some(WorkRecord {
-            control_gen: self.host.control_gen(&principal),
             principal,
             attachment_owner: String::new(),
             route: Some(AcceptedRoute {
@@ -1072,12 +1070,11 @@ impl HostBridge {
             task,
             turn_id: None,
             user_message_id: None,
-            authorization_expires_at: None,
             message: Some(MessageFrame {
                 message_id: message.message_id.clone(),
                 mark: None,
             }),
-            delegated: Some(admission),
+            delegated: admission,
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
@@ -1156,8 +1153,7 @@ impl HostBridge {
         }
         let current = task
             .delegated
-            .as_ref()
-            .and_then(|adm| adm.host_admitted())
+            .host_admitted()
             .filter(|(host_id, epoch)| sends && host_standing(list, host_id, Some(*epoch)).is_ok());
         // What isn't reached is answered by its own id too (ruling R48), so
         // the sending host stops resending it: `busy` when the task's state
@@ -1165,7 +1161,7 @@ impl HostBridge {
         // over the task now.
         let unreached = match current {
             None => Some("forbidden"),
-            // Ruling R46, review N1: `work_cancel`'s delegated rule, the
+            // Ruling R46, review N1: `work_cancel`'s rule, the
             // cancel durable on the task first when its attempt hasn't
             // started (`mailbox_cancel`, shared with natives' admission).
             Some(_) => (!self.mailbox_cancel(store, &mut task, &row.object_id, followups)?)

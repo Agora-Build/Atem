@@ -1,18 +1,17 @@
 //! Owner alerts and the capacity limits on unknown outcomes (design I.4.6, host-work-v1 §11.3 and §11.6 "Unknown
 //! outcomes", "Capacity").
 //!
-//! An alert is the host's record that a delegated sender's task became
-//! `outcome_unknown` and nobody has resolved it: one per such task, in
+//! An alert is the host's record that a task became `outcome_unknown` and
+//! nobody has resolved it: one per such task, in
 //! `host-work.sqlite` (`alerts`; its sequence number from `alert_seq`).
 //! - **Raised** when the task becomes `outcome_unknown`, in the
 //!   transaction that writes that state ([`Store::save_work`] calls
 //!   [`Store::track_alert`]), so it is durable before anything shows it
 //!   (`atem task list --unknown`). A task reaches
-//!   `outcome_unknown` once: no task gets a second alert. A v1 task
-//!   (`local`, a browser grant, a service no feed covers) never gets one.
-//! - **Kept past the deadline.** A delegated task of unknown outcome doesn't
-//!   expire: at its deadline it stops holding its session and keeps its
-//!   alert, its reason the one it was raised with (`Store::settle_due`).
+//!   `outcome_unknown` once: no task gets a second alert.
+//! - **Kept past the deadline.** A task of unknown outcome doesn't expire: at
+//!   its deadline it stops holding its session and keeps its alert, its reason
+//!   the one it was raised with (`Store::settle_due`).
 //! - **Ended** when its task is resolved (`work_resolve`, or the host's own
 //!   command: [`crate::runtime::delegated::resolve::resolve`] calls
 //!   [`Store::end_alert`] in its transaction) or a reply moves it to
@@ -26,7 +25,7 @@
 //!   [`PER_SENDER`] from one sender, or [`PER_HOST`] on the host, a remote
 //!   sender's request that would make a new task is refused `busy`, `too
 //!   many unresolved outcomes` ([`Store::over_capacity`]); `local` never is.
-use crate::runtime::delegated::details;
+use crate::runtime::delegated::{details, wire_sender};
 use crate::runtime::host_work::{Store, WorkRecord};
 use crate::session_protocol::membership::host_now;
 use anyhow::{Result, bail};
@@ -46,7 +45,7 @@ pub const PER_SENDER: u32 = 64;
 pub const PER_HOST: u32 = 256;
 /// The alerts' tables, made when the store opens (additive: a database of
 /// an earlier build gets them, empty).
-pub(crate) const SCHEMA: &str = "
+pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS alerts (
         alert_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, task_id TEXT NOT NULL UNIQUE,
         session_id TEXT NOT NULL, sender TEXT NOT NULL, reason TEXT NOT NULL,
@@ -67,20 +66,18 @@ const UNRESOLVED_ALERTS: &str = "SELECT alert_id,seq,session_id,task_id,sender,r
     FROM alerts WHERE ended_ms IS NULL ORDER BY seq";
 
 impl Store {
-    /// The alert of the delegated task `task`, which just became
-    /// `outcome_unknown` (host-work-v1 §11.3), written in `tx`: the
-    /// transaction that writes the task's state (durable before anything
-    /// shows it). Its reason is `reason` (from [`Store::track_alert`]: the
-    /// receipt's reason the task's detail carries, `agent exited`, `write
-    /// interrupted`, …), or `outcome could not be established` for one no
-    /// reader would take; at [`NOTE_AT`] unresolved
-    /// on the host, this one counted, it says how many there are, within
-    /// the reason's 256 bytes ([`reason_with_note`]). Its `seq` is the
-    /// host's next (`alert_seq`, never reused), its `created_at` the host's
-    /// wall clock, its `host_id` the store's own host (none before the
-    /// store is bound, which no task is). The caller raises one per task
-    /// ([`Store::track_alert`]); a second for a task is refused by the
-    /// table (`task_id` is unique).
+    /// The alert of the task `task`, which just became `outcome_unknown`
+    /// (host-work-v1 §11.3), written in `tx`: the transaction that writes the
+    /// task's state (durable before anything shows it). Its reason is `reason`
+    /// (from [`Store::track_alert`]: the receipt's reason the task's detail
+    /// carries, `agent exited`, `write interrupted`, …), or `outcome could not
+    /// be established` for one no reader would take; at [`NOTE_AT`] unresolved
+    /// on the host, this one counted, it says how many there are, within the
+    /// reason's 256 bytes ([`reason_with_note`]). Its `seq` is the host's next
+    /// (`alert_seq`, never reused), its `created_at` the host's wall clock, its
+    /// `host_id` the store's own host (none before the store is bound, which no
+    /// task is). The caller raises one per task ([`Store::track_alert`]); a
+    /// second for a task is refused by the table (`task_id` is unique).
     pub fn raise_alert(&self, tx: &Connection, task: &WorkRecord, reason: &str) -> Result<Alert> {
         let unresolved: u32 = tx.query_row(COUNT_UNRESOLVED, [], |r| r.get(0))?;
         let seq: u64 = tx.query_row(
@@ -89,14 +86,15 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
+        let host_id = self.bound()?.map(|h| h.atem_device_id).unwrap_or_default();
         let alert = Alert {
             alert_id: uuid::Uuid::new_v4().to_string(),
             seq,
             kind: AlertKind::OutcomeUnknown,
-            host_id: self.bound()?.map(|h| h.atem_device_id).unwrap_or_default(),
             session_id: task.task.target.session_id.clone(),
             task_id: task.task.task_id.clone(),
-            sender: task.principal.clone(),
+            sender: wire_sender(&task.principal, &host_id),
+            host_id,
             reason: reason_with_note(reason, unresolved.saturating_add(1)),
             created_at: host_now().wall_ms,
         };
@@ -118,7 +116,7 @@ impl Store {
                 alert.seq,
                 alert.task_id,
                 alert.session_id,
-                alert.sender,
+                task.principal,
                 alert.reason,
                 alert.created_at
             ],
@@ -138,16 +136,13 @@ impl Store {
     }
 
     /// Keeps the alert of the task `record` in step with the record being
-    /// written, in `db`'s transaction ([`Store::save_work`]'s): a delegated
-    /// task `outcome_unknown` and not resolved has one (raised the first
+    /// written, in `db`'s transaction ([`Store::save_work`]'s): a task
+    /// `outcome_unknown` and not resolved has one (raised the first
     /// time, never again: a task reaches `outcome_unknown` once), its
     /// reason the receipt's (`alert_reason`: one of §11.6's
     /// `outcome_unknown` reasons, never a reply's or another detail); any
-    /// other state, or a resolution, ends it. A v1 task has none.
+    /// other state, or a resolution, ends it.
     pub(crate) fn track_alert(&self, db: &Connection, record: &WorkRecord) -> Result<()> {
-        if record.delegated.is_none() {
-            return Ok(());
-        }
         let id = &record.task.task_id;
         if record.status.state != WorkState::OutcomeUnknown || record.status.resolved.is_some() {
             self.end_alert(db, id)?;
@@ -177,7 +172,7 @@ impl Store {
                     host_id: host_id.clone(),
                     session_id: r.get(2)?,
                     task_id: r.get(3)?,
-                    sender: r.get(4)?,
+                    sender: wire_sender(&r.get::<_, String>(4)?, &host_id),
                     reason: r.get(5)?,
                     created_at: r.get(6)?,
                 })
@@ -211,7 +206,7 @@ impl Store {
 /// detail when that is one of §11.6's `outcome_unknown` reasons (`agent
 /// exited`, `outcome could not be established`, `write interrupted`), else
 /// `outcome could not be established`. Never another text a task's detail
-/// may carry (a reply's, v1's), whatever wrote the state (PR 7 review I1).
+/// may carry (a reply's), whatever wrote the state (PR 7 review I1).
 fn alert_reason(detail: &str) -> &str {
     if details::UNKNOWN_OUTCOME_REASONS.contains(&detail) {
         detail
@@ -255,16 +250,20 @@ mod tests {
     use crate::runtime::delegated::{Admission, DelegatedSender};
     use atem_client::session::host_work::{WorkStatus, WorkTask, digest};
     use atem_client::session::wire::Target;
+    use serde_json::json;
 
-    /// A delegated task of `sender` (a native member's or a service's),
-    /// queued.
+    /// A task of `sender` (a native member's, but for `local`), queued.
     fn record(sender: &str) -> WorkRecord {
         let task_id = uuid::Uuid::new_v4().to_string();
-        let device_id = sender.split_once(':').unwrap().1.to_string();
+        let kind = match sender.split_once(':') {
+            Some((_, id)) => DelegatedSender::Native {
+                device_id: id.into(),
+            },
+            None => DelegatedSender::Local,
+        };
         WorkRecord {
             principal: sender.into(),
             attachment_owner: String::new(),
-            control_gen: 1,
             route: None,
             project: "local:project".into(),
             named: None,
@@ -294,28 +293,26 @@ mod tests {
             },
             turn_id: None,
             user_message_id: None,
-            authorization_expires_at: None,
             message: None,
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
-            delegated: Some(Admission {
+            delegated: Admission {
                 principal: sender.into(),
                 principal_key: "ab".repeat(32),
-                sender: DelegatedSender::Native { device_id },
-                feed: None,
+                sender: kind,
                 ops_at_admission: vec!["notify".into(), "prompt".into()],
                 scope_at_admission: serde_json::Value::Null,
                 grant_expires_at: None,
                 device_list_seq: 3,
                 mailbox: None,
-            }),
+            },
         }
     }
 
-    /// `sender`'s delegated task, enqueued and then written
-    /// `outcome_unknown` with `detail`, as the lifecycle writes it: its id.
+    /// `sender`'s task, enqueued and then written `outcome_unknown` with
+    /// `detail`, as the lifecycle writes it: its id.
     fn unknown(store: &Store, sender: &str, detail: &str) -> String {
         let mut r = record(sender);
         assert!(store.enqueue(&r).unwrap());
@@ -333,6 +330,33 @@ mod tests {
                 r.get(0)
             })
             .unwrap()
+    }
+
+    /// Every sender's unknown outcome is stored and listed, under the name
+    /// a receipt gives its sender: this host's own task is
+    /// `host:<this host's id>`'s. The host counts it as `local`.
+    #[test]
+    fn a_local_and_a_browser_tasks_unknown_outcomes_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let host = json!({"account_id": "acct", "atem_device_id": "host", "host_trust_gen": 1});
+        store.bind(&serde_json::from_value(host).unwrap()).unwrap();
+        let local = unknown(&store, "local", "agent exited");
+        let browser = unknown(&store, "browser:grant-1", "agent exited");
+        let alerts = store.unresolved_alerts().unwrap();
+        assert!(alerts.iter().all(Alert::valid), "{alerts:?}");
+        let listed: Vec<_> = alerts
+            .iter()
+            .map(|a| (a.task_id.as_str(), a.sender.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (local.as_str(), "host:host"),
+                (browser.as_str(), "browser:grant-1")
+            ]
+        );
+        assert_eq!(store.unresolved().unwrap().1["local"], 1);
     }
 
     /// Design I.4.6 ("At 32 unresolved on a host, the alert says so"),
@@ -413,14 +437,13 @@ mod tests {
         assert!(reasons.iter().all(|r| valid_reason(r)), "{reasons:?}");
     }
 
-    /// Durable before visible (host-work-v1 §11.6; the plan's constraints):
-    /// an alert is written in the transaction that makes its task
-    /// `outcome_unknown`, and ended in the one that moves it on, so a
-    /// failure of either leaves the task as it was. A task saved again in
-    /// the same state keeps its one alert, and only a delegated task has
-    /// one. The queries the passes and `atem task list` make read the
-    /// unresolved alerts through their own indexes, never the ended ones,
-    /// which are kept for good.
+    /// Durable before visible (host-work-v1 §11.6; the plan's constraints): an
+    /// alert is written in the transaction that makes its task
+    /// `outcome_unknown`, and ended in the one that moves it on, so a failure
+    /// of either leaves the task as it was. A task saved again in the same
+    /// state keeps its one alert. The queries the passes and `atem task list`
+    /// make read the unresolved alerts through their own indexes, never the
+    /// ended ones, which are kept for good.
     #[test]
     fn an_alert_is_written_with_its_tasks_state() {
         let dir = tempfile::tempdir().unwrap();
@@ -475,13 +498,6 @@ mod tests {
         // Back in `outcome_unknown` (never, in the lifecycle): no second
         // alert for the task.
         store.save_work(&r).unwrap();
-        assert_eq!(count(&store), 1);
-        // A v1 task of unknown outcome has none.
-        let mut v1 = record("member:dev-phone");
-        v1.delegated = None;
-        assert!(store.enqueue(&v1).unwrap());
-        v1.status.state = WorkState::OutcomeUnknown;
-        store.save_work(&v1).unwrap();
         assert_eq!(count(&store), 1);
         // The queries read the unresolved alerts by their partial indexes.
         for (sql, index) in [

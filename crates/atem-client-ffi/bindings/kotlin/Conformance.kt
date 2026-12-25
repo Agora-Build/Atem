@@ -4370,7 +4370,7 @@ fun main(args: Array<String>) {
         val log = credLog()
         val grants = cred["grants"].arr().map { credSigned(it) }
         val reads = cred["reads"].arr()
-        eq(reads.size, 13)
+        eq(reads.size, 15)
         for (c in reads) {
             val o = credCheckRead(log, CredReadInput(credDevice, credFloor(c["floor"]),
                 c["grant_refs"].arr().map { grants[it.l().toInt()] }, credSigned(c["directory"]),
@@ -4486,6 +4486,7 @@ fun main(args: Array<String>) {
             "add_scope" -> CredChange.AddScope(scope!!, credKeyOf(j))
             "delete_scope" -> CredChange.DeleteScope(scope!!)
             "new_key" -> CredChange.NewKey(scope!!, credKeyOf(j))
+            "new_index_key" -> CredChange.NewIndexKey(credKeyOf(j))
             "names" -> CredChange.Names(credListOf(j["content"]))
             "remove_sessions" -> CredChange.RemoveSessions(scope!!, j["ref"].s(), credStrings(j["sessions"]))
             else -> throw AssertionError("no such change: ${j["change"]}")
@@ -4499,7 +4500,7 @@ fun main(args: Array<String>) {
         val log = credLog()
         val managers = credManagers()
         val cases = cred["commits"]["cases"].arr()
-        eq(cases.size, 19)
+        eq(cases.size, 21)
         val routine = ArrayList<String>()
         for (c in cases) {
             val name = c["name"].s()
@@ -4524,6 +4525,7 @@ fun main(args: Array<String>) {
             eq(commit.deletedScopes(), credStrings(e["deleted_scopes"]), name)
             eq(hex(commit.directory()), e["directory"]["statement"].s(), name)
             eq(commit.grants(), e["grants"].arr().map { credKeyToGrantOf(it) }, name)
+            eq(commit.size().toLong(), e["size"].l(), name)
             // What the signer's key is asked: one request per statement, in
             // the commit's order, its purpose the commit's confirmation.
             val signed = expectRows + e["manifests"].arr() + listOf(e["directory"])
@@ -4582,7 +4584,7 @@ fun main(args: Array<String>) {
     check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused") {
         val log = credLog()
         val refused = cred["commits"]["refused"].arr()
-        eq(refused.size, 38)
+        eq(refused.size, 42)
         // A manifest that isn't the directory's pin, or isn't its scope's,
         // is refused by the binding's own check of the state, in the
         // reader's words.
@@ -4613,6 +4615,22 @@ fun main(args: Array<String>) {
         eq(credCode { build(first) { it.copy(floor = CredFloor(3uL, null)) } }.first, "counter_refused")
         eq(credCode { build(first) { it.copy(index = CredKey(it.index.kid, it.index.key.copyOfRange(1, it.index.key.size))) } }.first,
             "malformed", "a short index key")
+    }
+    check("credentials: a commit at its size is taken, one over it refused") {
+        val z = cred["commits"]["size"]
+        val scope = credScopeOf(z["scope"])
+        val rows = z["rows"].l().toInt()
+        fun put(i: Int, length: Long): CredChange = CredChange.Put(scope, "LARGE_" + i.toString().padStart(3, '0'),
+            CredContent.Value("x".repeat(length.toInt()), listOf(z["session"].s())))
+        fun build(last: Long) = CredCommit(credLog(),
+            CredCommitInput(credSigner, credKeyOf(cred["commits"]["index"]), credStartFloor, null, listOf()),
+            listOf<CredChange>(CredChange.AddScope(scope, credKeyOf(z))) +
+                (0 until rows).map { put(it, if (it == rows - 1) last else z["largest"].l()) },
+            credSigner)
+        val (at, over) = z["cases"].arr()
+        eq(at["size"], z["max"])
+        eq(build(at["last"].l()).size().toLong(), at["size"].l())
+        eq(credCode { build(over["last"].l()) }, Pair(over["class"].s(), over["reason"].s()))
     }
     check("credentials: a commit's keys, granted to current hosts") {
         val log = credLog()

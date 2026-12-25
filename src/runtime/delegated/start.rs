@@ -1,20 +1,21 @@
 //! The start check (design I.4.3; host-work-v1 §11.6 "The start check";
-//! session-v1 R9.14 item 3): whether a delegated task may start, against
-//! what the host has committed.
+//! session-v1 R9.14 item 3): whether a task may start, against what the
+//! host has committed.
 //!
-//! - **The view** ([`StartView`]) holds what the check reads: the device
-//!   list's state (frozen, held, faulted, deferred, its head and members),
-//!   the senders' standings (revoked, held, coverage), the routes of the
-//!   `runtime.toml` that loaded, the gates and the host's own device-list
-//!   fetch (their device-list part, [`StartView::fetched`]), the journal's
-//!   halt and the delegated clock's last reading. It sits behind `Arc<Mutex<_>>`, and what it shows is
-//!   updated at the moment it commits (step 4's Decision 16): the device
-//!   list tells it at each change, before any fence the change brings
-//!   reaches the session host (`MembershipHost::set_publisher`),
-//!   `runtime.toml` when it loads, the gates after each r9 call, the fetch
-//!   after each of the Station's messages. So the check, asked inside the
-//!   session host's `accepted` → `executing` step, sees a freeze committed
-//!   earlier in the same call chain.
+//! - **The view** ([`StartView`]) holds what the check reads: the device list's
+//!   state (frozen, held, faulted, deferred, its head and members), the
+//!   senders' standings (revoked, held, coverage), the routes of the
+//!   `runtime.toml` that loaded, the gates and the host's own device-list fetch
+//!   (their device-list part, [`StartView::fetched`]), the journal's halt, the
+//!   revoked browser grants and the delegated clock's last reading. It sits
+//!   behind `Arc<Mutex<_>>`, and what it shows is updated at the moment it
+//!   commits (step 4's Decision 16): the device list tells it at each change,
+//!   before any fence the change brings reaches the session host
+//!   (`MembershipHost::set_publisher`), `runtime.toml` when it loads, the gates
+//!   and the revoked grants after each r9 call, the fetch after each of the
+//!   Station's messages. So the check, asked inside the session host's
+//!   `accepted` → `executing` step, sees a freeze committed earlier in the same
+//!   call chain.
 //! - **The check** ([`may_start`]) is conditions 2, 2a, 3, 4 and 5, and the
 //!   deadline on the delegated clock. It answers the event that stops the
 //!   task, if any ([`Event`]), whose state the task takes
@@ -35,7 +36,7 @@ use super::details;
 use super::fetch::ListPart;
 use super::gate::{GateWait, Gates};
 use super::host_senders::host_sender_permits;
-use super::{Admission, DelegatedSender, SenderStanding};
+use super::{Admission, DelegatedSender, SenderStanding, grant_issuer, wire_sender};
 use crate::runtime::host_work::{Accepted, Config, Profile, WorkRecord, may_send_task};
 use crate::runtime::session_project::Projects;
 use crate::session_protocol::host::{StartCheck, StartRequest, StartVerdict};
@@ -45,29 +46,29 @@ use atem_client::channel::Principal;
 use atem_client::encoding::Hash32;
 use atem_client::membership::entry::MemberKind;
 use atem_client::membership::{MemberState, MemberStatus, Membership};
-use atem_client::principal::Authority;
+use atem_client::principal::{Authority, RevokedGrants};
 use atem_client::session::host_work::WorkState;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// An unstarted task past its deadline: host-work v1's text (§4), the one
-/// delegated tasks keep (§11.6 adds none for it).
+/// An unstarted task past its deadline (host-work-v1 §4).
 pub const EXPIRED_BEFORE_SUBMISSION: &str = "expired before submission";
 /// A task its sender cancelled before it started (host-work-v1 §4,
 /// `work_cancel`; a host sender's `cancel`, design II.7).
 pub const CANCELLED_BEFORE_SUBMISSION: &str = "cancelled before submission";
 
-/// A task that waits for its (next) attempt: host-work v1's text (§4).
+/// A task that waits for its (next) attempt (host-work-v1 §4).
 pub const WAITING_FOR_A_READY_AGENT: &str = "waiting for a ready agent";
 
-/// What stops a delegated task from starting now (design I.3.3, I.4.3).
+/// What stops a task from starting now (design I.3.3, I.4.3).
 /// Serialized (snake case) only in a task's `list_stop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
-    /// A `revoke` record (I.5.5).
+    /// A `revoke` record (I.5.5), or a browser grant's `revoke_grant`.
     Revoked,
-    /// Removed from the device list (or a new key: a new member, R9.2).
+    /// Removed from the device list (or a new key: a new member, R9.2); a
+    /// browser grant's issuer removed or without `control`.
     Removed,
     /// Held (a `hold` record): waits for `release` or the deadline.
     Held,
@@ -152,8 +153,8 @@ impl Event {
     }
 }
 
-/// What the check needs of a delegated task: its admission record and the
-/// rest of what it was accepted under, from a task record that read.
+/// What the check needs of a task: its admission record and the rest of
+/// what it was accepted under, from a task record that read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartTask {
     pub task_id: String,
@@ -176,18 +177,17 @@ pub struct StartTask {
 }
 
 impl StartTask {
-    /// A delegated task's (none for a v1 task).
-    pub fn of(r: &WorkRecord) -> Option<StartTask> {
-        Some(StartTask {
+    pub fn of(r: &WorkRecord) -> StartTask {
+        StartTask {
             task_id: r.task.task_id.clone(),
-            admission: r.delegated.clone()?,
+            admission: r.delegated.clone(),
             deadline: r.task.expires_at,
             target: r.task.target.clone(),
             accepted: r.accepted(),
             named: r.named.clone(),
             cancelled: r.cancel_id.is_some(),
             list_stop: r.list_stop.map(|stop| stop.event),
-        })
+        }
     }
 }
 
@@ -204,7 +204,7 @@ pub struct StationFetch {
 /// What the start check reads (see the module doc).
 pub struct StartView {
     /// The device list as it committed; none without one that opened
-    /// (no delegated task starts then).
+    /// (no task starts then).
     pub list: Option<ListState>,
     /// The session journal halted.
     pub halted: bool,
@@ -212,10 +212,14 @@ pub struct StartView {
     /// committed them (`FeedStore`'s publisher, Decision 16).
     pub standings: BTreeMap<String, SenderStanding>,
     /// The stored control state couldn't be read (`Feeds::Damaged`): no
-    /// sender's revocations can be checked, so no delegated task starts,
-    /// `revocations not yet checked`, a native's caught-up channel
+    /// sender's revocations can be checked, so no task but `local`'s
+    /// starts, `revocations not yet checked`, a native's caught-up channel
     /// included (fail closed, never an empty state in its place).
     pub controls_damaged: bool,
+    /// The revoked browser grants as the r9 engine keeps them
+    /// (`R9Host::revoked_grants`); none while they can't be read: no
+    /// browser grant's task starts then.
+    pub revoked_grants: Option<Arc<RevokedGrants>>,
     /// The `runtime.toml` that last loaded.
     pub config: Config,
     pub gates: Gates,
@@ -260,6 +264,7 @@ impl StartView {
             halted: false,
             standings: BTreeMap::new(),
             controls_damaged: false,
+            revoked_grants: None,
             config: Config::default(),
             gates: Gates::default(),
             fetch: None,
@@ -359,8 +364,9 @@ impl StartView {
 ///
 /// 1. the device list frozen, held or faulted (or gone): `failed`,
 ///    `sender's authority changed` (2a);
-/// 2. the sender removed from the list (or another key in its place),
-///    then revoked: `cancelled`, `sender revoked` (2);
+/// 2. the sender removed from the list (or another key in its place), a
+///    browser grant's issuer removed, under another key or without
+///    `control`, then revoked: `cancelled`, `sender revoked` (2);
 /// 3. the route or profile changed (4), the grant narrowed (3): `failed`;
 /// 4. the deadline passed: `expired`;
 /// 5. the journal halted (2a), a control state that doesn't read (5), the
@@ -370,10 +376,13 @@ impl StartView {
 ///    document this host lacks that decides whether the grant covers the
 ///    session (3): `blocked`.
 ///
-/// Expiry alone is ignored: a lapsed grant is judged as it stood (3).
-/// Before all of them, a task its host sender cancelled while its attempt
-/// waited never starts: `cancelled`, `cancelled before submission`
-/// (design II.8; review N1).
+/// Expiry alone is ignored: a lapsed grant is judged as it stood (3). A browser
+/// grant names its ops and session for good, so what admitted the task still
+/// holds (3), and a task's deadline is never past the grant's expiry, so the
+/// deadline (4) is that expiry's check too. `local` passes 2, 3 and the gate:
+/// nobody revokes it. Before all of them, a task its host sender cancelled
+/// while its attempt waited never starts: `cancelled`, `cancelled before
+/// submission` (design II.8; review N1).
 pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> Result<(), Event> {
     if task.cancelled {
         return Err(Event::Cancelled);
@@ -389,12 +398,14 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
     if view.config.route_changed(&task.accepted) {
         return Err(Event::RouteChanged);
     }
-    let authority = sender.authority(view)?;
     let session = &task.target.session_id;
     let (repo_key, named) = (&task.accepted.project, task.named.as_deref());
-    let untold = project_in_scope(view, repo_key, named, |project| {
-        may_send_task(&authority, &view.host_id, session, project)
-    })?;
+    let untold = match sender.authority(view)? {
+        Some(authority) => project_in_scope(view, repo_key, named, |project| {
+            may_send_task(&authority, &view.host_id, session, project)
+        })?,
+        None => Ok(()),
+    };
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Event::Expired);
     }
@@ -460,31 +471,42 @@ fn usable(view: &StartView) -> Result<&ListState, Event> {
     Ok(list)
 }
 
-/// A delegated sender as the committed device list and control state have
-/// it now (conditions 2a and 2, the parts that settle a task): the list it
-/// was checked on, its member entry and principal, and its standing.
+/// A sender as the committed device list and control state have it now
+/// (conditions 2a and 2, the parts that settle a task): the list it was
+/// checked on, its member entry and principal (a native's or a service's),
+/// and its standing.
 struct InEffect<'v> {
     list: &'v ListState,
-    member: &'v MemberState,
-    principal: Principal,
+    member: Option<(&'v MemberState, Principal)>,
     standing: SenderStanding,
 }
 
 impl InEffect<'_> {
     /// Its authority as its grant stands, whatever its expiry (time 0):
-    /// a lapsed grant is judged as it stood (condition 3).
-    fn authority(&self, view: &StartView) -> Result<Authority, Event> {
-        Authority::of_member(&self.principal, &self.member.member, &view.host_id, 0)
+    /// a lapsed grant is judged as it stood (condition 3). None for a
+    /// browser grant and `local`, whose authority nothing narrows.
+    fn authority(&self, view: &StartView) -> Result<Option<Authority>, Event> {
+        let Some((member, principal)) = &self.member else {
+            return Ok(None);
+        };
+        Authority::of_member(principal, &member.member, &view.host_id, 0)
+            .map(Some)
             .map_err(|_| Event::Narrowed)
     }
 }
 
 /// Conditions 2a and 2 (what settles): the device list usable, else
 /// `AuthorityChanged`; the sender a member in effect under the key and kind
-/// it was admitted with, else `Removed`; then no `revoke` record, else
-/// `Revoked`.
+/// it was admitted with (a browser grant's issuer a native in effect with
+/// `control` under its key then), else `Removed`; then no `revoke` record
+/// and no `revoke_grant`, else `Revoked`. `local` needs the list alone.
 fn in_effect<'v>(view: &'v StartView, adm: &Admission) -> Result<InEffect<'v>, Event> {
     let list = usable(view)?;
+    let of = |member, standing| InEffect {
+        list,
+        member,
+        standing,
+    };
     let (device_id, principal) = match &adm.sender {
         DelegatedSender::Native { device_id } => (
             device_id,
@@ -492,12 +514,22 @@ fn in_effect<'v>(view: &'v StartView, adm: &Admission) -> Result<InEffect<'v>, E
                 device_id: device_id.clone(),
             },
         ),
-        DelegatedSender::Service { device_id, .. } => (
+        DelegatedSender::Service { device_id } => (
             device_id,
             Principal::Service {
                 device_id: device_id.clone(),
             },
         ),
+        DelegatedSender::Browser { issuer, issuer_key } => {
+            if !grant_issuer(&list.membership, issuer, issuer_key) {
+                return Err(Event::Removed);
+            }
+            if grant_revoked(view, adm) {
+                return Err(Event::Revoked);
+            }
+            return Ok(of(None, SenderStanding::default()));
+        }
+        DelegatedSender::Local => return Ok(of(None, SenderStanding::default())),
         // Not a member of the list: `may_start` and `launch_check` take a
         // host sender apart (never here; fail closed).
         DelegatedSender::Host { .. } => return Err(Event::Removed),
@@ -528,12 +560,16 @@ fn in_effect<'v>(view: &'v StartView, adm: &Admission) -> Result<InEffect<'v>, E
     if standing.revoked.is_some() {
         return Err(Event::Revoked);
     }
-    Ok(InEffect {
-        list,
-        member,
-        principal,
-        standing,
-    })
+    Ok(of(Some((member, principal)), standing))
+}
+
+/// Whether the browser grant `adm` was admitted under is one of the revoked
+/// grants the r9 engine keeps (each until its grant's expiry).
+fn grant_revoked(view: &StartView, adm: &Admission) -> bool {
+    adm.principal
+        .strip_prefix("browser:")
+        .zip(view.revoked_grants.as_ref())
+        .is_some_and(|(grant_id, revoked)| revoked.contains(grant_id, 0))
 }
 
 /// Condition 3's scope for a session of this host with the recorded repo
@@ -565,18 +601,19 @@ fn project_in_scope(
     }
 }
 
-/// What makes it wait: the journal halted (2a), a control state that
-/// doesn't read (5), the sender held (2), a deferred entry or the list
-/// held at an unknown action (2), the gate closed (5: its Station's part
-/// or channel first, `GateClosed`, then, for a native's task, the native
-/// mailbox's part alone, `MailboxClosed`, designs/offline-tasks.md §3.7).
-/// The
-/// control state that doesn't read holds every task (fail closed), but of
+/// What makes it wait: the journal halted (2a), a control state that doesn't
+/// read (5), the sender held (2), a deferred entry or the list held at an
+/// unknown action (2), the gate closed (5: its Station's part or channel first,
+/// `GateClosed`, then, for a native's task, the native mailbox's part alone,
+/// `MailboxClosed`, designs/offline-tasks.md §3.7), and for a browser grant's
+/// the revoked grants that can't be read. Of these only the halted journal
+/// holds `local`'s: the others are remote senders' stops. The control state
+/// that doesn't read holds every remote sender's task (fail closed), but of
 /// launches (`launch`) a service's only: a native's authority is the device
 /// list's, never a control record's (ruling T35a). Nor does the native
-/// mailbox's part hold a native's launch (Atem's reading): no native
-/// mailbox object names a launch (offline-tasks.md §1.5), and §3.7's
-/// reason is a stop of one of its tasks.
+/// mailbox's part hold a native's launch (Atem's reading): no native mailbox
+/// object names a launch (offline-tasks.md §1.5), and §3.7's reason is a stop
+/// of one of its tasks.
 fn waits(
     view: &StartView,
     list: &ListState,
@@ -586,6 +623,9 @@ fn waits(
 ) -> Result<(), Event> {
     if view.halted {
         return Err(Event::Halted);
+    }
+    if matches!(adm.sender, DelegatedSender::Local) {
+        return Ok(());
     }
     // No sender's revocations can be checked (fail closed).
     let native = matches!(adm.sender, DelegatedSender::Native { .. });
@@ -598,31 +638,18 @@ fn waits(
     if list.deferred.is_some() || list.needs_update {
         return Err(Event::Deferred);
     }
-    // A service's gate is its current coverage's origin (Decision 14); a
-    // Station's gate needs its device-list part too (I.5.8). A host
-    // sender's is the host's own Station's (II.5).
-    let fetched = view.fetched(list);
-    let gate_of = match &adm.sender {
-        DelegatedSender::Native { .. } | DelegatedSender::Host { .. } => Some(adm.sender.clone()),
-        DelegatedSender::Service { device_id, .. } => {
-            standing
-                .coverage
-                .clone()
-                .map(|feed| DelegatedSender::Service {
-                    device_id: device_id.clone(),
-                    feed,
-                })
-        }
-    };
-    let Some(sender) = gate_of else {
+    if matches!(adm.sender, DelegatedSender::Browser { .. }) && view.revoked_grants.is_none() {
         return Err(Event::GateClosed);
-    };
-    match view.gates.wait_for(&sender, fetched) {
-        Some(GateWait::Station) => return Err(Event::GateClosed),
-        Some(GateWait::Mailbox) if !launch => return Err(Event::MailboxClosed),
-        Some(GateWait::Mailbox) | None => {}
     }
-    Ok(())
+    let coverage = standing.coverage.as_ref();
+    match view
+        .gates
+        .wait_for(&adm.sender, coverage, view.fetched(list))
+    {
+        Some(GateWait::Station) => Err(Event::GateClosed),
+        Some(GateWait::Mailbox) if !launch => Err(Event::MailboxClosed),
+        Some(GateWait::Mailbox) | None => Ok(()),
+    }
 }
 
 /// What the spawn-boundary check says of a delegated sender's launch
@@ -696,18 +723,18 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
     if view.config.profile(&launch.profile.id) != Some(&launch.profile) {
         return Err(Event::RouteChanged);
     }
-    let authority = sender.authority(view)?;
-    // Still `launch` with no `sessions` scope, as the device list gives
-    // it (as `host_launch` was authorized, §3).
-    if !launch.profile.permits(&authority) {
-        return Err(Event::Narrowed);
-    }
     // None when the launch couldn't read it (ruling R10): a `projects`
     // scope never holds it. A launch names no session.
     let repo_key = launch.workspace.project.as_deref().unwrap_or_default();
-    let untold = project_in_scope(view, repo_key, launch.named.as_deref(), |project| {
-        authority.session_in_scope(&view.host_id, "", project)
-    })?;
+    let untold = match sender.authority(view)? {
+        // Still `launch` with no `sessions` scope, as the device list gives
+        // it (as `host_launch` was authorized, §3).
+        Some(authority) if !launch.profile.permits(&authority) => return Err(Event::Narrowed),
+        Some(authority) => project_in_scope(view, repo_key, launch.named.as_deref(), |project| {
+            authority.session_in_scope(&view.host_id, "", project)
+        })?,
+        None => Ok(()),
+    };
     if now_d_ms >= launch.expires_at {
         return Err(Event::Expired);
     }
@@ -716,8 +743,8 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
 }
 
 /// Host-work's start check in the session host (session-v1 R9.14 item 3):
-/// the attempt being made `executing` may start when it is a live attempt
-/// of a delegated task, the view has a reading of the delegated clock, and
+/// the attempt being made `executing` may start when it is a task's live
+/// attempt, the view has a reading of the delegated clock, and
 /// [`may_start`] says so; anything else is withdrawn (fail closed), and the
 /// event, when there is one, is kept with the attempt.
 pub struct DelegatedStart(pub Arc<Mutex<StartView>>);
@@ -729,7 +756,7 @@ impl StartCheck for DelegatedStart {
             return StartVerdict::Withdraw;
         };
         let its = task.task_id == req.provenance.task_id
-            && task.admission.principal == req.provenance.sender
+            && wire_sender(&task.admission.principal, &view.host_id) == req.provenance.sender
             && task.target.session_id == req.session_id
             && task.target.process_gen == req.process_gen;
         if !its {

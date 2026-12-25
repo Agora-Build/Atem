@@ -1,10 +1,10 @@
 //! The start check: `may_start`'s conditions and their order, and
 //! `DelegatedStart` in the session host's `accepted` → `executing` step.
 use super::*;
+use crate::runtime::delegated::FeedRef;
 use crate::runtime::delegated::fetch::{
     HEADS_PACE_MS as HEADS_PACE, STALL_PAUSE_MS as STALL_PAUSE,
 };
-use crate::runtime::delegated::{FeedRef, SenderClass, classify};
 use crate::session_protocol::fake_runtime::{AUTHORIZATION_MS, FakeRuntime};
 use crate::session_protocol::host::{DETAIL_WITHDRAWN_BY_HOST, DispatchReport, Effect, HostConfig};
 use crate::session_protocol::journal::Provenance;
@@ -102,27 +102,23 @@ fn feed() -> FeedRef {
 
 /// `principal`'s task, admitted on `log`'s head, with no route.
 fn task(log: &TestLog, principal: &str, deadline: u64) -> StartTask {
-    let (who, controls): (Principal, Covers) = match principal.strip_prefix("member:") {
-        Some(id) => (
-            Principal::Native {
-                device_id: id.into(),
-            },
-            Covers(None),
-        ),
-        None => (
-            Principal::Service {
-                device_id: principal.strip_prefix("service:").unwrap().into(),
-            },
-            Covers(Some(feed())),
-        ),
+    let who = match principal.strip_prefix("member:") {
+        Some(id) => Principal::Native {
+            device_id: id.into(),
+        },
+        None => Principal::Service {
+            device_id: principal.strip_prefix("service:").unwrap().into(),
+        },
     };
     let mut now = host_now();
     now.wall_ms = 0;
     let authority = Authority::resolve(&log.log, &who, None, HOST, 1, &now, &|_| false).unwrap();
-    let SenderClass::Delegated(sender) = classify(principal, &log.log, &controls) else {
-        panic!("{principal} is delegated");
-    };
-    let admission = Admission::freeze(&authority, sender, log.log.head().seq);
+    task_of(Admission::freeze(&authority, &log.log).unwrap(), deadline)
+}
+
+/// `admission`'s task in S1, with no route.
+fn task_of(admission: Admission, deadline: u64) -> StartTask {
+    let principal = admission.principal.clone();
     StartTask {
         task_id: TASK.into(),
         admission,
@@ -136,26 +132,12 @@ fn task(log: &TestLog, principal: &str, deadline: u64) -> StartTask {
         },
         named: None,
         accepted: Accepted {
-            principal: principal.into(),
-            control_gen: 1,
-            authorization_expires_at: None,
+            principal,
             route: None,
             project: "local:project".into(),
         },
         cancelled: false,
         list_stop: None,
-    }
-}
-
-/// A control view whose feed covers the bot (as PR 10's will).
-struct Covers(Option<FeedRef>);
-
-impl super::super::ControlView for Covers {
-    fn standing(&self, principal: &str) -> SenderStanding {
-        SenderStanding {
-            coverage: (principal == BOT).then(|| self.0.clone()).flatten(),
-            ..SenderStanding::default()
-        }
     }
 }
 
@@ -1282,10 +1264,6 @@ fn host_log(change: impl FnOnce(&mut TestLog)) -> TestLog {
 /// Host B's task, admitted on `log`'s head through route `rh`.
 fn host_task(log: &TestLog, deadline: u64) -> StartTask {
     use crate::runtime::delegated::host_senders::host_sender_permits;
-    assert!(matches!(
-        classify("host:host-b", &log.log, &super::super::NoFeeds),
-        SenderClass::Delegated(DelegatedSender::Host { .. })
-    ));
     let epoch = host_sender_permits(&log.log, HOST, "host-b", None).unwrap();
     let admission = Admission::for_host(&log.log, "host-b", epoch).unwrap();
     StartTask {
@@ -1302,8 +1280,6 @@ fn host_task(log: &TestLog, deadline: u64) -> StartTask {
         named: None,
         accepted: Accepted {
             principal: "host:host-b".into(),
-            control_gen: 0,
-            authorization_expires_at: None,
             route: Some(crate::runtime::host_work::AcceptedRoute {
                 route_id: "rh".into(),
                 route_revision: 1,
@@ -1578,7 +1554,7 @@ fn a_host_senders_task_waits_for_the_device_lists_effects() {
 /// The admission record of a host sender's task (design I.4.1): its
 /// principal and principal key (the hex SHA-256 of the newest `add_host`
 /// key), its membership epoch, no ops (a project's `messaging` is its whole
-/// grant), no feed, scope or expiry; read back the same.
+/// grant), no scope or expiry; read back the same.
 #[test]
 fn a_host_senders_admission_records_its_epoch() {
     let log = host_log(|_| {});
@@ -1601,8 +1577,8 @@ fn a_host_senders_admission_records_its_epoch() {
     assert_eq!(a.host_admitted(), Some(("host-b", added)));
     assert!(a.ops_at_admission.is_empty());
     assert_eq!(
-        (a.feed.as_ref(), a.grant_expires_at, &a.scope_at_admission),
-        (None, None, &serde_json::Value::Null)
+        (a.grant_expires_at, &a.scope_at_admission),
+        (None, &serde_json::Value::Null)
     );
     assert_eq!(a.device_list_seq, log.log.head().seq);
     let text = serde_json::to_string(a).unwrap();
@@ -1693,4 +1669,126 @@ fn a_host_senders_attempt_is_withdrawn_at_executing() {
     let fx = rt.host.dispatch_report(&rid(running), done());
     rt.apply(fx);
     assert_eq!(state_of(&rt, n).0, ReceiptState::Executing);
+}
+
+/// A browser grant's task (session-v1 R9.6) starts while the native that
+/// issued the grant is in effect with `control` under the key it issued it
+/// with, the grant isn't revoked and the host's own Station's gate is open
+/// or the issuer's channel caught up; the native mailbox's part doesn't hold
+/// it. A revocation that can't be read holds it.
+#[test]
+fn a_browsers_task_is_judged_by_its_grant_and_its_issuer() {
+    const GRANT: &str = "aaaaaaaa-1111-4111-8111-000000000001";
+    let mut log = log_with(|_| {});
+    let wall = host_now().wall_ms;
+    let ops = ["notify", "prompt", "view"];
+    let (grant, _) = log.grant(
+        "dev-phone",
+        GRANT,
+        HOST,
+        1,
+        None,
+        &ops,
+        wall,
+        wall + 600_000,
+    );
+    let grant = atem_client::principal::BrowserGrant::parse(grant).unwrap();
+    let browser = Authority::of_grant(&grant, &log.log, HOST, 1, wall, &|_| false).unwrap();
+    let task = task_of(Admission::freeze(&browser, &log.log).unwrap(), LATER);
+    let unrevoked = Some(Arc::new(RevokedGrants::new()));
+    let start = |change: &dyn Fn(&mut StartView)| {
+        let mut v = view(&log);
+        v.gates.set_caught_up(BTreeSet::new());
+        v.revoked_grants = unrevoked.clone();
+        change(&mut v);
+        may_start(&v, &task, Some(0))
+    };
+    let list_of = |change: fn(&mut TestLog)| state(&log_with(change));
+    let mut other_key = TestLog::genesis("account-a", &secret("start astation"));
+    other_key.add_host(HOST, 1, &secret("start host"));
+    other_key.add_native_ed25519("dev-phone", &["control", "view"]);
+    assert_eq!(start(&|_| {}), Ok(()));
+    for (what, list) in [
+        (
+            "removed",
+            list_of(|log| {
+                log.remove("dev-phone");
+            }),
+        ),
+        (
+            "without control",
+            list_of(|log| {
+                log.set_native_roles("dev-phone", &["view"]);
+            }),
+        ),
+        ("under another key", state(&other_key)),
+    ] {
+        assert_eq!(
+            start(&|v| v.list = Some(list.clone())),
+            Err(Event::Removed),
+            "{what}"
+        );
+    }
+    let mut revoked = RevokedGrants::new();
+    revoked.revoke(GRANT, wall + 600_000, wall).unwrap();
+    let revoked = Some(Arc::new(revoked));
+    assert_eq!(
+        start(&|v| v.revoked_grants = revoked.clone()),
+        Err(Event::Revoked)
+    );
+    assert_eq!(
+        start(&|v| v.revoked_grants = None),
+        Err(Event::GateClosed),
+        "the revoked grants can't be read"
+    );
+    assert_eq!(start(&|v| v.gates.close_stations()), Err(Event::GateClosed));
+    assert_eq!(
+        start(&|v| {
+            v.gates.close_stations();
+            v.gates.set_caught_up(BTreeSet::from([PHONE.to_string()]));
+        }),
+        Ok(()),
+        "its issuer's channel, the native mailbox's part closed"
+    );
+}
+
+/// This host's own task (`local`) starts while the device list is usable,
+/// its route unchanged and its deadline ahead: no gate, no control state
+/// that doesn't read, no deferred entry and no action this build doesn't
+/// know holds it (designs/projects.md §8, "local use goes on").
+#[test]
+fn a_local_task_needs_only_the_list_its_route_and_its_deadline() {
+    let log = log_with(|_| {});
+    let local = task_of(Admission::for_local(log.log.head().seq), LATER);
+    let route_at = |revision| {
+        let mut config = config(revision);
+        config.routes[0].principals.push("local".into());
+        config
+    };
+    let mut v = view(&log);
+    v.config = route_at(1);
+    v.gates.set_caught_up(BTreeSet::new());
+    v.gates.close_stations();
+    v.controls_damaged = true;
+    let list = v.list.as_mut().unwrap();
+    list.needs_update = true;
+    list.deferred = Some(DeferredStop {
+        seq: log.log.head().seq + 1,
+        until_ms: 0,
+        on: None,
+    });
+    assert_eq!(may_start(&v, &local, Some(0)), Ok(()));
+    assert_eq!(may_start(&v, &local, Some(LATER)), Err(Event::Expired));
+    assert_eq!(
+        may_start(&v, &through_rm(local.clone()), Some(0)),
+        Ok(()),
+        "through its route"
+    );
+    v.config = route_at(2);
+    assert_eq!(
+        may_start(&v, &through_rm(local.clone()), Some(0)),
+        Err(Event::RouteChanged)
+    );
+    v.list.as_mut().unwrap().frozen = true;
+    assert_eq!(may_start(&v, &local, Some(0)), Err(Event::AuthorityChanged));
 }

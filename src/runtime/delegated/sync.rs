@@ -149,8 +149,6 @@
 //! - **The start view** ([`super::gate::Gates`]) gets the feed part as it
 //!   changes ([`FeedSync::take_gates`]), so the start check reads it at
 //!   once (Decision 16).
-#[cfg(test)]
-use super::DelegatedSender;
 use super::acks::Acked;
 use super::effects::{Followup, act};
 use super::feeds::{FeedStore, ListNotServing, NotOwnStation, Reapplied};
@@ -158,6 +156,8 @@ use super::fetch::{HEADS_PACE_MS, REFUSAL_BACKOFF_MS, STALL_PAUSE_MS};
 #[cfg(test)]
 use super::gate::GateView;
 use super::station::StationLink;
+#[cfg(test)]
+use super::{DelegatedSender, FeedRef};
 use crate::runtime::host_clock::{HostClock, StationTime};
 use crate::runtime::host_work::Store;
 use crate::session_protocol::membership::ListState;
@@ -1634,10 +1634,14 @@ impl GateView for FeedSync {
     /// The feed part (this sync's) AND the device-list part (`fetched`,
     /// the host's own fetch's): only the host's own Station's gate can
     /// open; a native's is that one.
-    fn open_for(&self, sender: &DelegatedSender, fetched: Option<&str>) -> bool {
+    fn open_for(
+        &self,
+        (sender, coverage): &(DelegatedSender, Option<FeedRef>),
+        fetched: Option<&str>,
+    ) -> bool {
         let origin = match sender {
-            DelegatedSender::Native { .. } | DelegatedSender::Host { .. } => self.own.as_deref(),
-            DelegatedSender::Service { feed, .. } => Some(feed.origin.as_str()),
+            DelegatedSender::Service { .. } => coverage.as_ref().map(|feed| feed.origin.as_str()),
+            _ => self.own.as_deref(),
         };
         origin.is_some_and(|origin| {
             self.own.as_deref() == Some(origin)

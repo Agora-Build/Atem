@@ -2975,10 +2975,13 @@ flowchart LR
    storage key, and signs a new `atem-revoked-v1` list. Every device drops
    writes from a revoked device from then on. It can't unlock after its
    next reboot.
-3. `K` and the index key are rotated (see "Rotation"), and every credential
-   scope the device held gets a new scope key: values are re-encrypted and
-   re-signed, manifest and directory counters bumped, and the new keys sealed to the
-   remaining devices.
+3. `K` is rotated (see "Rotation"). In one commit for the whole account, the
+   index key is rotated, the device's own credential scope is deleted
+   (in a commit before it when the list of names still names that scope:
+   `credentials.md`, "Scopes and keys") and every other scope the device
+   held gets a new scope key ("Credentials formats", "Versions and
+   counters"): every value is encrypted and signed again, and every key is
+   sealed to the remaining devices again.
 4. Astation lists every credential value in the device's scopes, the ones
    the fetch log says it fetched first, so you can rotate them at the
    provider. The fetch log is kept by the relay and is best effort.
@@ -4524,10 +4527,13 @@ verified state and the changes (`atem_client::credentials::commit`,
    manifest by its counter, the SHA-256 of its statement and its kid.
    Every write re-signs the directory, since it pins each manifest (#236
    question 1).
-5. It uploads them as one commit (Station's `PUT commit`: a compare-and-swap
-   on the directory counter and the manifest counters; Station checks each
-   row's `ct_hash` against its `c1.` text and each pin's hash against its
-   manifest). Station accepts credential writes only from a current
+5. It uploads them as one commit, in one request (Station's `PUT commit`: a
+   compare-and-swap on the directory counter and the manifest counters;
+   Station checks each row's `ct_hash` against its `c1.` text and each pin's
+   hash against its manifest). Station takes a request of at most 16 MiB, and
+   the core's builder refuses a commit that puts more than 15 MiB into it,
+   before anything is signed (`credentials.md` "Scopes and keys" says what
+   counts). Station accepts credential writes only from a current
    manager with a P-256 `auth_key` (Astation's Station API).
 
 atem has no write path. A forged write from an atem would fail every other
@@ -6096,10 +6102,15 @@ received, so no two encodings of one ciphertext pass for each other.
   every value and display name is encrypted again (their associated data
   binds `scope_hmac` and `name_hmac`), every row and manifest is signed
   again under the new hmacs, and every scope grant is issued again (its
-  `info` binds `scope_hmac`), with a new index grant to every host. The new
-  `scope_hmac`s never appeared before (an `index_kid` is never reused), so
-  their manifests start at the new directory's counter; the old ones never
-  come back.
+  `info` binds `scope_hmac`), with a new index grant to every host. All of
+  it is one commit for the whole account, in one request. The core's builder
+  (`Change::NewIndexKey`) is given every scope the directory holds with every
+  stored row, and refuses the commit without one of them, which would be
+  lost; each row keeps its version, and beside the new index key the commit
+  only deletes scopes and gives scopes new keys. The new `scope_hmac`s never
+  appeared before (an `index_kid` is never reused), so their manifests start
+  at the new directory's counter; the old ones are deleted in the same commit
+  and never come back.
 
 **Statements.** Each is signed with P-256 ECDSA over SHA-256 of its exact
 bytes by the `signer`'s `auth_key`, carried as 64-byte `r ‖ s` with low S,
@@ -6293,8 +6304,9 @@ The file holds (counts as of this commit; every expectation derived by the
 script's reader and rules, not typed):
 - four rows of named values (two in the global scope, two in the scope of
   the repo `github.com/agora-build/dialf`), both scopes' manifests (with
-  their `manifest_hash`), the directory and four grants (index, global, the
-  repo, and the repo at its next kid `4d5e6f70`), each with its signature;
+  their `manifest_hash`), the directory and eight grants (index, global, the
+  repo, and the repo at its next kid `4d5e6f70`; then index and global after
+  each of two new index keys), each with its signature;
 - `inputs.device_list`, the committed device list the signer classes are
   judged against: `mgr-1` (the P-256 manager that signs), `mgr-ed` (an
   Ed25519 manager), `viewer-1` (no `manage`), `mgr-old` (removed), `svc-1`
@@ -6308,7 +6320,7 @@ script's reader and rules, not typed):
   64 × `x`) and refused ones (empty, `_lead`, `.env`, `-x`, 65 × `x`, `has
   space`, `café`, `a/b`, a newline);
 - credentials.md's shapes, each with what a reader refuses and why:
-  `scopes` (20 that are no scope, and the lookup order in six cases, with
+  `scopes` (21 that are no scope, and the lookup order in six cases, with
   and without a repo and a project), `references` (named values,
   connections and the list of names: 14 that read, 17 that don't, the
   spellings that share a `name_hmac` and two that don't), `sealed_values`
@@ -6318,12 +6330,14 @@ script's reader and rules, not typed):
   whose plaintext isn't that JSON), `names_list` (2 lists that read, 44
   refused, the bounds of 1,024 entries and 256 defaults, and the lookup of
   a service alone and of a word that may be a named value), `commits`
-  (one history of 19 commits by the core's commit builder, each with its
-  confirmation, 7 of them routine; 38 a rule refuses; a commit's 4 grants
-  and 4 refused; what a host then holds) and `holders` (who is granted
-  which scope's key: 10 views refused, 4 answered, and 6 device-list
-  changes with the scopes that get a new key, those deleted, and whether
-  the index key is rotated);
+  (21 commits by the core's commit builder, 18 of them one history, each
+  with its confirmation and its size, 7 of them routine and 2 a new index
+  key: alone, and with a removed host's scope deleted and a new key for
+  `global`; 42 a rule refuses; a commit of exactly 15 MiB and one of 4 bytes
+  more, refused; a commit's 4 grants and 4 refused; what a host then holds)
+  and `holders` (who is granted which scope's key: 10 views refused, 4
+  answered, and 6 device-list changes with the scopes that get a new key,
+  those deleted, and whether the index key is rotated);
 - 44 refusals of single statements, each validly signed (or deliberately
   not) so only the rule refuses it, with its class and effect: 27
   `malformed` (a wrong label; an extra field in a row and in a grant;
@@ -6347,15 +6361,16 @@ script's reader and rules, not typed):
 - 3 statements at the cap, each accepted (`at_cap`, so a shared core tests
   `>` against `>=`): a directory at exactly 2^62, a manifest at exactly
   2^62, and a grant whose `dir_counter` is exactly 2^62;
-- 13 whole reads of the repo scope's `ANTHROPIC_API_KEY`, each from this
-  read's grants (indexes into `grants`), the floor, the directory (and the
-  directory fetched again once, where the case says), the manifest and the
-  row, in "Reading"'s order (step 3's index grant and step 4's grant at the
+- 15 whole reads, 13 of the repo scope's `ANTHROPIC_API_KEY` and 2 of the
+  global scope's `FISH_AUDIO_API_KEY`, each from this read's grants (indexes
+  into `grants`), the floor, the directory (and the directory fetched again
+  once, where the case says), the manifest and the row, in "Reading"'s order (step 3's index grant and step 4's grant at the
   pinned kid before any manifest): exit 0 for a fresh host's first read
   where every `dir_counter` equals the directory's counter, a read at the
   floor with identical bytes, and a manifest above the pin whose re-fetched
-  directory (counter 8) pins it; exit 3 for a directory pinning a kid the
-  read holds no grant for; exit 6 for a directory below the floor, another
+  directory (counter 8) pins it, and the global scope's name after each of
+  the two new index keys, by a host whose floor is the directory before;
+  exit 3 for a directory pinning a kid the read holds no grant for; exit 6 for a directory below the floor, another
   directory at the floor, a manifest counter below the pin, a manifest
   above the pin that the re-fetched directory still doesn't pin, a manifest
   hash other than the pin, a manifest kid other than the pin (the read

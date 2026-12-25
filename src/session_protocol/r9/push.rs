@@ -70,7 +70,7 @@
 //!
 //! **`task_status` hints** (§R9.9's fourth kind; designs/offline-tasks.md
 //! §4.4, feature `host.task_hints`, listed wherever `host.delegated` is): for
-//! a delegated native task the runtime hands over once its record is
+//! a native's task the runtime hands over once its record is
 //! committed, at its admission and at each settling
 //! ([`HostPush::task_status`], with [`TaskStatusFact`]), one hint to the
 //! task's sender device alone (while it is a native member holding `control`
@@ -171,7 +171,7 @@ pub const MAX_PENDING_TASKS: usize = 1024;
 pub const MAX_TASK_FLOORS: usize = 4096;
 
 /// What a `task_status` hint tells, as the runtime hands it over
-/// (designs/offline-tasks.md §4.4): a delegated native task's `hint_id`
+/// (designs/offline-tasks.md §4.4): a native's task's `hint_id`
 /// (drawn at its admission, kept on its record), its sender device, and its
 /// committed state and detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -942,7 +942,7 @@ impl HostPush {
         }
     }
 
-    /// A delegated native task was admitted or settled (its record
+    /// A native's task was admitted or settled (its record
     /// committed; designs/offline-tasks.md §4.4): one `task_status` hint to
     /// its sender `device_id` (the caller checked it is a recipient at the
     /// head and gives its `enc_key`), `plain` sealed to it, queued and sent

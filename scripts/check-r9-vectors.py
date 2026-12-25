@@ -3283,11 +3283,11 @@ UUID_V4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 
 
 def delegated_task(facts):
-    """Only a delegated sender's task raises an alert (host-work-v1 §11.3):
-    a UUID v4 task of a `member:`, `service:` or `host:` sender (an id of
-    1-128 bytes of [A-Za-z0-9._:-]), or a host sender's selector task (its
-    UUID v5, host-work-v1 §11.5)."""
-    sender_ok = re.fullmatch(r"(member|service|host):[A-Za-z0-9._:-]{1,128}", facts["sender"]) is not None
+    """The task an alert may name (host-work-v1 §11.3): a UUID v4 task of a
+    `member:`, `service:`, `browser:` or `host:` sender (an id of 1-128 bytes
+    of [A-Za-z0-9._:-]), or a host sender's selector task (its UUID v5,
+    host-work-v1 §11.5)."""
+    sender_ok = re.fullmatch(r"(member|service|browser|host):[A-Za-z0-9._:-]{1,128}", facts["sender"]) is not None
     task = facts["task_id"]
     return sender_ok and (
         re.fullmatch(UUID_V4, task) is not None
@@ -3446,7 +3446,7 @@ def check_push_hint(file, data, report, context):
             case.equal(sorted(details["facts"]), ["reason", "sender", "session_id", "task_id"], "exactly the four facts")
             facts = details["facts"]
             case.check(reason_ok(facts["reason"]), "reason within 1-256 bytes, not blank, no control or format character")
-            case.check(delegated_task(facts), "a delegated sender's (member:, service: or host:) UUID v4 task")
+            case.check(delegated_task(facts), "a member:, service:, browser: or host: sender's UUID v4 task")
             case.check(re.fullmatch(r"ses-[a-z2-7]{12}", facts["session_id"]) is not None, "session_id")
             case.check(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", body["alert_id"]) is not None, "alert_id is a UUID v4")
             case.check(0 < body["expires_at"] - body["created_at"] <= 900000, "a window of at most 15 minutes")
@@ -5215,7 +5215,7 @@ def check_delegated_wire(file, data, report, context):
         task = data_["task_id"]
         return (
             isinstance(sender, str)
-            and re.fullmatch(r"(member|service|host):" + ID, sender) is not None
+            and re.fullmatch(r"(member|service|browser|host):" + ID, sender) is not None
             and (
                 uuid4(task)
                 or sender.startswith("host:")

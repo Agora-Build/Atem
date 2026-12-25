@@ -28,7 +28,6 @@ fn identity(host_trust_gen: u64) -> HostIdentity {
 fn store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    prepare(&store).unwrap();
     (dir, store)
 }
 
@@ -1358,38 +1357,6 @@ fn a_skip_ends_once_its_object_expires() {
     let observed = read(&b.store, &identity(1)).unwrap();
     assert!(!observed.skipped);
     assert_eq!(observed.cursor, Some((MAILBOX.into(), 1)));
-}
-
-/// Review P5: a cursor table of an earlier shape gets the columns it
-/// lacks when the tables are made.
-#[test]
-fn an_older_cursor_table_gets_its_new_columns() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
-    store
-        .db
-        .execute_batch(
-            "CREATE TABLE mailbox_cursor (one INTEGER PRIMARY KEY CHECK (one = 1),
-                identity TEXT NOT NULL, mailbox_id TEXT NOT NULL, cursor INTEGER NOT NULL)
-                WITHOUT ROWID;
-            CREATE TABLE mailbox_pending (
-                object_hash TEXT PRIMARY KEY, host_id TEXT NOT NULL,
-                host_trust_gen INTEGER NOT NULL, mailbox_id TEXT NOT NULL,
-                position INTEGER NOT NULL, expires_at INTEGER NOT NULL, bytes BLOB NOT NULL)
-                WITHOUT ROWID;",
-        )
-        .unwrap();
-    prepare(&store).unwrap();
-    let tx = store.immediate().unwrap();
-    set_cursor(&tx, Tables::of(MailboxKind::Host), &identity(1), MAILBOX, 4).unwrap();
-    tx.commit().unwrap();
-    let observed = read(&store, &identity(1)).unwrap();
-    assert_eq!(observed.cursor, Some((MAILBOX.into(), 4)));
-    assert!(!observed.skipped);
-    assert_eq!(
-        observed.waiting_for_room, 0,
-        "the waiting table's new column"
-    );
 }
 
 /// Review P6: a result already expired on `D` can never be delivered

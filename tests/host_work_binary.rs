@@ -168,16 +168,19 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
         self.sandbox.dir.path().join("managed")
     }
 
-    /// The host's own Station, before a runtime connects.
+    /// The host's own Station, before a runtime connects, its feed covering
+    /// `svc-work`.
     fn station_online(&mut self) {
         if self.verified && self.station.is_none() {
-            self.station = Some(support::station::Online::start(
+            let online = support::station::Online::start(
                 &self.astation,
                 &self.sandbox.config(),
                 &self.log,
                 HOST,
                 1,
-            ));
+            );
+            online.cover("svc-work");
+            self.station = Some(online);
         }
     }
 
@@ -1605,11 +1608,12 @@ fn first_frames(viewer: &mut Dev, r: &mut Router, sid: &str, pg: &str, what: &st
     seen
 }
 
-/// The sender chooses its task's deadline, and a v1 turn isn't interrupted
-/// at it: a turn that outlasts it keeps the view-only terminal paused until
-/// the turn ends (final security review C1; 7e7aab8 ended the pause at the
-/// deadline, mid-turn). Then the view-only attachment's history pages and
-/// lookups (`before`, `turn_id`, `request_id`) hide the tag too.
+/// The sender chooses its task's deadline, and an agent may work on past the
+/// interrupt it gets there: a turn that outlasts it keeps the view-only
+/// terminal paused until the turn ends (final security review C1; 7e7aab8 ended
+/// the pause at the deadline, mid-turn). Then the view-only attachment's
+/// history pages and lookups (`before`, `turn_id`, `request_id`) hide the tag
+/// too.
 #[test]
 fn a_turn_that_outlasts_its_tasks_deadline_stays_paused() {
     let rig = Rig::new("claude");
@@ -1637,7 +1641,7 @@ fn a_turn_that_outlasts_its_tasks_deadline_stays_paused() {
         input(&rig).contains("Framed task that outlasts its deadline")
     });
     let tag = tag_in(&last_paste(&rig)).unwrap();
-    // The deadline passes mid-turn (nothing interrupts the turn at it).
+    // The deadline passes mid-turn (the fake agent ignores its Esc).
     let mut during = Vec::new();
     while r9log::host_now().wall_ms < deadline + 3_000 {
         during.extend(viewer_frames(
@@ -1819,7 +1823,12 @@ fn a_pause_ends_a_day_after_its_dispatch_on_both_clocks() {
         viewer
     };
     let mut viewer = watch(&mut r);
-    first_frames(&mut viewer, &mut r, &sid, &pg, "first frames");
+    // All the agent draws as it starts, which comes before the pause.
+    let mut seen = Vec::new();
+    while !frame_text(&seen).contains("READY") {
+        let more = first_frames(&mut viewer, &mut r, &sid, &pg, "first frames");
+        seen.extend(more);
+    }
     let t = long_task(&launch, "Framed task held for a day");
     enqueue(&mut sender, &mut r, &t);
     within("the prompt pasted", || {
@@ -2016,7 +2025,7 @@ fn result_id_of(run: &Value) -> String {
 
 /// The sender of a task reads the reply its agent submitted with
 /// `reply_query` (feature `host.reply`), with the authority `work_query`
-/// needs and nobody else's; reading it changes nothing. The reply is the
+/// needs, and so does the owner; reading it changes nothing. The reply is the
 /// task's result at its turn's end (designs/task-results.md §1.8): the
 /// status names it. `work_complete` is answered as a request the core
 /// can't read (`invalid_request`, nothing recorded).
@@ -2066,15 +2075,16 @@ fn a_service_reads_its_tasks_reply_with_reply_query() {
         reply_query(&mut dev, &mut r, tid)["result"]["reply"],
         *reply
     );
-    // Anyone else is answered as work_query answers them: a task that isn't
-    // theirs, one that doesn't exist, and a caller without the notify op.
+    // The owner reads it too. Anyone else is answered as work_query answers
+    // them: a task that doesn't exist, and a caller without the notify op.
     let mut others = [
         Dev::new(&mut r, &rig.log, MAC, false),
         Dev::new(&mut r, &rig.log, "svc-view", true),
     ];
+    let owners = reply_query(&mut others[0], &mut r, tid);
+    assert_eq!(owners["result"]["reply"], *reply, "{owners}");
     let unknown = json!(uuid());
     for (who, name, task_id) in [
-        (0, "another sender", tid),
         (0, "an unknown task", &unknown),
         (1, "a caller without notify", tid),
     ] {
@@ -3101,9 +3111,9 @@ fn narrower_service_scopes_cannot_create_sessions_outside_their_scope() {
     assert!(rig.sandbox.records().is_empty());
 }
 
-/// A service narrowed while its task waits loses its authority over the
-/// task: it fails ("sender's authority changed") and a later grant doesn't
-/// revive it (its sender can't read it either).
+/// A service narrowed while its task waits: the task fails ("sender's
+/// authorization narrowed"). A later grant doesn't revive it, and the
+/// service reads what became of it.
 #[test]
 fn pending_work_fails_once_a_service_is_narrowed_and_stays_failed_after_a_regrant() {
     let mut rig = Rig::new("claude");
@@ -3131,7 +3141,12 @@ fn pending_work_fails_once_a_service_is_narrowed_and_stays_failed_after_a_regran
         .log
         .narrow_service("svc-work", &ServiceScope::new([HOST]).ops(["view"]), None);
     owner.carry(&mut r, narrow);
-    wait_stored(&rig, &t["task_id"], "failed", "sender's authority changed");
+    wait_stored(
+        &rig,
+        &t["task_id"],
+        "failed",
+        "sender's authorization narrowed",
+    );
     let grant = rig.log.set_service(
         "svc-work",
         &ServiceScope::new([HOST]).ops(["launch", "notify", "prompt", "view"]),
@@ -3143,7 +3158,10 @@ fn pending_work_fails_once_a_service_is_narrowed_and_stays_failed_after_a_regran
         &mut r,
         json!({"op":"work_query","host":host(),"task_id":t["task_id"]}),
     );
-    assert_eq!(response["code"], "forbidden");
+    assert_eq!(
+        response["result"]["work"]["detail"], "sender's authorization narrowed",
+        "{response}"
+    );
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(stored(&rig, &t["task_id"])["state"], "failed");
     assert!(
@@ -3459,6 +3477,10 @@ fn message_work_waits_for_drafts_and_fails_once_its_senders_authority_changes() 
         .log
         .narrow_service("svc-work", &ServiceScope::new([HOST]).ops(["view"]), None);
     owner.carry(&mut r, narrow);
+    // Checked under the narrowed grant before the next entry comes.
+    let (failed, narrowed) = ("failed", "sender's authorization narrowed");
+    let tid = &message["recipients"][0]["recipient_id"];
+    wait_stored(&rig, tid, failed, narrowed);
     let grant = rig.log.set_service(
         "svc-work",
         &ServiceScope::new([HOST]).ops(["launch", "message", "notify", "prompt", "view"]),
@@ -3466,13 +3488,10 @@ fn message_work_waits_for_drafts_and_fails_once_its_senders_authority_changes() 
     );
     owner.carry(&mut r, grant);
     let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    within("message work failed, not revived by the regrant", || {
-        let status = message_status(&mut service, &mut r, &message);
-        status["recipients"][0]["delivery"]["work"]["state"] == "failed"
-            && status["recipients"][0]["delivery"]["work"]["detail"] == "sender's authority changed"
-    });
-    assert_eq!(service.request(&mut r,
-        json!({"op":"work_query","host":host(),"task_id":message["recipients"][0]["recipient_id"]}))["code"], "forbidden");
+    let status = message_status(&mut service, &mut r, &message);
+    let work = &status["recipients"][0]["delivery"]["work"];
+    assert_eq!(work["state"], failed, "not revived by the regrant: {work}");
+    assert_eq!(work["detail"], narrowed);
     assert!(
         !std::fs::read_to_string(rig.fake.join("input"))
             .unwrap_or_default()
@@ -3481,9 +3500,9 @@ fn message_work_waits_for_drafts_and_fails_once_its_senders_authority_changes() 
     assert_eq!(frontend.detach(), sid);
 }
 
-/// A service narrowed while its task is queued behind another turn: the
-/// task fails at once ("sender's authority changed"), holding no place, and
-/// the session's next task is dispatched when that turn ends.
+/// A service narrowed while its task is queued behind another turn: the task
+/// fails at once ("sender's authorization narrowed"), holding no place, and the
+/// session's next task is dispatched when that turn ends.
 #[test]
 fn a_service_narrowed_while_its_task_is_queued_frees_the_session() {
     let mut rig = Rig::new("claude");
@@ -3509,7 +3528,7 @@ fn a_service_narrowed_while_its_task_is_queued_frees_the_session() {
         &rig,
         &queued["task_id"],
         "failed",
-        "sender's authority changed",
+        "sender's authorization narrowed",
     );
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     wait_state(&mut owner, &mut r, &first["task_id"], "completed");
@@ -3520,73 +3539,6 @@ fn a_service_narrowed_while_its_task_is_queued_frees_the_session() {
         input(&rig).contains("the owner's next task")
     });
     assert!(!input(&rig).contains("queued before the narrowing"));
-}
-
-/// A service grant that expires while its sender is offline ends the
-/// sender's authority over its queued task: it fails ("sender's
-/// authorization expired"), and renewing the grant doesn't revive it.
-#[test]
-fn a_task_whose_senders_grant_expired_offline_stays_failed_after_a_renewal() {
-    let mut rig = Rig::new("claude");
-    let mut r = Router::new(&rig.astation);
-    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
-    let rid = uuid();
-    owner.launch(&mut r, &rid, &rig.sandbox.home);
-    let launch = owner.launched(&mut r, &rid);
-    let first = task(&launch, "the owner's long turn");
-    enqueue(&mut owner, &mut r, &first);
-    within("the owner's prompt", || {
-        input(&rig).contains("the owner's long turn")
-    });
-    // Everything set up: the service's grant now runs out in 3 s.
-    let expires = r9log::host_now().wall_ms + 3_000;
-    let short = rig.log.set_service(
-        "svc-work",
-        &ServiceScope::new([HOST]).ops(["launch", "message", "notify", "prompt", "view"]),
-        expires,
-    );
-    owner.carry(&mut r, short);
-    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let queued = task(&launch, "queued by a short grant");
-    assert_eq!(
-        enqueue(&mut service, &mut r, &queued)["result"]["work"]["state"],
-        "queued"
-    );
-    wait_detail(&mut service, &mut r, &queued["task_id"], "earlier task");
-    // The sender goes offline; its grant runs out meanwhile.
-    r.close(&service.handle);
-    drop(service);
-    let left = expires.saturating_sub(r9log::host_now().wall_ms);
-    std::thread::sleep(Duration::from_millis(left));
-    wait_stored(
-        &rig,
-        &queued["task_id"],
-        "failed",
-        "sender's authorization expired",
-    );
-    let renewal = rig
-        .log
-        .renew_service("svc-work", r9log::host_now().wall_ms + 3_600_000);
-    owner.carry(&mut r, renewal);
-    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let response = service.request(
-        &mut r,
-        json!({"op":"work_query","host":host(),"task_id":queued["task_id"]}),
-    );
-    assert_eq!(response["code"], "forbidden", "{response}");
-    std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut owner, &mut r, &first["task_id"], "completed");
-    release_lease(&mut owner, &mut r, &launch);
-    let next = task(&launch, "the owner's next task");
-    enqueue(&mut owner, &mut r, &next);
-    within("the next prompt", || {
-        input(&rig).contains("the owner's next task")
-    });
-    assert!(!input(&rig).contains("queued by a short grant"));
-    assert_eq!(
-        stored(&rig, &queued["task_id"])["detail"],
-        "sender's authorization expired"
-    );
 }
 
 /// A message's task queued under a route revision the owner then replaces
@@ -3847,12 +3799,11 @@ fn a_messages_task_whose_route_dropped_its_sender_fails_and_frees_its_session() 
     assert!(!input(&rig).contains("queued before the route dropped it"));
 }
 
-/// A message's task whose route changed while its turn ran fails once the
-/// turn ends ("route changed"), as a local one does: nothing of it goes on
-/// under the old approval, its answer not kept (designs/task-results.md
-/// §1.4).
+/// A message's task whose route changed while its turn ran completes at the
+/// turn's end: a route change stops a task that hasn't started, never a
+/// running turn (host-work-v1 §11.6).
 #[test]
-fn a_messages_task_whose_route_changes_in_its_turn_fails_at_its_end() {
+fn a_messages_task_whose_route_changes_in_its_turn_completes() {
     let rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
@@ -3892,8 +3843,7 @@ fn a_messages_task_whose_route_changes_in_its_turn_fails_at_its_end() {
     }
     assert_eq!(stored(&rig, &t)["state"], "submitted");
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_stored(&rig, &t, "failed", "route changed");
-    assert_eq!(stored(&rig, &t)["result"], Value::Null);
+    wait_state(&mut dev, &mut r, &t, "completed");
 }
 
 /// A task needs no route (designs/messages-and-tasks.md §2), here with a
@@ -5400,7 +5350,7 @@ fn a_force_send_is_refused_where_its_enter_would_answer_something() {
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     receipt_in(&mut mac, &mut r, &p1, "completed");
 
-    // A task's turn: refused its sender too (holding the lease).
+    // A task's turn, its lease taken over.
     let mut work_dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     work_dev.list(&mut r, &sid);
     let launch = json!({"session_id": sid, "process_gen":
@@ -5409,11 +5359,12 @@ fn a_force_send_is_refused_where_its_enter_would_answer_something() {
     let accepted = enqueue(&mut work_dev, &mut r, &t);
     assert_eq!(accepted["result"]["work"]["state"], "queued", "{accepted}");
     wait_state(&mut work_dev, &mut r, &t["task_id"], "submitted");
-    busy(
-        &mut work_dev,
+    let lease = mac.request(
         &mut r,
-        "a task is running; send when it ends",
+        json!({"op": "acquire", "binding": mac.read(&sid), "takeover": true}),
     );
+    assert_eq!(lease["op"], "lease", "{lease}");
+    busy(&mut mac, &mut r, "a task is running; send when it ends");
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     wait_state(&mut work_dev, &mut r, &t["task_id"], "completed");
 }

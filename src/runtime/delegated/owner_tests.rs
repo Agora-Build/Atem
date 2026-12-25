@@ -95,12 +95,12 @@ fn unknown_rows(tasks: &[UnknownTask]) -> Vec<(String, String, String, String)> 
 
 /// Host-work-v1 §11.6 "On the host" ("`atem task list --unknown` lists the
 /// unresolved outcomes: the task, session, sender, reason and when"),
-/// design I.4.6: one row per delegated task of unknown outcome nobody
+/// design I.4.6: one row per task of unknown outcome nobody
 /// resolved, in the host's order, each naming its session, its sender, why
 /// its outcome is unknown (the reason its alert was raised with, kept past
 /// the deadline) and when it became unknown; the line the CLI prints shows
-/// them in that order. A v1 task of unknown outcome isn't one. A resolved
-/// task leaves the list, the rest keep their order.
+/// them in that order. This host's own task is one too. A resolved task
+/// leaves the list, the rest keep their order.
 #[test]
 fn task_list_unknown_lists_task_session_sender_reason_and_when() {
     local_test(async |root| {
@@ -114,12 +114,12 @@ fn task_list_unknown_lists_task_session_sender_reason_and_when() {
         // The bot's task, its write interrupted.
         let bot = bot_task(&mut rig, &s, "BOT_UNKNOWN", start + HOUR);
         make_unknown(&rig, &bot, details::WRITE_INTERRUPTED);
+        // This host's own.
+        let message = rig.message();
+        rig.publish(&message);
+        let own = message.recipients[0].recipient_id.clone();
+        make_unknown(&rig, &own, details::AGENT_EXITED);
         let after = host_now().wall_ms;
-        // A v1 task of unknown outcome.
-        let v1 = uncovered(&mut rig, |rig| {
-            bot_v1_task(rig, &s, "V1_UNKNOWN", start + HOUR)
-        });
-        make_unknown(&rig, &v1, details::AGENT_EXITED);
         let sid = rig.sid.to_string();
         let row = |task: &str, sender: &str, reason: &str| {
             (
@@ -136,6 +136,7 @@ fn task_list_unknown_lists_task_session_sender_reason_and_when() {
                 row(&phone[0], PHONE, details::AGENT_EXITED),
                 row(&phone[1], PHONE, details::AGENT_EXITED),
                 row(&bot, BOT, details::WRITE_INTERRUPTED),
+                row(&own, "host:host", details::AGENT_EXITED),
             ]
         );
         for t in &tasks {
@@ -162,7 +163,10 @@ fn task_list_unknown_lists_task_session_sender_reason_and_when() {
         // One resolved: the others stay, in order.
         owner_fails(&mut rig, &phone[1], "checked").unwrap();
         let rest = rig.bridge.owner_unknown_tasks().unwrap();
-        assert_eq!(rest, vec![tasks[0].clone(), tasks[2].clone()]);
+        assert_eq!(
+            rest,
+            vec![tasks[0].clone(), tasks[2].clone(), tasks[3].clone()]
+        );
     });
 }
 
@@ -295,35 +299,22 @@ fn task_resolve_failed_and_done_as_local() {
     });
 }
 
-/// Host-work-v1 §11.6 "On the host" ("Like `work_resolve`, it resolves
-/// only a delegated task: a task of `local`, a browser grant or a service
-/// no feed covers keeps v1, and its unknown outcome expires"), §11.2: a v1
-/// task of unknown outcome is refused, `failed` and `done` alike (`done`
-/// before any capture), and keeps v1: it expires at its deadline on the
-/// wall clock. So are a task the host doesn't have and a delegated task
-/// that isn't of unknown outcome, each with its own reason.
+/// Host-work-v1 §11.6 "On the host", §11.2: only a task of unknown outcome
+/// is resolved. One that isn't and one the host doesn't have are refused,
+/// `failed` and `done` alike (`done` before any capture), each with its own
+/// reason.
 #[test]
-fn task_resolve_refuses_a_v1_task() {
+fn task_resolve_refuses_a_task_that_isnt_of_unknown_outcome() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         rig.bridge.start_view().gates = Gates::default();
-        let v1 = uncovered(&mut rig, |rig| {
-            bot_v1_task(rig, &s, "V1_UNKNOWN", start + HOUR)
-        });
-        make_unknown(&rig, &v1, details::AGENT_EXITED);
         let waiting = phone_task(&mut rig, &s.phone, "DELEGATED_WAITING", start + HOUR);
         let never = uuid::Uuid::new_v4().to_string();
         remembered(root, "mem_f00dbabe", "a result");
         for (task, error) in [
-            (
-                &v1,
-                format!(
-                    "task {v1} is not a delegated sender's task; only those are resolved (a v1 task's unknown outcome expires at its deadline)"
-                ),
-            ),
             (
                 &waiting,
                 format!("task {waiting} is queued; only a task of unknown outcome is resolved"),
@@ -339,33 +330,15 @@ fn task_resolve_refuses_a_v1_task() {
                 .unwrap();
             assert_eq!(done.to_string(), error);
         }
-        assert_eq!(
-            settled(&rig, &v1),
-            (WorkState::OutcomeUnknown, details::AGENT_EXITED.into())
-        );
-        assert_eq!(stored_record(&rig, &v1).status.resolved, None);
         assert_eq!(settled(&rig, &waiting).0, WorkState::Queued);
-        // The v1 one expires at its deadline, on the wall clock.
-        let mut record = stored_record(&rig, &v1);
-        record.task.expires_at = host_now().wall_ms - 1;
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        store.save_work(&record).unwrap();
-        passes(&mut rig, 1);
-        assert_eq!(
-            settled(&rig, &v1),
-            (
-                WorkState::Expired,
-                crate::runtime::host_work::EXPIRED_UNKNOWN.into()
-            )
-        );
     });
 }
 
-/// `atem status`'s `Delegated:` data (host-work-v1 §11.6 "On the host"):
-/// the count of the unresolved outcomes, zero included, on a host with a
-/// pinned device list. With no list it is told only while a delegated task
-/// is open or one of unknown outcome is unresolved, and no longer once it
-/// was resolved and its task closed.
+/// `atem status`'s `Delegated:` data (host-work-v1 §11.6 "On the host"): the
+/// count of the unresolved outcomes, zero included, on a host with a pinned
+/// device list. With no list it is told only while a task is open or one of
+/// unknown outcome is unresolved, and no longer once it was resolved and its
+/// task closed.
 #[test]
 fn delegated_status_counts_the_unresolved_outcomes() {
     local_test(async |root| {
@@ -382,10 +355,10 @@ fn delegated_status_counts_the_unresolved_outcomes() {
         owner_fails(&mut rig, &tasks[1], "checked").unwrap();
         assert_eq!(rig.bridge.delegated_status(), on(0));
         let list = rig.bridge.membership.take();
-        // Resolved, their tasks still open: still delegated work.
+        // Resolved, their tasks still open: still told.
         assert_eq!(rig.bridge.delegated_status(), on(0));
         // Closed a day after their deadline, with the phone's template
-        // (cancelled): nothing delegated is left.
+        // (cancelled): nothing is left.
         let store = rig.bridge.work.store.as_ref().unwrap();
         for mut open in store.open_tasks().unwrap() {
             if open.status.state == WorkState::Queued {
@@ -396,7 +369,7 @@ fn delegated_status_counts_the_unresolved_outcomes() {
         store
             .drop_payloads(start + HOUR + crate::runtime::host_work::PAYLOAD_RETENTION_MS)
             .unwrap();
-        assert!(!store.has_delegated().unwrap());
+        assert!(!store.has_open_tasks().unwrap());
         assert_eq!(rig.bridge.delegated_status(), None);
         rig.bridge.membership = list;
         assert_eq!(rig.bridge.delegated_status(), on(0));
@@ -409,11 +382,11 @@ fn delegated_status_counts_the_unresolved_outcomes() {
 fn kept_replies_dropped_early_say_so_in_one_line() {
     assert_eq!(
         kept_early_line(1),
-        "the replies kept for delegated tasks are over their 64 MiB budget: dropped the text and context of 1 reply before its 30 days, oldest first (records kept)"
+        "the replies kept for tasks are over their 64 MiB budget: dropped the text and context of 1 reply before its 30 days, oldest first (records kept)"
     );
     assert_eq!(
         kept_early_line(3),
-        "the replies kept for delegated tasks are over their 64 MiB budget: dropped the text and context of 3 replies before their 30 days, oldest first (records kept)"
+        "the replies kept for tasks are over their 64 MiB budget: dropped the text and context of 3 replies before their 30 days, oldest first (records kept)"
     );
 }
 

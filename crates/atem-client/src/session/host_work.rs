@@ -1098,10 +1098,9 @@ where
 
 /// `resolved{by, at}`: the principal that resolved a task and the host's
 /// wall clock then, Unix ms. `by` is `member:<id>` or `service:<id>` (an id
-/// of 1-128 bytes, as a message's sender is): the task's delegated sender or
-/// the owner, or `local` for the host's own command. Only a delegated task
-/// is resolved, so a browser grant, whose tasks keep v1, never
-/// is one; a host sender (`host:`) has no `work_resolve` (design I.4.5).
+/// of 1-128 bytes, as a message's sender is): the task's sender or the
+/// owner, or `local` for the host's own command. A browser grant (its tasks
+/// are the owner's to resolve) and a host sender (`host:`) never are one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resolved {
@@ -1801,9 +1800,9 @@ mod tests {
             ("alert_kind_is_outcome_unknown", false),
             ("alerts_in_order", false),
             ("alert_is_this_hosts", false),
-            // Only a delegated sender's UUID v4 task.
+            // Only a sender a receipt names, and its UUID v4 task.
             ("alert_sender_not_local", false),
-            ("alert_sender_not_a_browser_grant", false),
+            ("alert_sender_browser_grant", true),
             ("alert_task_id_is_uuid_v4", false),
             // The host's order, by its sequence number.
             ("alerts_by_seq_not_time", true),
@@ -3495,10 +3494,9 @@ mod tests {
             work_answer(&query, work)
         };
         let by = |by: &str, at: u64| Some(Resolved { by: by.into(), at });
-        // The resolver is the task's delegated sender or the owner
-        // (`member:` or `service:` and an id of 1-128 bytes), or the host's
-        // own `local` command. Only a delegated task is resolved, so a
-        // browser grant never is one.
+        // The resolver is the task's sender or the owner (`member:` or
+        // `service:` and an id of 1-128 bytes), or the host's own `local`
+        // command; a browser grant never is one.
         let long_id = "x".repeat(128);
         for who in [
             "member:dev-phone",
@@ -3534,7 +3532,7 @@ mod tests {
                 by("host:host-a", 1),
             ),
             (
-                "a browser grant (its tasks keep v1 and are never resolved)",
+                "a browser grant (its tasks are the owner's to resolve)",
                 WorkState::Failed,
                 by("browser:grant-1", 1),
             ),

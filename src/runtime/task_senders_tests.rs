@@ -2,7 +2,7 @@
 // as the bridge answers their `work_enqueue`s and the checks before a turn.
 // Included in `host_work_bridge.rs`'s `local_tests` (the rig).
 
-use crate::session_protocol::membership::r9log::{TestLog, host_now as now, secret};
+use crate::session_protocol::membership::r9log::host_now as now;
 use atem_client::channel::Principal;
 use atem_client::principal::BrowserGrant;
 
@@ -13,13 +13,13 @@ const GRANT_OUT: &str = "aaaaaaaa-1111-4111-8111-000000000002";
 /// A session id no session on the rig has.
 const NO_SESSION: &str = "ses-zzzzzzzzzzzz";
 
-/// The callers, as their channels resolve them on the account's list (the
-/// rig's host, `host`, at trust generation 1): a native holding `control`
-/// (`phone`) and one with `view` only (`viewer`); services with `notify`
-/// and `prompt` scoped to the rig's session (`svc_in`) or to another
-/// (`svc_out`); a service with `notify` but no `prompt` (`svc_notify`);
-/// and browser grants of the phone's with `notify`, `prompt` and `view`, no
-/// session named (`browser`) or another one (`browser_out`).
+/// The callers, as their channels resolve them on the account's list, pinned
+/// here (the rig's host, `host`, at trust generation 1): a native holding
+/// `control` (`phone`) and one with `view` only (`viewer`); services with
+/// `notify` and `prompt` scoped to the rig's session (`svc_in`) or to another
+/// (`svc_out`); a service with `notify` but no `prompt` (`svc_notify`); and
+/// browser grants of the phone's with `notify`, `prompt` and `view`, no session
+/// named (`browser`) or another one (`browser_out`).
 struct Callers {
     phone: Authority,
     viewer: Authority,
@@ -30,7 +30,7 @@ struct Callers {
     browser_out: Authority,
 }
 
-fn callers(rig: &LocalRig) -> Callers {
+fn callers(rig: &mut LocalRig) -> Callers {
     let sid = rig.sid.to_string();
     let mut log = TestLog::genesis("acct", &secret("senders astation"));
     log.add_host("host", 1, &secret("senders host"));
@@ -48,6 +48,7 @@ fn callers(rig: &LocalRig) -> Callers {
             .0
     };
     let (any, out) = (grant(GRANT, None), grant(GRANT_OUT, Some(NO_SESSION)));
+    pin_senders(rig, &log);
     let member = |principal: Principal| {
         Authority::resolve(&log.log, &principal, None, "host", 1, &now(), &|_| false).unwrap()
     };
@@ -74,6 +75,12 @@ fn callers(rig: &LocalRig) -> Callers {
         browser: browser(any),
         browser_out: browser(out),
     }
+}
+
+/// `log` pinned on the rig, the control state standing in as read.
+fn pin_senders(rig: &mut LocalRig, log: &TestLog) {
+    rig.pin(&rig.root.join("senders-profile"), log, "senders host");
+    rig.bridge.work.controls_stood_in = true;
 }
 
 /// A `work_enqueue` of `prompt` to the rig's session at its process
@@ -135,7 +142,7 @@ fn enqueue(rig: &mut LocalRig, a: &Authority) -> Result<WorkState, HostWorkError
 fn a_task_is_taken_by_its_senders_authority_alone() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let c = callers(&rig);
+        let c = callers(&mut rig);
         rig.bridge.work.config.routes.clear();
         rig.bridge.work.config.profile_mut("p").provider = "codex".into();
         for (who, a, taken) in [
@@ -167,7 +174,7 @@ fn a_task_is_taken_by_its_senders_authority_alone() {
 fn a_browsers_task_ends_no_later_than_its_grant() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let c = callers(&rig);
+        let c = callers(&mut rig);
         let grant_ends = c.browser.expires_at.unwrap();
         let late = request(&rig, grant_ends + 1, "LATE");
         assert_eq!(
@@ -192,7 +199,6 @@ fn a_browsers_task_ends_no_later_than_its_grant() {
 /// `work_enqueue` is refused; one of a service with no `projects` is taken.
 #[test]
 fn a_projects_scope_sends_no_task() {
-    use crate::session_protocol::membership::{HostPin, MembershipHost};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         // The list: a service scoped to a project and one to none, pinned.
@@ -210,30 +216,7 @@ fn a_projects_scope_sends_no_task() {
             expires,
         );
         log.add_service("svc-open", &["host"], None, &ops, expires);
-        let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
-            .paths
-            .pairing;
-        let pin = HostPin {
-            host_id: "host".into(),
-            host_trust_gen: 1,
-        };
-        MembershipHost::pin(
-            &pairing,
-            &rig.bridge.dir,
-            &pin,
-            &log.log,
-            &secret("senders host"),
-        )
-        .unwrap();
-        rig.bridge.pairing = Some(pairing);
-        rig.bridge.reopen_list_if_changed(&mut Cx {
-            client: &rig.app.astation_client,
-            sessions: &mut rig.sessions,
-        });
-        rig.bridge.pairing = None;
-        assert!(rig.bridge.membership.is_some() && rig.bridge.host_key.is_some());
-        // The control state read, no feed covering a service: its work is v1.
-        rig.bridge.work.controls = Some(Box::new(crate::runtime::delegated::NoFeeds));
+        pin_senders(&mut rig, &log);
         let service = |id: &str| {
             Authority::resolve(
                 &log.log,
@@ -256,15 +239,12 @@ fn a_projects_scope_sends_no_task() {
 
 /// The task of a native holding `control`, to a session no route reaches and
 /// no profile matches: its record keeps no route, only the session's
-/// project; a retry returns it. The dispatch's checks of the sender pass
-/// (its submit, over a real channel, is host_work_binary's); an edit of the
-/// profile changes nothing; the phone's control generation moving on fails
-/// it `sender's authority changed`.
+/// project; a retry returns it.
 #[test]
-fn a_natives_task_records_no_route_and_its_dispatch_checks_pass() {
+fn a_natives_task_records_no_route() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let c = callers(&rig);
+        let c = callers(&mut rig);
         let sid = rig.sid.to_string();
         rig.bridge.work.config.routes.clear();
         rig.bridge.work.config.profile_mut("p").provider = "codex".into();
@@ -273,81 +253,27 @@ fn a_natives_task_records_no_route_and_its_dispatch_checks_pass() {
         let hw::Request::Enqueue { task, .. } = &first else {
             unreachable!()
         };
-        let first_id = task.task_id.clone();
         let reply = ask(&mut rig, &c.phone, &first).unwrap();
         assert!(
             matches!(&reply, ResultBody::Work { work } if work.state == WorkState::Queued),
             "{reply:?}"
         );
-        let record = stored_record(&rig, &first_id);
+        let record = stored_record(&rig, &task.task_id);
         assert_eq!((record.route, record.project), (None, project));
-        assert!(record.delegated.is_none(), "v1: no delegated host work");
         // A retry returns the task.
         assert_eq!(ask(&mut rig, &c.phone, &first), Ok(reply));
-
-        // The dispatch's checks of the sender (the v1
-        // dispatch's channel seam is a real r9 attachment, not made here:
-        // the task waits for one, holding no failure).
-        let phone = Sender::Remote(Box::new(c.phone.clone()));
-        let passes = |rig: &mut LocalRig| {
-            for _ in 0..3 {
-                rig.bridge.work.scheduled = Instant::now();
-                rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
-            }
-        };
-        let detail = |rig: &LocalRig| {
-            let record = stored_record(rig, &first_id);
-            (record.status.state, record.status.detail)
-        };
-        let allowed = |rig: &LocalRig| {
-            let record = stored_record(rig, &first_id);
-            rig.bridge.work_allowed(&record, &phone, &rig.sessions)
-                && rig
-                    .bridge
-                    .work_lost(&record.accepted(), host_now().wall_ms)
-                    .is_none()
-        };
-        assert!(allowed(&rig));
-        passes(&mut rig);
-        let waiting = (
-            WorkState::Blocked,
-            "waiting for the sender's authorized channel and current route".to_string(),
-        );
-        assert_eq!(detail(&rig), waiting);
-        // A profile edit changes nothing of a task.
-        rig.bridge.work.config.profile_mut("p").revision = 2;
-        rig.bridge.work.config.profile_mut("p").provider = "claude".into();
-        passes(&mut rig);
-        assert!(allowed(&rig));
-        assert_eq!(detail(&rig), waiting);
-
-        // The phone's control generation moves on: it fails.
-        let effects = rig.bridge.host.fence_principal("member:dev-phone", 0);
-        rig.bridge.exec(
-            effects,
-            &mut Cx {
-                client: &rig.app.astation_client,
-                sessions: &mut rig.sessions,
-            },
-        );
-        passes(&mut rig);
-        assert_eq!(
-            detail(&rig),
-            (WorkState::Failed, AUTHORITY_CHANGED.to_string())
-        );
     });
 }
 
 /// A task's target need not be live (host-work-v1 §4): `work_enqueue`
 /// queues a task for a registered session at its process generation that has
-/// ended; its dispatch checks still pass, and the session's readiness holds
-/// it (a delegated task: `agent is busy, unavailable or readiness is
-/// unknown`), so it waits until its deadline, never failed.
+/// ended; the session's readiness holds it (`agent is busy, unavailable or
+/// readiness is unknown`), so it waits until its deadline, never failed.
 #[test]
 fn a_task_for_a_session_that_isnt_live_is_queued_and_waits() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let c = callers(&rig);
+        let c = callers(&mut rig);
         let sid = rig.sid.to_string();
         rig.sessions[&rig.sid].stop().unwrap();
         rig.until(|r| !r.sessions[&r.sid].is_live()).await;
@@ -359,8 +285,6 @@ fn a_task_for_a_session_that_isnt_live_is_queued_and_waits() {
         };
         assert_eq!(work.state, WorkState::Queued);
         let record = stored_record(&rig, &work.task_id);
-        let phone = Sender::Remote(Box::new(c.phone.clone()));
-        assert!(rig.bridge.work_allowed(&record, &phone, &rig.sessions));
         let blocker = rig.bridge.delegated_session_blocker(
             &record,
             &Cx {

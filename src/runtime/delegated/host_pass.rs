@@ -14,7 +14,7 @@
 //! entry before it stopped (the owner's decision, 2026-11-22).
 //!
 //! Nothing runs while the device list doesn't serve (frozen, held, faulted,
-//! gone: the start check fails or holds every delegated task then), with a
+//! gone: the start check fails or holds every task then), with a
 //! receipt-database fault, or on a store bound to another identity. A list
 //! held at an action this build doesn't know still gets the effects of the
 //! entries it committed before that one.

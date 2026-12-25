@@ -367,14 +367,13 @@ fn wl_a_create_waiting_to_launch_holds_its_workspace() {
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
         ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
-        let phone = ws_phone();
-        ws_channel(&mut rig, "att-tablet", &ws_tablet());
+        let bot = rig_service("svc-rig");
         let held = CreateSpec {
             root: Some(root.to_str().unwrap().into()),
             path: Some("held-clone".into()),
             ..ws_clone("main", None)
         };
-        let (launch, answer) = ws_create(&mut rig, Some(&phone), held);
+        let (launch, answer) = ws_create(&mut rig, Some(&bot), held);
         assert!(answer.is_ok(), "{answer:?}");
         rig.until(|r| {
             root.join("held-clone/.git").exists()
