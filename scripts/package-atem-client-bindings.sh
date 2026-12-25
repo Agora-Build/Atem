@@ -204,7 +204,7 @@ WORK_VECTOR="atem-client-${VERSION}-host-work-requests-v1.json"
 cp designs/protocol/fixtures/host-work/requests-v1.json "$OUT/$WORK_VECTOR"
 FILES+=("$WORK_VECTOR")
 # v0.20.0's items (designs/messages-and-tasks.md): statuses, reasons,
-# receipts, addresses, targets, the three requests and the activity list.
+# receipts, addresses, targets, the seven requests and the activity list.
 ITEMS_VECTOR="atem-client-${VERSION}-host-work-items-v1.json"
 cp designs/protocol/fixtures/host-work/items-v1.json "$OUT/$ITEMS_VECTOR"
 FILES+=("$ITEMS_VECTOR")

@@ -4108,8 +4108,9 @@ final class ConformanceTests: XCTestCase {
         // designs/protocol/fixtures/host-work/items-v1.json: a message or a
         // task, its eight statuses and their reasons, an item's status and
         // an activity entry as an app reads them, addresses, a channel
-        // request's target, and the requests work_resume, work_done and
-        // activity_list with their results and activity_changed. No host
+        // request's target, and the seven requests (work_resume, work_done,
+        // work_cancel, work_query, message_query, work_interrupt and
+        // activity_list) with their results and activity_changed. No host
         // serves them yet. A refused value is `malformed` with the core's
         // reason (the vectors' `why`) as its detail.
         let items = try loadWork("items-v1")

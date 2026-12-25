@@ -3,7 +3,7 @@
 //! status and what holds of it, every reason beside its status (the table's,
 //! unknown ones kept, texts that are none refused), every item and activity
 //! entry read or refused with the vectors' `why`, every address parsed and
-//! formatted back, every target the builders make, the three requests (read,
+//! formatted back, every target the builders make, the seven requests (read,
 //! and gated by their features), their results read and correlated, and
 //! `activity_changed`. The Swift, Kotlin and JS suites run the same vectors
 //! against the same exports.
