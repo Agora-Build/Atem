@@ -42,7 +42,7 @@
 //!   refuses forever); at most [`MAX_RELAY_OUT_BYTES`] waiting for the
 //!   link (the rest go at the next resend).
 //!
-//! **`unlock_requested` hints** (§R9.9's third kind; unlock custody,
+//! **`unlock_requested` hints** (§R9.9; unlock custody,
 //! e2e-encryption.md "Unlock custody (#234)", "Unlock requests: the
 //! carrier"; sent while the host lists `host.unlock`, on every host with a
 //! pinned list since the cutover): for each unlock the runtime asks ([`HostPush::unlock_opened`],
@@ -67,7 +67,7 @@
 //! runtime which unlocks had an open hint acknowledged (`atem cred unlock`'s
 //! "no hint delivered").
 //!
-//! **`task_status` hints** (§R9.9's fourth kind; designs/offline-tasks.md
+//! **`task_status` hints** (§R9.9; designs/offline-tasks.md
 //! §4.4, feature `host.task_hints`, listed while the host takes work): for
 //! a native's task the runtime hands over once its record is
 //! committed, at its admission and at each settling
@@ -111,7 +111,7 @@
 //! The same suppression and message bounds; a broker restart ends them (a
 //! task's next hint is then signed afresh).
 //!
-//! **`key_needed` hints** (§R9.9's fifth kind; K rotation v2,
+//! **`key_needed` hints** (§R9.9; K rotation v2,
 //! e2e-encryption.md "K rotation v2 (#234)", "The `key_needed` push hint";
 //! sent while the host lists `host.keys`): for each episode of a need the
 //! runtime opens ([`HostPush::key_need_opened`], its first hints within

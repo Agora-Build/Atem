@@ -5030,7 +5030,7 @@ mobile stage lands exactly on the guard (`open_g75`) and 1 ms before it
 `created_at`, too long, conflicting duplicate); and the `unlock_requested`
 hints: an unlock and its retry to both custodians, a hint signed later
 for a promoted custodian, both resolved hints, their HPKE inputs and ack
-entries, 34 refused or taken cases with each verifier's code at its clock
+entries, 33 refused or taken cases with each verifier's code at its clock
 (the skew bounds both ways and staleness 1 ms before its bound among
 them), the relay's verdicts over sequences, each kind's verifier refusing
 the others (`unlock_cross_kind`), ack entries that don't read
@@ -5039,9 +5039,9 @@ the others (`unlock_cross_kind`), ack entries that don't read
 `unlock_hints` too; and the `task_status` hints: one task's hints to its
 sender when it was taken and when it ended, and another's, a closed
 record's at the detail's bound, with their HPKE inputs and ack entries
-(`task_status`, `task_status_details`, `task_status_acks`), 30 cases each
+(`task_status`, `task_status_details`, `task_status_acks`), 29 cases each
 verifier refuses or takes at its clock after the hints its `book` lists
-(a later hint dominating among them: `task_status_invalid`), 9 hints whose
+(a later hint dominating among them: `task_status_invalid`), 10 hints whose
 sealed facts a sender refuses at open (`task_status_invalid_facts`), the
 relay's verdicts over sequences, each kind's verifier refusing the others
 and ack entries that don't read; run by

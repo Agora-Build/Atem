@@ -14,7 +14,7 @@
 //! each kind's own sealed content. A task's later hint dominates its
 //! earlier one in a `PushHintBook` (`IgnoredAfterResolved`).
 //!
-//! The third kind, `unlock_requested` (unlock custody, e2e-encryption.md
+//! Another kind, `unlock_requested` (unlock custody, e2e-encryption.md
 //! "Unlock custody (#234)": an unlock custodian is asked to answer one
 //! unlock request), has its own verifier and object, `verify_unlock_hint`
 //! and `UnlockHint` (`verify_push_hint` refuses it `malformed`, as the
@@ -24,7 +24,7 @@
 //! it (a resolved hint dominates its unlock's opens); its `ack_json` goes
 //! through the same `push_ack_message` and `parse_push_ack`.
 //!
-//! The fourth kind, `key_needed` (K rotation v2, e2e-encryption.md "K
+//! Another, `key_needed` (K rotation v2, e2e-encryption.md "K
 //! rotation v2 (#234)": a host lacks its current key, a counting state, or
 //! `on` after its migration), has its own verifier and object too,
 //! `verify_key_hint` and `KeyHint`: an open's `open` gives the kid and the
@@ -32,7 +32,7 @@
 //! `send_key_put`. `PushHintBook::offer_key` keeps it (a resolved hint
 //! dominates its need's opens).
 //!
-//! The fifth kind, `astation_message` (designs/messages-and-tasks.md §4.3:
+//! Another, `astation_message` (designs/messages-and-tasks.md §4.3:
 //! a message to the people in Astation, told to every member device
 //! holding `manage`; no host sends one yet), has its own verifier and
 //! object as well, `verify_astation_message_hint` and
@@ -40,7 +40,7 @@
 //! sent it and the start of its text (`AstationMessageInfo`).
 //! `PushHintBook::offer_astation_message` keeps it.
 //!
-//! The sixth kind, `cred_requested` (designs/credentials.md "Requests"),
+//! The last, `cred_requested` (designs/credentials.md "Requests"),
 //! is `cred_requests.rs`'s, `verify_cred_request_hint` and
 //! `CredRequestHint`; `PushHintBook::offer_cred_request` keeps it.
 use std::collections::BTreeSet;
@@ -536,8 +536,9 @@ impl UnlockHint {
 
 /// §R9.9's verification of an `unlock_requested` hint with the verifier's
 /// log and wall clock, in an open approval hint's order: exact fields (an
-/// unknown field, another `kind` or `state`, an approval's ids, a `reason` no unlock ends with, an `unlock_id` that isn't a
-/// lowercase UUID v4: `malformed`), the host's newest key, binding, the
+/// unknown field, another `kind` or `state`, an approval's ids, a `reason`
+/// no unlock ends with, an `unlock_id` that isn't a lowercase UUID v4:
+/// `malformed`), the host's newest key, binding, the
 /// window (`expires_at` after `created_at` by at most 300 s:
 /// `invalid_times`), skew (the verifier's rule; the relay's only for an
 /// open), staleness (`expires_at + 300 s`). `Push{code}` otherwise. The

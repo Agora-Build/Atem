@@ -1538,7 +1538,7 @@ move nothing unless they carry a copy the host can check.
 7727695614**). A locked host asks every custodian at its committed head at
 once; the first valid grant wins.
 - **The notice.** The host signs one `unlock_requested` push hint per
-  custodian (§R9.9's second body of type `atem-push-hint`, under
+  custodian (§R9.9, a body of type `atem-push-hint`, under
   `atem-push-hint-v1`). Its body is:
   ```
   {"type":"atem-push-hint","v":1,"kind":"unlock_requested","state":"open",
@@ -3278,7 +3278,7 @@ applied).
 
 ### The `key_needed` push hint
 
-A fifth hint kind beside `unlock_requested` (session-v1 R9.9): the same
+A hint kind beside `unlock_requested` (session-v1 R9.9): the same
 `type`, label (`atem-push-hint-v1`), signer (`host_channel_key`), relay and
 client rules. One open hint per custodian at the host's committed head,
 the kid and the need sealed to its `enc_key` (`jcs({"kid", "need"})`), and
@@ -3574,7 +3574,7 @@ Also Atem's, from building the shared core:
   on a frozen list, or when the current kid is a retired one;
 - `signing_failed` (the app's provider declined or failed) is the
   builders' and bindings' own code, never on the wire;
-- `key_needed` is the fifth hint kind (`task_status` came fourth); its ack
+- `key_needed` is a hint kind of its own; its ack
   entries are an unlock's (8 keys open, 7 resolved); it is silent: no
   notification, no provider push and no collapse id (Astation's answer
   below);

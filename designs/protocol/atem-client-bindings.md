@@ -1536,7 +1536,7 @@ same answer again: the host gives it its first copy's outcome.
 themselves; `unlock_get_read`/`unlock_answer_read` (with the resend's
 digest) are the host's readers (feature `host`).
 
-**The `unlock_requested` hint** (session-v1 R9.9's third kind):
+**The `unlock_requested` hint** (session-v1 R9.9):
 `verify_unlock_hint(hint_json, log, now, verifier)` → `UnlockHint`
 (`unlock()`: `UnlockRef{account_id, genesis_hash, host_id, host_trust_gen,
 unlock_id}`; `state()`: `Open{device_id, enc_kid, sealed_hash}` or
@@ -1631,7 +1631,7 @@ one strictly (`reference` a reference, a service or an App ID; `why` 1 to 256
 bytes, not blank, no control or format character; `expires_at` exactly 24
 hours after `created_at`).
 
-**The `cred_requested` hint** (R9.9's seventh kind):
+**The `cred_requested` hint** (R9.9):
 `verify_cred_request_hint(hint_json, log, now, verifier)` → `CredRequestHint`
 (`request()`: `CredRequestRef{account_id, genesis_hash, host_id,
 host_trust_gen, request_id}`; `state()`: `Open{device_id, enc_kid,
@@ -1818,7 +1818,7 @@ them again (`duplicate` for what applied); read `key_info` again rather
 than expecting it in the result. `key_get_message` and `key_put_message`
 build the messages themselves.
 
-**The `key_needed` hint** (session-v1 R9.9's fifth kind):
+**The `key_needed` hint** (session-v1 R9.9):
 `verify_key_hint(hint_json, log, now, verifier)` → `KeyHint` (`need()`:
 `KeyNeedRef{account_id, genesis_hash, host_id, host_trust_gen, need_id}`;
 `state()`: `Open{device_id, enc_kid, sealed_hash}` or `Resolved{reason:
