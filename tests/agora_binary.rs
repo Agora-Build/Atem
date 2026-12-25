@@ -114,7 +114,8 @@ fn path(sandbox: &Sandbox) -> PathBuf {
 }
 
 /// `atem <args>` in `cwd`, with a proxy that isn't there before every
-/// `https` address.
+/// `https` address, and `XDG_CONFIG_HOME` elsewhere: the profile is in
+/// `~/.config/atem` on every system.
 fn atem(sandbox: &Sandbox, args: &[&str], cwd: &Path) -> Command {
     let mut command = Command::new(support::atem_bin());
     command
@@ -123,6 +124,7 @@ fn atem(sandbox: &Sandbox, args: &[&str], cwd: &Path) -> Command {
         .envs(sandbox.env())
         .env("PATH", path(sandbox))
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("XDG_CONFIG_HOME", sandbox.dir.path().join("xdg"))
         .current_dir(cwd)
         .stdin(Stdio::null());
     command
