@@ -4131,7 +4131,7 @@ fn astation_saw(rig: &Rig, kind: &str) -> (u64, Value) {
     }
 }
 
-/// `atem pair verify` run in a terminal against the rig's runtime (its
+/// `atem pair` (a new verification) run in a terminal against the rig's runtime (its
 /// trust state unverified first, so the ceremony runs) on the runtime's
 /// live link. Before its `verifyCommit` the operation moves the pairing to
 /// the next host trust generation on that link (`OpCall::Rebind`); the
@@ -4142,9 +4142,7 @@ fn start_reverify(rig: &Rig) -> support::Frontend {
     use base64::Engine;
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     support::astation::write_unverified_trust(&rig.sandbox.config());
-    let cli = rig
-        .sandbox
-        .spawn(&["pair", "verify"], &rig.sandbox.home, &[]);
+    let cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, &[]);
     let (on, commit) = astation_saw(rig, "verifyCommit");
     assert_eq!(on, rig.link(), "on the live link");
     assert_eq!(commit["data"]["host_trust_gen"], 2, "{commit}");
@@ -4191,7 +4189,7 @@ fn finish_reverify(rig: &mut Rig) {
     rig.within("the re-pinned list", || rig.runtime_log().contains(&opened));
 }
 
-/// Astation's item 15 (#120): `atem pair verify` on a live relay link
+/// Astation's item 15 (#120): a new verification on a live relay link
 /// (Astation in the room; the link's route proof made at connect) while a
 /// `control_sync` and an ack are held. The ceremony moves the pairing to
 /// the next host trust generation on that link and pins the list grown
@@ -4251,7 +4249,7 @@ fn a_reverify_on_a_live_link_starts_a_fresh_authenticated_link_generation() {
     assert_eq!(sync_of(&held_call), rig.sync(2));
     let old_id = request_id(&held_call);
     let old_gen = rig.dump()["station"]["link"]["gen"].clone();
-    // `atem pair verify` on the live link.
+    // A new verification on the live link.
     let verify = start_reverify(&rig);
     finish_reverify(&mut rig);
     rig.until_feed("the old association ended", |f| f["identity_moves"] == 1);
@@ -4523,8 +4521,8 @@ fn a_relay_proof_whose_verdict_is_lost_recovers_on_a_fresh_challenge_and_the_gat
 // ── An identity change while Astation authenticates the link again ──
 
 /// Astation's item 15 (#120) across a re-authentication, on the relay
-/// (Astation in the room). `atem pair
-/// verify` on the live link moves the pairing to trust generation 2 before
+/// (Astation in the room). A new verification
+/// on the live link moves the pairing to trust generation 2 before
 /// its `verifyCommit` (`OpCall::Rebind`); the code is refused, so the
 /// ceremony ends with no new list or key, and nothing reads the host's
 /// identity again on the live link: it hasn't moved. Then Astation

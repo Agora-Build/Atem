@@ -553,7 +553,7 @@ fn reverified_host_keeps_membership() {
         &["host-a", "host-b"],
         &[ProjectOp::Message, ProjectOp::Prompt],
     );
-    // A newer add_host without a removal: `atem pair verify`.
+    // A newer add_host without a removal: a new verification.
     log.add_host("host-b", 2);
     assert_eq!(log.m.host("host-b").unwrap().host_trust_gen, 2);
     assert_eq!(log.m.host_projects("host-b"), ["p"]);

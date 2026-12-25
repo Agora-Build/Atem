@@ -380,7 +380,7 @@ fn readd_after_remove_keeps_revoked() {
 fn reverify_keeps_state() {
     let mut log = Log::new();
     let a = log.add_host("host-a", 1);
-    // A newer add_host without a removal (`atem pair verify`).
+    // A newer add_host without a removal (a new verification).
     log.add_host("host-a", 2);
     assert_eq!(log.state("host-a"), authorized(a));
     let r = log.revoke("host-a", false);

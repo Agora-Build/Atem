@@ -106,7 +106,7 @@
 //!   identity's (session-v1 R9.7b): the account, device and trust
 //!   generation, the device list's genesis and the host's
 //!   `host_channel_key` ([`HostIdentity`]). When the host's identity
-//!   changes while the link is up (`atem pair verify` rebinding on the
+//!   changes while the link is up (a new verification rebinding on the
 //!   live link, a new trust generation, account, genesis or key), or
 //!   while Astation authenticates it again (the link is down until
 //!   Astation answers, then back on the same socket: the socket, its

@@ -90,7 +90,7 @@ impl Rig {
     }
 
     /// [`Rig::start`]; `verified: false`: paired, device not verified yet
-    /// (`atem pair verify` then runs as an Astation operation).
+    /// (`atem pair` then runs its verification as an Astation operation).
     fn start_with(verified: bool, held: bool, plan: fn(u64, Value) -> Reply) -> Rig {
         Self::start_full(verified, held, true, AuthReply::Authenticated, plan)
     }
@@ -630,7 +630,7 @@ fn a_denied_astation_authentication_keeps_the_routed_link() {
     assert!(rig.status().contains("r9 routed (no Astation)"));
     // An Astation operation gets the advice at once (no 15 s wait).
     let started = Instant::now();
-    let (out, err, ok) = rig.sandbox.atem(&["pair", "verify"]);
+    let (out, err, ok) = rig.sandbox.atem(&["pair"]);
     let text = format!("{out}{err}");
     assert!(!ok, "{text}");
     assert!(text.contains("expired or was refused"), "{text}");
@@ -805,7 +805,7 @@ fn a_refusal_before_the_proof_is_ignored() {
 }
 
 /// Route acknowledgement only carries r9: an Astation operation (`atem
-/// pair verify` on a device not verified yet) never runs on a routed link;
+/// pair` on a device not verified yet) never runs on a routed link;
 /// it waits for an Astation link and fails, and the routed link stays.
 #[test]
 fn an_astation_operation_is_refused_on_a_routed_link() {
@@ -814,7 +814,7 @@ fn an_astation_operation_is_refused_on_a_routed_link() {
     within("the route to be held", || {
         rig.runtime_log().contains("relay route held (no Astation)")
     });
-    let (out, err, ok) = rig.sandbox.atem(&["pair", "verify"]);
+    let (out, err, ok) = rig.sandbox.atem(&["pair"]);
     let text = format!("{out}{err}");
     assert!(!ok, "{text}");
     assert!(text.contains("isn't connected to Astation"), "{text}");
@@ -1099,7 +1099,7 @@ fn a_host_pinned_over_carrier_a_reconnects_once_to_prove_its_route() {
     rig.reconnected_to_prove();
 }
 
-/// Task 12 (b): a running Astation operation (`atem pair verify` waiting
+/// Task 12 (b): a running Astation operation (`atem pair`'s verification waiting
 /// for Astation's keys) delays the reconnect after a pin until it ends.
 #[test]
 fn a_running_astation_operation_delays_the_reconnect() {
@@ -1112,7 +1112,7 @@ fn a_running_astation_operation_delays_the_reconnect() {
     );
     let _router = Router::new(&rig.relay);
     let mut verify = Command::new(env!("CARGO_BIN_EXE_atem"))
-        .args(["pair", "verify"])
+        .args(["pair"])
         .env_clear()
         .envs(rig.sandbox.env())
         .current_dir(&rig.sandbox.home)

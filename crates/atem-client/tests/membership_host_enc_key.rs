@@ -417,7 +417,7 @@ fn enc_sig_by_another_key_refused() {
 fn stale_trust_gen_refused() {
     let mut log = Log::new();
     log.add_host("host-a", 1);
-    // Re-verified (`atem pair verify`): the newest add_host is gen 2.
+    // Re-verified (a new verification): the newest add_host is gen 2.
     log.add_host("host-a", 2);
     let k = log.enc_key("a");
     // Gen 1, signed by gen 1's own key: no longer the newest.

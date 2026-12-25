@@ -2037,7 +2037,7 @@ fn an_unpinned_host_refuses_r8_and_names_the_missing_pin() {
 /// the runtime starts with no device list (not again at every pass or
 /// refused `hello`), never on a host with a list, once more when that list
 /// goes away while the host is still paired, and never on a host that isn't
-/// paired (`atem pair verify` would answer "Not paired").
+/// paired (`atem pair` comes first).
 #[test]
 fn the_runtime_says_why_once_at_start() {
     use super::R8_REFUSED;
@@ -7361,7 +7361,7 @@ fn host_enc_key(pairing: &crate::paths::PairingPaths) -> Option<(u64, Vec<u8>)> 
 /// A runtime start on a pinned host that has no host encryption key (its
 /// key file lost, or paired before it existed) makes one for its trust
 /// generation, and the next start keeps it. A re-pin read while it runs
-/// (`atem pair verify`: the next generation) gets a new key. With no pinned
+/// (a new verification: the next generation) gets a new key. With no pinned
 /// list, none is made.
 #[test]
 fn the_host_enc_key_is_made_at_start_on_a_pinned_host() {
@@ -7401,7 +7401,7 @@ fn the_host_enc_key_is_made_at_start_on_a_pinned_host() {
         "kept"
     );
 
-    // `atem pair verify` while it runs: the new pin (which took the old key
+    // A new verification while it runs: the new pin (which took the old key
     // away) is read at the next pass, and its generation gets a new key.
     log.add_host(DEVICE, TRUST_GEN + 1, &secret("bridge host 2"));
     pin(&log, TRUST_GEN + 1, "bridge host 2");

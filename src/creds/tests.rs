@@ -1009,7 +1009,7 @@ fn the_committed_list_fails_closed() {
     std::fs::remove_file(&pairing.membership).unwrap();
     let refused = committed_list(pairing).unwrap_err();
     assert_eq!(refused.state, "not_pinned");
-    assert!(refused.text.contains("atem pair verify"));
+    assert!(refused.text.contains("`atem pair` pins one"));
 }
 
 /// `--project` names a project by its key, a remote or a short name this

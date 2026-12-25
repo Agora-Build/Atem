@@ -1,4 +1,4 @@
-//! `atem pair` and `atem pair verify` device verification: the safety-code confirmation (read from
+//! `atem pair`'s device verification: the safety-code confirmation (read from
 //! the terminal, never from stdin) and what happens when verification fails
 //! (the pending pin is dropped and Astation is told, unless it cancelled).
 
@@ -70,7 +70,7 @@ pub(crate) fn ask_yes_no<T: Terminal>(terminal: &mut T, prompt: &str) -> CodeAns
         {
             return CodeAnswer::Unanswered(format!("couldn't write to the terminal ({error})"));
         }
-        match read_line(terminal) {
+        match read_line(terminal, MAX_LINE) {
             Ok(None) => {
                 return CodeAnswer::Unanswered(
                     "the terminal closed before you answered".to_string(),
@@ -91,8 +91,9 @@ pub(crate) fn ask_yes_no<T: Terminal>(terminal: &mut T, prompt: &str) -> CodeAns
     }
 }
 
-/// One line, read a byte at a time (no read-ahead). `None` at end of input.
-fn read_line<R: Read>(input: &mut R) -> io::Result<Option<String>> {
+/// One line, read a byte at a time (no read-ahead), cut at `max` bytes.
+/// `None` at end of input.
+pub(crate) fn read_line<R: Read>(input: &mut R, max: usize) -> io::Result<Option<String>> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -101,7 +102,7 @@ fn read_line<R: Read>(input: &mut R) -> io::Result<Option<String>> {
             Ok(0) => break,
             Ok(_) if byte[0] == b'\n' => break,
             Ok(_) => {
-                if line.len() < MAX_LINE {
+                if line.len() < max {
                     line.push(byte[0]);
                 }
             }
@@ -154,7 +155,7 @@ pub(crate) fn prompt_text(prompt: &str) -> Result<String, CodeAnswer> {
         .map_err(|error| {
             CodeAnswer::Unanswered(format!("couldn't write to the terminal ({error})"))
         })?;
-    match read_line(&mut terminal) {
+    match read_line(&mut terminal, MAX_LINE) {
         Ok(Some(line)) => Ok(line.trim().to_string()),
         Ok(None) => Err(CodeAnswer::Unanswered(
             "the terminal closed before you answered".to_string(),
@@ -259,7 +260,7 @@ pub(crate) fn code_failure(answer: CodeAnswer) -> Option<VerifyFailure> {
         CodeAnswer::NoTerminal(detail) => Some(VerifyFailure::local(
             "no terminal to compare the code",
             anyhow!(
-                "Device verification needs a terminal to compare the safety code ({detail}); run `atem pair verify` in an interactive terminal."
+                "Device verification needs a terminal to compare the safety code ({detail}); run `atem pair` in an interactive terminal."
             ),
         )),
     }
@@ -336,7 +337,7 @@ pub(crate) fn verify_keys_account(
         None | Some(serde_json::Value::Null) => Err(VerifyFailure::local(
             "Atem needs the account in verifyKeys (account_id)",
             anyhow!(
-                "This Astation doesn't name the account in its keys yet (verifyKeys.account_id). Update Astation, then run `atem pair verify`."
+                "This Astation doesn't name the account in its keys yet (verifyKeys.account_id). Update Astation, then run `atem pair`."
             ),
         )),
         Some(serde_json::Value::String(account))
@@ -585,14 +586,14 @@ pub(crate) async fn abandon_verification(
     failure.error
 }
 
-/// What `atem pair` and `atem pair verify` end with when the verification
-/// failed. True for both: `atem pair` saved the pairing before it verified,
-/// and `atem pair verify` only runs on a pairing that exists. The reason is
-/// the warning line printed just before it.
-pub(crate) const PAIRED_NOT_VERIFIED: &str = "Paired, but this device isn't verified yet. Fix the problem above, then run 'atem pair verify'.";
+/// What `atem pair` ends with when the verification failed. True on both
+/// its paths: a first pairing saved the pairing before it verified, and the
+/// verification of an existing pairing only runs on one that exists. The
+/// reason is the warning line printed just before it.
+pub(crate) const PAIRED_NOT_VERIFIED: &str = "Paired, but this device isn't verified yet. Fix the problem above, then run 'atem pair' again.";
 
-/// `atem pair` after the pairing was saved, and `atem pair verify`: a failed
-/// verification shows its reason (one warning line), then ends the command
+/// `atem pair` after the pairing was saved, on a first pairing or an
+/// existing one: a failed verification shows its reason (one warning line), then ends the command
 /// with `failed` (`PAIRED_NOT_VERIFIED`), so the exit status is nonzero and
 /// the last line says what is and isn't done. The pairing stays saved
 /// either way.
@@ -814,7 +815,7 @@ mod tests {
         );
         let message = failure.error().to_string();
         assert!(message.contains("needs a terminal"), "{message}");
-        assert!(message.contains("run `atem pair verify` in an interactive terminal"));
+        assert!(message.contains("run `atem pair` in an interactive terminal"));
     }
 
     #[test]
@@ -984,8 +985,8 @@ mod tests {
         assert!(server.await.unwrap().is_empty());
     }
 
-    /// `atem pair` (the pairing was just saved) and `atem pair verify` (it
-    /// already existed) both end here: one warning line with the reason, then
+    /// `atem pair` on a first pairing (the pairing was just saved) and on an
+    /// existing one both end here: one warning line with the reason, then
     /// an error that says the pairing stands and the device isn't verified.
     #[test]
     fn pair_fails_after_a_failed_verification() {
@@ -1010,7 +1011,7 @@ mod tests {
         assert_eq!(error.to_string(), PAIRED_NOT_VERIFIED);
         assert_eq!(
             error.to_string(),
-            "Paired, but this device isn't verified yet. Fix the problem above, then run 'atem pair verify'."
+            "Paired, but this device isn't verified yet. Fix the problem above, then run 'atem pair' again."
         );
         // The last line must not read as if pairing failed.
         assert!(

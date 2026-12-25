@@ -257,7 +257,7 @@ impl Rig {
         self.pass(SEC);
     }
 
-    /// `atem pair verify` on the live link (a new host identity, the next
+    /// A new verification on the live link (a new host identity, the next
     /// trust generation, the same device list): the store replaced by a
     /// fresh one bound to it, never read, as hosting's pass replaces it
     /// (`work_store_ready`), the clock's record moved there and its feeds

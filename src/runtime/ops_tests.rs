@@ -1204,7 +1204,7 @@ fn the_pump_routes_a_certificate_queued_behind_a_backlog() {
 }
 
 /// The profile's verification with `ASTATION` forgotten (its device list
-/// and host channel key stay), so `atem pair verify` runs the ceremony
+/// and host channel key stay), so `atem pair` runs the ceremony
 /// again, as Astation's re-verify of a route-proved host does.
 fn unverify(keys: &CredPaths) {
     let mut trust: Value =
@@ -2347,7 +2347,7 @@ fn named(dir: &Path, prefix: &str) -> Vec<String> {
 
 /// The review's C1: an `atem pair` with the same
 /// Astation that the user cancels at the codes leaves cred/state.json's old
-/// verification (as `atem unpair` does), so the `atem pair verify` that
+/// verification (as `atem unpair` does), so the `atem pair` that
 /// follows is a rerun; it still draws fresh keys (no legacy rerun note or
 /// question), retiring the old files at the pin, and the agent ends with
 /// the new keys. The cancelled ceremony touched nothing: the old files,
@@ -2429,7 +2429,7 @@ fn a_cancelled_re_pair_then_pair_verify_draws_fresh_keys() {
     });
 }
 
-/// `atem pair verify`'s first verification of a pairing behind the custody
+/// The first verification of an existing pairing behind the custody
 /// gate, on a device whose key files no Astation pins (a reset's
 /// leftovers): fresh keys, the old files retired at the pin, no escrow,
 /// `done` naming the pinned generation.
@@ -2479,7 +2479,7 @@ fn pair_verify_draws_fresh_keys() {
 /// them, before the pin): the list is pinned, `custody_begin` would find
 /// this device unverified, the agent is locked, and a restarted agent
 /// leaves the old plain keys alone. The ceremony's verification is the
-/// next `atem pair verify`'s to redo.
+/// next `atem pair`'s to redo.
 #[test]
 fn a_crash_after_the_pin_leaves_no_old_key_pinned() {
     local(async {
@@ -2584,8 +2584,8 @@ const SIGN_IN_FIRST: &str = "Sign in to Agora.Build in Settings > Account to con
 /// would send it.
 const RETIRED_MODE: &str = r#"{"type":"encryptionMode","data":{"account_state":null}}"#;
 
-/// The output of a verification Astation stopped, for `atem pair` and
-/// `atem pair verify` alike: the reason as the last printed line, after
+/// The output of a verification Astation stopped, on `atem pair`'s two
+/// paths alike: the reason as the last printed line, after
 /// `after`, then the error that says the device is paired but not verified.
 /// Nothing lands between the reason and the error, no line says the
 /// pairing failed, and none mentions the retired encryption message sent
@@ -2594,7 +2594,7 @@ fn assert_stopped_verification_output(printed: &[String], error: &str, after: &s
     assert_eq!(error, crate::pair_verify::PAIRED_NOT_VERIFIED);
     assert!(error.starts_with("Paired, but"), "{error}");
     assert!(
-        error.contains("'atem pair verify'"),
+        error.contains("run 'atem pair' again"),
         "the next step is in the error: {error}"
     );
     let reason = line_with(printed, "Astation stopped device verification");
@@ -2658,9 +2658,9 @@ fn a_stopped_verification_ends_atem_pair_with_one_clear_message() {
     });
 }
 
-/// `atem pair verify` on an existing pairing ends with the same message.
+/// `atem pair` on an existing pairing ends with the same message.
 #[test]
-fn a_stopped_verification_ends_atem_pair_verify_with_the_same_message() {
+fn a_stopped_verification_of_an_existing_pairing_ends_with_the_same_message() {
     local(async {
         let dir = Rc::new(short_dir());
         paired(&dir.path().join("profile"));
@@ -4958,7 +4958,7 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
     });
 }
 
-/// Every `atem pair verify` ceremony runs in the next host trust
+/// Every verification of an existing pairing runs in the next host trust
 /// generation (durable before `verifyCommit`): a retry after an aborted
 /// ceremony reveals a fresh `host_channel_key`, which Astation can only add
 /// at a higher generation than an `add_host` it may already have signed.
@@ -5000,7 +5000,7 @@ fn each_verification_runs_in_the_next_trust_generation_and_keeps_the_pairing() {
 }
 
 /// The rebind persists across a runtime restart: after an aborted
-/// ceremony the runtime stops; a new runtime's `pair verify` goes one
+/// ceremony the runtime stops; a new runtime's verification goes one
 /// generation higher again.
 #[test]
 fn the_next_generation_survives_a_runtime_restart() {
@@ -5278,13 +5278,13 @@ async fn verified_without_a_list(dir: &Rc<tempfile::TempDir>) -> (Arc<dyn CredAg
     (agent, verifier)
 }
 
-/// `atem pair verify`'s offline decision for the profile at `profile`.
+/// A paired profile's offline decision for the profile at `profile`.
 fn verify_start_of(profile: &Path) -> crate::status::VerifyStart {
     crate::status::verify_start(&crate::profile::Sources::in_dir(profile)).unwrap()
 }
 
 /// Owner decision 2026-11-08 (#128): a host verified before device lists
-/// were pinned has none, and `atem pair verify` runs the ceremony again in
+/// were pinned has none, and `atem pair` runs the ceremony again in
 /// the next host trust generation, pinning the list the certificate
 /// carries. Like every verification since unlock custody's cutover (the
 /// custody plan's rows 12 and 13) it draws fresh device keys, with no note
@@ -5355,9 +5355,7 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         // Verified with a list: nothing more to do, nothing to hint.
         assert_eq!(
             verify_start_of(&profile),
-            crate::status::VerifyStart::AlreadyVerified(crate::status::already_verified_message(
-                &after.safety_code
-            ))
+            crate::status::VerifyStart::AlreadyVerified
         );
         let src = crate::profile::Sources::in_dir(&profile);
         let notes = crate::status::gather_with(&src, None).notes;
@@ -5385,7 +5383,7 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
 }
 
 /// A first verification that fails with device-list files left behind
-/// keeps its own last line: `atem pair verify` again pins over them (the
+/// keeps its own last line: `atem pair` again pins over them (the
 /// pin removes leftovers first), so no re-pairing is asked for.
 #[test]
 fn a_failed_first_verification_with_leftovers_keeps_its_last_line() {

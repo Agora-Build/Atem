@@ -728,6 +728,19 @@ fn read_repo(entry: &toml::Table) -> Result<RepoConfig, String> {
     Ok(repo)
 }
 
+/// A folder that is no path at all.
+const FOLDER_NO_PATH: &str = "must be a path of 1 to 1024 bytes with no control character";
+/// A folder of the wrong form.
+const FOLDER_FORM: &str = "must be an absolute path or `~/…`, with no `.` or `..` component";
+/// A folder another entry names too.
+const FOLDER_TWICE: &str = "listed twice";
+
+/// Whether a path is of a folder's form.
+fn folder_form(folder: &str) -> bool {
+    (folder.starts_with('/') || folder == "~" || folder.starts_with("~/"))
+        && !folder.split('/').any(|c| c == "." || c == "..")
+}
+
 /// `folders`: the paths of the right form, each once, in the file's order
 /// (their checks on disk are [`Config::load`]'s).
 fn read_folders(value: &toml::Value, problems: &mut Vec<String>) -> Vec<String> {
@@ -741,27 +754,53 @@ fn read_folders(value: &toml::Value, problems: &mut Vec<String>) -> Vec<String> 
         let position = i + 1;
         let Some(folder) = item.as_str().filter(|folder| root_ok(folder)) else {
             problems.push(format!(
-                "folders: entry {position} skipped: must be a path of 1 to 1024 bytes with no \
-                 control character"
+                "folders: entry {position} skipped: {FOLDER_NO_PATH}"
             ));
             continue;
         };
-        let form = (folder.starts_with('/') || folder == "~" || folder.starts_with("~/"))
-            && !folder.split('/').any(|c| c == "." || c == "..");
-        if !form {
+        if !folder_form(folder) {
             problems.push(format!(
-                "folders: entry {position} ({folder:?}) skipped: must be an absolute path or \
-                 `~/…`, with no `.` or `..` component"
+                "folders: entry {position} ({folder:?}) skipped: {FOLDER_FORM}"
             ));
         } else if folders.iter().any(|f| f == folder) {
             problems.push(format!(
-                "folders: entry {position} ({folder:?}) skipped: listed twice"
+                "folders: entry {position} ({folder:?}) skipped: {FOLDER_TWICE}"
             ));
         } else {
             folders.push(folder.to_owned());
         }
     }
     folders
+}
+
+/// What is wrong with the folders a person named (`atem pair`'s question),
+/// by the checks a load makes: each one's form and that it is listed once
+/// ([`read_folders`]), then the checks on disk
+/// ([`Roots::usable`](super::workspaces::Roots::usable)). One line per
+/// folder a load would skip, naming it and why; none when a load takes them
+/// all.
+pub fn folder_problems(folders: &[String]) -> Vec<String> {
+    use atem_client::session::workspace::root_ok;
+    let mut problems = Vec::new();
+    let mut formed: Vec<String> = Vec::new();
+    for folder in folders {
+        if !root_ok(folder) {
+            problems.push(format!("{}: {FOLDER_NO_PATH}", shown(folder)));
+        } else if !folder_form(folder) {
+            problems.push(format!("{folder:?}: {FOLDER_FORM}"));
+        } else if formed.contains(folder) {
+            problems.push(format!("{folder:?}: {FOLDER_TWICE}"));
+        } else {
+            formed.push(folder.clone());
+        }
+    }
+    let (_, skipped) = super::workspaces::Roots::usable(&formed);
+    problems.extend(
+        skipped
+            .into_iter()
+            .map(|(i, why)| format!("{:?}: {why}", formed[i])),
+    );
+    problems
 }
 
 /// `[workspaces]`: the limits; a bad value keeps its default.

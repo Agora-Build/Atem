@@ -45,11 +45,8 @@ pub enum Commands {
     Logout,
     /// Show account, pairing, verification and credential status (read-only, offline)
     Status,
-    /// Pair with Astation (shows the status when already paired)
-    Pair {
-        #[command(subcommand)]
-        command: Option<PairCommands>,
-    },
+    /// Pair with Astation and verify this device (shows the status when already paired and verified)
+    Pair,
     /// Unpair from Astation
     Unpair {
         /// Don't ask for confirmation (needed when input isn't a terminal)
@@ -515,12 +512,6 @@ pub enum ServCommands {
         #[arg(long)]
         no_browser: bool,
     },
-}
-
-#[derive(clap::Subcommand, Debug)]
-pub enum PairCommands {
-    /// Verify this device with the paired Astation (safety code + approval on your Astation device); no re-pairing
-    Verify,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -1046,10 +1037,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             print!("{}", crate::memory::cred_agent::blocking(move || Ok(crate::status::text(&src))).await?);
             Ok(())
         }
-        Commands::Pair { command: None } => run_pair(&crate::profile::Sources::current()?).await,
-        Commands::Pair { command: Some(PairCommands::Verify) } => {
-            run_pair_verify(&crate::profile::Sources::current()?).await
-        }
+        Commands::Pair => run_pair(&crate::profile::Sources::current()?).await,
         Commands::Unpair { yes } => {
             let src = crate::profile::Sources::current()?;
             if !crate::status::profile_paired(&src) && !revocation_recorded(&src) {
@@ -1453,89 +1441,94 @@ fn unpair_profile(
     Ok(notices)
 }
 
-/// `atem pair` — when the profile is already paired, prints its status and
-/// changes nothing (no runtime, no connection). Otherwise the runtime pairs
-/// (pairing code or local), stores the session and the binding, makes the
-/// new connection its link and verifies this device on it.
+/// `atem pair` — the whole setup, by the profile's state
+/// (`status::pair_start`). Not paired: the runtime pairs (pairing code or
+/// local), stores the session and the binding, makes the new connection its
+/// link and verifies this device on it. Paired, and this pairing isn't
+/// verified with its device list pinned (a ceremony that stopped, failed or
+/// was cancelled; a verification with no device list): the runtime verifies
+/// this device with the paired Astation on its authenticated link, in the
+/// next host trust generation; a cancelled or failed verification keeps the
+/// pairing. Paired and verified: prints the status and changes nothing (no
+/// runtime, no connection). A revoked device and a host that froze on a
+/// device list before are refused offline. Before it connects it asks once
+/// where agents may start (`pair_folders`); after every successful run the
+/// runtime's service is installed.
 async fn run_pair(src: &crate::profile::Sources) -> Result<()> {
-    run_pair_with(src, || {
-        crate::runtime::op_client::run(
-            crate::runtime::protocol::OpKind::Pair,
-            Default::default(),
-        )
-    })
+    run_pair_with(
+        src,
+        |dir| async move {
+            let wrote =
+                crate::memory::cred_agent::blocking(move || crate::pair_folders::ask(&dir)).await?;
+            if wrote {
+                // The runtime reads runtime.toml again about once a second
+                // by itself; told all the same.
+                reload_runtime().await;
+            }
+            Ok(())
+        },
+        |kind| crate::runtime::op_client::run(kind, Default::default()),
+    )
     .await
 }
 
-async fn run_pair_with<F: std::future::Future<Output = Result<()>>>(
+/// `run_pair` with its two effects given: `folders` asks where agents may
+/// start (the config directory its `runtime.toml` is in), `op` runs the
+/// Astation operation in the runtime.
+async fn run_pair_with<A, F>(
     src: &crate::profile::Sources,
-    op: impl FnOnce() -> F,
-) -> Result<()> {
-    let already = {
+    folders: impl FnOnce(std::path::PathBuf) -> A,
+    op: impl FnOnce(crate::runtime::protocol::OpKind) -> F,
+) -> Result<()>
+where
+    A: std::future::Future<Output = Result<()>>,
+    F: std::future::Future<Output = Result<()>>,
+{
+    use crate::runtime::protocol::OpKind;
+    use crate::status::PairStart;
+    let start = {
         let src = src.clone();
-        crate::memory::cred_agent::blocking(move || Ok(crate::status::already_paired(&src))).await?
+        crate::memory::cred_agent::blocking(move || crate::status::pair_start(&src)).await?
     };
-    if let Some(mut text) = already {
-        // A host paired before the service, or whose install failed.
-        let line =
-            crate::service::install_if_missing(src.service.as_ref(), &crate::service::System);
-        if line.is_some() {
-            let src = src.clone();
-            if let Some(now) = crate::memory::cred_agent::blocking(move || {
-                Ok(crate::status::already_paired(&src))
-            })
-            .await?
-            {
-                text = now;
+    let kind = match start {
+        PairStart::Pair => OpKind::Pair,
+        PairStart::Verify => OpKind::PairVerify,
+        PairStart::AlreadyPaired(mut text) => {
+            // A host paired before the service, or whose install failed.
+            let line =
+                crate::service::install_if_missing(src.service.as_ref(), &crate::service::System);
+            if line.is_some() {
+                let src = src.clone();
+                if let Some(now) = crate::memory::cred_agent::blocking(move || {
+                    Ok(crate::status::already_paired(&src))
+                })
+                .await?
+                {
+                    text = now;
+                }
             }
+            print!("{text}");
+            if let Some(line) = line {
+                println!("{line}");
+            }
+            return Ok(());
         }
-        print!("{text}");
-        if let Some(line) = line {
-            println!("{line}");
-        }
-        return Ok(());
+    };
+    // Pairing is the consent to run agents on this machine: said, and the
+    // folders asked for once, before anything connects.
+    if let Some(dir) = src.paths.config.parent() {
+        folders(dir.to_path_buf()).await?;
     }
-    op().await?;
+    op(kind).await?;
     if let Some(line) = crate::service::after_pair(src.service.as_ref(), &crate::service::System) {
         println!("{line}");
     }
     Ok(())
 }
 
-/// `atem pair verify` — verifies this device with the paired Astation on the
-/// runtime's authenticated link (sessions, viewers and chats stay
-/// connected). Does nothing when that Astation already verified it, unless
-/// it was verified before device lists were pinned: then it verifies again
-/// to pin one, once confirmed (a rerun: Astation's r8 sessions end at the
-/// pin or, if it doesn't finish, at the link's next connection; the
-/// runtime says so first). Refuses after a revocation, offline. A cancelled
-/// or failed verification keeps the pairing.
-async fn run_pair_verify(src: &crate::profile::Sources) -> Result<()> {
-    run_pair_verify_with(src, || {
-        crate::runtime::op_client::run(
-            crate::runtime::protocol::OpKind::PairVerify,
-            Default::default(),
-        )
-    })
-    .await
-}
-
-async fn run_pair_verify_with<F: std::future::Future<Output = Result<()>>>(
-    src: &crate::profile::Sources,
-    op: impl FnOnce() -> F,
-) -> Result<()> {
-    match crate::status::verify_start(src)? {
-        crate::status::VerifyStart::AlreadyVerified(message) => {
-            println!("{message}");
-            Ok(())
-        }
-        crate::status::VerifyStart::Verify { .. } => op().await,
-    }
-}
-
-/// `atem unpair` and `atem logout` tell a running runtime to re-read the
-/// profile (dropping the link and attachments of a removed pairing); they
-/// never start one.
+/// `atem unpair`, `atem logout` and `atem pair` (once its folders are
+/// written) tell a running runtime to re-read the profile (dropping the link
+/// and attachments of a removed pairing); they never start one.
 async fn reload_runtime() {
     let locator = crate::runtime::client::Locator::default_paths();
     if let Ok(Some(mut client)) =
@@ -2312,7 +2305,7 @@ mod tests {
     #[test]
     fn cli_pair_has_no_save_flag() {
         let cli = Cli::try_parse_from(["atem", "pair"]).unwrap();
-        assert!(matches!(cli.command, Some(Commands::Pair { command: None })));
+        assert!(matches!(cli.command, Some(Commands::Pair)));
         assert!(Cli::try_parse_from(["atem", "pair", "--save"]).is_err());
     }
 
@@ -2521,19 +2514,16 @@ mod tests {
         }
     }
 
-    // ── status, pair, pair verify, cred unlock (offline decisions) ───────
+    // ── status, pair, cred unlock (offline decisions) ───────
 
+    /// `atem pair` is one command: its `verify` subcommand is gone.
     #[test]
-    fn cli_status_and_pair_verify_parse() {
+    fn cli_status_and_pair_parse() {
         let cli = Cli::try_parse_from(["atem", "status"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::Status)));
-        let cli = Cli::try_parse_from(["atem", "pair", "verify"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Commands::Pair { command: Some(PairCommands::Verify) })
-        ));
         let cli = Cli::try_parse_from(["atem", "pair"]).unwrap();
-        assert!(matches!(cli.command, Some(Commands::Pair { command: None })));
+        assert!(matches!(cli.command, Some(Commands::Pair)));
+        assert!(Cli::try_parse_from(["atem", "pair", "verify"]).is_err());
     }
 
     /// A local listener every Astation URL of the profile points at: a test
@@ -2589,39 +2579,74 @@ mod tests {
 
     use crate::status::tests::snapshot as files;
 
+    /// `atem pair` on `src` with its two effects recorded in order:
+    /// `folders` when it asked where agents may start, and the operation
+    /// it asked the runtime for.
+    async fn pair_on(src: &crate::profile::Sources) -> (Result<()>, Vec<&'static str>) {
+        let steps = std::sync::Mutex::new(Vec::new());
+        let seen = &steps;
+        let result = run_pair_with(
+            src,
+            |_| async move {
+                seen.lock().unwrap().push("folders");
+                Ok(())
+            },
+            |kind| async move {
+                seen.lock().unwrap().push(kind.as_str());
+                Ok(())
+            },
+        )
+        .await;
+        (result, steps.into_inner().unwrap())
+    }
+
+    /// Not paired: the folders question, then the runtime pairs (the CLI
+    /// itself dials nothing).
     #[tokio::test]
-    async fn pair_on_a_paired_profile_changes_nothing_and_never_connects() {
+    async fn pair_on_an_unpaired_profile_asks_the_folders_then_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = crate::profile::Sources::in_dir(dir.path());
+        let listener = trap(&mut src);
+        let (result, steps) = pair_on(&src).await;
+        result.unwrap();
+        assert_eq!(steps, ["folders", "pair"]);
+        assert_never_dialed(&listener);
+    }
+
+    /// Paired, and the paired Astation didn't verify this device (a
+    /// ceremony that stopped, failed or was cancelled): the runtime
+    /// verifies it.
+    #[tokio::test]
+    async fn pair_on_a_paired_unverified_profile_verifies() {
         let dir = tempfile::tempdir().unwrap();
         paired_profile(dir.path());
         let mut src = crate::profile::Sources::in_dir(dir.path());
         let listener = trap(&mut src);
-        let before = files(dir.path());
-        // The runtime isn't asked either: the status is local.
-        let never = || async { panic!("asked the runtime to pair") };
-        run_pair_with(&src, never).await.unwrap();
+        let (result, steps) = pair_on(&src).await;
+        result.unwrap();
+        assert_eq!(steps, ["folders", "pair_verify"]);
         assert_never_dialed(&listener);
-        assert_eq!(files(dir.path()), before);
-        // Also while verification is incomplete or after a revocation.
-        trust_file(dir.path(), true);
-        let before = files(dir.path());
-        run_pair_with(&src, never).await.unwrap();
-        assert_never_dialed(&listener);
-        assert_eq!(files(dir.path()), before);
     }
 
+    /// Verified before device lists were pinned: the runtime runs the
+    /// ceremony again.
     #[tokio::test]
-    async fn pair_verify_without_a_pairing_says_to_pair() {
+    async fn pair_on_a_verification_with_no_device_list_verifies_again() {
         let dir = tempfile::tempdir().unwrap();
+        paired_profile(dir.path());
+        trust_file(dir.path(), false);
         let mut src = crate::profile::Sources::in_dir(dir.path());
         let listener = trap(&mut src);
-        let never = || async { panic!("asked the runtime to verify") };
-        let error = run_pair_verify_with(&src, never).await.unwrap_err();
-        assert_eq!(error.to_string(), "Not paired. Run atem pair first.");
+        let (result, steps) = pair_on(&src).await;
+        result.unwrap();
+        assert_eq!(steps, ["folders", "pair_verify"]);
         assert_never_dialed(&listener);
     }
 
+    /// Paired and verified: the status is local. Nothing is asked, the
+    /// runtime isn't asked either, and no file changes.
     #[tokio::test]
-    async fn pair_verify_when_verified_does_nothing_offline() {
+    async fn pair_on_a_verified_profile_changes_nothing_and_never_connects() {
         let dir = tempfile::tempdir().unwrap();
         paired_profile(dir.path());
         trust_file(dir.path(), false);
@@ -2629,47 +2654,63 @@ mod tests {
         let mut src = crate::profile::Sources::in_dir(dir.path());
         let listener = trap(&mut src);
         let before = files(dir.path());
-        let never = || async { panic!("asked the runtime to verify") };
-        run_pair_verify_with(&src, never).await.unwrap();
+        let (result, steps) = pair_on(&src).await;
+        result.unwrap();
+        assert_eq!(steps, [] as [&str; 0]);
         assert_never_dialed(&listener);
         assert_eq!(files(dir.path()), before);
     }
 
-    /// Verified before device lists were pinned: the runtime runs the
-    /// ceremony again (the CLI itself still dials nothing).
     #[tokio::test]
-    async fn pair_verify_when_verified_without_a_device_list_asks_the_runtime() {
-        let dir = tempfile::tempdir().unwrap();
-        paired_profile(dir.path());
-        trust_file(dir.path(), false);
-        let mut src = crate::profile::Sources::in_dir(dir.path());
-        let listener = trap(&mut src);
-        let asked = std::sync::atomic::AtomicBool::new(false);
-        let op = || async {
-            asked.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        };
-        run_pair_verify_with(&src, op).await.unwrap();
-        assert!(asked.load(std::sync::atomic::Ordering::SeqCst));
-        assert_never_dialed(&listener);
-    }
-
-    #[tokio::test]
-    async fn pair_verify_on_a_revoked_device_moves_nothing() {
+    async fn pair_on_a_revoked_device_is_refused_and_moves_nothing() {
         let dir = tempfile::tempdir().unwrap();
         paired_profile(dir.path());
         trust_file(dir.path(), true);
         let mut src = crate::profile::Sources::in_dir(dir.path());
         let listener = trap(&mut src);
         let before = files(dir.path());
-        let never = || async { panic!("asked the runtime to verify") };
-        let error = run_pair_verify_with(&src, never).await.unwrap_err();
+        let (result, steps) = pair_on(&src).await;
         assert_eq!(
-            error.to_string(),
+            result.unwrap_err().to_string(),
             "This device was revoked by Astation astation-1. Run atem unpair, then atem pair, to set it up again."
         );
+        assert_eq!(steps, [] as [&str; 0]);
         assert_never_dialed(&listener);
         assert_eq!(files(dir.path()), before);
+    }
+
+    /// A host that froze on a device list before: refused offline, before
+    /// the folders question.
+    #[tokio::test]
+    async fn pair_on_a_host_that_froze_on_a_list_is_refused_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        paired_profile(dir.path());
+        trust_file(dir.path(), false);
+        let frozen = crate::paths::ProfilePaths::in_dir(dir.path()).pairing.frozen_genesis;
+        std::fs::create_dir_all(frozen.parent().unwrap()).unwrap();
+        std::fs::write(&frozen, format!(r#"{{"genesis":["{}"]}}"#, "ab".repeat(32))).unwrap();
+        let mut src = crate::profile::Sources::in_dir(dir.path());
+        let listener = trap(&mut src);
+        let (result, steps) = pair_on(&src).await;
+        assert_eq!(result.unwrap_err().to_string(), crate::status::FROZEN_RERUN);
+        assert_eq!(steps, [] as [&str; 0]);
+        assert_never_dialed(&listener);
+    }
+
+    /// The folders question left unanswered (its terminal closed): the
+    /// command fails before the runtime is asked for anything.
+    #[tokio::test]
+    async fn pair_without_an_answer_about_the_folders_connects_to_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = crate::profile::Sources::in_dir(dir.path());
+        let error = run_pair_with(
+            &src,
+            |_| async { Err(anyhow::anyhow!("the terminal closed before you answered")) },
+            |_| async { panic!("asked the runtime to pair") },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "the terminal closed before you answered");
     }
 
     #[tokio::test]
@@ -2681,7 +2722,7 @@ mod tests {
         let error = crate::memory::unlock::unlock_command(&src)
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "This device isn't verified. Run atem pair verify first.");
+        assert_eq!(error.to_string(), "This device isn't verified. Run atem pair first.");
         assert_never_dialed(&listener);
     }
 

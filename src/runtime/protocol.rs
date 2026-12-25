@@ -211,9 +211,9 @@ pub struct UnknownTask {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpKind {
-    /// First pairing (`atem pair`).
+    /// `atem pair` on a profile with no pairing: pair, then verify.
     Pair,
-    /// `atem pair verify`.
+    /// `atem pair` on a paired profile: verify the existing pairing.
     PairVerify,
     CredUnlock,
     CredProjects,

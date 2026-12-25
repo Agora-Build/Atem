@@ -39,7 +39,7 @@
 //! - **Alarm** ([`AnswerAction::Alarm`]; runtime.log, `atem status`; the
 //!   remedy: let running work finish, then `atem unpair`, then `atem pair`,
 //!   whose new generation orders above any epoch a forger wrote; owner
-//!   decision 2026-12-16, `atem pair verify --again` dropped): a verified
+//!   decision 2026-12-16): a verified
 //!   copy it never wrote (its `host_channel_key` leaked); a copy naming a
 //!   kid it holds with any other `key_check` (a forgery, such as the current
 //!   kid at epoch 2^53−1 with a garbage key), logged or not: a copy the log

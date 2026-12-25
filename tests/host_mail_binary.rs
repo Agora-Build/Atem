@@ -1856,7 +1856,7 @@ fn astation_saw(rig: &Rig, kind: &str) -> (u64, Value) {
     }
 }
 
-/// `atem pair verify` run in a terminal against the rig's runtime on its
+/// `atem pair` (a new verification) run in a terminal against the rig's runtime on its
 /// live link (as control_feed_binary's): it moves the pairing to the next
 /// host trust generation on that link and waits at the safety-code
 /// question.
@@ -1864,9 +1864,7 @@ fn start_reverify(rig: &Rig) -> support::Frontend {
     use base64::Engine;
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     support::astation::write_unverified_trust(&rig.sandbox.config());
-    let cli = rig
-        .sandbox
-        .spawn(&["pair", "verify"], &rig.sandbox.home, &[]);
+    let cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, &[]);
     let (on, commit) = astation_saw(rig, "verifyCommit");
     assert_eq!(on, rig.link(), "on the live link");
     assert_eq!(commit["data"]["host_trust_gen"], 2, "{commit}");
@@ -1911,7 +1909,7 @@ fn end_reverify(rig: &Rig, mut cli: support::Frontend, link: u64) {
     assert!(!cli.exits(), "a refused code fails the command");
 }
 
-/// §11.4 "An identity change", rule 8: `atem pair verify` on a live relay
+/// §11.4 "An identity change", rule 8: a new verification on a live relay
 /// link while a done is owed (its answer lost). The host's identity moves
 /// on that link: every mailbox call is retired and nothing more is synced
 /// or marked done on that socket, the owed done included (at a `heads` and

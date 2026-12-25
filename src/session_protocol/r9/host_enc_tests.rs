@@ -200,8 +200,8 @@ fn a_ceremonys_key_is_vouched_for_and_recorded_before_the_reveal() {
     assert!(!p.host_enc_key.exists());
 }
 
-/// A ceremony's key pinned with the list (`atem pair` and `atem pair
-/// verify`; host-work-v1 §11.5): `pin_at_pairing_locked` for `log` at
+/// A ceremony's key pinned with the list (`atem pair`;
+/// host-work-v1 §11.5): `pin_at_pairing_locked` for `log` at
 /// `generation`, vouched for by `seed`.
 fn pin_with_key(
     p: &PairingPaths,
@@ -216,7 +216,7 @@ fn pin_with_key(
 
 /// Kept with the pin when a pairing is verified (host-work-v1 §11.5): the
 /// key the ceremony made, recorded and revealed, for its trust generation,
-/// its id still recorded; `atem pair verify` pins the next generation with
+/// its id still recorded; a new verification pins the next generation with
 /// a new `host_channel_key`, and with it its own new key, the record now of
 /// that generation only.
 #[test]
@@ -229,7 +229,7 @@ fn the_ceremonys_key_is_kept_with_the_pin_at_each_trust_generation() {
     assert_eq!(generation, 1);
     assert_eq!(kept, atem_client::encoding::b64u(first.enc_pub()));
     assert_eq!(record(p), Some(record_of(1, &[&first.enc_kid()])));
-    // `atem pair verify`: the next generation's add_host, a new channel key.
+    // A new verification: the next generation's add_host, a new channel key.
     log.add_host(HOST, 2, &secret("enc host 2"));
     let second = pin_with_key(p, &log, 2, "enc host 2");
     let (generation, kept) = key_of(p).expect("kept with the new pin");
@@ -666,7 +666,7 @@ fn the_recipient_is_the_pairings_with_the_generations_key_and_record() {
             kid
         ]
     );
-    // The pairing moved to generation 5 (`atem pair verify` rebound it) and
+    // The pairing moved to generation 5 (a new verification rebound it) and
     // the list still pins 4: the generation is the pairing's, never the
     // list's, and the key and record of 4 are no keys of 5.
     crate::pairing::tests::write_bound(

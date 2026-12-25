@@ -124,8 +124,8 @@ pub const PREV_HELD: &str = "prev_held";
 /// its own flow settles), or a storage-key rotation of that flow pending.
 pub const NEXT_IN_THE_WAY: &str = "next_in_the_way";
 /// An alarm in this generation stops new copies until the host is paired
-/// again (`atem unpair`, then `atem pair`: plan ruling O24, with `atem pair
-/// verify --again` dropped, owner decision 2026-12-16).
+/// again (`atem unpair`, then `atem pair`: plan ruling O24, owner decision
+/// 2026-12-16).
 pub const CUSTODY_ALARM: &str = "custody_alarm";
 /// The custody state in cred/state.json, or its floor, doesn't read.
 pub const CUSTODY_STATE: &str = "custody_state";

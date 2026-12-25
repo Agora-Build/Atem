@@ -1,5 +1,5 @@
-//! Astation operations in the broker: `atem pair` (first pairing), `atem
-//! pair verify` and `atem cred unlock|projects` run here, on the broker's own Astation link. The CLI is only the user
+//! Astation operations in the broker: `atem pair` (the first pairing, or the
+//! verification of an existing one) and `atem cred unlock|projects` run here, on the broker's own Astation link. The CLI is only the user
 //! interface (`print`/`ask` out, `answer` in, `done` at the end; see
 //! `op_client.rs`). One operation at a time; while one runs, the handshake
 //! replies it waits for are routed to it (`app/op_route.rs`) and dropped
@@ -308,8 +308,9 @@ pub(super) enum OpCall {
         client: Box<AstationClient>,
         reply: oneshot::Sender<Option<AstationClient>>,
     },
-    /// `atem pair verify`: the link's pairing moves to the next trust
-    /// generation before the ceremony (`App::rebind_for_verification`).
+    /// The verification of an existing pairing: the link's pairing moves to
+    /// the next trust generation before the ceremony
+    /// (`App::rebind_for_verification`).
     Rebind {
         astation_id: String,
         reply: oneshot::Sender<
@@ -420,7 +421,7 @@ fn linked_to(view: AstationClient, astation_id: &str, what: &str) -> Result<Asta
     }
 }
 
-/// The end of `atem pair` and `atem pair verify` after the ceremony: the
+/// The end of `atem pair`, on either path, after the ceremony: the
 /// verdict (`verification_result`, ending a failure with `failed`).
 async fn conclude_verification<U: OpUi>(
     ui: &U,
@@ -439,7 +440,7 @@ async fn conclude_verification<U: OpUi>(
     Ok(())
 }
 
-// ── atem pair verify ──
+// ── atem pair (an existing pairing's verification) ──
 
 async fn pair_verify<U: OpUi>(
     ui: &U,
@@ -448,8 +449,10 @@ async fn pair_verify<U: OpUi>(
 ) -> Result<()> {
     let src = env.sources()?;
     let astation_id = match crate::status::verify_start(&src)? {
-        crate::status::VerifyStart::AlreadyVerified(message) => {
-            ui.print(PrintLevel::Info, &message);
+        crate::status::VerifyStart::AlreadyVerified => {
+            // Verified meanwhile: what `atem pair` prints for it.
+            let text = blocking(move || Ok(crate::status::already_paired(&src))).await?;
+            ui.print(PrintLevel::Info, text.unwrap_or_default().trim_end());
             return Ok(());
         }
         crate::status::VerifyStart::Verify { astation_id } => astation_id,
@@ -616,7 +619,7 @@ pub(crate) async fn verify_device<U: OpUi>(
                     let failure = VerifyFailure::local(
                         "Atem needs a device list (atem-session r9)",
                         anyhow!(
-                            "This Astation doesn't send a device list yet (atem-session r9). Update Astation, then run `atem pair verify`."
+                            "This Astation doesn't send a device list yet (atem-session r9). Update Astation, then run `atem pair`."
                         ),
                     );
                     return Err(

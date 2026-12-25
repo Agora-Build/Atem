@@ -152,6 +152,12 @@ impl Sandbox {
         let config = home.join(".config").join("atem");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("config.toml"), "[codex]\nhooks = false\n").unwrap();
+        // Where agents may start, answered up front (no folder): `atem
+        // pair` asks only in tests that remove this, and a test's own
+        // `runtime.toml` replaces it.
+        let runtime = config.join("runtime.toml");
+        std::fs::write(&runtime, "folders = []\n").unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o600)).unwrap();
         Self {
             dir,
             home,

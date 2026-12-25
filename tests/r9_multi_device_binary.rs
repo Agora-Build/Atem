@@ -1304,7 +1304,7 @@ fn a_denied_or_foreign_re_check_ends_the_phones_channel_with_the_link() {
 
 /// A re-check under another host identity ends the phone's channel on the
 /// same socket, then the link reconnects once under the new identity.
-/// `atem pair verify` on the live link moves the pairing to the next host
+/// A new verification (`atem pair`) on the live link moves the pairing to the next host
 /// trust generation before its `verifyCommit` (`OpCall::Rebind`, the link
 /// adopting it); the safety code is refused, so no new list is pinned and
 /// the host goes on under trust generation 1, the phone's channel with it.
@@ -1332,9 +1332,7 @@ fn a_re_check_under_another_trust_generation_ends_the_phones_channel() {
     list(&mut p, &mut router);
     // The rerun, refused at the safety code.
     write_unverified_trust(&rig.sandbox.config());
-    let mut cli = rig
-        .sandbox
-        .spawn(&["pair", "verify"], &rig.sandbox.home, &[]);
+    let mut cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, &[]);
     let commit = link_message(&mut router, |v| v["type"] == "verifyCommit");
     assert_eq!(commit["data"]["host_trust_gen"], 2, "{commit}");
     let mut ceremony = Ceremony::new(ACCOUNT);

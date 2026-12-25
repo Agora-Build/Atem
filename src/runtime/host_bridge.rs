@@ -155,9 +155,10 @@ const R9_FRAME_BACKLOG: usize = 512 * 1024;
 /// runtime.log's line for a paired host with no device list (session-v1
 /// "No r8 admission"): once at the runtime's start, and again when a pinned
 /// list goes away while the host is still paired. An unpaired host says
-/// nothing: it has no remote session to explain, and `atem pair verify`
-/// would answer "Not paired".
-const NO_LIST_LINE: &str = "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair verify)";
+/// nothing: it has no remote session to explain, and `atem pair` comes
+/// first anyway.
+const NO_LIST_LINE: &str =
+    "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair)";
 
 /// The broker's monotonic clock in milliseconds (tests move it forward).
 #[derive(Clone, Debug)]
@@ -5446,7 +5447,7 @@ pub(crate) const R8_REFUSED: &str =
 /// The link's r8 `hello` on a host with no device list (session-v1 "No r8
 /// admission"): no remote client is served until one is pinned.
 pub(crate) const R8_REFUSED_NO_PIN: &str =
-    "no device list pinned: Atem serves remote sessions only over r9 (run atem pair verify)";
+    "no device list pinned: Atem serves remote sessions only over r9 (run atem pair)";
 
 /// Why the link's r8 `hello` is refused: this host has a device list
 /// (`listed`: open, or one that failed to open), or none is pinned.
@@ -5458,8 +5459,8 @@ fn r8_refusal_for(listed: bool) -> &'static str {
     }
 }
 
-/// Whether `src` is paired: a pairing with its current binding, what `atem
-/// pair verify` needs (`NO_LIST_LINE` advises it only then).
+/// Whether `src` is paired: a pairing with its current binding, which
+/// `atem pair` verifies (`NO_LIST_LINE` is written only then).
 fn paired(src: &crate::profile::Sources) -> bool {
     crate::pairing::load(src).is_ok_and(|state| state.binding.is_some())
 }

@@ -3208,7 +3208,7 @@ pub struct ListRefused {
 /// signers at the committed head outside the runtime: account Credentials
 /// (e2e-encryption.md "Reading" step 1; `atem cred get`, the cred agent's
 /// credential ops). Refused, naming the list's state, when none is pinned
-/// (`atem pair verify` pins one), when it doesn't read, when it is frozen
+/// (`atem pair` pins one), when it doesn't read, when it is frozen
 /// (a fork: it verifies nothing), or while a recorded write fault holds it.
 /// An unfinished write a plain crash left (a carriage or an intent) is no
 /// refusal: `membership.json` is still the committed head, and the runtime's
@@ -3236,7 +3236,7 @@ pub fn committed_head(
     if !store::present(&pairing.membership) {
         return Err(ListRefused {
             state: "not_pinned",
-            text: "no device list is pinned (`atem pair verify` pins one)".into(),
+            text: "no device list is pinned (`atem pair` pins one)".into(),
         });
     }
     let failed = || ListRefused {

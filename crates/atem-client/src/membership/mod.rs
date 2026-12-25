@@ -269,7 +269,7 @@ pub enum Invalid {
     /// the current key, the previous one, a retired one or one no longer
     /// kept (II.4.1). Entry bodies are public, so each earlier key's
     /// `enc_sig` is in every copy of the log; refusing reuse keeps a
-    /// retired key retired. Every pairing and `atem pair verify` makes a
+    /// retired key retired. Every pairing and every new verification makes a
     /// new key, so nothing legitimate sets one again. (A key of an earlier
     /// generation is `host_trust_gen_not_current` with its old `enc_sig`.)
     EncKeyReused,

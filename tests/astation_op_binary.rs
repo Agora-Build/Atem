@@ -1,4 +1,4 @@
-//! `atem pair verify` through the real binary: the CLI starts the runtime,
+//! `atem pair` on a paired profile through the real binary: the CLI starts the runtime,
 //! whose own Astation link (to a fake Astation) carries the verification;
 //! the CLI only shows it and answers from its terminal.
 #![cfg(target_os = "linux")]
@@ -110,14 +110,14 @@ fn saw(seen: &mpsc::Receiver<(String, Value)>, kind: &str) -> Value {
 }
 
 #[test]
-fn pair_verify_runs_through_the_auto_started_runtime() {
+fn a_verification_runs_through_the_auto_started_runtime() {
     let sandbox = Sandbox::new();
     paired(&sandbox.config());
     let (url, seen) = fake_astation();
-    let mut cli = sandbox.spawn(&["pair", "verify"], &sandbox.home, &[("ASTATION_WS", &url)]);
+    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &url)]);
     // The runtime (started by the CLI) authenticates its link and verifies on it.
     let commit = saw(&seen, "verifyCommit");
-    // r9: the binding's generation, public (§R9.2): `pair verify` runs in
+    // r9: the binding's generation, public (§R9.2): the verification runs in
     // the next one (the profile was paired at 1; a fresh host_channel_key).
     assert_eq!(commit["host_trust_gen"], 2, "{commit}");
     // r9: the reveal carries this pairing's host channel key.
@@ -143,7 +143,7 @@ fn pair_verify_runs_through_the_auto_started_runtime() {
         written.contains("Paired, but this device isn't verified yet."),
         "{written}"
     );
-    assert!(written.contains("run 'atem pair verify'"), "{written}");
+    assert!(written.contains("run 'atem pair' again"), "{written}");
     assert!(!written.contains("device verification failed"), "{written}");
     assert!(sandbox.runtime_pid().is_some(), "the runtime ran it");
 }
@@ -203,11 +203,7 @@ fn a_key_whose_id_cant_be_recorded_is_never_revealed() {
     std::fs::create_dir_all(pairing.host_enc_generated.join("in-the-way")).unwrap();
     let astation = support::astation::FakeAstation::start();
     let mut ceremony = support::astation::Ceremony::new("acct-bin");
-    let mut cli = sandbox.spawn(
-        &["pair", "verify"],
-        &sandbox.home,
-        &[("ASTATION_WS", &astation.url)],
-    );
+    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &astation.url)]);
     let (link, commit) = astation_saw(&astation, "verifyCommit");
     astation.send(link, ceremony.verify_keys(&commit["data"]).to_string());
     let (before, _, abort) = astation_until(&astation, "verifyAbort");
@@ -239,11 +235,7 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
     let astation = support::astation::FakeAstation::start();
     let mut ceremony = support::astation::Ceremony::new("acct-bin");
     ceremony.keys_account = Some("acct-other".into());
-    let mut cli = sandbox.spawn(
-        &["pair", "verify"],
-        &sandbox.home,
-        &[("ASTATION_WS", &astation.url)],
-    );
+    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &astation.url)]);
     let (link, commit) = astation_saw(&astation, "verifyCommit");
     astation.send(link, ceremony.verify_keys(&commit["data"]).to_string());
     let (_, reveal) = astation_saw(&astation, "verifyReveal");
@@ -266,7 +258,7 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
     assert!(pairing.host_enc_generated.exists(), "the id it handed out");
 }
 
-/// host-work-v1 §11.5, through the real binary: a full `atem pair verify`
+/// host-work-v1 §11.5, through the real binary: a full `atem pair`
 /// with an Astation that signs the host's encryption key in the ceremony.
 /// The runtime reads `verifyKeys.account_id`, records its new key's id
 /// before the reveal, reveals `host_enc_key` (checked as Astation checks
@@ -276,18 +268,14 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
 /// closed) the same with entries ending at the `add_host`: the key is kept
 /// all the same.
 #[test]
-fn pair_verify_keeps_the_encryption_key_it_revealed() {
+fn a_verification_keeps_the_encryption_key_it_revealed() {
     for key_entry in [true, false] {
         let sandbox = Sandbox::new();
         let config = sandbox.config();
         support::profile::write_pairing(&config, support::astation::ASTATION, 1);
         let astation = support::astation::FakeAstation::start();
         let mut ceremony = support::astation::Ceremony::new("acct-bin");
-        let mut cli = sandbox.spawn(
-            &["pair", "verify"],
-            &sandbox.home,
-            &[("ASTATION_WS", &astation.url)],
-        );
+        let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &astation.url)]);
         let (link, commit) = astation_saw(&astation, "verifyCommit");
         astation.send(link, ceremony.verify_keys(&commit["data"]).to_string());
         let (_, reveal) = astation_saw(&astation, "verifyReveal");
@@ -349,6 +337,22 @@ fn pair_verify_keeps_the_encryption_key_it_revealed() {
         );
         assert_eq!(key["current"]["pub"], atem_client::encoding::b64u(&enc_pub));
         assert_eq!(read(&pairing.host_enc_generated), Some(recorded));
+        // Paired and verified now: `atem pair` prints the status and the
+        // one next step, and starts no ceremony.
+        let (out, err, ok) = sandbox.atem(&["pair"]);
+        assert!(ok, "{key_entry}: {out}{err}");
+        assert!(out.contains("verified (safety code "), "{out}");
+        assert!(
+            out.ends_with("Already paired. Replace the pairing: atem unpair, then atem pair\n"),
+            "{out}"
+        );
+        assert!(
+            !astation.events.try_iter().any(|event| matches!(
+                event,
+                support::astation::Event::Message(_, value) if value["type"] == "verifyCommit"
+            )),
+            "{key_entry}: a second ceremony"
+        );
         // The cred agent the verification started stops (it holds this
         // sandbox's keys).
         let (_, _, locked) = sandbox.atem(&["cred", "lock"]);
@@ -415,20 +419,20 @@ fn verified_before_lists(config: &std::path::Path, code: &str, keys: Option<&Key
 }
 
 /// Owner decision 2026-11-08 (#128), as unlock custody's cutover left it
-/// (the custody plan's rows 12 and 13): `atem pair verify` on a pairing
+/// (the custody plan's rows 12 and 13): `atem pair` on a pairing
 /// verified before device lists were pinned (no device-list file; a host
 /// paired before custody too) runs the ceremony again in the next trust
 /// generation like any verification: no note or question first, and fresh
 /// device keys, never the ones Astation pinned. Refused at the code here,
 /// it keeps the earlier verification and pins nothing.
 #[test]
-fn pair_verify_verifies_again_with_fresh_keys() {
+fn a_verification_with_no_device_list_verifies_again_with_fresh_keys() {
     let sandbox = Sandbox::new();
     paired(&sandbox.config());
     let keys = device_keys(&sandbox.config());
     verified_before_lists(&sandbox.config(), "MN3H-A74N-FJE4", Some(&keys), false);
     let (url, seen) = fake_astation();
-    let mut cli = sandbox.spawn(&["pair", "verify"], &sandbox.home, &[("ASTATION_WS", &url)]);
+    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &url)]);
     let commit = saw(&seen, "verifyCommit");
     assert_eq!(commit["host_trust_gen"], 2, "{commit}");
     let reveal = saw(&seen, "verifyReveal");
@@ -463,16 +467,81 @@ fn pair_verify_verifies_again_with_fresh_keys() {
     assert!(!sandbox.config().join("pairing/membership.json").exists());
 }
 
+/// `atem pair` asks once where agents may start, before it connects: with
+/// no `folders` in `runtime.toml` (here no file), it says what pairing
+/// allows and asks for the folders on its terminal, says what is wrong with
+/// a bad one and asks again, writes the answer as `runtime.toml`'s
+/// `folders` (a file only this user reads), and only then starts the
+/// runtime and goes to Astation. The next run asks nothing.
+#[test]
+fn pair_asks_once_where_agents_may_start_before_it_connects() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let file = sandbox.config().join("runtime.toml");
+    std::fs::remove_file(&file).unwrap();
+    paired(&sandbox.config());
+    let (url, seen) = fake_astation();
+    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &url)]);
+    cli.shows(
+        "Pairing lets every manager device of your account start agents on this machine, as this \
+         user.",
+    );
+    cli.shows("The folders you name limit where agents start, not what they can read.");
+    cli.shows("You can change them later in ");
+    cli.shows("Folders where agents may start (separated by commas; empty for none):");
+    // Nothing connects, starts or is written while the question waits.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(seen.try_recv().is_err(), "connected before the answer");
+    assert!(
+        sandbox.runtime_pid().is_none(),
+        "a runtime before the answer"
+    );
+    assert!(!file.exists());
+    // A bad folder: what is wrong with it, and the question again.
+    cli.send(b"work\r");
+    cli.shows("\"work\": must be an absolute path or");
+    assert!(seen.try_recv().is_err(), "connected before a good answer");
+    assert!(!file.exists());
+    let folder = support::workspace_root(&sandbox.home);
+    cli.send(format!("{folder}\r").as_bytes());
+    // Written, then the verification runs.
+    saw(&seen, "verifyCommit");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("folders = [{folder:?}]\n")
+    );
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600);
+    cli.shows("Does the code on your Astation device match? Type y or n:");
+    cli.send(b"n\r");
+    assert!(!cli.exits(), "a refused code fails the command");
+    // Asked once: the next run goes straight to the verification.
+    let mut cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &url)]);
+    saw(&seen, "verifyCommit");
+    cli.shows("Does the code on your Astation device match? Type y or n:");
+    assert!(
+        !cli.written().contains("Folders where agents may start"),
+        "{}",
+        cli.written()
+    );
+    cli.send(b"n\r");
+    assert!(!cli.exits());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("folders = [{folder:?}]\n")
+    );
+}
+
 /// A verification needs none of the device's old key files (it draws
 /// fresh keys): a verified pairing with no key files at all (an old store,
 /// no home recorded) is verified again; Astation gets its `verifyCommit`.
 #[test]
-fn pair_verify_needs_no_old_key_files() {
+fn a_verification_needs_no_old_key_files() {
     let sandbox = Sandbox::new();
     paired(&sandbox.config());
     verified_before_lists(&sandbox.config(), "MN3H-A74N-FJE4", None, false);
     let (url, seen) = fake_astation();
-    let cli = sandbox.spawn(&["pair", "verify"], &sandbox.home, &[("ASTATION_WS", &url)]);
+    let cli = sandbox.spawn(&["pair"], &sandbox.home, &[("ASTATION_WS", &url)]);
     let commit = saw(&seen, "verifyCommit");
     assert_eq!(commit["host_trust_gen"], 2, "{commit}");
     assert!(!cli.written().contains("no key files on disk"));
