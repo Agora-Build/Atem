@@ -1,22 +1,22 @@
-//! Service `projects` scopes (§R9.6): the launch project key and its
-//! `h1.<kid>.<hash>` keyed hash, sans-I/O.
+//! The repo key (designs/projects.md §3) and its `h1.<kid>.<hash>` keyed
+//! hash, sans-I/O.
 //!
-//! A session's launch project key is its working directory's repository,
-//! named by the normalized `origin` remote (`github.com/agora-build/atem`,
-//! ASCII lowercase, credentials, port, outer `/` and `.git` dropped; none
-//! for a remote whose key would hold `@`, `:`, `?` or `#`), else
-//! `local:<folder name>` (the repository root's folder, or the working
-//! directory's when it isn't in a repository; case kept). Atem records it
-//! at launch and compares `h1.<kid>.<hex HMAC-SHA256(K, project key)>`
-//! under the `K` generation each scope entry names; the cred agent makes
-//! that hash on the host. These are the same functions the host uses
-//! (`memory::project` calls [`remote_label`] and [`project_key_of_remote`]),
-//! so a manager computes exactly the value the host compares.
+//! A repo key is what a Git remote names: the normalized `origin` remote
+//! (`github.com/agora-build/atem`: ASCII lowercase, credentials, port,
+//! outer `/` and `.git` dropped; none for a remote whose key would hold
+//! `@`, `:`, `?` or `#`). A checkout with no usable `origin` has none;
+//! Atem's memory files it under `local:<folder name>` instead (the
+//! repository root's folder, or the working directory's when it isn't in a
+//! repository; case kept). These are the same functions the host uses
+//! (`memory::project` calls [`remote_label`] and [`repo_key_of_remote`]),
+//! so an app computes exactly the value the host compares.
 //!
-//! `K` stays where the app keeps it: [`project_hash_from_mac`] formats an
-//! HMAC the platform computed over [`project_hash_input`] under the key
-//! `kid` names; [`project_hash`] is the software form over a
-//! [`BackupKey`] (the K-backup flows' key handle).
+//! Memory rows name their repo by `h1.<kid>.<hex HMAC-SHA256(K, key)>`
+//! under a `K` generation; the cred agent makes that hash on the host. `K`
+//! stays where the app keeps it: [`repo_key_hash_from_mac`] formats an HMAC
+//! the platform computed over [`repo_key_hash_input`] under the key `kid`
+//! names; [`repo_key_hash`] is the software form over a [`BackupKey`] (the
+//! K-backup flows' key handle).
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
@@ -25,7 +25,7 @@ use crate::backup::{BackupKey, kid_ok};
 use crate::error::{Error, Result};
 use crate::session::framing::is_white_space;
 
-/// Whether `key` is a repo key: exactly what [`project_key_of_remote`] makes
+/// Whether `key` is a repo key: exactly what [`repo_key_of_remote`] makes
 /// of some remote. The one rule a project's repos document is built and
 /// read by ([`crate::project_repos`]):
 ///
@@ -36,9 +36,9 @@ use crate::session::framing::is_white_space;
 /// - it holds none of `@`, `:`, `?` and `#` ([`REPO_KEY_EXCLUDED`];
 ///   designs/projects.md §3), so no credential, port, query or fragment a
 ///   remote was written with is ever part of a key;
-/// - it doesn't start with `local:` (a folder's key, [`local_project_key`]).
+/// - it doesn't start with `local:` (a folder's key, [`local_folder_key`]).
 pub fn is_repo_key(key: &str) -> bool {
-    project_key_of_remote(&format!("https://{key}")).as_deref() == Some(key)
+    repo_key_of_remote(&format!("https://{key}")).as_deref() == Some(key)
 }
 
 /// The four characters no repo key holds (designs/projects.md §3). A
@@ -116,7 +116,7 @@ pub fn remote_label(url: &str) -> Option<String> {
     Some(format!("{host}/{path}")).filter(|label| repo_text_ok(label))
 }
 
-/// The project key of a repository whose `origin` is `url`:
+/// The repo key of a repository whose `origin` is `url`:
 /// `git@github.com:Agora-Build/Atem.git` and
 /// `https://github.com/Agora-Build/Atem` both become
 /// `github.com/agora-build/atem` ([`remote_label`], `A`-`Z` lowercased and
@@ -126,28 +126,29 @@ pub fn remote_label(url: &str) -> Option<String> {
 /// host `user`; `https://github.com/org/repo.git?x=1#frag`), while
 /// `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`,
 /// its credentials dropped with the rest of what stands before the host.
-pub fn project_key_of_remote(url: &str) -> Option<String> {
+pub fn repo_key_of_remote(url: &str) -> Option<String> {
     remote_label(url).map(|s| s.to_ascii_lowercase())
 }
 
-/// The project key of a folder with no usable `origin` remote:
-/// `local:<folder name>`, its case kept (the repository root's folder name,
-/// or the working directory's outside a repository; `root` for `/`).
-pub fn local_project_key(folder_name: &str) -> String {
+/// What memory files a folder with no usable `origin` remote under (it has
+/// no repo key): `local:<folder name>`, its case kept (the repository
+/// root's folder name, or the working directory's outside a repository;
+/// `root` for `/`).
+pub fn local_folder_key(folder_name: &str) -> String {
     format!("local:{folder_name}")
 }
 
-/// The bytes the keyed hash covers: the project key's UTF-8, nothing else
-/// (no length prefix or label).
-pub fn project_hash_input(project_key: &str) -> &[u8] {
-    project_key.as_bytes()
+/// The bytes the keyed hash covers: the key's UTF-8, nothing else (no
+/// length prefix or label).
+pub fn repo_key_hash_input(repo_key: &str) -> &[u8] {
+    repo_key.as_bytes()
 }
 
 /// `h1.<kid>.<64 lowercase hex>` of a 32-byte HMAC-SHA256 the platform
 /// computed under the `K` generation `kid` over
-/// [`project_hash_input`]. `kid` is 1–64 bytes of `[A-Za-z0-9_:-]` (no `.`:
+/// [`repo_key_hash_input`]. `kid` is 1–64 bytes of `[A-Za-z0-9_:-]` (no `.`:
 /// it is the hash's separator).
-pub fn project_hash_from_mac(kid: &str, mac: &[u8]) -> Result<String> {
+pub fn repo_key_hash_from_mac(kid: &str, mac: &[u8]) -> Result<String> {
     if !kid_ok(kid) || kid.contains('.') {
         return Err(Error::Malformed("kid"));
     }
@@ -157,23 +158,29 @@ pub fn project_hash_from_mac(kid: &str, mac: &[u8]) -> Result<String> {
     Ok(format!("h1.{kid}.{}", crate::encoding::hex(mac)))
 }
 
-/// The software form: `h1.<kid>.<hex HMAC-SHA256(k, project key)>` under
+/// The software form: `h1.<kid>.<hex HMAC-SHA256(k, repo key)>` under
 /// `key` (a `K` generation and its kid).
-pub fn project_hash(key: &BackupKey, project_key: &str) -> Result<String> {
+pub fn repo_key_hash(key: &BackupKey, repo_key: &str) -> Result<String> {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key.k[..]).expect("HMAC accepts 32 bytes");
-    mac.update(project_hash_input(project_key));
-    project_hash_from_mac(&key.kid, &mac.finalize().into_bytes())
+    mac.update(repo_key_hash_input(repo_key));
+    repo_key_hash_from_mac(&key.kid, &mac.finalize().into_bytes())
 }
 
-/// Whether `text` is a scope's project entry (`h1.<kid>.<64 lowercase
-/// hex>`): the verifier's own syntax check.
-pub fn is_project_hash(text: &str) -> bool {
-    crate::membership::entry::project_hash_ok(text)
+/// Whether `text` is a keyed hash's form: `h1.<kid>.<64 lowercase hex>`.
+pub fn is_repo_key_hash(text: &str) -> bool {
+    let mut parts = text.splitn(3, '.');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("h1"), Some(kid), Some(hash))
+            if kid_ok(kid) && !kid.contains('.')
+                && hash.len() == 64
+                && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    )
 }
 
-/// The kid a project entry names (`None` if it isn't one).
-pub fn kid_of_project_hash(text: &str) -> Option<&str> {
-    is_project_hash(text)
+/// The kid a keyed hash names (`None` if it isn't one).
+pub fn kid_of_repo_key_hash(text: &str) -> Option<&str> {
+    is_repo_key_hash(text)
         .then(|| text.split('.').nth(1))
         .flatten()
 }
@@ -197,13 +204,13 @@ mod tests {
 
     #[test]
     fn the_hash_matches_the_hosts_vector() {
-        let hash = project_hash(&key("0123abcd", 7), "github.com/agora/atem").unwrap();
+        let hash = repo_key_hash(&key("0123abcd", 7), "github.com/agora/atem").unwrap();
         assert_eq!(hash, H1_VECTOR);
-        assert!(is_project_hash(&hash));
-        assert_eq!(kid_of_project_hash(&hash), Some("0123abcd"));
+        assert!(is_repo_key_hash(&hash));
+        assert_eq!(kid_of_repo_key_hash(&hash), Some("0123abcd"));
         // Another generation is another hash.
         assert_ne!(
-            project_hash(&key("4567cdef", 8), "github.com/agora/atem").unwrap(),
+            repo_key_hash(&key("4567cdef", 8), "github.com/agora/atem").unwrap(),
             hash
         );
     }
@@ -211,22 +218,22 @@ mod tests {
     #[test]
     fn a_platform_mac_formats_the_same_value() {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&[7; 32]).unwrap();
-        mac.update(project_hash_input("github.com/agora/atem"));
+        mac.update(repo_key_hash_input("github.com/agora/atem"));
         let bytes = mac.finalize().into_bytes();
         assert_eq!(
-            project_hash_from_mac("0123abcd", &bytes).unwrap(),
+            repo_key_hash_from_mac("0123abcd", &bytes).unwrap(),
             H1_VECTOR
         );
         assert_eq!(
-            project_hash_from_mac("01.23", &bytes),
+            repo_key_hash_from_mac("01.23", &bytes),
             Err(Error::Malformed("kid"))
         );
         assert_eq!(
-            project_hash_from_mac("", &bytes),
+            repo_key_hash_from_mac("", &bytes),
             Err(Error::Malformed("kid"))
         );
         assert_eq!(
-            project_hash_from_mac("0123abcd", &bytes[..31]),
+            repo_key_hash_from_mac("0123abcd", &bytes[..31]),
             Err(Error::Malformed("mac"))
         );
     }
@@ -241,18 +248,18 @@ mod tests {
             "ssh://git@github.com:22/Agora-Build/Atem.git",
             "  https://user:tok@github.com/Agora-Build/Atem.git  ",
         ] {
-            assert_eq!(project_key_of_remote(url), want, "{url}");
+            assert_eq!(repo_key_of_remote(url), want, "{url}");
         }
         assert_eq!(
             remote_label("git@github.com:Agora-Build/Atem.git").as_deref(),
             Some("github.com/Agora-Build/Atem")
         );
         for bad in ["", "file:///srv/repo.git", "justaname", "https://host/"] {
-            assert_eq!(project_key_of_remote(bad), None, "{bad}");
+            assert_eq!(repo_key_of_remote(bad), None, "{bad}");
         }
-        assert_eq!(local_project_key("Scratch"), "local:Scratch");
-        assert!(!is_project_hash("h1.0123abcd.ZZ"));
-        assert_eq!(kid_of_project_hash("local:x"), None);
+        assert_eq!(local_folder_key("Scratch"), "local:Scratch");
+        assert!(!is_repo_key_hash("h1.0123abcd.ZZ"));
+        assert_eq!(kid_of_repo_key_hash("local:x"), None);
     }
 
     /// The normalizer's output is always a repo key, whatever the remote:
@@ -321,7 +328,7 @@ mod tests {
             (":a", None),
             ("", None),
         ] {
-            let key = project_key_of_remote(remote);
+            let key = repo_key_of_remote(remote);
             assert_eq!(key.as_deref(), want, "{remote:?}");
             if let Some(key) = key {
                 assert!(is_repo_key(&key), "{remote:?} gives {key:?}");
@@ -386,7 +393,7 @@ mod tests {
                 format!("git@host:a{c}b"),
                 format!("ssh://git@host:22/{c}a"),
             ] {
-                assert_eq!(project_key_of_remote(&remote), None, "{remote:?}");
+                assert_eq!(repo_key_of_remote(&remote), None, "{remote:?}");
                 assert_eq!(remote_label(&remote), None, "{remote:?}");
             }
         }
@@ -402,7 +409,7 @@ mod tests {
             ("ssh://git@github.com:22/org/repo", "github.com/org/repo"),
             ("git@github.com:org/repo.git", "github.com/org/repo"),
         ] {
-            assert_eq!(project_key_of_remote(remote).as_deref(), Some(want));
+            assert_eq!(repo_key_of_remote(remote).as_deref(), Some(want));
         }
     }
 }

@@ -69,6 +69,10 @@ impl From<&CoreNextStep> for NextStep {
                 entry_hash: entry_hash.to_hex(),
                 effective_at: *effective_at,
             },
+            CoreNextStep::HostNeedsUpdate { seq, action } => NextStep::HostNeedsUpdate {
+                seq: *seq,
+                action: action.clone(),
+            },
             CoreNextStep::RetryLater => NextStep::RetryLater,
             CoreNextStep::Stop => NextStep::Stop,
         }
@@ -159,7 +163,10 @@ pub fn session_descriptor_read(descriptor_json: String) -> Option<SessionInfo> {
 /// the `error_json` of `AtemError::Refused`), the one rule the connection
 /// applies (`NextStep` there): a `busy` naming a recovery
 /// (`entry_hash`, `effective_at`) is `HostWaitsForRecovery`, the host
-/// paired during the account's recovery and waiting for it (#234 item 2).
+/// paired during the account's recovery and waiting for it (#234 item 2);
+/// a `busy` carrying `unknown_action` is `HostNeedsUpdate{seq, action}`,
+/// the host's list held at an entry its Atem doesn't know
+/// (designs/projects.md §8), whatever else the error carries.
 /// Refused `Invalid` `malformed` for anything the connection would not read
 /// as a session `error` (the first record would be `malformed` there).
 /// Vectors: `r9-vectors-held-tail`'s `hello_refusals`.

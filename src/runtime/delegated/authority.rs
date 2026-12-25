@@ -8,10 +8,10 @@
 //!   new member, R9.2), no `revoke` record, its grant unexpired, `notify`
 //!   and `prompt` in that grant, and the grant still covering the task's
 //!   target (design I.3.3: "readable within the new grant"; a `projects`
-//!   entry the task's project matched at admission covers it with no hash,
-//!   `Admission::project_matches`). A changed
-//!   `control_gen` doesn't forbid anything (a renewal, any `set_roles`),
-//!   and neither does a route change (I.4.5).
+//!   scope by the project the task's session belongs to,
+//!   designs/projects.md §4). A changed `control_gen` doesn't forbid
+//!   anything (a renewal, any `set_roles`), and neither does a route
+//!   change (I.4.5).
 //! - **The owner** ([`Caller::Owner`]): a native member holding `control`
 //!   at the host's current head, under its own key. It reads any delegated
 //!   task, a revoked or removed sender's included (Decision 15); what it may
@@ -64,11 +64,6 @@ pub enum Refused {
     /// so it is answered `busy`, never let through (ruling T32b). The owner
     /// still reads.
     Unchecked,
-    /// The sender, whose current grant covers the task's target only if a
-    /// `projects` comparison that can't be made yet matches (a locked cred
-    /// agent, a hash just asked for: Task 32 review m1): `busy`, never a
-    /// `forbidden` that might not stand.
-    ProjectPending,
     /// The sender, asking `work_interrupt` with no `interrupt` in its
     /// current grant (host-work-v1 §11.2).
     NoInterrupt,
@@ -79,7 +74,7 @@ impl Refused {
     /// what decides can't be read yet, else `forbidden`.
     pub fn code(self) -> &'static str {
         match self {
-            Refused::Unchecked | Refused::ProjectPending => "busy",
+            Refused::Unchecked => "busy",
             _ => "forbidden",
         }
     }
@@ -100,13 +95,9 @@ pub struct Grounds<'a> {
     /// The time a grant's expiry is compared with: the host's wall clock,
     /// or the delegated clock's `D` when that is later.
     pub now_ms: u64,
-    /// Whether the task's session is in a `projects` scope entry, for a
-    /// kid the admission didn't see (an entry it matched at admission
-    /// decides without it, `Admission::project_matches`): none while that
-    /// can't be compared (a locked cred agent, a hash not made yet), which
-    /// leaves it out of scope, as [`Refused::ProjectPending`] when that
-    /// comparison alone decides.
-    pub projects: &'a dyn Fn(&str) -> Option<bool>,
+    /// The project the task's session belongs to (designs/projects.md §4;
+    /// none: it belongs to none, and a `projects` scope leaves it out).
+    pub project: Option<&'a str>,
 }
 
 /// A caller rule ([`interaction`] or [`interrupter`]), as the bridge
@@ -216,29 +207,14 @@ fn sender_authority(
             _ => Refused::NotCovered,
         },
     )?;
-    // A `projects` entry the task's project matched at admission covers it
-    // without a hash (I1): the live comparison only for a kid it didn't see.
-    let projects = |entry: &str| task.project_matches(entry, at.projects);
     if !grant.allows(Need::Op(Op::Notify)) || !grant.allows(Need::Op(Op::Prompt)) {
         return Err(Refused::NotCovered);
     }
-    // Decided on the device list alone, like the ops above: before a
-    // comparison that may still be pending (PR 11), so it is never a `busy`
-    // that turns into `forbidden`.
     if interrupt && !grant.allows(Need::Op(Op::Interrupt)) {
         return Err(Refused::NoInterrupt);
     }
-    if !grant.session_in_scope(at.host_id, session_id, &projects) {
-        // In scope if every comparison still pending matched: not yet
-        // decided, never narrowed (as the start check's `waiting for
-        // unlock`); out of it whatever they say: not covered.
-        let pending_in =
-            grant.session_in_scope(at.host_id, session_id, &|e| projects(e).or(Some(true)));
-        return Err(if pending_in {
-            Refused::ProjectPending
-        } else {
-            Refused::NotCovered
-        });
+    if !grant.session_in_scope(at.host_id, session_id, at.project) {
+        return Err(Refused::NotCovered);
     }
     Ok(())
 }
@@ -324,7 +300,7 @@ mod tests {
             )
         };
         assert_eq!(
-            both(Err(ProjectPending), Err(NotCovered)),
+            both(Err(Unchecked), Err(NotCovered)),
             (Err("forbidden"), Err("forbidden"))
         );
         assert_eq!(
@@ -332,7 +308,7 @@ mod tests {
             (Err("forbidden"), Err("forbidden"))
         );
         assert_eq!(
-            both(Ok(Caller::Sender), Err(ProjectPending)),
+            both(Ok(Caller::Sender), Err(Unchecked)),
             (Err("busy"), Err("busy"))
         );
         assert_eq!(
@@ -418,7 +394,7 @@ mod tests {
                 unchecked: false,
                 host_id: HOST,
                 now_ms,
-                projects: &|_| Some(false),
+                project: None,
             },
         )
     }
@@ -486,7 +462,7 @@ mod tests {
                     unchecked: true,
                     host_id: HOST,
                     now_ms: 0,
-                    projects: &|_| Some(false),
+                    project: None,
                 },
             )
         };
@@ -629,7 +605,7 @@ mod tests {
                 unchecked: false,
                 host_id: HOST,
                 now_ms: 0,
-                projects: &|_| None,
+                project: None,
             },
         );
         assert_eq!(s2, Ok(Caller::Sender), "a task on S2 still is");
@@ -646,7 +622,7 @@ mod tests {
                 unchecked: false,
                 host_id: HOST,
                 now_ms: 0,
-                projects: &|_| None,
+                project: None,
             },
         );
         assert_eq!(s2, Err(Refused::NotCovered));
@@ -676,7 +652,7 @@ mod tests {
                     unchecked: false,
                     host_id: HOST,
                     now_ms: 0,
-                    projects: &|_| Some(false),
+                    project: None,
                 },
             )
         };
@@ -731,7 +707,7 @@ mod tests {
             unchecked: false,
             host_id: HOST,
             now_ms: 0,
-            projects: &|_| Some(false),
+            project: None,
         };
         assert_eq!(
             interrupter("service:svc-bot", &key(&log, "svc-bot"), &bot, S1, &at),
@@ -739,83 +715,28 @@ mod tests {
         );
     }
 
-    /// PR 11 (PR 8's `interrupter` with PR 10's `ProjectPending`): a sender
-    /// asking `work_interrupt` without `interrupt` in its grant is refused
-    /// for good (`forbidden`) even while a `projects` comparison of its task
-    /// is still pending: the missing op is decided on the device list alone,
-    /// so it is checked before the comparison, as `notify` and `prompt` are,
-    /// never a `busy` that turns into `forbidden` once the hash is made. Its
-    /// other requests still wait for the comparison (`busy`).
+    /// designs/projects.md §4: a sender scoped to `projects` covers its
+    /// task while the task's session belongs to a listed project.
     #[test]
-    fn a_missing_interrupt_is_forbidden_before_a_pending_project() {
-        const ENTRY: &str =
-            "h1.0a0b0c0d.8888888888888888888888888888888888888888888888888888888888888888";
+    fn a_projects_scope_covers_a_task_of_a_listed_project_only() {
         let mut log = log(later());
+        let project = log.set_project("build", &[HOST], false);
+        let other = log.set_project("docs", &[HOST], false);
         log.add_service_projects(
             "svc-proj",
             &[HOST],
-            Some(&[ENTRY]),
-            None,
-            &["message", "notify", "prompt", "view"],
-            later(),
-        );
-        let task = admitted(&log, "service:svc-proj");
-        let none = SenderStanding::default();
-        let at = Grounds {
-            list: &log.log,
-            standing: &none,
-            unchecked: false,
-            host_id: HOST,
-            now_ms: 0,
-            // The comparison can't be made yet (a hash not made).
-            projects: &|_| None,
-        };
-        let key = key(&log, "svc-proj");
-        assert_eq!(
-            interaction("service:svc-proj", &key, &task, S1, &at).map_err(Refused::code),
-            Err("busy"),
-            "its other requests wait"
-        );
-        assert_eq!(
-            interrupter("service:svc-proj", &key, &task, S1, &at),
-            Err(Refused::NoInterrupt)
-        );
-        assert_eq!(Refused::NoInterrupt.code(), "forbidden");
-    }
-
-    /// Task 20 review I1: the `projects` entries the task's project matched
-    /// at admission cover it with no hash (its session gone, the cred agent
-    /// locked or its hashes dropped); a narrowing to another project under
-    /// that kid doesn't, whatever a live comparison says; only under a kid
-    /// the admission didn't see does the live comparison decide. An
-    /// admission without frozen entries keeps the live rule.
-    #[test]
-    fn frozen_project_entries_cover_without_a_hash() {
-        use atem_client::membership::ServiceScope;
-        const PA: &str =
-            "h1.0a0b0c0d.1111111111111111111111111111111111111111111111111111111111111111";
-        const PB: &str =
-            "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
-        const PC: &str =
-            "h1.0b0b0b0b.3333333333333333333333333333333333333333333333333333333333333333";
-        let mut log = log(later());
-        log.add_service_projects(
-            "svc-proj",
-            &[HOST],
-            Some(&[PA, PB]),
+            Some(&[project.as_str()]),
             None,
             &["notify", "prompt", "view"],
             later(),
         );
-        let frozen = admitted(&log, "service:svc-proj").with_projects(vec![PA.into()]);
-        let live = admitted(&log, "service:svc-proj");
-        assert!(live.projects_matched.is_empty());
+        let task = admitted(&log, "service:svc-proj");
         let none = SenderStanding::default();
-        let at = |log: &TestLog, task: &Admission, projects: &dyn Fn(&str) -> Option<bool>| {
+        let at = |project: Option<&str>| {
             interaction(
                 "service:svc-proj",
-                &key(log, "svc-proj"),
-                task,
+                &key(&log, "svc-proj"),
+                &task,
                 S1,
                 &Grounds {
                     list: &log.log,
@@ -823,42 +744,12 @@ mod tests {
                     unchecked: false,
                     host_id: HOST,
                     now_ms: 0,
-                    projects,
+                    project,
                 },
             )
         };
-        assert_eq!(at(&log, &frozen, &|_| None), Ok(Caller::Sender));
-        assert_eq!(at(&log, &frozen, &|_| Some(false)), Ok(Caller::Sender));
-        // Without frozen entries, a comparison not made yet decides nothing
-        // (`busy`, never a `forbidden` that might not stand: Task 32 review
-        // m1); one made decides.
-        assert_eq!(at(&log, &live, &|_| None), Err(Refused::ProjectPending));
-        assert_eq!(at(&log, &live, &|_| Some(false)), Err(Refused::NotCovered));
-        assert_eq!(at(&log, &live, &|e| Some(e == PA)), Ok(Caller::Sender));
-        // Narrowed to the other project under that kid.
-        log.narrow_service(
-            "svc-proj",
-            &ServiceScope::new([HOST])
-                .projects(Some([PB]))
-                .ops(["notify", "prompt"]),
-            None,
-        );
-        assert_eq!(at(&log, &frozen, &|_| Some(true)), Err(Refused::NotCovered));
-        // Scoped under a kid the admission didn't see: the live comparison.
-        log.set_service(
-            "svc-proj",
-            &ServiceScope::new([HOST])
-                .projects(Some([PC]))
-                .ops(["notify", "prompt"]),
-            later(),
-        );
-        assert_eq!(at(&log, &frozen, &|e| Some(e == PC)), Ok(Caller::Sender));
-        assert_eq!(
-            at(&log, &frozen, &|_| Some(false)),
-            Err(Refused::NotCovered)
-        );
-        // Its hash not made yet (a locked agent, a project just asked for):
-        // `busy` (m1).
-        assert_eq!(at(&log, &frozen, &|_| None), Err(Refused::ProjectPending));
+        assert_eq!(at(Some(&project)), Ok(Caller::Sender));
+        assert_eq!(at(Some(&other)), Err(Refused::NotCovered));
+        assert_eq!(at(None), Err(Refused::NotCovered));
     }
 }

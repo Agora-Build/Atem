@@ -174,6 +174,12 @@ app shows the `atem_id` beside the name ("Showing a name", below).
 A name travels only in its canonical form: what the rule gives back for it
 unchanged (`DisplayName::read`).
 
+A project's `name` takes the same rule from the apps, which apply it before
+they sign a name and when they show one; the device list's verifier doesn't
+(it checks 1 to 256 bytes with no control character, so its verdict never
+depends on a Unicode version: [projects.md](projects.md) §2,
+`membership::projects::project_name_ok`).
+
 **Where it comes from** (`identity::display_name`):
 
 - `config.toml`'s `display_name`, set with `atem config set display_name

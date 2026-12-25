@@ -48,10 +48,9 @@
 //!
 //! **The plan's records** (B2): a control-record body this member signs
 //! (`signer` `member:<id>`), of this account and genesis, that is a
-//! service's `revoke` or `interrupt_running` naming the challenge's origin,
-//! or a host sender's `interrupt_running` (`host:<host_id>`), which names no
-//! origin: any Station of the account may carry it. A service's records at
-//! another origin aren't the plan's. [`signer_report_plan_record`] exposes
+//! service's `revoke` or `interrupt_running` naming the challenge's origin.
+//! Records at another origin aren't the plan's.
+//! [`signer_report_plan_record`] exposes
 //! that rule, typed ([`PlanRecord`], [`OutOfPlan`]), so an adapter selects
 //! its records and drafts, and checks its barrier, by the builder's own
 //! rule (Astation's ask on #114 comment 7093796254): one implementation,
@@ -108,9 +107,7 @@ use super::{
     read_signer, str_field, strict_challenge,
 };
 use crate::canonical::{self, MAX_SAFE_INTEGER, Numbers};
-use crate::control::record::{
-    ControlAction, ControlBody, ControlPrincipal, ControlRecord, ControlSigner,
-};
+use crate::control::record::{ControlAction, ControlBody, ControlRecord, ControlSigner};
 use crate::domain::{
     SIGNER_REPORT_DRAFTS, SIGNER_REPORT_PROCESSES, SIGNER_REPORT_RECORDS, SignLabel, SigningInput,
 };
@@ -602,9 +599,8 @@ impl Plan<'_> {
     /// export check and [`signer_report_plan_record`]. In this order: of
     /// another account, genesis or signer, it isn't the plan's; this
     /// member's `cover`, `hold` or `release` is refused (`malformed`:
-    /// reading (c), a native manager signs none); a service's `revoke` or
-    /// `interrupt_running` is the plan's when it names the origin, and a
-    /// host sender's `interrupt_running` (no origin) always.
+    /// reading (c), a native manager signs none); a `revoke` or
+    /// `interrupt_running` is the plan's when it names the origin.
     fn judge(&self, body: &ControlBody) -> Result<PlanRecord, ReportRefusal> {
         let out = |why| Ok(PlanRecord::NotInPlan(why));
         if body.account_id != self.account_id {
@@ -616,19 +612,13 @@ impl Plan<'_> {
         if !matches!(&body.signer, ControlSigner::Member(id) if id == self.member) {
             return out(OutOfPlan::AnotherSigner);
         }
-        match (&body.principal, body.action, &body.feed) {
-            (
-                ControlPrincipal::Service(_),
-                ControlAction::Revoke { .. } | ControlAction::InterruptRunning { .. },
-                Some(feed),
-            ) if feed.origin == self.origin => Ok(PlanRecord::InPlan),
-            (
-                ControlPrincipal::Service(_),
-                ControlAction::Revoke { .. } | ControlAction::InterruptRunning { .. },
-                Some(_),
-            ) => out(OutOfPlan::AnotherOrigin),
-            (ControlPrincipal::Host(_), ControlAction::InterruptRunning { .. }, None) => {
-                Ok(PlanRecord::InPlan)
+        match body.action {
+            ControlAction::Revoke { .. } | ControlAction::InterruptRunning => {
+                if body.feed.origin == self.origin {
+                    Ok(PlanRecord::InPlan)
+                } else {
+                    out(OutOfPlan::AnotherOrigin)
+                }
             }
             _ => Err(malformed("body.action")),
         }
@@ -676,10 +666,9 @@ impl Plan<'_> {
 /// (`another_signer`: another member, or the principal's own key) is
 /// [`PlanRecord::NotInPlan`]; this member's `cover`, `hold` or `release`
 /// is refused (`malformed`: a native manager signs none, so the journal
-/// never holds one; never skipped); a service's `revoke` or
-/// `interrupt_running` at another origin is `another_origin`; then it is
-/// in the plan (a `host:` principal's `interrupt_running`, which names no
-/// origin, at every origin). Refused (`malformed`): `member` not
+/// never holds one; never skipped); a `revoke` or `interrupt_running` at
+/// another origin is `another_origin`; then it is in the plan. Refused
+/// (`malformed`): `member` not
 /// `member:<id>`, `origin` not in its exact form, a body that isn't a
 /// control record's. Bodies only: the list's freeze and the member's
 /// standing (removed, demoted, never a manager) change no answer; the

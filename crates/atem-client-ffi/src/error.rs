@@ -43,7 +43,9 @@ pub enum AtemError {
     /// error's `code`/`detail`, its JSON, and what to do next. A host paired
     /// during the account's recovery refuses `busy` naming the recovery:
     /// `next` is `NextStep::HostWaitsForRecovery{entry_hash, effective_at}`
-    /// (#234 item 2), when it becomes usable on its clock
+    /// (#234 item 2), when it becomes usable on its clock; a host whose
+    /// list is held at an unknown action refuses `busy` with
+    /// `unknown_action`: `next` is `NextStep::HostNeedsUpdate{seq, action}`
     /// (`refused_next_step` reads an `error_json` the same way).
     Refused {
         code: String,
@@ -332,8 +334,8 @@ impl From<atem_client::push::Refusal> for AtemError {
 impl From<atem_client::control::ControlError> for AtemError {
     /// A record its parse refuses (delegated host-work I.5.3):
     /// `Invalid{code}` with the signed-object layer's code, or
-    /// `wrong_type`, `unknown_field`, `malformed`, `field_not_allowed`,
-    /// `not_for_host_principal`; `detail` names the field.
+    /// `wrong_type`, `unknown_field`, `malformed`, `field_not_allowed`;
+    /// `detail` names the field.
     fn from(e: atem_client::control::ControlError) -> Self {
         AtemError::Invalid {
             code: e.code().into(),

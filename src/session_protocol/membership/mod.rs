@@ -86,7 +86,7 @@ use atem_client::membership::entry::{Action, Member, MemberKind, Role};
 use atem_client::membership::stored::{freeze_to_json, parse_freeze};
 use atem_client::membership::{
     Admission, Capacity, CapacityLevel, Effect as Change, Evaluation, Head, HeldTail, HostNow,
-    Membership, RECOVERY_WAIT_MS, RecoveryState, Stop,
+    Membership, RECOVERY_WAIT_MS, RecoveryState, Stop, UnknownAction,
 };
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -355,6 +355,9 @@ pub enum Hello {
     /// `busy` with the wait's detail: this host's own `add_host` is held
     /// behind the account's pending recovery (#234 item 2).
     RecoveryWait(RecoveryWait),
+    /// `busy` "this host needs an update", naming the entry: the list is
+    /// held at an unknown action (designs/projects.md §8).
+    NeedsUpdate(UnknownAction),
 }
 
 /// An `init` before any key work (§R9.3, §R9.4).
@@ -402,6 +405,38 @@ pub enum Held {
     IntentMismatch(Head),
 }
 
+/// The hold at an unknown action (designs/projects.md §8): the entry the
+/// list is held at, which this build doesn't know, and what the carriage
+/// that brought it held from that entry on, as received. Nothing from that
+/// entry on is committed; kept in `membership.json` (`unknown_action`), so
+/// a build that knows the action reads on from it at its start
+/// ([`MembershipHost::open`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnknownHold {
+    pub at: UnknownAction,
+    pub kept: Vec<StrictValue>,
+}
+
+/// Why a host held at an unknown action sends no push hint, starts no
+/// custody rotation and serves no remote client.
+pub const NEEDS_UPDATE_HELD: &str = "the device list is held at an action this build doesn't know";
+
+/// `Device list:`'s text on a host held at `at` (`atem status`).
+pub fn needs_update_list_text(at: &UnknownAction) -> String {
+    format!(
+        "held at entry {} (action `{}`, which this build doesn't know); update Atem",
+        at.seq, at.action
+    )
+}
+
+/// `Authorization:`'s text on a host held at `at` (`atem status`).
+pub fn needs_update_authorization_text(at: &UnknownAction) -> String {
+    format!(
+        "not authorized (the device list is held at entry {}, action `{}`, which this build doesn't know: update Atem; nothing is served until then)",
+        at.seq, at.action
+    )
+}
+
 /// Where the host's last carriage stopped at a deferred entry (design
 /// I.4.3, "Deferred entries"; step 4): the entry the carriage stopped
 /// before, and when the wait it depends on ends on this host, as
@@ -431,6 +466,10 @@ pub struct ListState {
     /// Held after a recorded fault or a carriage record that can't be
     /// reconciled (§R9.3).
     pub held: bool,
+    /// Held at an action this build doesn't know (designs/projects.md §8):
+    /// what is committed stands, and nothing new starts until an updated
+    /// build reads on.
+    pub needs_update: bool,
     /// A write fault in this run.
     pub faulted: bool,
     /// The list was removed (`atem unpair`) while the runtime ran.
@@ -477,6 +516,9 @@ pub struct MembershipHost {
     /// Applying the held entries stopped at one of them in this run
     /// ([`MembershipHost::apply_held`]): tried no more until a restart.
     held_failed: bool,
+    /// The hold at an unknown action ([`UnknownHold`]), while it lasts: this
+    /// run commits nothing at or beyond its entry.
+    unknown: Option<UnknownHold>,
     /// Host-work's start view of the list (Decision 16).
     publisher: Option<Publisher>,
     /// Told each commit that moves the head, before it is written.
@@ -1034,7 +1076,7 @@ impl MembershipHost {
         // The list last: until it is there, whatever was written is a
         // leftover that fails closed.
         store
-            .replace(DlFile::State, &state_bytes(m, pin, held, None))
+            .replace(DlFile::State, &state_bytes(m, pin, held, None, None))
             .map_err(|e| e.to_string())?;
         Ok(lines)
     }
@@ -1106,6 +1148,7 @@ impl MembershipHost {
             pin,
             checkpoint: previous_checkpoint,
             held: held_tail,
+            unknown: kept,
         } = parse_state(&value).ok_or_else(damaged)?;
         // A held tail whose recovery is still pending verifies as it will
         // apply (#234 item 2): a file that says otherwise was changed.
@@ -1183,6 +1226,7 @@ impl MembershipHost {
             deferred: None,
             held_tail,
             held_failed: false,
+            unknown: None,
             publisher: None,
             commit_watch: watch,
             #[cfg(test)]
@@ -1235,6 +1279,27 @@ impl MembershipHost {
                     if fault_recorded(&host.store) {
                         let _ = host.store.remove(DlFile::Carriage);
                     }
+                }
+            }
+        }
+        // The entries kept at an unknown action, read again as the
+        // carriage they came in (designs/projects.md §8): a build that
+        // knows the action commits them and reads on; any other is held
+        // there again. A frozen or faulted list reads nothing.
+        if let Some(hold) = kept {
+            if host.is_frozen() || host.faulted.is_some() {
+                host.unknown = Some(hold);
+            } else {
+                let result = host.commit_carriage(&hold.kept, now, fences, true);
+                fenced.extend(result.fences);
+                if host.unknown.is_none() && host.faulted.is_none() {
+                    log(&format!(
+                        "entry {} (action `{}`), which an earlier build didn't know, is read now (head {}); the hold is over",
+                        hold.at.seq,
+                        hold.at.action,
+                        host.m.head().seq
+                    ));
+                    host.write_state(now, fences, &mut fenced);
                 }
             }
         }
@@ -1504,6 +1569,7 @@ impl MembershipHost {
             membership: std::sync::Arc::new(self.m.clone()),
             frozen: self.is_frozen(),
             held: self.held.is_some(),
+            needs_update: self.unknown.is_some(),
             faulted: self.faulted.is_some(),
             unpaired: self.unpaired,
             deferred: self.deferred,
@@ -1643,6 +1709,55 @@ impl MembershipHost {
     /// No remote admission until a manager reconciles (§R9.3).
     pub fn held(&self) -> Option<&Held> {
         self.held.as_ref()
+    }
+
+    /// The entry the list is held at, of an action this build doesn't know
+    /// (designs/projects.md §8): nothing is served until a build that knows
+    /// it reads on. None on a frozen list, which says so itself.
+    pub fn needs_update(&self) -> Option<&UnknownAction> {
+        self.unknown
+            .as_ref()
+            .filter(|_| !self.is_frozen())
+            .map(|hold| &hold.at)
+    }
+
+    /// The entries of `carried` this host may still read: all of them, or,
+    /// held at an unknown action, those at a stored `seq` (a conflicting
+    /// history is still judged, §R9.4); nothing from the held entry on.
+    fn before_hold<'a>(&self, carried: &'a [StrictValue]) -> &'a [StrictValue] {
+        if self.unknown.is_none() {
+            return carried;
+        }
+        let head = self.m.head().seq;
+        let stored = carried
+            .iter()
+            .take_while(|value| {
+                value
+                    .value()
+                    .pointer("/body/seq")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|seq| seq <= head)
+            })
+            .count();
+        &carried[..stored]
+    }
+
+    /// Notes the hold `eval` began (designs/projects.md §8): the entry it
+    /// stopped at, of an action this build doesn't know, and what `carried`
+    /// held from it on. True when it did; the caller writes it.
+    fn keep_unknown(&mut self, eval: &Evaluation, carried: &[StrictValue]) -> bool {
+        let Some(Stop::UnknownAction { index, unknown }) = &eval.stop else {
+            return false;
+        };
+        log(&format!(
+            "held at entry {} (action `{}`, which this build doesn't know): nothing from it on is committed and no remote client is served; update Atem",
+            unknown.seq, unknown.action
+        ));
+        self.unknown = Some(UnknownHold {
+            at: unknown.clone(),
+            kept: carried[*index..].to_vec(),
+        });
+        true
     }
 
     /// An intent beyond the head (`membership_unclean`).
@@ -1832,6 +1947,7 @@ impl MembershipHost {
         if self.faulted.is_some() {
             return CarriageResult::plain(Carried::Refused);
         }
+        let carried = self.before_hold(carried);
         // §R9.3 step 0: only a carriage within the bounds is recorded; one
         // past them is refused (`carriage_too_large`) before any write.
         if !self.holds_anything_new(carried) || past_carriage_bounds(carried) {
@@ -1901,7 +2017,31 @@ impl MembershipHost {
         if froze {
             return self.commit_freeze(eval, now, fences, replay);
         }
+        let held_now = self.keep_unknown(&eval, carried);
         if !eval.changed(&self.m) {
+            // The hold alone: written before anything acts on it.
+            if held_now {
+                if let Err(e) = self.store.replace(
+                    DlFile::State,
+                    &state_bytes(
+                        &self.m,
+                        &self.pin,
+                        self.held_tail.as_ref(),
+                        self.unknown.as_ref(),
+                        None,
+                    ),
+                ) {
+                    log(&format!("cannot write the device list: {e}"));
+                    self.fail(e, Scope::none(), now, fences, &mut fenced);
+                    return CarriageResult {
+                        carried: Carried::NotRecorded,
+                        evaluation: None,
+                        fences: fenced,
+                        announce: false,
+                    };
+                }
+                self.publish();
+            }
             self.remove_leftover(DlFile::Carriage);
             if self.deferred_changes(&eval) {
                 self.note_stop(&eval, now);
@@ -1922,6 +2062,7 @@ impl MembershipHost {
                 .all(|e| matches!(e, Change::Evidence(_)));
         if evidence_only
             && !replay
+            && !held_now
             && self
                 .evidence_written_at
                 .is_some_and(|at| now.mono_ms.saturating_sub(at) < EVIDENCE_PERSIST_MS)
@@ -1961,7 +2102,13 @@ impl MembershipHost {
         }
         if let Err(e) = self.store.replace(
             DlFile::State,
-            &state_bytes(&eval.next, &self.pin, self.held_tail.as_ref(), None),
+            &state_bytes(
+                &eval.next,
+                &self.pin,
+                self.held_tail.as_ref(),
+                self.unknown.as_ref(),
+                None,
+            ),
         ) {
             log(&format!("cannot write the device list: {e}"));
             self.fail(e, planned, now, fences, &mut fenced);
@@ -2051,7 +2198,13 @@ impl MembershipHost {
             .and_then(|()| {
                 self.store.replace(
                     DlFile::State,
-                    &state_bytes(&eval.next, &self.pin, self.held_tail.as_ref(), None),
+                    &state_bytes(
+                        &eval.next,
+                        &self.pin,
+                        self.held_tail.as_ref(),
+                        self.unknown.as_ref(),
+                        None,
+                    ),
                 )
             });
         // In memory at once, whatever the disk says, and in host-work's
@@ -2177,8 +2330,6 @@ impl MembershipHost {
                 // "Crash safety: effects belong to R9.3's step 4").
                 Change::ProjectSet { .. }
                 | Change::ProjectRemoved { .. }
-                | Change::HostSenderRevoked { .. }
-                | Change::HostSenderReadmitted { .. }
                 | Change::HostEncKeySet { .. } => continue,
             };
             if let Some(state) = eval.next.member(device) {
@@ -2225,8 +2376,6 @@ impl MembershipHost {
                 // keyed to host-work's applied seq, not to this one.
                 Action::ProjectSet { .. }
                 | Action::ProjectRemove { .. }
-                | Action::HostSenderRevoke { .. }
-                | Action::HostSenderReadmit { .. }
                 | Action::HostEncKey { .. } => continue,
             };
             if let Some(state) = self.m.member(&device) {
@@ -2310,7 +2459,13 @@ impl MembershipHost {
     fn write_state(&mut self, now: &HostNow, fences: &mut dyn Fences, fenced: &mut Vec<Fence>) {
         if let Err(e) = self.store.replace(
             DlFile::State,
-            &state_bytes(&self.m, &self.pin, self.held_tail.as_ref(), None),
+            &state_bytes(
+                &self.m,
+                &self.pin,
+                self.held_tail.as_ref(),
+                self.unknown.as_ref(),
+                None,
+            ),
         ) {
             log(&format!("cannot write the device list: {e}"));
             let scope = if self.is_frozen() {
@@ -2402,6 +2557,11 @@ impl MembershipHost {
         // wait).
         if let Some(wait) = self.recovery_wait(now) {
             return Hello::RecoveryWait(wait);
+        }
+        // Held at an unknown action (designs/projects.md §8): every `hello`
+        // is refused, after its carriage.
+        if let Some(at) = self.needs_update() {
+            return Hello::NeedsUpdate(at.clone());
         }
         let admission = match carriage.and_then(|c| c.evaluation.as_ref()) {
             Some(eval) => eval.admission(device_id, more, now),
@@ -2516,7 +2676,13 @@ impl MembershipHost {
             let changes = next.advance(now);
             if let Err(e) = self.store.replace(
                 DlFile::State,
-                &state_bytes(&next, &self.pin, self.held_tail.as_ref(), None),
+                &state_bytes(
+                    &next,
+                    &self.pin,
+                    self.held_tail.as_ref(),
+                    self.unknown.as_ref(),
+                    None,
+                ),
             ) {
                 log(&format!("cannot record a recovery decision: {e}"));
                 self.fail(e, Scope::none(), now, fences, &mut fenced);
@@ -2549,7 +2715,13 @@ impl MembershipHost {
             };
             if let Err(e) = self.store.replace(
                 DlFile::State,
-                &state_bytes(&self.m, &self.pin, self.held_tail.as_ref(), None),
+                &state_bytes(
+                    &self.m,
+                    &self.pin,
+                    self.held_tail.as_ref(),
+                    self.unknown.as_ref(),
+                    None,
+                ),
             ) {
                 log(&format!("cannot record the time waited: {e}"));
                 self.fail(e, Scope::none(), now, fences, &mut fenced);
@@ -2585,6 +2757,7 @@ impl MembershipHost {
                 &self.m,
                 &self.pin,
                 self.held_tail.as_ref(),
+                self.unknown.as_ref(),
                 Some(checkpoint),
             ),
         ) {
@@ -2603,6 +2776,7 @@ fn state_bytes(
     m: &Membership,
     pin: &HostPin,
     held: Option<&HeldTail>,
+    unknown: Option<&UnknownHold>,
     checkpoint: Option<Value>,
 ) -> Vec<u8> {
     let mut object = Map::new();
@@ -2623,10 +2797,38 @@ fn state_bytes(
                    "entries": held.entries.iter().map(|e| e.object().to_json()).collect::<Vec<_>>()}),
         );
     }
+    // The hold at an unknown action (designs/projects.md §8): where, and
+    // what was received from that entry on.
+    if let Some(hold) = unknown {
+        object.insert(
+            "unknown_action".into(),
+            json!({"seq": hold.at.seq, "action": hold.at.action,
+                   "entries": hold.kept.iter().map(|e| e.value().clone()).collect::<Vec<_>>()}),
+        );
+    }
     if let Some(checkpoint) = checkpoint {
         object.insert("checkpoint".into(), checkpoint);
     }
     Value::Object(object).to_string().into_bytes()
+}
+
+/// `membership.json`'s `unknown_action` (the hold at an unknown action):
+/// `Some(None)` without one, `None` when it doesn't read.
+fn parse_unknown(value: &Value) -> Option<Option<UnknownHold>> {
+    let Some(hold) = value.get("unknown_action") else {
+        return Some(None);
+    };
+    let at = UnknownAction::from_json(hold)?;
+    let kept = hold
+        .get("entries")?
+        .as_array()?
+        .iter()
+        .map(|v| StrictValue::parse(v.to_string().as_bytes(), usize::MAX).ok())
+        .collect::<Option<Vec<_>>>()?;
+    if kept.is_empty() {
+        return None;
+    }
+    Some(Some(UnknownHold { at, kept }))
 }
 
 /// `membership.json`'s `held` (a pairing's held tail): `Some(None)` without
@@ -2658,6 +2860,7 @@ struct State {
     pin: HostPin,
     checkpoint: Option<u64>,
     held: Option<HeldTail>,
+    unknown: Option<UnknownHold>,
 }
 
 fn parse_state(value: &Value) -> Option<State> {
@@ -2686,11 +2889,16 @@ fn parse_state(value: &Value) -> Option<State> {
         log("membership.json refused: its held entries don't read");
         return None;
     };
+    let Some(unknown) = parse_unknown(value) else {
+        log("membership.json refused: the entries kept at an unknown action don't read");
+        return None;
+    };
     Some(State {
         m,
         pin,
         checkpoint,
         held,
+        unknown,
     })
 }
 
@@ -3113,7 +3321,14 @@ pub fn passive_status(
         .flatten()
         .and_then(|b| parse_json(&b))
         .and_then(|v| parse_state(&v));
-    let Some(State { m, pin, held, .. }) = parsed else {
+    let Some(State {
+        m,
+        pin,
+        held,
+        unknown,
+        ..
+    }) = parsed
+    else {
         return Some((
             "failed",
             format!(
@@ -3160,6 +3375,15 @@ pub fn passive_status(
                 "pinned at seq {}; an unfinished device-list write is replayed at the next start (only one that can't be reconciled then waits for a managing device)",
                 m.head().seq
             ),
+            capacity,
+            pending,
+        ));
+    }
+    // Held at an action this build doesn't know (designs/projects.md §8).
+    if let Some(hold) = &unknown {
+        return Some((
+            "update",
+            needs_update_list_text(&hold.at),
             capacity,
             pending,
         ));

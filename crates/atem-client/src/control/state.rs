@@ -41,8 +41,7 @@
 //! - `revoke`: the revocation, and the interrupt for it with
 //!   `interrupt_running: true`;
 //! - `hold`: hold; `release`: release;
-//! - `interrupt_running`: the interrupt for the principal's revocation (for
-//!   a host principal, the revocation at its `revoke_seq`).
+//! - `interrupt_running`: the interrupt for the principal's revocation.
 //!
 //! Each effect gets one result:
 //! - `applied`: this record put it in force on this host;
@@ -112,17 +111,7 @@
 //! 4. **One interrupt per revocation.** A service is revoked once: an
 //!    interrupt (a revoke's `interrupt_running: true`, or an
 //!    `interrupt_running` record) is applied once, and waits (`pending`)
-//!    while the service isn't revoked here. A host principal can be
-//!    revoked again after a readmit: one interrupt per `revoke_seq`, which
-//!    waits until `host_applied_seq` reaches it (II.3.1, "A later
-//!    interrupt"). That is host-work's applied device-list `seq`, whose
-//!    effects (the cancellations, and the revoke's own interrupt intents)
-//!    are durable, not the list's head (`verify_control` already checked
-//!    that `revoke_seq` names that host's `host_sender_revoke` in the
-//!    list). A revoke entry that carried `interrupt_running: true` applied
-//!    its interrupt with it, so a later record for it is a duplicate.
-//!    Bound to no feed, a host principal's record counts from any feed and
-//!    over a channel alike.
+//!    while the service isn't revoked here.
 //! 5. **Coverage** (I.5.2) is per Station, and covers are ordered by their
 //!    `(issued_at, record_id)`. A `cover` read at its own feed's position
 //!    starts it. Another Station's `cover` takes it over only when strictly
@@ -175,8 +164,8 @@
 //! its holds still apply, its releases are refused until a newer cover.
 //!
 //! **Pending records** are the host's to keep (bounded, I.5.4), and to
-//! apply again after every device-list advance, every advance of
-//! host-work's applied device-list `seq`, and every revocation applied.
+//! apply again after every device-list advance and every revocation
+//! applied.
 //! Refused ones with `evidence` are kept as evidence and alerted (I.5.4).
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -186,7 +175,7 @@ use serde_json::{Map, Value, json};
 use crate::canonical::MAX_SAFE_INTEGER;
 use crate::encoding::Hash32;
 use crate::error::{Error, Result};
-use crate::membership::{Action, Membership};
+use crate::membership::Membership;
 use crate::session::wire::is_uuid_v4;
 use crate::station_route::normalize_relay;
 
@@ -221,8 +210,7 @@ pub struct FeedPos {
 }
 
 /// The application result of a record, or of one of its effects: the
-/// vocabulary of `control_records_result` (II.3.1) and of acknowledgments
-/// (I.5.8).
+/// vocabulary of acknowledgments (I.5.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplicationResult {
     /// This record put the effect in force.
@@ -328,7 +316,7 @@ impl EffectKind {
             } => vec![EffectKind::Revocation, EffectKind::Interrupt],
             ControlAction::Hold => vec![EffectKind::Hold],
             ControlAction::Release => vec![EffectKind::Release],
-            ControlAction::InterruptRunning { .. } => vec![EffectKind::Interrupt],
+            ControlAction::InterruptRunning => vec![EffectKind::Interrupt],
         }
     }
 }
@@ -391,7 +379,7 @@ impl EffectWhy {
 }
 
 /// What the host does in the transaction that applies the record (I.5.5).
-/// Principals are named in full (`service:<id>`, `host:<host_id>`).
+/// Principals are named in full (`service:<id>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAction {
     /// A service is revoked: refuse its requests, fence it (§H), cancel
@@ -400,8 +388,7 @@ pub enum HostAction {
     Revoke(String),
     /// An interrupt intent for each started task of `principal` admitted
     /// before `revocation` (I.5.7). `revocation` is the `record_id` of the
-    /// revoke that revoked a service, or a host principal's `revoke_seq`
-    /// in decimal.
+    /// revoke that revoked it.
     Interrupt {
         principal: String,
         revocation: String,
@@ -427,9 +414,8 @@ pub enum HostAction {
 /// reasons: an effect result carries one too ([`EffectWhy`], O5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
-    /// It waits: [`verify_control`]'s reason, a frozen list, a service's
-    /// interrupt before its revocation, or a host principal's before
-    /// host-work applied its revoke.
+    /// It waits: [`verify_control`]'s reason, a frozen list, or an
+    /// interrupt before its revocation.
     Pending(PendingReason),
     /// [`verify_control`] refused it (evidence), or the list is another
     /// account's or genesis's (`wrong_account`, no evidence: the caller's
@@ -581,18 +567,11 @@ impl Transition {
 /// has nothing in force (`Standing::default()`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Standing {
-    /// A service's revocation: the `record_id` of the revoke that revoked
-    /// it (I.5.5 step 2). Always `None` for a host principal, whose
-    /// revocation is a device-list entry (`host_sender_revoke`), not a
-    /// record.
+    /// Its revocation: the `record_id` of the revoke that revoked it
+    /// (I.5.5 step 2).
     pub revoked: Option<String>,
-    /// The revocations whose interrupt a record put in force, as
-    /// [`HostAction::Interrupt`] names them: a service's revoking
-    /// `record_id`, a host principal's `revoke_seq` in decimal (a revoke
-    /// entry that carried `interrupt_running: true` interrupted with the
-    /// entry, which is the device list's). Sorted as text: `"10"` before
-    /// `"9"`.
-    pub interrupted: BTreeSet<String>,
+    /// Its revocation's interrupt is in force.
+    pub interrupted: bool,
     /// A hold is in force (I.5.5 step 4).
     pub held: bool,
     /// The feed whose Station covers it (I.5.2): its future tasks are
@@ -624,8 +603,8 @@ pub struct ControlState {
     /// The device list it belongs to.
     account_id: String,
     genesis_hash: Hash32,
-    /// By principal (`service:<id>`, `host:<host_id>`), every principal a
-    /// record counted for. An apply copies only its own principal's part;
+    /// By principal (`service:<id>`), every principal a record counted
+    /// for. An apply copies only its own principal's part;
     /// the others stay shared with the state it was applied on.
     principals: BTreeMap<String, Arc<Part>>,
 }
@@ -642,11 +621,8 @@ struct Part {
     /// be one of them replayed (rule 1). `None` until one is
     /// evicted; from then on the records stay full.
     evicted_floor: Option<u64>,
-    /// A service's control state (the default for a host principal).
+    /// Its control state.
     service: ServiceControl,
-    /// A host principal's: the `revoke_seq`s a record interrupted (empty
-    /// for a service).
-    interrupted: BTreeSet<u64>,
 }
 
 /// A record that counted: its `record_id`, the SHA-256 of its body's
@@ -791,14 +767,12 @@ impl Part {
         self.records.is_empty()
             && self.evicted_floor.is_none()
             && self.service == ServiceControl::default()
-            && self.interrupted.is_empty()
     }
 
     /// The part's durable form (keys in sorted order): its device list's
     /// `account_id` and `genesis_hash`, its `records` and `evicted_floor`,
-    /// and a service's control state, or a host principal's `interrupted`
-    /// `revoke_seq`s (omitted when none).
-    fn to_json(&self, host: bool, account_id: &str, genesis_hash: &Hash32) -> Value {
+    /// and its control state.
+    fn to_json(&self, account_id: &str, genesis_hash: &Hash32) -> Value {
         let records: Vec<Value> = self
             .records
             .iter()
@@ -806,7 +780,6 @@ impl Part {
             .collect();
         let mut o = Map::new();
         o.insert("account_id".into(), json!(account_id));
-        // A host principal's service state is the default: no coverage.
         if let Some(c) = &self.service.coverage {
             let cover = json!({"issued_at": c.cover.issued_at, "record_id": c.cover.record_id});
             let coverage = json!({
@@ -818,32 +791,26 @@ impl Part {
             o.insert("evicted_floor".into(), json!(floor));
         }
         o.insert("genesis_hash".into(), json!(genesis_hash.to_hex()));
-        if host {
-            if !self.interrupted.is_empty() {
-                o.insert("interrupted".into(), json!(self.interrupted));
-            }
-        } else {
-            let service = &self.service;
-            o.insert("held".into(), json!(service.held));
-            if let Some(at) = service.hold_issued_at {
-                o.insert("hold_issued_at".into(), json!(at));
-            }
-            o.insert("interrupted".into(), json!(service.interrupted));
-            if !service.order.is_empty() {
-                let order: Map<String, Value> = service
-                    .order
-                    .iter()
-                    .map(|(origin, (feed_id, at))| {
-                        let mut feed = Map::new();
-                        feed.insert(feed_id.clone(), json!(at));
-                        (origin.clone(), Value::Object(feed))
-                    })
-                    .collect();
-                o.insert("order".into(), Value::Object(order));
-            }
+        let service = &self.service;
+        o.insert("held".into(), json!(service.held));
+        if let Some(at) = service.hold_issued_at {
+            o.insert("hold_issued_at".into(), json!(at));
+        }
+        o.insert("interrupted".into(), json!(service.interrupted));
+        if !service.order.is_empty() {
+            let order: Map<String, Value> = service
+                .order
+                .iter()
+                .map(|(origin, (feed_id, at))| {
+                    let mut feed = Map::new();
+                    feed.insert(feed_id.clone(), json!(at));
+                    (origin.clone(), Value::Object(feed))
+                })
+                .collect();
+            o.insert("order".into(), Value::Object(order));
         }
         o.insert("records".into(), Value::Array(records));
-        if let Some(by) = self.service.revoked_by.as_ref().filter(|_| !host) {
+        if let Some(by) = &service.revoked_by {
             o.insert("revoked_by".into(), json!(by));
         }
         Value::Object(o)
@@ -858,37 +825,27 @@ impl Part {
         account_id: &str,
         genesis_hash: &Hash32,
     ) -> Result<Self> {
-        let parsed = ControlPrincipal::parse(principal)
+        ControlPrincipal::parse(principal)
             .filter(|p| p.name() == principal)
             .ok_or(Error::Malformed("control state principal"))?;
-        let host = parsed.is_host();
-        let o = if host {
-            fields(
-                value,
-                &["account_id", "genesis_hash", "records"],
-                &["evicted_floor", "interrupted"],
-                "control state host",
-            )?
-        } else {
-            fields(
-                value,
-                &[
-                    "account_id",
-                    "genesis_hash",
-                    "held",
-                    "interrupted",
-                    "records",
-                ],
-                &[
-                    "coverage",
-                    "evicted_floor",
-                    "hold_issued_at",
-                    "order",
-                    "revoked_by",
-                ],
-                "control state service",
-            )?
-        };
+        let o = fields(
+            value,
+            &[
+                "account_id",
+                "genesis_hash",
+                "held",
+                "interrupted",
+                "records",
+            ],
+            &[
+                "coverage",
+                "evicted_floor",
+                "hold_issued_at",
+                "order",
+                "revoked_by",
+            ],
+            "control state service",
+        )?;
         // Its device list: the state's.
         let (account, genesis) = part_list(value)?;
         if account != account_id || genesis != *genesis_hash {
@@ -906,35 +863,11 @@ impl Part {
                     .ok_or(Error::Malformed("control state evicted_floor"))?,
             ),
         };
-        let mut interrupted = BTreeSet::new();
-        let service = if host {
-            if let Some(seqs) = o.get("interrupted") {
-                let what = "control state host interrupted";
-                let seqs = seqs
-                    .as_array()
-                    .filter(|seqs| !seqs.is_empty())
-                    .ok_or(Error::Malformed(what))?;
-                for seq in seqs {
-                    let seq = seq
-                        .as_u64()
-                        .filter(|seq| (1..=MAX_SAFE_INTEGER).contains(seq))
-                        .ok_or(Error::Malformed(what))?;
-                    // Strictly increasing: sorted, no repeat.
-                    if interrupted.last().is_some_and(|last| *last >= seq) {
-                        return Err(Error::Malformed(what));
-                    }
-                    interrupted.insert(seq);
-                }
-            }
-            ServiceControl::default()
-        } else {
-            ServiceControl::from_json(o, &records)?
-        };
+        let service = ServiceControl::from_json(o, &records)?;
         Ok(Part {
             records,
             evicted_floor,
             service,
-            interrupted,
         })
     }
 }
@@ -952,9 +885,7 @@ impl ControlState {
 
     /// Applies `rec`, verified against `list`: the device list at the head
     /// of the transaction that applies it. `pos` is where it was read
-    /// (`None` over a channel). `host_applied_seq` is host-work's applied
-    /// device-list `seq` (II.3.1), not the list's head. The module docs
-    /// give the rules.
+    /// (`None`: at no feed position). The module docs give the rules.
     ///
     /// The state it is called on doesn't change: the [`Transition`] gives
     /// the record's results, the next state and the principals whose part
@@ -978,11 +909,10 @@ impl ControlState {
         rec: &ControlRecord,
         list: &Membership,
         pos: Option<FeedPos>,
-        host_applied_seq: u64,
     ) -> Transition {
         let principal = rec.principal().name();
         let mut next = self.clone();
-        let applied = next.apply_in_place(rec, &principal, list, pos, host_applied_seq);
+        let applied = next.apply_in_place(rec, &principal, list, pos);
         let touched = if self.principals.get(&principal) == next.principals.get(&principal) {
             Vec::new()
         } else {
@@ -1001,7 +931,6 @@ impl ControlState {
         principal: &str,
         list: &Membership,
         pos: Option<FeedPos>,
-        host_applied_seq: u64,
     ) -> Applied {
         use ApplicationResult::{Duplicate, Pending, Refused};
         let action = rec.action();
@@ -1062,14 +991,7 @@ impl ControlState {
             .get(principal)
             .map_or_else(Part::default, |part| Part::clone(part));
         let mut out = Outcome::default();
-        match rec.principal() {
-            ControlPrincipal::Service(_) => {
-                apply_service(&mut part.service, rec, principal, pos, &mut out)
-            }
-            ControlPrincipal::Host(_) => {
-                apply_host(&mut part.interrupted, rec, list, host_applied_seq, &mut out)
-            }
-        }
+        apply_service(&mut part.service, rec, principal, pos, &mut out);
         let record_result = out.record_result();
         if !collides && matches!(record_result, ApplicationResult::Applied | Duplicate) {
             part.count(rec.record_id(), digest, rec.issued_at());
@@ -1101,22 +1023,17 @@ impl ControlState {
         }
     }
 
-    /// What is in force for `principal` (`service:<id>`, `host:<host_id>`,
-    /// as [`ControlPrincipal::name`] writes it): nothing for a principal
-    /// the state holds nothing for, or a name that is none.
+    /// What is in force for `principal` (`service:<id>`, as
+    /// [`ControlPrincipal::name`] writes it): nothing for a principal the
+    /// state holds nothing for, or a name that is none.
     pub fn standing(&self, principal: &str) -> Standing {
         let Some(part) = self.principals.get(principal) else {
             return Standing::default();
         };
         let service = &part.service;
-        let mut interrupted: BTreeSet<String> =
-            part.interrupted.iter().map(u64::to_string).collect();
-        if let Some(by) = service.revoked_by.as_ref().filter(|_| service.interrupted) {
-            interrupted.insert(by.clone());
-        }
         Standing {
             revoked: service.revoked_by.clone(),
-            interrupted,
+            interrupted: service.interrupted,
             held: service.held,
             coverage: service.coverage.as_ref().map(|c| Coverage {
                 origin: c.origin.clone(),
@@ -1142,8 +1059,6 @@ impl ControlState {
     ///                  "order":{"<origin>":{"<feed_id>":<feed_seq>}},
     ///                  "records":[["<record_id>","<hex SHA-256 of the body's jcs>",<issued_at>],…],
     ///                  "revoked_by":"<record_id>"}
-    /// host:<host_id>: {"account_id":"…","evicted_floor":<ms>,"genesis_hash":"<hex>",
-    ///                  "interrupted":[<revoke_seq>,…],"records":[…]}
     /// ```
     ///
     /// Every part names its device list (`account_id`, `genesis_hash`), so
@@ -1151,10 +1066,9 @@ impl ControlState {
     /// are oldest first, one to [`MAX_RECORD_IDS`]; `order` holds one feed
     /// per Station origin; `hold_issued_at` is the newest `issued_at` of
     /// every hold verified for the service (rule 6, O1), present from the
-    /// first one on and whenever `held`. A service's `coverage`, `order`,
-    /// `hold_issued_at` and `revoked_by`, a host's `interrupted`, and
-    /// `evicted_floor` until a record is evicted, are omitted when there
-    /// are none. **A stored part without `hold_issued_at`** (written
+    /// first one on and whenever `held`. `coverage`, `order`,
+    /// `hold_issued_at` and `revoked_by`, and `evicted_floor` until a
+    /// record is evicted, are omitted when there are none. **A stored part without `hold_issued_at`** (written
     /// before O1, still `"v": 2`) is read as "no hold's time known" only
     /// while `held` is false: every hold a later release could lift is
     /// then verified after the load, so its time is recorded first; a
@@ -1166,7 +1080,7 @@ impl ControlState {
     /// bytes more. A touched principal always has a part in `next`.
     pub fn part(&self, principal: &str) -> Option<Value> {
         let part = self.principals.get(principal)?;
-        Some(part.to_json(is_host(principal), &self.account_id, &self.genesis_hash))
+        Some(part.to_json(&self.account_id, &self.genesis_hash))
     }
 
     /// The state of `list`'s device list (the pinned list the caller
@@ -1179,11 +1093,11 @@ impl ControlState {
     /// and reported in [`LoadedParts::foreign`] for the host to delete. The
     /// list's own parts are read strictly: each principal once (a key
     /// given twice fails, whichever list its parts name), exactly its
-    /// kind's form, its types and grammars, and its invariants (an
+    /// form, its types and grammars, and its invariants (an
     /// interrupt only after a revocation; the revocation's and the
     /// coverage's cover records among its records; an evicted floor only
     /// with full records; one feed per origin in `order`; a hold's time
-    /// whenever held; sorted unique `revoke_seq`s; no empty list or map).
+    /// whenever held; no empty list or map).
     /// A part whose device list can't
     /// be read (no `account_id`, a `genesis_hash` that isn't hex) might be
     /// the list's own, so it fails too: nothing is skipped unless it names
@@ -1248,7 +1162,7 @@ impl ControlState {
             .principals
             .iter()
             .map(|(principal, part)| {
-                let part = part.to_json(is_host(principal), &self.account_id, &self.genesis_hash);
+                let part = part.to_json(&self.account_id, &self.genesis_hash);
                 (principal.clone(), part)
             })
             .collect();
@@ -1305,11 +1219,6 @@ fn part_list(value: &Value) -> Result<(&str, Hash32)> {
     Ok((account, genesis))
 }
 
-/// Whether `principal` (a canonical name) is a host principal's.
-fn is_host(principal: &str) -> bool {
-    ControlPrincipal::parse(principal).is_some_and(|p| p.is_host())
-}
-
 /// A service's record, applied to its control state `state`.
 fn apply_service(
     state: &mut ServiceControl,
@@ -1319,8 +1228,7 @@ fn apply_service(
     out: &mut Outcome,
 ) {
     let principal = principal.to_owned();
-    // The parse gives every service record its feed.
-    let (origin, feed_id) = rec.feed().unwrap_or_default();
+    let (origin, feed_id) = rec.feed();
     let pos = positioned(pos, origin, feed_id);
     match rec.action() {
         ControlAction::Revoke { interrupt_running } => {
@@ -1341,7 +1249,7 @@ fn apply_service(
                 interrupt(state, principal, revocation, out);
             }
         }
-        ControlAction::InterruptRunning { .. } => match state.revoked_by.clone() {
+        ControlAction::InterruptRunning => match state.revoked_by.clone() {
             Some(revocation) => interrupt(state, principal, revocation, out),
             None => out.not_in_force(
                 EffectKind::Interrupt,
@@ -1359,54 +1267,6 @@ fn apply_service(
         ControlAction::Hold => hold(state, principal, rec.issued_at(), pos, out),
         ControlAction::Release => release(state, principal, rec.issued_at(), pos, out),
     }
-}
-
-/// A host principal's record, applied to the `revoke_seq`s a record
-/// interrupted, `interrupted`.
-fn apply_host(
-    interrupted: &mut BTreeSet<u64>,
-    rec: &ControlRecord,
-    list: &Membership,
-    host_applied_seq: u64,
-    out: &mut Outcome,
-) {
-    // The parse gives a host principal's record exactly this form.
-    let ControlAction::InterruptRunning {
-        revoke_seq: Some(revoke_seq),
-    } = rec.action()
-    else {
-        out.not_in_force(
-            EffectKind::Interrupt,
-            ApplicationResult::Refused,
-            Why::Refused(RefusalReason::NotARevoke),
-        );
-        return;
-    };
-    if host_applied_seq < revoke_seq {
-        out.not_in_force(
-            EffectKind::Interrupt,
-            ApplicationResult::Pending,
-            Why::Pending(PendingReason::RevokeNotApplied),
-        );
-        return;
-    }
-    let by_entry = matches!(
-        list.entry(revoke_seq).map(|entry| &entry.action),
-        Some(Action::HostSenderRevoke {
-            interrupt_running: true,
-            ..
-        })
-    );
-    if interrupted.contains(&revoke_seq) || by_entry {
-        out.effect(EffectKind::Interrupt, ApplicationResult::Duplicate);
-        return;
-    }
-    interrupted.insert(revoke_seq);
-    out.effect(EffectKind::Interrupt, ApplicationResult::Applied);
-    out.actions.push(HostAction::Interrupt {
-        principal: rec.principal().name(),
-        revocation: revoke_seq.to_string(),
-    });
 }
 
 /// The interrupt for `revocation`: applied once.
@@ -1794,8 +1654,8 @@ mod control_state_tests {
     use crate::encoding::b64u;
     use crate::keys::PublicKey;
     use crate::membership::{
-        Action, HostNow, HostRecord, Member, MemberKind, Role, ServiceScope, draft_on,
-        host_sender_readmit, host_sender_revoke, service_add, sign_entry,
+        Action, HostNow, HostRecord, Member, MemberKind, Role, ServiceScope, draft_on, service_add,
+        sign_entry,
     };
     use crate::provider::{KeyId, KeyProvider};
     use crate::software::SoftwareKeys;
@@ -1834,7 +1694,7 @@ mod control_state_tests {
         C::Revoke { interrupt_running }
     }
 
-    const INTERRUPT: ControlAction = C::InterruptRunning { revoke_seq: None };
+    const INTERRUPT: ControlAction = C::InterruptRunning;
 
     /// The `n`th record id (a UUID v4).
     fn rid(n: u32) -> String {
@@ -1863,7 +1723,6 @@ mod control_state_tests {
             rec: &ControlRecord,
             list: &Membership,
             pos: Option<FeedPos>,
-            host_applied_seq: u64,
         ) -> Applied;
     }
 
@@ -1878,9 +1737,8 @@ mod control_state_tests {
             rec: &ControlRecord,
             list: &Membership,
             pos: Option<FeedPos>,
-            host_applied_seq: u64,
         ) -> Applied {
-            let transition = self.apply(rec, list, pos, host_applied_seq);
+            let transition = self.apply(rec, list, pos);
             let principal = rec.principal().name();
             let changed = self.part(&principal) != transition.next.part(&principal);
             assert_eq!(
@@ -2003,6 +1861,7 @@ mod control_state_tests {
                 host_id: "host-a".into(),
                 host_trust_gen: 1,
                 host_key: key(&fx.keys, "host-a"),
+                machine: None,
             };
             fx.append("mac", Action::AddHost { host });
             fx
@@ -2027,16 +1886,6 @@ mod control_state_tests {
             self.list.head().seq
         }
 
-        /// `host-a`'s `host_sender_revoke`, signed by `mac`. Its `seq`.
-        fn revoke_host(&mut self, interrupt_running: bool) -> u64 {
-            let action = host_sender_revoke("host-a", interrupt_running, T0).unwrap();
-            self.append("mac", action)
-        }
-
-        fn readmit_host(&mut self) -> u64 {
-            self.append("mac", host_sender_readmit("host-a", T0).unwrap())
-        }
-
         /// The record `n` about the service `principal`, in `feed`, its
         /// `signer` the principal itself or `member:<signer>`.
         fn service_body(
@@ -2050,12 +1899,12 @@ mod control_state_tests {
             ControlBody {
                 account_id: self.list.account_id().into(),
                 genesis_hash: self.list.genesis_hash(),
-                feed: Some(ControlFeed {
+                feed: ControlFeed {
                     origin: feed.0.into(),
                     feed_id: feed.1.into(),
-                }),
-                principal: ControlPrincipal::Service(principal.into()),
-                principal_key: Some(principal_key_of(&key(&self.keys, principal)).unwrap()),
+                },
+                principal: ControlPrincipal::service(principal).unwrap(),
+                principal_key: principal_key_of(&key(&self.keys, principal)).unwrap(),
                 signer: if signer == principal {
                     ControlSigner::Principal
                 } else {
@@ -2065,7 +1914,7 @@ mod control_state_tests {
                 record_id: rid(n),
                 issued_at: issued(n),
                 about: ControlAbout {
-                    integration_id: Some(INTEGRATION.into()),
+                    integration_id: INTEGRATION.into(),
                     by: "owner".into(),
                 },
             }
@@ -2107,29 +1956,6 @@ mod control_state_tests {
             let mut body = self.service_body(n, principal, principal, action, feed);
             body.issued_at = issued_at;
             self.sign(&body, principal)
-        }
-
-        /// The record `n`: `member:<signer>`'s `interrupt_running` of
-        /// `host-a` after the revoke at `revoke_seq`.
-        fn host(&self, n: u32, signer: &str, revoke_seq: u64) -> ControlRecord {
-            let body = ControlBody {
-                account_id: self.list.account_id().into(),
-                genesis_hash: self.list.genesis_hash(),
-                feed: None,
-                principal: ControlPrincipal::Host("host-a".into()),
-                principal_key: None,
-                signer: ControlSigner::Member(signer.into()),
-                action: C::InterruptRunning {
-                    revoke_seq: Some(revoke_seq),
-                },
-                record_id: rid(n),
-                issued_at: T0 + 2 * HOUR,
-                about: ControlAbout {
-                    integration_id: None,
-                    by: "owner".into(),
-                },
-            };
-            self.sign(&body, signer)
         }
 
         fn state(&self) -> ControlState {
@@ -2208,21 +2034,20 @@ mod control_state_tests {
         }
     }
 
-    /// One step of a sequence: a record, where it was read, host-work's
-    /// applied device-list `seq`, and what `apply` returns.
-    struct Step(ControlRecord, Option<FeedPos>, u64, Applied);
+    /// One step of a sequence: a record, where it was read, and what
+    /// `apply` returns.
+    struct Step(ControlRecord, Option<FeedPos>, Applied);
 
     impl Step {
-        /// A service's record (host-work's applied `seq` plays no part).
         fn new(rec: &ControlRecord, pos: Option<FeedPos>, want: Applied) -> Self {
-            Step(rec.clone(), pos, 0, want)
+            Step(rec.clone(), pos, want)
         }
     }
 
     /// Applies each step in order against `list`.
     fn run(state: &mut ControlState, list: &Membership, steps: Vec<Step>) {
-        for (i, Step(rec, pos, applied_seq, want)) in steps.into_iter().enumerate() {
-            let got = state.adopt(&rec, list, pos, applied_seq);
+        for (i, Step(rec, pos, want)) in steps.into_iter().enumerate() {
+            let got = state.adopt(&rec, list, pos);
             assert_eq!(
                 got,
                 want,
@@ -2290,15 +2115,14 @@ mod control_state_tests {
         let again = ControlRecord::parse(wire.to_string().as_bytes()).unwrap();
         assert_ne!(again.object().sig(), revoke.object().sig());
         assert_eq!(
-            state.adopt(&again, &fx.list, None, 0),
+            state.adopt(&again, &fx.list, None),
             dup(&[E::Revocation, E::Interrupt])
         );
     }
 
     #[test]
     fn resigned_copy_duplicate() {
-        let mut fx = Fx::new();
-        let r = fx.revoke_host(false);
+        let fx = Fx::new();
         let mut state = fx.state();
         let phone = fx.svc(1, "svc-1", "phone", revoke(true), A);
         // Astation's re-signed copy: the same body, a current manager, a new
@@ -2306,9 +2130,6 @@ mod control_state_tests {
         let mac = fx.svc(2, "svc-1", "mac", revoke(true), A);
         let own = fx.svc(3, "svc-1", "svc-1", revoke(true), A);
         let own_without_interrupt = fx.svc(4, "svc-1", "svc-1", revoke(false), A);
-        let host_phone = fx.host(5, "phone", r);
-        let host_mac = fx.host(6, "mac", r);
-        let head = fx.list.head().seq;
         run(
             &mut state,
             &fx.list,
@@ -2328,17 +2149,6 @@ mod control_state_tests {
                 Step::new(&mac, at(A, 2), dup(&[E::Revocation, E::Interrupt])),
                 Step::new(&own, at(A, 3), dup(&[E::Revocation, E::Interrupt])),
                 Step::new(&own_without_interrupt, at(A, 4), dup(&[E::Revocation])),
-                Step(
-                    host_phone,
-                    None,
-                    head,
-                    out(
-                        R::Applied,
-                        &[(E::Interrupt, R::Applied)],
-                        vec![interrupt_action("host:host-a".into(), r.to_string())],
-                    ),
-                ),
-                Step(host_mac, None, head, dup(&[E::Interrupt])),
             ],
         );
     }
@@ -2625,7 +2435,7 @@ mod control_state_tests {
         let release = fx.svc(8, "svc-1", "svc-1", C::Release, reusing);
         for pos in [at(A, 4), at(reusing, 4)] {
             assert_eq!(
-                state.adopt(&release, &fx.list, pos, 0),
+                state.adopt(&release, &fx.list, pos),
                 all(R::Refused, &[E::Release])
             );
         }
@@ -2633,8 +2443,7 @@ mod control_state_tests {
             state.adopt(
                 &fx.svc(9, "svc-1", "svc-1", C::Release, A),
                 &fx.list,
-                at(A, 4),
-                0
+                at(A, 4)
             ),
             released("svc-1")
         );
@@ -2978,11 +2787,11 @@ mod control_state_tests {
         // On a fresh state the genuine record under the forged id applies.
         let mut fresh = fx.state();
         assert_eq!(
-            fresh.adopt(&forged, &fx.list, at(A, 4), 0),
+            fresh.adopt(&forged, &fx.list, at(A, 4)),
             evidence(all(R::Refused, &[E::Hold]))
         );
         assert_eq!(
-            fresh.adopt(&genuine, &fx.list, at(A, 5), 0),
+            fresh.adopt(&genuine, &fx.list, at(A, 5)),
             out(
                 R::Applied,
                 &[(E::Cover, R::Applied)],
@@ -2990,7 +2799,7 @@ mod control_state_tests {
             )
         );
         assert_eq!(
-            fresh.adopt(&forged, &fx.list, at(A, 4), 0),
+            fresh.adopt(&forged, &fx.list, at(A, 4)),
             evidence(all(R::Refused, &[E::Hold]))
         );
     }
@@ -3003,11 +2812,11 @@ mod control_state_tests {
         // list holds it.
         let unknown = fx.svc(1, "svc-new", "svc-new", C::Cover, A);
         let pending = all(R::Pending, &[E::Cover]);
-        assert_eq!(state.adopt(&unknown, &fx.list, at(A, 1), 0), pending);
-        assert_eq!(state.adopt(&unknown, &fx.list, at(A, 1), 0), pending);
+        assert_eq!(state.adopt(&unknown, &fx.list, at(A, 1)), pending);
+        assert_eq!(state.adopt(&unknown, &fx.list, at(A, 1)), pending);
         fx.add_service("svc-new");
         assert_eq!(
-            state.adopt(&unknown, &fx.list, at(A, 1), 0),
+            state.adopt(&unknown, &fx.list, at(A, 1)),
             out(
                 R::Applied,
                 &[(E::Cover, R::Applied)],
@@ -3017,117 +2826,37 @@ mod control_state_tests {
         // A manager's hold: refused whatever the list holds, and evidence.
         let manager_hold = fx.svc(2, "svc-1", "mac", C::Hold, A);
         assert_eq!(
-            state.adopt(&manager_hold, &fx.list, at(A, 2), 0),
+            state.adopt(&manager_hold, &fx.list, at(A, 2)),
             evidence(all(R::Refused, &[E::Hold]))
         );
         // A record of another account.
         let other = Fx::account("acct-test-2").svc(3, "svc-1", "svc-1", revoke(true), A);
         assert_eq!(
-            state.adopt(&other, &fx.list, at(A, 3), 0),
+            state.adopt(&other, &fx.list, at(A, 3)),
             evidence(all(R::Refused, &[E::Revocation, E::Interrupt]))
-        );
-    }
-
-    #[test]
-    fn host_interrupt_pending_until_revoke_applied() {
-        let mut fx = Fx::new();
-        let r1 = fx.revoke_host(false);
-        let mut state = fx.state();
-        let host = "host:host-a".to_string();
-        let first = fx.host(1, "mac", r1);
-        let copy = fx.host(2, "phone", r1);
-        let applied = out(
-            R::Applied,
-            &[(E::Interrupt, R::Applied)],
-            vec![interrupt_action(host.clone(), r1.to_string())],
-        );
-        run(
-            &mut state,
-            &fx.list,
-            vec![
-                // Host-work's applied device-list seq (not the list's head)
-                // hasn't reached the revoke: its cancellations aren't
-                // durable yet.
-                Step(
-                    first.clone(),
-                    None,
-                    r1 - 1,
-                    all(R::Pending, &[E::Interrupt]),
-                ),
-                Step(first.clone(), None, r1, applied),
-                Step(first.clone(), None, r1, dup(&[E::Interrupt])),
-                Step(copy, None, r1 + 5, dup(&[E::Interrupt])),
-                // Bound to no feed: where it was read plays no part.
-                Step(first, at(A, 1), r1, dup(&[E::Interrupt])),
-            ],
-        );
-
-        // Readmitted, then revoked again with `interrupt_running`: the
-        // revoke's own interrupt is applied with the entry, so a later
-        // record for it is a duplicate once host-work applied that seq.
-        fx.readmit_host();
-        let r2 = fx.revoke_host(true);
-        let for_r2 = fx.host(3, "mac", r2);
-        // Readmitted and revoked once more, without it.
-        fx.readmit_host();
-        let r3 = fx.revoke_host(false);
-        let for_r3 = fx.host(4, "mac", r3);
-        // A revoke the host's list doesn't hold yet.
-        let beyond = fx.host(5, "mac", r3 + 3);
-        run(
-            &mut state,
-            &fx.list,
-            vec![
-                Step(
-                    for_r2.clone(),
-                    None,
-                    r2 - 1,
-                    all(R::Pending, &[E::Interrupt]),
-                ),
-                Step(for_r2, None, r2, dup(&[E::Interrupt])),
-                Step(for_r3.clone(), None, r2, all(R::Pending, &[E::Interrupt])),
-                Step(
-                    for_r3.clone(),
-                    None,
-                    r3,
-                    out(
-                        R::Applied,
-                        &[(E::Interrupt, R::Applied)],
-                        vec![interrupt_action(host.clone(), r3.to_string())],
-                    ),
-                ),
-                Step(for_r3, None, r3, dup(&[E::Interrupt])),
-                Step(beyond, None, r3 + 3, all(R::Pending, &[E::Interrupt])),
-            ],
         );
     }
 
     #[test]
     fn manager_removed_before_the_transaction_refused() {
         let mut fx = Fx::new();
-        let r = fx.revoke_host(false);
         let before = fx.list.clone();
         let by_phone = fx.svc(1, "svc-1", "phone", revoke(true), A);
-        let interrupt = fx.host(2, "phone", r);
         // Verified before the transaction: valid then.
         assert!(matches!(
             verify_control(&by_phone, &before),
             ControlCheck::Valid(_)
         ));
-        assert!(matches!(
-            verify_control(&interrupt, &before),
-            ControlCheck::Valid(_)
-        ));
         let mut applied_before = fx.state();
         assert_eq!(
             applied_before
-                .adopt(&by_phone, &before, at(A, 1), 0)
+                .adopt(&by_phone, &before, at(A, 1))
                 .record_result,
             R::Applied
         );
 
-        // `phone` removed before the transaction that applies them: they
-        // are verified against that transaction's head, and refused.
+        // `phone` removed before the transaction that applies it: it is
+        // verified against that transaction's head, and refused.
         fx.append(
             "mac",
             Action::Remove {
@@ -3135,7 +2864,6 @@ mod control_state_tests {
             },
         );
         let mut state = fx.state();
-        let head = fx.list.head().seq;
         let resigned = fx.svc(3, "svc-1", "mac", revoke(true), A);
         run(
             &mut state,
@@ -3145,12 +2873,6 @@ mod control_state_tests {
                     &by_phone,
                     at(A, 1),
                     evidence(all(R::Refused, &[E::Revocation, E::Interrupt])),
-                ),
-                Step(
-                    interrupt.clone(),
-                    None,
-                    head,
-                    evidence(all(R::Refused, &[E::Interrupt])),
                 ),
                 // Nothing was applied: Astation's re-signed copy applies.
                 Step::new(
@@ -3177,18 +2899,16 @@ mod control_state_tests {
         // A record applied before its signer was removed stays applied: the
         // same record is acknowledged as a duplicate (a revoke is final).
         assert_eq!(
-            applied_before.adopt(&by_phone, &fx.list, at(A, 1), 0),
+            applied_before.adopt(&by_phone, &fx.list, at(A, 1)),
             dup(&[E::Revocation, E::Interrupt])
         );
     }
 
     #[test]
     fn feed_reset_snapshot_reissues_are_duplicates() {
-        let mut fx = Fx::new();
-        let r = fx.revoke_host(false);
-        let head = fx.list.head().seq;
+        let fx = Fx::new();
         // Feed A: svc-1 covered, held, revoked by a manager, then
-        // interrupted; svc-2 covered and held; host-a interrupted.
+        // interrupted; svc-2 covered and held.
         let s1 =
             |n: u32, action: ControlAction, feed: Feed| fx.svc(n, "svc-1", "svc-1", action, feed);
         let s2 =
@@ -3199,7 +2919,6 @@ mod control_state_tests {
         let interrupted = fx.svc(4, "svc-1", "phone", INTERRUPT, A);
         let cover2 = s2(5, C::Cover, A);
         let hold2 = s2(6, C::Hold, A);
-        let host_interrupt = fx.host(7, "mac", r);
         let history = vec![
             Step::new(
                 &cover1,
@@ -3255,16 +2974,6 @@ mod control_state_tests {
                     vec![H::Hold(service("svc-2"))],
                 ),
             ),
-            Step(
-                host_interrupt.clone(),
-                None,
-                head,
-                out(
-                    R::Applied,
-                    &[(E::Interrupt, R::Applied)],
-                    vec![interrupt_action("host:host-a".into(), r.to_string())],
-                ),
-            ),
         ];
         let mut state = fx.state();
         run(&mut state, &fx.list, history);
@@ -3295,24 +3004,18 @@ mod control_state_tests {
                 ),
             ),
             Step::new(&s2(15, C::Hold, A2), at(A2, 7), dup(&[E::Hold])),
-            Step(
-                host_interrupt.clone(),
-                at(A2, 8),
-                head,
-                dup(&[E::Interrupt]),
-            ),
         ];
         let after_reset = |state: &mut ControlState| {
             // The old feed's release no longer applies, even in its order.
             let old_release = s2(18, C::Release, A);
             assert_eq!(
-                state.adopt(&old_release, &fx.list, at(A, 7), 0),
+                state.adopt(&old_release, &fx.list, at(A, 7)),
                 all(R::Refused, &[E::Release])
             );
             // The new feed continues the coverage: its release applies.
             let release = s2(16, C::Release, A2);
             assert_eq!(
-                state.adopt(&release, &fx.list, at(A2, 9), 0),
+                state.adopt(&release, &fx.list, at(A2, 9)),
                 out(
                     R::Applied,
                     &[(E::Release, R::Applied)],
@@ -3322,7 +3025,7 @@ mod control_state_tests {
             // The old feed's identity is gone; nothing of svc-1 was lost.
             let release1 = s1(17, C::Release, A2);
             assert_eq!(
-                state.adopt(&release1, &fx.list, at(A2, 10), 0),
+                state.adopt(&release1, &fx.list, at(A2, 10)),
                 all(R::Refused, &[E::Release])
             );
         };
@@ -3391,16 +3094,6 @@ mod control_state_tests {
                         vec![H::Hold(service("svc-2"))],
                     ),
                 ),
-                Step(
-                    host_interrupt,
-                    at(A2, 8),
-                    head,
-                    out(
-                        R::Applied,
-                        &[(E::Interrupt, R::Applied)],
-                        vec![interrupt_action("host:host-a".into(), r.to_string())],
-                    ),
-                ),
             ],
         );
         after_reset(&mut fresh);
@@ -3421,7 +3114,7 @@ mod control_state_tests {
             ControlCheck::Valid(_)
         ));
         assert_eq!(
-            state.adopt(&theirs, &other.list, at(A, 1), 0),
+            state.adopt(&theirs, &other.list, at(A, 1)),
             all(R::Refused, &[E::Cover])
         );
 
@@ -3447,50 +3140,39 @@ mod control_state_tests {
             .next;
         assert!(frozen.frozen().is_some());
         assert_eq!(
-            state.adopt(&cover, &frozen, at(A, 1), 0),
+            state.adopt(&cover, &frozen, at(A, 1)),
             all(R::Pending, &[E::Cover])
         );
         assert_eq!(state, fx.state());
         assert_eq!(
-            state.adopt(&cover, &fx.list, at(A, 1), 0).record_result,
+            state.adopt(&cover, &fx.list, at(A, 1)).record_result,
             R::Applied
         );
     }
 
     /// A state with every part: svc-1 covered, held, revoked and
     /// interrupted; svc-2 covered and released in feed B, then held from
-    /// feed A, which doesn't cover it; host-a interrupted after its revoke
-    /// at `r`, by a record under svc-1's cover's `record_id`.
-    fn full_state(fx: &mut Fx) -> (ControlState, Vec<ControlRecord>, u64) {
-        let r = fx.revoke_host(false);
+    /// feed A, which doesn't cover it.
+    fn full_state(fx: &Fx) -> (ControlState, Vec<ControlRecord>) {
         let records = vec![
             fx.svc(1, "svc-1", "svc-1", C::Cover, A),
             fx.svc(2, "svc-1", "svc-1", C::Hold, A),
             fx.svc(3, "svc-1", "mac", revoke(true), A),
             fx.svc(4, "svc-2", "svc-2", C::Cover, B),
             fx.svc(5, "svc-2", "svc-2", C::Release, B),
-            fx.host(1, "mac", r),
             fx.svc(6, "svc-2", "svc-2", C::Hold, A),
         ];
-        let positions = [
-            at(A, 1),
-            at(A, 2),
-            at(A, 3),
-            at(B, 1),
-            at(B, 2),
-            None,
-            at(A, 4),
-        ];
+        let positions = [at(A, 1), at(A, 2), at(A, 3), at(B, 1), at(B, 2), at(A, 4)];
         let mut state = fx.state();
         for (rec, pos) in records.iter().zip(positions) {
-            let result = state.adopt(rec, &fx.list, pos, r).record_result;
+            let result = state.adopt(rec, &fx.list, pos).record_result;
             assert!(
                 matches!(result, R::Applied | R::Duplicate),
                 "{}",
                 rec.record_id()
             );
         }
-        (state, records, r)
+        (state, records)
     }
 
     fn digest(rec: &ControlRecord) -> String {
@@ -3499,7 +3181,7 @@ mod control_state_tests {
 
     #[test]
     fn state_json_round_trips() {
-        let mut fx = Fx::new();
+        let fx = Fx::new();
         let empty = fx.state();
         let json = empty.to_json();
         assert_eq!(
@@ -3512,28 +3194,22 @@ mod control_state_tests {
         );
         assert_eq!(ControlState::from_json(&json).unwrap(), empty);
 
-        let (state, records, r) = full_state(&mut fx);
+        let (state, records) = full_state(&fx);
         let json = state.to_json();
         // By principal, each record that counted with its digest, oldest
-        // first: svc-1's cover and host-a's interrupt share an id.
+        // first.
         let pairs = |recs: &[&ControlRecord]| -> Value {
             recs.iter()
                 .map(|rec| json!([rec.record_id(), digest(rec), rec.issued_at()]))
                 .collect()
         };
         let genesis = fx.list.genesis_hash().to_hex();
-        assert_eq!(records[5].record_id(), rid(1));
         assert_eq!(
             json,
             json!({
                 "v": 2, "account_id": ACCOUNT,
                 "genesis_hash": fx.list.genesis_hash().to_hex(),
                 "principals": {
-                    "host:host-a": {
-                        "account_id": ACCOUNT, "genesis_hash": genesis,
-                        "interrupted": [r],
-                        "records": pairs(&[&records[5]]),
-                    },
                     "service:svc-1": {
                         "account_id": ACCOUNT, "genesis_hash": genesis,
                         "records": pairs(&[&records[0], &records[1], &records[2]]),
@@ -3548,7 +3224,7 @@ mod control_state_tests {
                     },
                     "service:svc-2": {
                         "account_id": ACCOUNT, "genesis_hash": genesis,
-                        "records": pairs(&[&records[3], &records[4], &records[6]]),
+                        "records": pairs(&[&records[3], &records[4], &records[5]]),
                         "interrupted": false,
                         "coverage": {
                             "origin": B.0, "feed_id": B.1, "since": 1,
@@ -3579,8 +3255,8 @@ mod control_state_tests {
         ];
         for (rec, pos) in next {
             assert_eq!(
-                resumed.adopt(&rec, &fx.list, pos.clone(), r),
-                original.adopt(&rec, &fx.list, pos, r)
+                resumed.adopt(&rec, &fx.list, pos.clone()),
+                original.adopt(&rec, &fx.list, pos)
             );
         }
         assert_eq!(resumed, original);
@@ -3589,12 +3265,11 @@ mod control_state_tests {
 
     #[test]
     fn state_json_refuses_what_it_never_writes() {
-        let mut fx = Fx::new();
-        let (state, _, _) = full_state(&mut fx);
+        let fx = Fx::new();
+        let (state, _) = full_state(&fx);
         let good = state.to_json();
         let svc1 = "service:svc-1";
         let svc2 = "service:svc-2";
-        let host = "host:host-a";
         type Edit = Box<dyn Fn(&mut Value)>;
         let edits: Vec<(&str, Edit)> = vec![
             ("v 1", Box::new(|j| j["v"] = json!(1))),
@@ -3680,7 +3355,7 @@ mod control_state_tests {
             ),
             (
                 "a part of another genesis",
-                Box::new(move |j| j["principals"][host]["genesis_hash"] = json!("11".repeat(32))),
+                Box::new(move |j| j["principals"][svc2]["genesis_hash"] = json!("11".repeat(32))),
             ),
             (
                 "a part without its genesis",
@@ -3697,7 +3372,7 @@ mod control_state_tests {
             ),
             (
                 "an evicted floor that isn't an integer",
-                Box::new(move |j| j["principals"][host]["evicted_floor"] = json!("5")),
+                Box::new(move |j| j["principals"][svc2]["evicted_floor"] = json!("5")),
             ),
             (
                 "order with two feeds of one origin",
@@ -3715,12 +3390,12 @@ mod control_state_tests {
             ),
             (
                 "records empty",
-                Box::new(move |j| j["principals"][host]["records"] = json!([])),
+                Box::new(move |j| j["principals"][svc2]["records"] = json!([])),
             ),
             (
                 "records over the bound",
                 Box::new(move |j| {
-                    j["principals"][host]["records"] = (1..=MAX_RECORD_IDS as u32 + 1)
+                    j["principals"][svc2]["records"] = (1..=MAX_RECORD_IDS as u32 + 1)
                         .map(|n| json!([rid(1000 + n), "00".repeat(32), 1]))
                         .collect();
                 }),
@@ -3737,18 +3412,18 @@ mod control_state_tests {
             ),
             (
                 "a member principal",
-                Box::new(move |j| j["principals"]["member:mac"] = j["principals"][host].clone()),
+                Box::new(move |j| j["principals"]["member:mac"] = j["principals"][svc2].clone()),
+            ),
+            (
+                "a host principal",
+                Box::new(move |j| j["principals"]["host:host-a"] = j["principals"][svc2].clone()),
             ),
             (
                 "service field",
                 Box::new(move |j| j["principals"][svc1]["extra"] = json!(1)),
             ),
             (
-                "a service's field on a host",
-                Box::new(move |j| j["principals"][host]["held"] = json!(false)),
-            ),
-            (
-                "a host's seqs on a service",
+                "interrupted not a boolean",
                 Box::new(move |j| j["principals"][svc2]["interrupted"] = json!([3])),
             ),
             (
@@ -3858,22 +3533,6 @@ mod control_state_tests {
             (
                 "an origin's order empty",
                 Box::new(move |j| j["principals"][svc1]["order"][A.0] = json!({})),
-            ),
-            (
-                "host seqs unsorted",
-                Box::new(move |j| j["principals"][host]["interrupted"] = json!([9, 3])),
-            ),
-            (
-                "host seqs repeated",
-                Box::new(move |j| j["principals"][host]["interrupted"] = json!([3, 3])),
-            ),
-            (
-                "host seqs empty",
-                Box::new(move |j| j["principals"][host]["interrupted"] = json!([])),
-            ),
-            (
-                "host seq zero",
-                Box::new(move |j| j["principals"][host]["interrupted"] = json!([0])),
             ),
         ];
         for (what, edit) in edits {
@@ -4039,19 +3698,16 @@ mod control_state_tests {
         );
     }
 
-    /// Record ids are per principal (PR 3 review I2): one principal's
-    /// record under the `record_id` of another's never blocks it, so a
-    /// Station holding a service key can't pre-empt a native stop.
+    /// Record ids are per principal: one principal's record under the
+    /// `record_id` of another's never blocks it, so a Station holding a
+    /// service key can't pre-empt a native stop.
     #[test]
     fn record_ids_are_per_principal() {
-        let mut fx = Fx::new();
-        let r = fx.revoke_host(false);
-        let head = fx.list.head().seq;
+        let fx = Fx::new();
         let mut state = fx.state();
-        // svc-2's own cover, under the id the native records below use.
+        // svc-2's own cover, under the id the native record below uses.
         let squatter = fx.svc(1, "svc-2", "svc-2", C::Cover, B);
         let native = fx.svc(1, "svc-1", "mac", revoke(true), A);
-        let host = fx.host(1, "mac", r);
         run(
             &mut state,
             &fx.list,
@@ -4075,16 +3731,6 @@ mod control_state_tests {
                             H::Revoke(service("svc-1")),
                             interrupt_action(service("svc-1"), rid(1)),
                         ],
-                    ),
-                ),
-                Step(
-                    host,
-                    None,
-                    head,
-                    out(
-                        R::Applied,
-                        &[(E::Interrupt, R::Applied)],
-                        vec![interrupt_action("host:host-a".into(), r.to_string())],
                     ),
                 ),
                 Step::new(&squatter, at(B, 1), dup(&[E::Cover])),
@@ -4168,21 +3814,21 @@ mod control_state_tests {
         let mut state = fx.state();
         let cover = fx.svc(1, "svc-1", "svc-1", C::Cover, A);
         assert_eq!(
-            state.adopt(&cover, &fx.list, at(A, 1), 0).record_result,
+            state.adopt(&cover, &fx.list, at(A, 1)).record_result,
             R::Applied
         );
         // ipad isn't a member yet: its revoke under the cover's id waits.
         let body = fx.service_body(1, "svc-1", "ipad", revoke(false), A);
         let by_ipad = fx.sign(&body, "ipad");
         assert_eq!(
-            state.adopt(&by_ipad, &fx.list, at(A, 2), 0),
+            state.adopt(&by_ipad, &fx.list, at(A, 2)),
             all(R::Pending, &[E::Revocation])
         );
         // Once ipad is a manager, it applies, and the collision is evidence.
         let ipad = native(&fx.keys, "ipad", &ALL);
         fx.append("mac", Action::Add { member: ipad });
         assert_eq!(
-            state.adopt(&by_ipad, &fx.list, at(A, 2), 0),
+            state.adopt(&by_ipad, &fx.list, at(A, 2)),
             evidence(out(
                 R::Applied,
                 &[(E::Revocation, R::Applied)],
@@ -4202,16 +3848,16 @@ mod control_state_tests {
         let cover = fx.svc(1, "svc-1", "svc-1", C::Cover, reusing);
         let release = fx.svc(2, "svc-1", "svc-1", C::Release, reusing);
         assert_eq!(
-            state.adopt(&cover, &fx.list, at(A, 1), 0),
+            state.adopt(&cover, &fx.list, at(A, 1)),
             all(R::Refused, &[E::Cover])
         );
         assert_eq!(
-            state.adopt(&release, &fx.list, at(A, 2), 0),
+            state.adopt(&release, &fx.list, at(A, 2)),
             dup(&[E::Release])
         );
         // At its own origin's position it covers.
         assert_eq!(
-            state.adopt(&cover, &fx.list, at(reusing, 1), 0),
+            state.adopt(&cover, &fx.list, at(reusing, 1)),
             out(
                 R::Applied,
                 &[(E::Cover, R::Applied)],
@@ -4245,13 +3891,13 @@ mod control_state_tests {
 
     fn standing(
         revoked: Option<String>,
-        interrupted: &[String],
+        interrupted: bool,
         held: bool,
         coverage: Option<Feed>,
     ) -> Standing {
         Standing {
             revoked,
-            interrupted: interrupted.iter().cloned().collect(),
+            interrupted,
             held,
             coverage: coverage.map(|(origin, feed_id)| Coverage {
                 origin: origin.into(),
@@ -4261,65 +3907,45 @@ mod control_state_tests {
     }
 
     /// `standing` is what the state has in force for a principal: its
-    /// revocation (the revoking record's id), the revocations whose
-    /// interrupt is in force, the hold and the covering feed. A host
-    /// principal's revocation is a device-list entry: only its interrupts
-    /// are here, by `revoke_seq`.
+    /// revocation (the revoking record's id), whether its interrupt is in
+    /// force, the hold and the covering feed.
     #[test]
     fn standing_reports_revoked_interrupted_held_and_coverage() {
-        let mut fx = Fx::new();
-        let r = fx.revoke_host(false);
-        let head = fx.list.head().seq;
+        let fx = Fx::new();
         let mut state = fx.state();
         let svc1 = service("svc-1");
         let s1 =
             |n: u32, action: ControlAction, feed: Feed| fx.svc(n, "svc-1", "svc-1", action, feed);
 
-        state.adopt(&s1(1, C::Cover, A), &fx.list, at(A, 1), 0);
-        assert_eq!(state.standing(&svc1), standing(None, &[], false, Some(A)));
-        state.adopt(&s1(2, C::Hold, B), &fx.list, at(B, 1), 0);
-        assert_eq!(state.standing(&svc1), standing(None, &[], true, Some(A)));
+        state.adopt(&s1(1, C::Cover, A), &fx.list, at(A, 1));
+        assert_eq!(state.standing(&svc1), standing(None, false, false, Some(A)));
+        state.adopt(&s1(2, C::Hold, B), &fx.list, at(B, 1));
+        assert_eq!(state.standing(&svc1), standing(None, false, true, Some(A)));
         // A newer cover from B takes coverage; the hold persists.
-        state.adopt(&s1(3, C::Cover, B), &fx.list, at(B, 2), 0);
-        assert_eq!(state.standing(&svc1), standing(None, &[], true, Some(B)));
+        state.adopt(&s1(3, C::Cover, B), &fx.list, at(B, 2));
+        assert_eq!(state.standing(&svc1), standing(None, false, true, Some(B)));
         // Revoked, then interrupted by a later record of a manager.
         state.adopt(
             &fx.svc(4, "svc-1", "mac", revoke(false), A),
             &fx.list,
             at(A, 2),
-            0,
         );
         assert_eq!(
             state.standing(&svc1),
-            standing(Some(rid(4)), &[], true, Some(B))
+            standing(Some(rid(4)), false, true, Some(B))
         );
         // Applying doesn't change the state it is called on.
         let interrupt = fx.svc(5, "svc-1", "phone", INTERRUPT, A);
-        let t = state.apply(&interrupt, &fx.list, at(A, 3), 0);
+        let t = state.apply(&interrupt, &fx.list, at(A, 3));
         assert_eq!(
             state.standing(&svc1),
-            standing(Some(rid(4)), &[], true, Some(B))
+            standing(Some(rid(4)), false, true, Some(B))
         );
         assert_eq!(
             t.next.standing(&svc1),
-            standing(Some(rid(4)), &[rid(4)], true, Some(B))
+            standing(Some(rid(4)), true, true, Some(B))
         );
-
-        // A host principal: its interrupts, by revoke_seq in decimal.
-        let host = "host:host-a";
-        state.adopt(&fx.host(6, "mac", r), &fx.list, None, head);
-        assert_eq!(
-            state.standing(host),
-            standing(None, &[r.to_string()], false, None)
-        );
-        fx.readmit_host();
-        let r2 = fx.revoke_host(false);
-        state.adopt(&fx.host(7, "mac", r2), &fx.list, None, r2);
-        assert_eq!(
-            state.standing(host),
-            standing(None, &[r.to_string(), r2.to_string()], false, None)
-        );
-        assert_eq!(state.principals(), vec![host.to_string(), svc1.clone()]);
+        assert_eq!(state.principals(), vec![svc1.clone()]);
     }
 
     /// A principal the state holds nothing for, or a name that is no
@@ -4330,7 +3956,7 @@ mod control_state_tests {
         let fx = Fx::new();
         let mut state = fx.state();
         let empty = Standing::default();
-        assert_eq!(empty, standing(None, &[], false, None));
+        assert_eq!(empty, standing(None, false, false, None));
         for p in ["service:svc-1", "host:host-a", "member:mac", "svc-1", ""] {
             assert_eq!(state.standing(p), empty, "{p}");
         }
@@ -4338,12 +3964,12 @@ mod control_state_tests {
         // Pending (a service the list doesn't hold) and refused (a forgery).
         let unknown = fx.svc(1, "svc-new", "svc-new", C::Hold, A);
         assert_eq!(
-            state.adopt(&unknown, &fx.list, at(A, 1), 0).record_result,
+            state.adopt(&unknown, &fx.list, at(A, 1)).record_result,
             R::Pending
         );
         let forged = fx.sign(&fx.service_body(2, "svc-1", "svc-1", C::Hold, A), "svc-2");
         assert_eq!(
-            state.adopt(&forged, &fx.list, at(A, 2), 0).record_result,
+            state.adopt(&forged, &fx.list, at(A, 2)).record_result,
             R::Refused
         );
         assert!(state.principals().is_empty());
@@ -4353,7 +3979,7 @@ mod control_state_tests {
         // part, and still nothing in force.
         let release = fx.svc(3, "svc-2", "svc-2", C::Release, A);
         assert_eq!(
-            state.adopt(&release, &fx.list, at(A, 3), 0),
+            state.adopt(&release, &fx.list, at(A, 3)),
             dup(&[E::Release])
         );
         assert_eq!(state.principals(), vec![service("svc-2")]);
@@ -4366,17 +3992,10 @@ mod control_state_tests {
     /// transition touched keeps the same state.
     #[test]
     fn parts_round_trip_and_touched_names_only_changed_principals() {
-        let mut fx = Fx::new();
-        let (state, records, r) = full_state(&mut fx);
+        let fx = Fx::new();
+        let (state, records) = full_state(&fx);
         let principals = state.principals();
-        assert_eq!(
-            principals,
-            vec![
-                "host:host-a".to_string(),
-                service("svc-1"),
-                service("svc-2")
-            ]
-        );
+        assert_eq!(principals, vec![service("svc-1"), service("svc-2")]);
         let parts: Vec<(String, Value)> = principals
             .iter()
             .map(|p| (p.clone(), state.part(p).unwrap()))
@@ -4405,18 +4024,10 @@ mod control_state_tests {
         // Only the touched parts written, transaction by transaction.
         let mut store: BTreeMap<String, Value> = BTreeMap::new();
         let mut kept = fx.state();
-        let positions = [
-            at(A, 1),
-            at(A, 2),
-            at(A, 3),
-            at(B, 1),
-            at(B, 2),
-            None,
-            at(A, 4),
-        ];
+        let positions = [at(A, 1), at(A, 2), at(A, 3), at(B, 1), at(B, 2), at(A, 4)];
         let replays = records.iter().zip(positions.clone());
         for (rec, pos) in records.iter().zip(positions).chain(replays) {
-            let t = kept.apply(rec, &fx.list, pos, r);
+            let t = kept.apply(rec, &fx.list, pos);
             for p in t.touched() {
                 store.insert(p.clone(), t.next.part(&p).unwrap());
             }
@@ -4434,13 +4045,10 @@ mod control_state_tests {
             &fx.svc(7, "svc-2", "svc-2", C::Release, B),
             &fx.list,
             at(B, 3),
-            r,
         );
         assert_eq!(t.touched(), vec![service("svc-2")]);
         assert_eq!(t.applied.record_result, R::Applied);
-        for p in ["host:host-a", "service:svc-1"] {
-            assert_eq!(t.next.part(p), state.part(p), "{p}");
-        }
+        assert_eq!(t.next.part("service:svc-1"), state.part("service:svc-1"));
         for (rec, pos) in [
             (records[1].clone(), at(A, 2)),
             (fx.svc(8, "svc-new", "svc-new", C::Hold, A), at(A, 5)),
@@ -4449,30 +4057,23 @@ mod control_state_tests {
                 at(A, 6),
             ),
         ] {
-            let t = state.apply(&rec, &fx.list, pos, r);
+            let t = state.apply(&rec, &fx.list, pos);
             assert!(t.touched().is_empty(), "{}", rec.record_id());
             assert_eq!(t.next, state);
         }
         // A principal's first record touches it.
         let fresh = fx.state();
-        let t = fresh.apply(&records[3], &fx.list, at(B, 1), r);
+        let t = fresh.apply(&records[3], &fx.list, at(B, 1));
         assert_eq!(t.touched(), vec![service("svc-2")]);
 
         // Parts are read as strictly as the whole state: a principal given
-        // twice, a name that isn't one, a part out of its kind's form.
-        let svc1 = parts[1].1.clone();
+        // twice, a name that isn't one, a part out of its form.
+        let svc1 = parts[0].1.clone();
         let refused: Vec<(&str, Vec<(String, Value)>)> = vec![
             ("twice", vec![parts[1].clone(), parts[1].clone()]),
             ("not a principal", vec![("svc-1".into(), svc1.clone())]),
             ("a member", vec![("member:mac".into(), svc1.clone())]),
-            (
-                "a service's part for a host",
-                vec![("host:host-a".into(), svc1.clone())],
-            ),
-            (
-                "a host's part for a service",
-                vec![(service("svc-1"), parts[0].1.clone())],
-            ),
+            ("a host", vec![("host:host-a".into(), svc1.clone())]),
             ("not an object", vec![(service("svc-1"), json!([]))]),
         ];
         for (what, parts) in refused {
@@ -4485,9 +4086,8 @@ mod control_state_tests {
         rec: &ControlRecord,
         list: &Membership,
         pos: Option<FeedPos>,
-        applied_seq: u64,
     ) -> (ApplicationResult, Option<Why>, bool) {
-        let applied = state.apply(rec, list, pos, applied_seq).applied;
+        let applied = state.apply(rec, list, pos).applied;
         (applied.record_result, applied.why, applied.evidence)
     }
 
@@ -4496,8 +4096,7 @@ mod control_state_tests {
     #[test]
     fn applied_names_why_for_pending_and_refused() {
         use super::super::verify::{PendingReason as P, RefusalReason as F};
-        let mut fx = Fx::new();
-        let r = fx.revoke_host(false);
+        let fx = Fx::new();
         let mut state = fx.state();
         let s1 =
             |n: u32, action: ControlAction, feed: Feed| fx.svc(n, "svc-1", "svc-1", action, feed);
@@ -4509,7 +4108,7 @@ mod control_state_tests {
         let other = Fx::account("acct-test-2");
         let theirs = other.svc(1, "svc-1", "svc-1", C::Cover, A);
         assert_eq!(
-            why(&state, &theirs, &other.list, at(A, 1), 0),
+            why(&state, &theirs, &other.list, at(A, 1)),
             (R::Refused, Some(Why::Refused(F::WrongAccount)), false)
         );
         let head = fx.list.head();
@@ -4531,7 +4130,7 @@ mod control_state_tests {
             .evaluate_objects(&[sibling.object().clone()], &now(T0 + 100))
             .next;
         assert_eq!(
-            why(&state, &s1(2, C::Cover, A), &frozen, at(A, 1), 0),
+            why(&state, &s1(2, C::Cover, A), &frozen, at(A, 1)),
             (R::Pending, Some(Why::Pending(P::ListFrozen)), false)
         );
 
@@ -4539,7 +4138,6 @@ mod control_state_tests {
         let pendings = [
             (
                 fx.svc(3, "svc-new", "svc-new", C::Hold, A),
-                0,
                 P::PrincipalUnknown,
             ),
             (
@@ -4547,18 +4145,14 @@ mod control_state_tests {
                     &fx.service_body(4, "svc-1", "ipad", revoke(false), A),
                     "ipad",
                 ),
-                0,
                 P::SignerUnknown,
             ),
-            (fx.host(5, "mac", r + 9), r + 9, P::RevokeNotInList),
-            // The list holds the revoke; host-work hasn't applied it.
-            (fx.host(6, "mac", r), r - 1, P::RevokeNotApplied),
-            // A service's interrupt waits for its revocation here.
-            (s1(7, INTERRUPT, A), 0, P::NotRevoked),
+            // An interrupt waits for its revocation here.
+            (s1(7, INTERRUPT, A), P::NotRevoked),
         ];
-        for (rec, applied_seq, reason) in pendings {
+        for (rec, reason) in pendings {
             assert_eq!(
-                why(&state, &rec, list, at(A, 1), applied_seq),
+                why(&state, &rec, list, at(A, 1)),
                 (R::Pending, Some(Why::Pending(reason)), false),
                 "{}",
                 reason.code()
@@ -4573,7 +4167,7 @@ mod control_state_tests {
         ];
         for (rec, reason) in refusals {
             assert_eq!(
-                why(&state, &rec, list, at(A, 1), 0),
+                why(&state, &rec, list, at(A, 1)),
                 (R::Refused, Some(Why::Refused(reason)), true),
                 "{}",
                 reason.code()
@@ -4583,38 +4177,38 @@ mod control_state_tests {
         // Order: a cover at no position of its own feed; a release with no
         // coverage, out of order, or from a feed that doesn't cover.
         assert_eq!(
-            why(&state, &s1(10, C::Cover, A), list, None, 0),
+            why(&state, &s1(10, C::Cover, A), list, None),
             (R::Refused, Some(Why::Order), false)
         );
-        state.adopt(&s1(11, C::Hold, A), list, at(A, 1), 0);
+        state.adopt(&s1(11, C::Hold, A), list, at(A, 1));
         assert_eq!(
-            why(&state, &s1(12, C::Release, A), list, at(A, 2), 0),
+            why(&state, &s1(12, C::Release, A), list, at(A, 2)),
             (R::Refused, Some(Why::Order), false)
         );
-        state.adopt(&s1(13, C::Cover, A), list, at(A, 3), 0);
-        state.adopt(&s1(14, C::Hold, A), list, at(A, 5), 0);
+        state.adopt(&s1(13, C::Cover, A), list, at(A, 3));
+        state.adopt(&s1(14, C::Hold, A), list, at(A, 5));
         for (rec, pos) in [
             (s1(15, C::Release, A), at(A, 4)),
             (s1(16, C::Release, B), at(B, 1)),
         ] {
             assert_eq!(
-                why(&state, &rec, list, pos, 0),
+                why(&state, &rec, list, pos),
                 (R::Refused, Some(Why::Order), false)
             );
         }
         // Not newer: another Station's cover issued before the coverage's.
         let stale = fx.svc_issued(17, "svc-1", C::Cover, B, issued(1));
         assert_eq!(
-            why(&state, &stale, list, at(B, 2), 0),
+            why(&state, &stale, list, at(B, 2)),
             (R::Refused, Some(Why::NotNewer), false)
         );
         // Counted without question: nothing.
         assert_eq!(
-            why(&state, &s1(13, C::Cover, A), list, at(A, 3), 0),
+            why(&state, &s1(13, C::Cover, A), list, at(A, 3)),
             (R::Duplicate, None, false)
         );
         assert_eq!(
-            why(&state, &s1(18, C::Release, A), list, at(A, 6), 0),
+            why(&state, &s1(18, C::Release, A), list, at(A, 6)),
             (R::Applied, None, false)
         );
 
@@ -4625,13 +4219,12 @@ mod control_state_tests {
                 &state,
                 &fx.svc_issued(13, "svc-1", C::Cover, A, issued(99)),
                 list,
-                at(A, 7),
-                0
+                at(A, 7)
             ),
             (R::Refused, Some(Why::Collision), true)
         );
         assert_eq!(
-            why(&state, &s1(11, C::Release, A), list, at(A, 7), 0),
+            why(&state, &s1(11, C::Release, A), list, at(A, 7)),
             (R::Refused, Some(Why::Collision), true)
         );
         assert_eq!(
@@ -4639,16 +4232,15 @@ mod control_state_tests {
                 &state,
                 &fx.svc(14, "svc-1", "mac", revoke(false), A),
                 list,
-                at(A, 7),
-                0
+                at(A, 7)
             ),
             (R::Applied, Some(Why::Collision), true)
         );
 
         // After a revoke: cover, hold and release asking for what isn't
         // recorded.
-        state.adopt(&s2(20, C::Cover, A), list, at(A, 8), 0);
-        state.adopt(&s2(21, revoke(false), A), list, at(A, 9), 0);
+        state.adopt(&s2(20, C::Cover, A), list, at(A, 8));
+        state.adopt(&s2(21, revoke(false), A), list, at(A, 9));
         for (rec, pos) in [
             (s2(22, C::Hold, A), at(A, 10)),
             (
@@ -4657,13 +4249,13 @@ mod control_state_tests {
             ),
         ] {
             assert_eq!(
-                why(&state, &rec, list, pos, 0),
+                why(&state, &rec, list, pos),
                 (R::Refused, Some(Why::AfterRevoke), false)
             );
         }
-        state.adopt(&s1(24, revoke(false), A), list, at(A, 11), 0);
+        state.adopt(&s1(24, revoke(false), A), list, at(A, 11));
         assert_eq!(
-            why(&state, &s1(25, C::Release, A), list, at(A, 12), 0),
+            why(&state, &s1(25, C::Release, A), list, at(A, 12)),
             (R::Refused, Some(Why::AfterRevoke), false)
         );
 
@@ -4671,18 +4263,14 @@ mod control_state_tests {
         let all = [
             Why::Pending(P::PrincipalUnknown),
             Why::Pending(P::SignerUnknown),
-            Why::Pending(P::RevokeNotInList),
             Why::Pending(P::ListFrozen),
             Why::Pending(P::NotRevoked),
-            Why::Pending(P::RevokeNotApplied),
             Why::Refused(F::WrongAccount),
             Why::Refused(F::BadSignature),
             Why::Refused(F::KeyMismatch),
             Why::Refused(F::SignerNotAllowed),
             Why::Refused(F::RemovedManager),
-            Why::Refused(F::HostKeySigned),
             Why::Refused(F::NotAService),
-            Why::Refused(F::NotARevoke),
             Why::Order,
             Why::AfterRevoke,
             Why::Collision,
@@ -4698,10 +4286,6 @@ mod control_state_tests {
         assert_eq!(Why::PossibleReplay.code(), "possible_replay");
         assert_eq!(Why::Pending(P::ListFrozen).code(), "list_frozen");
         assert_eq!(Why::Pending(P::NotRevoked).code(), "not_revoked");
-        assert_eq!(
-            Why::Pending(P::RevokeNotApplied).code(),
-            "revoke_not_applied"
-        );
         for w in all {
             assert_eq!(Why::from_code(w.code()), Some(w));
         }
@@ -4730,7 +4314,7 @@ mod control_state_tests {
     ) {
         for n in ns {
             let rec = fx.svc(n, "svc-2", "svc-2", action, A);
-            let result = state.adopt(&rec, &fx.list, None, 0).record_result;
+            let result = state.adopt(&rec, &fx.list, None).record_result;
             assert!(matches!(result, R::Applied | R::Duplicate), "{n}");
         }
     }
@@ -4747,24 +4331,13 @@ mod control_state_tests {
         let svc2 = service("svc-2");
         let ids = |ns: &mut dyn Iterator<Item = u32>| -> Vec<String> { ns.map(rid).collect() };
         // svc-1 under the same ids: never evicted by svc-2's.
-        state.adopt(
-            &fx.svc(2, "svc-1", "svc-1", C::Hold, A),
-            &fx.list,
-            at(A, 1),
-            0,
-        );
+        state.adopt(&fx.svc(2, "svc-1", "svc-1", C::Hold, A), &fx.list, at(A, 1));
         state.adopt(
             &fx.svc(1, "svc-2", "svc-2", C::Cover, A),
             &fx.list,
             at(A, 2),
-            0,
         );
-        state.adopt(
-            &fx.svc(2, "svc-2", "svc-2", C::Hold, A),
-            &fx.list,
-            at(A, 3),
-            0,
-        );
+        state.adopt(&fx.svc(2, "svc-2", "svc-2", C::Hold, A), &fx.list, at(A, 3));
         fill(&mut state, &fx, 3..=256, C::Hold);
         assert_eq!(ids_of(&state, &svc2), ids(&mut (1..=256)));
         assert_eq!(state.part(&svc2).unwrap().get("evicted_floor"), None);
@@ -4787,7 +4360,7 @@ mod control_state_tests {
         // as a hold, whatever the floor (a stop always wins, ruling T4d):
         // while held, a duplicate, and it counts again (newest).
         assert_eq!(
-            state.adopt(&fx.svc(3, "svc-2", "svc-2", C::Hold, A), &fx.list, None, 0),
+            state.adopt(&fx.svc(3, "svc-2", "svc-2", C::Hold, A), &fx.list, None),
             dup(&[E::Hold])
         );
         assert_eq!(
@@ -4800,7 +4373,6 @@ mod control_state_tests {
             &fx.svc(300, "svc-2", "svc-2", revoke(false), A),
             &fx.list,
             at(A, 4),
-            0,
         );
         fill(&mut state, &fx, 301..=556, C::Hold);
         let got = ids_of(&state, &svc2);
@@ -4815,12 +4387,12 @@ mod control_state_tests {
         assert_eq!(ControlState::from_json(&state.to_json()).unwrap(), state);
         assert_eq!(
             state.standing(&svc2),
-            standing(Some(rid(300)), &[], true, Some(A))
+            standing(Some(rid(300)), false, true, Some(A))
         );
         // Revoked, its cover, hold and release are ignored by rule 7 before
         // any floor: an evicted hold back is a duplicate (held), no evidence.
         assert_eq!(
-            state.adopt(&fx.svc(5, "svc-2", "svc-2", C::Hold, A), &fx.list, None, 0),
+            state.adopt(&fx.svc(5, "svc-2", "svc-2", C::Hold, A), &fx.list, None),
             dup(&[E::Hold])
         );
     }
@@ -4840,15 +4412,15 @@ mod control_state_tests {
         let copy = fx.svc(2, "svc-2", "svc-2", revoke(true), A);
         let by_phone = fx.svc(3, "svc-2", "phone", revoke(false), A);
         assert_eq!(
-            state.adopt(&first, &fx.list, at(A, 1), 0).record_result,
+            state.adopt(&first, &fx.list, at(A, 1)).record_result,
             R::Applied
         );
         assert_eq!(
-            state.adopt(&copy, &fx.list, at(A, 2), 0).record_result,
+            state.adopt(&copy, &fx.list, at(A, 2)).record_result,
             R::Applied
         );
         assert_eq!(
-            state.adopt(&by_phone, &fx.list, at(A, 3), 0),
+            state.adopt(&by_phone, &fx.list, at(A, 3)),
             dup(&[E::Revocation])
         );
         fill(&mut state, &fx, 10..=264, revoke(false));
@@ -4863,7 +4435,7 @@ mod control_state_tests {
 
         // Each comes back a duplicate, whatever its position.
         for (rec, pos) in [(&first, at(A, 1)), (&copy, at(A, 9)), (&by_phone, None)] {
-            let t = state.apply(rec, &fx.list, pos, 0);
+            let t = state.apply(rec, &fx.list, pos);
             assert_eq!(t.applied.record_result, R::Duplicate, "{}", rec.record_id());
             assert!(t.applied.actions.is_empty());
             assert!(t.applied.effects.iter().all(|e| e.result == R::Duplicate));
@@ -4878,7 +4450,7 @@ mod control_state_tests {
                 device_id: "phone".into(),
             },
         );
-        let t = state.apply(&by_phone, &fx.list, at(A, 3), 0);
+        let t = state.apply(&by_phone, &fx.list, at(A, 3));
         assert_eq!(
             (t.applied.record_result, t.applied.evidence, t.applied.why),
             (
@@ -4891,7 +4463,7 @@ mod control_state_tests {
         );
         assert_eq!(t.next, state);
         assert_eq!(
-            state.adopt(&first, &fx.list, at(A, 1), 0),
+            state.adopt(&first, &fx.list, at(A, 1)),
             dup(&[E::Revocation])
         );
     }
@@ -4902,17 +4474,17 @@ mod control_state_tests {
     fn held_with_its_release_evicted(fx: &Fx) -> ControlState {
         let mut state = fx.state();
         let s2 = |n: u32, action: ControlAction| fx.svc(n, "svc-2", "svc-2", action, A);
-        state.adopt(&s2(2, C::Cover), &fx.list, at(A, 1), 0);
+        state.adopt(&s2(2, C::Cover), &fx.list, at(A, 1));
         assert_eq!(
-            state.adopt(&s2(3, C::Hold), &fx.list, at(A, 2), 0),
+            state.adopt(&s2(3, C::Hold), &fx.list, at(A, 2)),
             held("svc-2")
         );
         assert_eq!(
-            state.adopt(&s2(4, C::Release), &fx.list, at(A, 3), 0),
+            state.adopt(&s2(4, C::Release), &fx.list, at(A, 3)),
             released("svc-2")
         );
         assert_eq!(
-            state.adopt(&s2(5, C::Hold), &fx.list, at(A, 4), 0),
+            state.adopt(&s2(5, C::Hold), &fx.list, at(A, 4)),
             held("svc-2")
         );
         fill(&mut state, fx, 10..=263, C::Hold);
@@ -4938,7 +4510,7 @@ mod control_state_tests {
         let svc2 = service("svc-2");
         let release = fx.svc(4, "svc-2", "svc-2", C::Release, A);
         for pos in [at(A, 9), at(A, 3), None] {
-            let t = state.apply(&release, &fx.list, pos.clone(), 0);
+            let t = state.apply(&release, &fx.list, pos.clone());
             assert_eq!(
                 (t.applied.record_result, t.applied.evidence, t.applied.why),
                 (R::Refused, true, Some(Why::PossibleReplay)),
@@ -4948,10 +4520,10 @@ mod control_state_tests {
             assert_eq!(t.next, state);
         }
         assert_eq!(
-            state.adopt(&release, &fx.list, at(A, 9), 0),
+            state.adopt(&release, &fx.list, at(A, 9)),
             evidence(all(R::Refused, &[E::Release]))
         );
-        assert_eq!(state.standing(&svc2), standing(None, &[], true, Some(A)));
+        assert_eq!(state.standing(&svc2), standing(None, false, true, Some(A)));
     }
 
     /// A hold the state evicted, replayed after a release, holds again: no
@@ -4970,20 +4542,15 @@ mod control_state_tests {
         let hold = s2(3, C::Hold, A);
         let release = s2(4, C::Release, A);
         assert_eq!(
-            state
-                .adopt(&stale_cover, &fx.list, at(B, 1), 0)
-                .record_result,
+            state.adopt(&stale_cover, &fx.list, at(B, 1)).record_result,
             R::Applied
         );
         assert_eq!(
-            state.adopt(&cover, &fx.list, at(A, 1), 0).record_result,
+            state.adopt(&cover, &fx.list, at(A, 1)).record_result,
             R::Applied
         );
-        assert_eq!(state.adopt(&hold, &fx.list, at(A, 2), 0), held("svc-2"));
-        assert_eq!(
-            state.adopt(&release, &fx.list, at(A, 3), 0),
-            released("svc-2")
-        );
+        assert_eq!(state.adopt(&hold, &fx.list, at(A, 2)), held("svc-2"));
+        assert_eq!(state.adopt(&release, &fx.list, at(A, 3)), released("svc-2"));
         // Duplicate releases (nothing held) until the three are evicted.
         fill(&mut state, &fx, 10..=264, C::Release);
         let ids = ids_of(&state, &svc2);
@@ -4997,7 +4564,7 @@ mod control_state_tests {
             (&release, at(A, 3)),
             (&release, at(A, 9)),
         ] {
-            let t = state.apply(rec, &fx.list, pos, 0);
+            let t = state.apply(rec, &fx.list, pos);
             assert_eq!(
                 (t.applied.record_result, t.applied.evidence, t.applied.why),
                 (R::Refused, true, Some(Why::PossibleReplay)),
@@ -5010,13 +4577,13 @@ mod control_state_tests {
         // The hold, at its own position, at a fresh one or at none: it
         // holds again, never refused as a replay.
         for pos in [at(A, 2), at(A, 9), None] {
-            let t = state.apply(&hold, &fx.list, pos.clone(), 0);
+            let t = state.apply(&hold, &fx.list, pos.clone());
             assert_eq!(t.applied, held("svc-2"), "{pos:?}");
         }
-        assert_eq!(state.adopt(&hold, &fx.list, at(A, 2), 0), held("svc-2"));
-        assert_eq!(state.standing(&svc2), standing(None, &[], true, Some(A)));
+        assert_eq!(state.adopt(&hold, &fx.list, at(A, 2)), held("svc-2"));
+        assert_eq!(state.standing(&svc2), standing(None, false, true, Some(A)));
         // Counted again: a duplicate now.
-        assert_eq!(state.adopt(&hold, &fx.list, None, 0), dup(&[E::Hold]));
+        assert_eq!(state.adopt(&hold, &fx.list, None), dup(&[E::Hold]));
 
         // Where nothing was evicted, the same hold is a duplicate.
         let mut kept = fx.state();
@@ -5026,9 +4593,9 @@ mod control_state_tests {
             (&hold, at(A, 2)),
             (&release, at(A, 3)),
         ] {
-            kept.adopt(rec, &fx.list, pos, 0);
+            kept.adopt(rec, &fx.list, pos);
         }
-        assert_eq!(kept.adopt(&hold, &fx.list, at(A, 2), 0), dup(&[E::Hold]));
+        assert_eq!(kept.adopt(&hold, &fx.list, at(A, 2)), dup(&[E::Hold]));
         assert!(!kept.standing(&svc2).held);
     }
 
@@ -5047,18 +4614,18 @@ mod control_state_tests {
         // Released by A first, above the floor.
         let s2 = |n: u32, action: ControlAction| fx.svc(n, "svc-2", "svc-2", action, A);
         assert_eq!(
-            state.adopt(&s2(600, C::Release), &fx.list, at(A, 9), 0),
+            state.adopt(&s2(600, C::Release), &fx.list, at(A, 9)),
             released("svc-2")
         );
         // Station B, lagging: everything it signs is issued at the floor.
         let lagging =
             |n: u32, action: ControlAction| fx.svc_issued(n, "svc-2", action, B, floor - 1);
         assert_eq!(
-            state.adopt(&lagging(601, C::Hold), &fx.list, at(B, 1), 0),
+            state.adopt(&lagging(601, C::Hold), &fx.list, at(B, 1)),
             held("svc-2")
         );
         for (n, action, pos) in [(602, C::Cover, at(B, 2)), (603, C::Release, at(B, 3))] {
-            let t = state.apply(&lagging(n, action), &fx.list, pos, 0);
+            let t = state.apply(&lagging(n, action), &fx.list, pos);
             assert_eq!(
                 (t.applied.record_result, t.applied.evidence, t.applied.why),
                 (R::Refused, true, Some(Why::PossibleReplay)),
@@ -5067,7 +4634,7 @@ mod control_state_tests {
             );
             assert_eq!(t.next, state);
         }
-        assert_eq!(state.standing(&svc2), standing(None, &[], true, Some(A)));
+        assert_eq!(state.standing(&svc2), standing(None, false, true, Some(A)));
         // Once its clock passes the floor (which every eviction raises: read
         // it), its cover takes coverage and its release lifts the hold.
         let floor_now = |state: &ControlState| {
@@ -5080,8 +4647,7 @@ mod control_state_tests {
             state.adopt(
                 &fx.svc_issued(604, "svc-2", C::Cover, B, floor_now(&state) + 1),
                 &fx.list,
-                at(B, 4),
-                0
+                at(B, 4)
             ),
             out(
                 R::Applied,
@@ -5103,8 +4669,7 @@ mod control_state_tests {
             state.adopt(
                 &fx.svc_issued(606, "svc-2", C::Release, B, newest_hold + 1),
                 &fx.list,
-                at(B, 5),
-                0
+                at(B, 5)
             ),
             released("svc-2")
         );
@@ -5123,7 +4688,7 @@ mod control_state_tests {
         let floor = issued(4);
         let at_floor = fx.svc_issued(600, "svc-2", C::Release, A, floor);
         assert_eq!(
-            state.adopt(&at_floor, &fx.list, at(A, 9), 0),
+            state.adopt(&at_floor, &fx.list, at(A, 9)),
             evidence(all(R::Refused, &[E::Release]))
         );
         let just_above = fx.svc_issued(601, "svc-2", C::Release, A, floor + 1);
@@ -5136,16 +4701,16 @@ mod control_state_tests {
             hold_time(&state, &svc2).unwrap() + 1,
         );
         assert_eq!(
-            state.adopt(&after_the_holds, &fx.list, at(A, 9), 0),
+            state.adopt(&after_the_holds, &fx.list, at(A, 9)),
             released("svc-2")
         );
         let s2 = |n: u32, action: ControlAction| fx.svc(n, "svc-2", "svc-2", action, A);
         assert_eq!(
-            state.adopt(&s2(602, C::Hold), &fx.list, at(A, 10), 0),
+            state.adopt(&s2(602, C::Hold), &fx.list, at(A, 10)),
             held("svc-2")
         );
         assert_eq!(
-            state.adopt(&s2(603, C::Release), &fx.list, at(A, 11), 0),
+            state.adopt(&s2(603, C::Release), &fx.list, at(A, 11)),
             released("svc-2")
         );
         // Another Station's newer cover takes coverage.
@@ -5153,8 +4718,7 @@ mod control_state_tests {
             state.adopt(
                 &fx.svc(604, "svc-2", "svc-2", C::Cover, B),
                 &fx.list,
-                at(B, 1),
-                0
+                at(B, 1)
             ),
             out(
                 R::Applied,
@@ -5162,7 +4726,7 @@ mod control_state_tests {
                 vec![cover_action("svc-2", B)]
             )
         );
-        assert_eq!(state.standing(&svc2), standing(None, &[], false, Some(B)));
+        assert_eq!(state.standing(&svc2), standing(None, false, false, Some(B)));
     }
 
     /// The order a release follows keeps one feed per Station origin: a
@@ -5183,14 +4747,14 @@ mod control_state_tests {
         for k in 0..60 {
             let f = feed(k);
             let n = 3 * k + 1;
-            let covered = state.adopt(&s2(n, C::Cover, f), &fx.list, at(f, 1), 0);
+            let covered = state.adopt(&s2(n, C::Cover, f), &fx.list, at(f, 1));
             assert!(matches!(covered.record_result, R::Applied | R::Duplicate));
             assert_eq!(
-                state.adopt(&s2(n + 1, C::Hold, f), &fx.list, at(f, 2), 0),
+                state.adopt(&s2(n + 1, C::Hold, f), &fx.list, at(f, 2)),
                 held("svc-2")
             );
             assert_eq!(
-                state.adopt(&s2(n + 2, C::Release, f), &fx.list, at(f, 3), 0),
+                state.adopt(&s2(n + 2, C::Release, f), &fx.list, at(f, 3)),
                 released("svc-2")
             );
             let part = state.part(&svc2).unwrap();
@@ -5205,11 +4769,11 @@ mod control_state_tests {
         // origin's hold adds that origin's.
         let covering = feed(59);
         assert_eq!(
-            state.adopt(&s2(400, C::Hold, feed(58)), &fx.list, at(feed(58), 9), 0),
+            state.adopt(&s2(400, C::Hold, feed(58)), &fx.list, at(feed(58), 9)),
             held("svc-2")
         );
         assert_eq!(
-            state.adopt(&s2(401, C::Hold, B), &fx.list, at(B, 5), 0),
+            state.adopt(&s2(401, C::Hold, B), &fx.list, at(B, 5)),
             dup(&[E::Hold])
         );
         assert_eq!(
@@ -5219,11 +4783,11 @@ mod control_state_tests {
         // So the covering feed's release after its last hold or release
         // still applies; one before it is refused.
         assert_eq!(
-            state.adopt(&s2(402, C::Release, covering), &fx.list, at(covering, 3), 0),
+            state.adopt(&s2(402, C::Release, covering), &fx.list, at(covering, 3)),
             all(R::Refused, &[E::Release])
         );
         assert_eq!(
-            state.adopt(&s2(403, C::Release, covering), &fx.list, at(covering, 4), 0),
+            state.adopt(&s2(403, C::Release, covering), &fx.list, at(covering, 4)),
             released("svc-2")
         );
         assert_eq!(ControlState::from_json(&state.to_json()).unwrap(), state);
@@ -5252,13 +4816,12 @@ mod control_state_tests {
         let fx = Fx::new();
         let mut state = fx.state();
         let s1 = |n: u32, action: ControlAction| fx.svc(n, "svc-1", "svc-1", action, A);
-        state.adopt(&s1(1, C::Cover), &fx.list, at(A, 1), 0);
-        state.adopt(&s1(2, C::Hold), &fx.list, at(A, 2), 0);
+        state.adopt(&s1(1, C::Cover), &fx.list, at(A, 1));
+        state.adopt(&s1(2, C::Hold), &fx.list, at(A, 2));
         state.adopt(
             &fx.svc(3, "svc-2", "svc-2", revoke(true), A),
             &fx.list,
             at(A, 3),
-            0,
         );
         let parts = parts_of(&state);
         for (p, part) in &parts {
@@ -5325,49 +4888,42 @@ mod control_state_tests {
     /// are reported, never loaded (ruling T4e).
     #[test]
     fn a_mixed_store_keeps_the_current_lists_parts_and_reports_the_old() {
-        // The old list: svc-2 covered and held, host-a interrupted.
-        let mut old = Fx::new();
-        let r = old.revoke_host(false);
+        // The old list: svc-2 covered and held.
+        let old = Fx::new();
         let mut before = old.state();
         before.adopt(
             &old.svc(1, "svc-2", "svc-2", C::Cover, A),
             &old.list,
             at(A, 1),
-            0,
         );
         before.adopt(
             &old.svc(2, "svc-2", "svc-2", C::Hold, A),
             &old.list,
             at(A, 2),
-            0,
         );
-        before.adopt(&old.host(3, "mac", r), &old.list, None, old.list.head().seq);
         // The current list: svc-1 held, then revoked with its interrupt.
         let current = Fx::with_genesis_at(ACCOUNT, T0 + 1);
         let mut now = current.state();
         let s1 = |n: u32, action: ControlAction| current.svc(n, "svc-1", "svc-1", action, A);
         assert_eq!(
-            now.adopt(&s1(4, C::Hold), &current.list, at(A, 1), 0),
+            now.adopt(&s1(4, C::Hold), &current.list, at(A, 1)),
             held("svc-1")
         );
         assert_eq!(
-            now.adopt(&s1(5, revoke(true)), &current.list, at(A, 2), 0)
+            now.adopt(&s1(5, revoke(true)), &current.list, at(A, 2))
                 .record_result,
             R::Applied
         );
-        // The store: the current list's svc-1 beside the old svc-2 and host-a.
+        // The store: the current list's svc-1 beside the old svc-2.
         let mut store = parts_of(&before);
         store.extend(parts_of(&now));
         for order in [store.clone(), store.iter().rev().cloned().collect()] {
             let loaded = ControlState::from_parts(&current.list, order).unwrap();
             assert_eq!(loaded.state, now);
-            assert_eq!(
-                loaded.foreign,
-                vec!["host:host-a".to_string(), service("svc-2")]
-            );
+            assert_eq!(loaded.foreign, vec![service("svc-2")]);
             assert_eq!(
                 loaded.state.standing(&service("svc-1")),
-                standing(Some(rid(5)), &[rid(5)], true, None)
+                standing(Some(rid(5)), true, true, None)
             );
             assert_eq!(
                 loaded.state.standing(&service("svc-2")),
@@ -5384,12 +4940,7 @@ mod control_state_tests {
     fn a_damaged_part_of_the_current_list_still_fails() {
         let fx = Fx::new();
         let mut state = fx.state();
-        state.adopt(
-            &fx.svc(1, "svc-1", "svc-1", C::Hold, A),
-            &fx.list,
-            at(A, 1),
-            0,
-        );
+        state.adopt(&fx.svc(1, "svc-1", "svc-1", C::Hold, A), &fx.list, at(A, 1));
         let (p, part) = parts_of(&state).remove(0);
         let damaged = |edit: &dyn Fn(&mut Value)| {
             let mut part = part.clone();
@@ -5444,7 +4995,6 @@ mod control_state_tests {
             &other.svc(2, "svc-2", "svc-2", C::Hold, A),
             &other.list,
             at(A, 1),
-            0,
         );
         let mut mixed = parts_of(&theirs);
         assert_eq!(
@@ -5468,7 +5018,7 @@ mod control_state_tests {
         pos: Option<FeedPos>,
         want: Why,
     ) {
-        let t = state.apply(rec, list, pos.clone(), 0);
+        let t = state.apply(rec, list, pos.clone());
         assert_eq!(
             (t.applied.record_result, t.applied.evidence, t.applied.why),
             (R::Refused, false, Some(want)),
@@ -5533,17 +5083,17 @@ mod control_state_tests {
             Why::NotAfterHold,
         );
         assert_eq!(
-            state.adopt(&withheld, &fx.list, at(A, 5), 0),
+            state.adopt(&withheld, &fx.list, at(A, 5)),
             all(R::Refused, &[E::Release])
         );
         assert!(state.standing(&svc1).held);
         // The refused release took no position: one issued after the hold,
         // at the same position, lifts it.
         assert_eq!(
-            state.adopt(&s(7, C::Release), &fx.list, at(A, 5), 0),
+            state.adopt(&s(7, C::Release), &fx.list, at(A, 5)),
             released("svc-1")
         );
-        assert_eq!(state.standing(&svc1), standing(None, &[], false, Some(A)));
+        assert_eq!(state.standing(&svc1), standing(None, false, false, Some(A)));
         // The hold's time stays: a later release changes nothing of it.
         assert_eq!(hold_time(&state, &svc1), Some(issued(6)));
     }
@@ -5555,18 +5105,15 @@ mod control_state_tests {
         let fx = Fx::new();
         let mut state = fx.state();
         let s = |n: u32, action: ControlAction| fx.svc(n, "svc-1", "svc-1", action, A);
-        state.adopt(&s(1, C::Cover), &fx.list, at(A, 1), 0);
+        state.adopt(&s(1, C::Cover), &fx.list, at(A, 1));
         assert_eq!(
-            state.adopt(&s(2, C::Hold), &fx.list, at(A, 2), 0),
+            state.adopt(&s(2, C::Hold), &fx.list, at(A, 2)),
             held("svc-1")
         );
         let tie = fx.svc_issued(3, "svc-1", C::Release, A, issued(2));
         refused_for(&state, &fx.list, &tie, at(A, 3), Why::NotAfterHold);
         let after = fx.svc_issued(4, "svc-1", C::Release, A, issued(2) + 1);
-        assert_eq!(
-            state.adopt(&after, &fx.list, at(A, 3), 0),
-            released("svc-1")
-        );
+        assert_eq!(state.adopt(&after, &fx.list, at(A, 3)), released("svc-1"));
     }
 
     /// A newer hold while held is a duplicate, yet its time is kept (the
@@ -5579,25 +5126,22 @@ mod control_state_tests {
         let mut state = fx.state();
         let svc1 = service("svc-1");
         let s = |n: u32, action: ControlAction| fx.svc(n, "svc-1", "svc-1", action, A);
-        state.adopt(&s(1, C::Cover), &fx.list, at(A, 1), 0);
-        state.adopt(&s(2, C::Hold), &fx.list, at(A, 2), 0);
-        let newer = state.apply(&s(5, C::Hold), &fx.list, at(A, 3), 0);
+        state.adopt(&s(1, C::Cover), &fx.list, at(A, 1));
+        state.adopt(&s(2, C::Hold), &fx.list, at(A, 2));
+        let newer = state.apply(&s(5, C::Hold), &fx.list, at(A, 3));
         assert_eq!(newer.applied, dup(&[E::Hold]));
         assert_eq!(newer.touched(), vec![svc1.clone()]);
-        state.adopt(&s(5, C::Hold), &fx.list, at(A, 3), 0);
+        state.adopt(&s(5, C::Hold), &fx.list, at(A, 3));
         assert_eq!(hold_time(&state, &svc1), Some(issued(5)));
         // A record id already counted, re-served: nothing changes.
         assert!(
             state
-                .apply(&s(5, C::Hold), &fx.list, at(A, 3), 0)
+                .apply(&s(5, C::Hold), &fx.list, at(A, 3))
                 .touched()
                 .is_empty()
         );
         // An older hold, delivered late: a duplicate, the time stays.
-        assert_eq!(
-            state.adopt(&s(3, C::Hold), &fx.list, None, 0),
-            dup(&[E::Hold])
-        );
+        assert_eq!(state.adopt(&s(3, C::Hold), &fx.list, None), dup(&[E::Hold]));
         assert_eq!(hold_time(&state, &svc1), Some(issued(5)));
         refused_for(
             &state,
@@ -5607,13 +5151,13 @@ mod control_state_tests {
             Why::NotAfterHold,
         );
         assert_eq!(
-            state.adopt(&s(6, C::Release), &fx.list, at(A, 4), 0),
+            state.adopt(&s(6, C::Release), &fx.list, at(A, 4)),
             released("svc-1")
         );
     }
 
     /// Every verified hold counts, wherever it was read: from a feed that
-    /// doesn't cover the principal, over a channel (no position), and one
+    /// doesn't cover the principal, at no position, and one
     /// under a counted record id (evidence, still applied as a stop).
     #[test]
     fn a_hold_from_another_feed_with_no_position_or_a_colliding_id_protects() {
@@ -5622,10 +5166,10 @@ mod control_state_tests {
         let svc1 = service("svc-1");
         let a = |n: u32, action: ControlAction| fx.svc(n, "svc-1", "svc-1", action, A);
         let b = |n: u32, action: ControlAction| fx.svc(n, "svc-1", "svc-1", action, B);
-        state.adopt(&a(1, C::Cover), &fx.list, at(A, 1), 0);
+        state.adopt(&a(1, C::Cover), &fx.list, at(A, 1));
         // Station B covers nothing here: its hold applies all the same.
         assert_eq!(
-            state.adopt(&b(5, C::Hold), &fx.list, at(B, 1), 0),
+            state.adopt(&b(5, C::Hold), &fx.list, at(B, 1)),
             held("svc-1")
         );
         refused_for(
@@ -5635,11 +5179,8 @@ mod control_state_tests {
             at(A, 2),
             Why::NotAfterHold,
         );
-        // A hold over a channel, read at no position.
-        assert_eq!(
-            state.adopt(&a(8, C::Hold), &fx.list, None, 0),
-            dup(&[E::Hold])
-        );
+        // A hold read at no position.
+        assert_eq!(state.adopt(&a(8, C::Hold), &fx.list, None), dup(&[E::Hold]));
         assert_eq!(hold_time(&state, &svc1), Some(issued(8)));
         refused_for(
             &state,
@@ -5654,7 +5195,7 @@ mod control_state_tests {
         colliding.record_id = rid(1);
         let colliding = fx.sign(&colliding, "svc-1");
         assert_eq!(
-            state.adopt(&colliding, &fx.list, at(A, 2), 0),
+            state.adopt(&colliding, &fx.list, at(A, 2)),
             evidence(dup(&[E::Hold]))
         );
         assert_eq!(hold_time(&state, &svc1), Some(issued(10)));
@@ -5666,7 +5207,7 @@ mod control_state_tests {
             Why::NotAfterHold,
         );
         assert_eq!(
-            state.adopt(&a(11, C::Release), &fx.list, at(A, 3), 0),
+            state.adopt(&a(11, C::Release), &fx.list, at(A, 3)),
             released("svc-1")
         );
     }
@@ -5685,9 +5226,9 @@ mod control_state_tests {
         // the newest hold): its id none the fill counts.
         let release =
             |n: u32, feed: Feed, at: u32| fx.svc_issued(n, "svc-2", C::Release, feed, issued(at));
-        state.adopt(&s2(1, C::Cover, A), &fx.list, at(A, 1), 0);
+        state.adopt(&s2(1, C::Cover, A), &fx.list, at(A, 1));
         assert_eq!(
-            state.adopt(&s2(2, C::Hold, A), &fx.list, at(A, 2), 0),
+            state.adopt(&s2(2, C::Hold, A), &fx.list, at(A, 2)),
             held("svc-2")
         );
         // Newer holds at no position, duplicates, until the first hold is
@@ -5707,7 +5248,7 @@ mod control_state_tests {
         // A reset: the newer cover moves the order to the new feed.
         assert_eq!(
             state
-                .adopt(&s2(400, C::Cover, A2), &fx.list, at(A2, 1), 0)
+                .adopt(&s2(400, C::Cover, A2), &fx.list, at(A2, 1))
                 .actions,
             vec![cover_action("svc-2", A2)]
         );
@@ -5721,7 +5262,7 @@ mod control_state_tests {
         // Another Station takes the coverage over.
         assert_eq!(
             state
-                .adopt(&s2(401, C::Cover, B), &fx.list, at(B, 1), 0)
+                .adopt(&s2(401, C::Cover, B), &fx.list, at(B, 1))
                 .actions,
             vec![cover_action("svc-2", B)]
         );
@@ -5749,7 +5290,7 @@ mod control_state_tests {
             );
         }
         assert_eq!(
-            state.adopt(&s2(500, C::Release, B), &fx.list, at(B, 2), 0),
+            state.adopt(&s2(500, C::Release, B), &fx.list, at(B, 2)),
             released("svc-2")
         );
     }
@@ -5762,9 +5303,9 @@ mod control_state_tests {
         let mut state = fx.state();
         let svc1 = service("svc-1");
         let s = |n: u32, action: ControlAction| fx.svc(n, "svc-1", "svc-1", action, A);
-        state.adopt(&s(1, C::Cover), &fx.list, at(A, 1), 0);
-        state.adopt(&s(2, C::Hold), &fx.list, at(A, 2), 0);
-        state.adopt(&s(3, revoke(false)), &fx.list, at(A, 3), 0);
+        state.adopt(&s(1, C::Cover), &fx.list, at(A, 1));
+        state.adopt(&s(2, C::Hold), &fx.list, at(A, 2));
+        state.adopt(&s(3, revoke(false)), &fx.list, at(A, 3));
         refused_for(
             &state,
             &fx.list,
@@ -5772,18 +5313,18 @@ mod control_state_tests {
             at(A, 4),
             Why::AfterRevoke,
         );
-        let later = state.apply(&s(11, C::Hold), &fx.list, at(A, 4), 0);
+        let later = state.apply(&s(11, C::Hold), &fx.list, at(A, 4));
         assert_eq!(later.applied, dup(&[E::Hold]));
-        state.adopt(&s(11, C::Hold), &fx.list, at(A, 4), 0);
+        state.adopt(&s(11, C::Hold), &fx.list, at(A, 4));
         assert_eq!(hold_time(&state, &svc1), Some(issued(2)));
         assert_eq!(
             state.standing(&svc1),
-            standing(Some(rid(3)), &[], true, Some(A))
+            standing(Some(rid(3)), false, true, Some(A))
         );
     }
 
-    /// The hold's time in a stored part: a service part keeps it once a
-    /// hold was verified, never a host principal's. A part without it is
+    /// The hold's time in a stored part: a part keeps it once a hold was
+    /// verified. A part without it is
     /// read as "no hold's time known" only while it holds nothing (every
     /// hold a later release could lift is then verified after the load,
     /// and so recorded); a held part without it is damage.
@@ -5793,11 +5334,11 @@ mod control_state_tests {
         let mut state = fx.state();
         let svc1 = service("svc-1");
         let s = |n: u32, action: ControlAction| fx.svc(n, "svc-1", "svc-1", action, A);
-        state.adopt(&s(1, C::Cover), &fx.list, at(A, 1), 0);
-        state.adopt(&s(5, C::Hold), &fx.list, at(A, 2), 0);
+        state.adopt(&s(1, C::Cover), &fx.list, at(A, 1));
+        state.adopt(&s(5, C::Hold), &fx.list, at(A, 2));
         let held_part = state.part(&svc1).unwrap();
         assert_eq!(held_part["hold_issued_at"], json!(issued(5)));
-        state.adopt(&s(6, C::Release), &fx.list, at(A, 3), 0);
+        state.adopt(&s(6, C::Release), &fx.list, at(A, 3));
         let free_part = state.part(&svc1).unwrap();
         assert_eq!(free_part["held"], json!(false));
         let load = |part: Value| ControlState::from_parts(&fx.list, vec![(svc1.clone(), part)]);
@@ -5809,11 +5350,11 @@ mod control_state_tests {
         let mut unknown = load(without(free_part.clone())).unwrap().state;
         assert_eq!(hold_time(&unknown, &svc1), None);
         assert_eq!(
-            unknown.adopt(&s(3, C::Hold), &fx.list, at(A, 4), 0),
+            unknown.adopt(&s(3, C::Hold), &fx.list, at(A, 4)),
             held("svc-1")
         );
         assert_eq!(
-            unknown.adopt(&s(4, C::Release), &fx.list, at(A, 5), 0),
+            unknown.adopt(&s(4, C::Release), &fx.list, at(A, 5)),
             released("svc-1")
         );
         // Held: damage, never "no time known".
@@ -5833,14 +5374,6 @@ mod control_state_tests {
             part["hold_issued_at"] = bad.clone();
             assert!(load(part).is_err(), "{bad}");
         }
-        // Never on a host principal's part.
-        let mut fx = Fx::new();
-        let r = fx.revoke_host(false);
-        let mut host = fx.state();
-        host.adopt(&fx.host(7, "mac", r), &fx.list, None, r);
-        let mut part = host.part("host:host-a").unwrap();
-        part["hold_issued_at"] = json!(issued(5));
-        assert!(ControlState::from_parts(&fx.list, vec![("host:host-a".into(), part)]).is_err());
     }
 
     /// O5: each effect result says why it isn't in force (the record's
@@ -5853,7 +5386,7 @@ mod control_state_tests {
         let mut state = fx.state();
         let s = |n: u32, action: ControlAction| fx.svc(n, "svc-1", "svc-1", action, A);
         let effect = |rec: &ControlRecord, pos, state: &ControlState| {
-            state.apply(rec, &fx.list, pos, 0).applied.effects
+            state.apply(rec, &fx.list, pos).applied.effects
         };
         let why = |kind, result, why| EffectResult {
             effect: kind,
@@ -5875,8 +5408,8 @@ mod control_state_tests {
                 why(E::Interrupt, R::Refused, Why::Refused(F::BadSignature)),
             ]
         );
-        state.adopt(&s(3, C::Cover), &fx.list, at(A, 1), 0);
-        state.adopt(&s(5, C::Hold), &fx.list, at(A, 2), 0);
+        state.adopt(&s(3, C::Cover), &fx.list, at(A, 1));
+        state.adopt(&s(5, C::Hold), &fx.list, at(A, 2));
         assert_eq!(
             effect(&s(4, C::Release), at(A, 3), &state),
             vec![why(E::Release, R::Refused, Why::NotAfterHold)]
@@ -5884,7 +5417,7 @@ mod control_state_tests {
         // A hold under the cover's id: evidence, a duplicate, no reason.
         let mut colliding = fx.service_body(6, "svc-1", "svc-1", C::Hold, A);
         colliding.record_id = rid(3);
-        let t = state.apply(&fx.sign(&colliding, "svc-1"), &fx.list, at(A, 3), 0);
+        let t = state.apply(&fx.sign(&colliding, "svc-1"), &fx.list, at(A, 3));
         assert_eq!(t.applied.why, Some(Why::Collision));
         assert_eq!(
             t.applied.effects,

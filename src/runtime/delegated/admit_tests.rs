@@ -1,8 +1,8 @@
 // Admission of host senders' mail on the receiving host, in the bridge
 // (design II.4.2 step 7, II.4.4, II.6, II.7; host-work-v1 §11.5): the
 // sending host's rig turned round (`sp_host`: host B has an encryption key,
-// project `build` lists this host and B with a task's ops, and route `rh`
-// consents to `project:build`); B's objects reach the inbox through this
+// and project `build` lists this host and B with messaging on); B's
+// objects reach the inbox through this
 // host's mailbox, or are written there as the mailbox writes them; then
 // admission (`admit_mail`) and the statuses owed (`mail_statuses`). B's
 // statuses are opened with B's key and the shared core. Every name here
@@ -313,7 +313,6 @@ fn ad_gate_for(rig: &LocalRig, host_id: &str) -> bool {
     rig.bridge.start_view().gates.open_for(
         &DelegatedSender::Host {
             host_id: host_id.into(),
-            generation: 1,
             epoch: 1,
         },
         Some(ORIGIN),
@@ -359,8 +358,8 @@ fn ad_one_state(rig: &LocalRig, message: &Message) -> (WorkState, String) {
 
 /// A request to this host's agents (`atem:host`) through the mailbox
 /// becomes one task, delegated as host B's (its admission recorded from
-/// B's permit through `rh`), the message's record and its status, all in
-/// one commit (read by another connection) with the inbox row gone; the
+/// B's membership epoch, through the first route its session matches), the
+/// message's record and its status, all in one commit (read by another connection) with the inbox row gone; the
 /// status is a `resolved` receipt naming the selector task id (§11.5's
 /// derivation, checked against the shared vector) and put until stored.
 /// Until it is admitted, its row holds B's task starts only; admitted, with
@@ -420,13 +419,13 @@ fn a_request_is_admitted_with_its_status_in_one_commit() {
         assert_eq!((tasks, inbox, statuses), (1, 0, 1));
         let task = &ad_tasks(&rig, &message)[0];
         assert_eq!(task.principal, "host:host-b");
-        assert_eq!(task.route_id, "rh");
+        assert_eq!(task.route_id, "r");
         assert_eq!(task.status.state, WorkState::Queued);
         assert_eq!(task.task.target.session_id, rig.sid.as_str());
         let admission = task.delegated.as_ref().expect("delegated");
         assert_eq!(admission.principal, "host:host-b");
-        let grant = admission.host.as_ref().unwrap();
-        assert_eq!(grant.consent, "project:build");
+        let epoch = host.s.log.log.host_membership_epoch("host-b").unwrap();
+        assert_eq!(admission.host_admitted(), Some(("host-b", epoch)));
         let expected = atem_client::session::select::selector_task_id(
             &message.message_id,
             &message.recipients[0].recipient_id,
@@ -454,11 +453,11 @@ fn a_request_is_admitted_with_its_status_in_one_commit() {
     });
 }
 
-/// §11.5 "Status forms": a selector matching no agent of a consenting
-/// route is `no_match`; with no project B shares granting a task's ops, a
-/// `select` is `refused{forbidden}` while a host notice (`message` alone)
-/// is `stored`; an agent recipient on a route that doesn't consent to B is
-/// `refused{forbidden}`. Nothing is queued for any of them.
+/// §11.5 "Status forms": a selector matching no agent is `no_match`; an
+/// agent recipient through a route that isn't at the revision it names is
+/// `refused{forbidden}`; once no project with `messaging` holds B and this
+/// host, a `select` and a host notice are `refused{forbidden}`. Nothing is
+/// queued for any of them.
 #[test]
 fn select_resolves_to_no_match_or_forbidden() {
     local_test(async |root| {
@@ -470,11 +469,11 @@ fn select_resolves_to_no_match_or_forbidden() {
         ad_admit(&mut rig);
         let receipts = ad_receipts(&rig, &none);
         assert_eq!(receipts[0].delivery, Delivery::NoMatch {});
-        // An agent recipient on route `r` (it consents to `local` only).
+        // An agent recipient through `rh` at a revision it isn't at.
         let host_target = ad_here(&rig);
         let agent = Destination::Agent {
-            route_id: "r".into(),
-            route_revision: 1,
+            route_id: "rh".into(),
+            route_revision: 9,
             target: wire::Target {
                 account_id: host_target.account_id.clone(),
                 atem_device_id: host_target.atem_device_id.clone(),
@@ -483,35 +482,33 @@ fn select_resolves_to_no_match_or_forbidden() {
                 process_gen: rig.sessions[&rig.sid].process_gen.clone(),
             },
         };
-        let not_consented = ad_message(&rig, vec![agent]);
-        ad_inbox_request(&rig, &not_consented);
+        let stale_route = ad_message(&rig, vec![agent]);
+        ad_inbox_request(&rig, &stale_route);
         ad_admit(&mut rig);
         assert_eq!(
-            ad_receipts(&rig, &not_consented)[0].delivery,
+            ad_receipts(&rig, &stale_route)[0].delivery,
             Delivery::Refused {
                 code: "forbidden".into()
             }
         );
-        // The project narrowed to `message`: no task's ops.
-        sign_and_carry(
-            &mut rig,
-            &mut host.s,
-            project_set("build", ["host", "host-b"], [ProjectOp::Message], 0).unwrap(),
-        );
+        // The project's messaging turned off: nothing from B is taken.
+        sign_and_carry(&mut rig, &mut host.s, hs_muted());
         rig.bridge.sync_list_view();
         mb_tick(&mut rig, &mut host, 0);
-        let narrowed = ad_message(&rig, vec![ad_select(&["atem:host"], 4), Destination::Host]);
-        ad_inbox_request(&rig, &narrowed);
+        let muted = ad_message(&rig, vec![ad_select(&["atem:host"], 4), Destination::Host]);
+        ad_inbox_request(&rig, &muted);
         ad_admit(&mut rig);
-        let receipts = ad_receipts(&rig, &narrowed);
-        assert_eq!(
-            receipts[0].delivery,
-            Delivery::Refused {
-                code: "forbidden".into()
-            }
-        );
-        assert_eq!(receipts[1].delivery, Delivery::Stored {});
-        for m in [&none, &not_consented, &narrowed] {
+        let receipts = ad_receipts(&rig, &muted);
+        for receipt in &receipts {
+            assert_eq!(
+                receipt.delivery,
+                Delivery::Refused {
+                    code: "forbidden".into()
+                }
+            );
+        }
+        assert_eq!(receipts.len(), 2);
+        for m in [&none, &stale_route, &muted] {
             assert!(ad_tasks(&rig, m).is_empty());
         }
         assert_eq!(ad_inbox_rows(&rig), 0);
@@ -519,33 +516,14 @@ fn select_resolves_to_no_match_or_forbidden() {
 }
 
 /// A message starts no agent: one carrying `launch` on the wire, to a
-/// route with no agent that consents to B, with a project granting `launch`
-/// and `launch = "on_message"` still in its file, is handled as one without
-/// it: `no_match`, nothing launched, nothing queued.
+/// route with no agent and `launch = "on_message"` still in its file, is
+/// handled as one without it: `no_match`, nothing launched, nothing queued.
 #[test]
 fn a_message_carrying_launch_to_a_route_with_no_agent_starts_nothing() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        sign_and_carry(
-            &mut rig,
-            &mut host.s,
-            project_set(
-                "build",
-                ["host", "host-b"],
-                [
-                    ProjectOp::Launch,
-                    ProjectOp::Message,
-                    ProjectOp::Notify,
-                    ProjectOp::Prompt,
-                ],
-                0,
-            )
-            .unwrap(),
-        );
-        rig.bridge.sync_list_view();
-        mb_tick(&mut rig, &mut host, 0);
+        sp_host(&mut rig, root, &os);
         std::fs::create_dir_all(root.join("empty")).unwrap();
         let mut route = rig.bridge.work.config.route("rh").unwrap().clone();
         route.id = "empty".into();
@@ -907,11 +885,13 @@ fn the_limits_refuse_a_request_busy() {
 /// status. One that isn't reached is also answered by its own object id
 /// (ruling R48), so the sending host stops resending it: `busy` when its
 /// task's state doesn't allow it (running), `forbidden` when B has no
-/// authority over the task now (B revoked, or the task admitted before a
-/// revoke and a readmit: the owner's alone). Another sender's stop changes
-/// nothing and gets no status.
+/// authority over the task now (the task admitted before B's removal and
+/// re-add: the owner's alone). A removed B's stop reaches nothing and gets
+/// no answer (it has no key). Another sender's stop changes nothing and
+/// gets no status.
 #[test]
 fn a_cancel_reaches_only_the_senders_current_tasks() {
+    use crate::session_protocol::membership::r9log::secret;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
@@ -967,32 +947,29 @@ fn a_cancel_reaches_only_the_senders_current_tasks() {
         assert_eq!(ad_inbox_rows(&rig), 0);
         assert_eq!(ad_statuses(&rig).len(), statuses);
         assert_eq!(ad_tasks(&rig, &message)[0].status.state, WorkState::Queued);
-        // B revoked (not readmitted): its cancel isn't reached, `forbidden`
+        // B removed: its cancel reaches nothing, and nothing is answered
         // (the device list's own effects, which would cancel the queued
         // task, don't run here).
         let (queued, queued_task) = admitted(&mut rig);
-        sign_and_carry(
-            &mut rig,
-            &mut host.s,
-            host_sender_revoke("host-b", false, 0).unwrap(),
-        );
+        sign_and_carry(&mut rig, &mut host.s, hs_remove_host());
         rig.bridge.sync_list_view();
-        let stop = ad_inbox_cancel(&rig, &queued_task.task.task_id, expires);
+        let statuses = ad_statuses(&rig).len();
+        ad_inbox_cancel(&rig, &queued_task.task.task_id, expires);
         ad_admit(&mut rig);
-        assert_eq!(ad_one_state(&rig, &queued).0, WorkState::Queued);
-        refused(&rig, &stop, "forbidden");
-        // Readmitted: tasks admitted before the revoke are the owner's
-        // alone, `forbidden`.
-        sign_and_carry(
-            &mut rig,
-            &mut host.s,
-            host_sender_readmit("host-b", 0).unwrap(),
-        );
+        assert_eq!(ad_inbox_rows(&rig), 0);
+        assert_eq!(ad_tasks(&rig, &queued)[0].status.state, WorkState::Queued);
+        assert_eq!(ad_statuses(&rig).len(), statuses);
+        // Added again, in the project again: tasks admitted before the
+        // removal are the owner's alone, `forbidden`.
+        let entry = host.s.log.add_host("host-b", 2, &secret("host b"));
+        carry(&mut rig, &host.s.log, entry);
+        sp_b_key(&mut rig, &mut host, 2);
+        sign_and_carry(&mut rig, &mut host.s, hs_joined());
         rig.bridge.sync_list_view();
         mb_tick(&mut rig, &mut host, 0);
         let cancel = ad_inbox_cancel(&rig, &queued_task.task.task_id, expires);
         ad_admit(&mut rig);
-        assert_eq!(ad_one_state(&rig, &queued).0, WorkState::Queued);
+        assert_eq!(ad_tasks(&rig, &queued)[0].status.state, WorkState::Queued);
         refused(&rig, &cancel, "forbidden");
         assert_eq!(ad_inbox_rows(&rig), 0);
     });
@@ -1242,7 +1219,7 @@ fn a_stop_before_its_request_is_kept_and_applied_at_admission() {
 }
 
 /// Host C added to the list (B's rig, `sp_host`), and to project `build`
-/// with this host and B, a task's ops: a second host sender.
+/// with this host and B: a second host sender.
 fn ad_with_host_c(rig: &mut LocalRig, host: &mut MbHost) {
     use crate::session_protocol::membership::r9log::secret;
     let entry = host.s.log.add_host("host-c", 1, &secret("host c"));
@@ -1250,7 +1227,7 @@ fn ad_with_host_c(rig: &mut LocalRig, host: &mut MbHost) {
     sign_and_carry(
         rig,
         &mut host.s,
-        project_set("build", ["host", "host-b", "host-c"], task_ops(), 0).unwrap(),
+        hs_build("build", &["host", "host-b", "host-c"], true),
     );
     mb_tick(rig, host, 0);
 }
@@ -1267,13 +1244,8 @@ fn ad_task_of(
 ) -> String {
     let id = phone_task(rig, &s.phone, prompt, expires_at);
     let list = rig.bridge.membership.as_ref().unwrap().membership();
-    let route = rig.bridge.work.config.route("rh").unwrap().clone();
-    let sender = HostSender {
-        host_id,
-        admitted: None,
-    };
-    let permit = host_sender_permits(list, "host", &sender, &route, HostOp::Task).unwrap();
-    let admission = Admission::for_host(list, host_id, &permit, "rh", 1).unwrap();
+    let epoch = host_sender_permits(list, "host", host_id, None).unwrap();
+    let admission = Admission::for_host(list, host_id, epoch, "rh", 1).unwrap();
     let store = rig.bridge.work.store.as_ref().unwrap();
     let mut r = store.work(&id).unwrap().unwrap();
     r.principal = format!("host:{host_id}");
@@ -1624,15 +1596,12 @@ fn a_status_is_owed_at_each_change_and_supersedes_the_unstored_one() {
         let put = sp_out(&mut rig);
         assert_eq!(put.len(), 1);
         sp_stored(&mut rig, &put[0]);
-        // A device-list narrowing fails an unstarted task: owed, sent.
+        // The project's messaging turned off fails an unstarted task:
+        // owed, sent.
         let queued = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
         ad_inbox_request(&rig, &queued);
         ad_admit(&mut rig);
-        sign_and_carry(
-            &mut rig,
-            &mut host.s,
-            project_set("build", ["host", "host-b"], [ProjectOp::Message], 0).unwrap(),
-        );
+        sign_and_carry(&mut rig, &mut host.s, hs_muted());
         rig.bridge.sync_list_view();
         rig.bridge.host_senders_pass();
         assert_eq!(owed(&rig), 1);
@@ -1646,11 +1615,7 @@ fn a_status_is_owed_at_each_change_and_supersedes_the_unstored_one() {
         // A task awaiting its result at its deadline expires (`settle_due`):
         // owed, sent.
         let late = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        sign_and_carry(
-            &mut rig,
-            &mut host.s,
-            project_set("build", ["host", "host-b"], task_ops(), 0).unwrap(),
-        );
+        sign_and_carry(&mut rig, &mut host.s, hs_joined());
         rig.bridge.sync_list_view();
         ad_inbox_request(&rig, &late);
         ad_admit(&mut rig);
@@ -1927,7 +1892,7 @@ fn admission_failure_counts_go_with_the_store() {
 
 /// Ruling R46 (design II.8: a sender's cancel reaches every unstarted
 /// task): B's cancel of its task whose attempt waits `accepted` behind a
-/// running turn withdraws the attempt, as a revoke does, after the
+/// running turn withdraws the attempt, as a removal does, after the
 /// admission's commit; the task ends `cancelled`, `cancelled before
 /// submission`, and never runs. Its cancel of the running task isn't
 /// reached (`busy`).
@@ -2295,13 +2260,13 @@ fn a_reread_of_an_admitted_request_owes_no_status() {
     });
 }
 
-/// Review L5 (design II.7, "Interactions after a readmit"): an early stop
-/// is bound to its sender's authorization generation and membership epoch
-/// when it was kept. B revoked and readmitted since, its cancel kept before
-/// no longer applies: the task its request makes after the readmit queues,
-/// and the cancel is answered `forbidden` by its own id (review N3).
+/// Review L5: an early stop is bound to its sender's membership epoch when
+/// it was kept. B removed and added again since, its cancel kept before no
+/// longer applies: the task its request makes after the re-add queues, and
+/// the cancel is answered `forbidden` by its own id (review N3).
 #[test]
-fn an_early_stop_kept_before_a_readmit_no_longer_applies() {
+fn an_early_stop_kept_before_a_removal_and_a_re_add_no_longer_applies() {
+    use crate::session_protocol::membership::r9log::secret;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
@@ -2330,12 +2295,11 @@ fn an_early_stop_kept_before_a_readmit_no_longer_applies() {
                 .len(),
             1
         );
-        for action in [
-            host_sender_revoke("host-b", false, 0).unwrap(),
-            host_sender_readmit("host-b", 0).unwrap(),
-        ] {
-            sign_and_carry(&mut rig, &mut host.s, action);
-        }
+        sign_and_carry(&mut rig, &mut host.s, hs_remove_host());
+        let entry = host.s.log.add_host("host-b", 2, &secret("host b"));
+        carry(&mut rig, &host.s.log, entry);
+        sp_b_key(&mut rig, &mut host, 2);
+        sign_and_carry(&mut rig, &mut host.s, hs_joined());
         rig.bridge.sync_list_view();
         ad_inbox_request(&rig, &message);
         ad_admit(&mut rig);

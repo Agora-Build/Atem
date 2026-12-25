@@ -10,20 +10,40 @@ hashes, key derivations, every Ed25519 and P-256 signature (P-256 as
 64-byte r||s, low S required), a host's `enc_sig` included, and the sealed
 parts of the push hints and of the envelopes and results between hosts
 (RFC 9180 base mode, written here: opened, and sealed again from the
-ephemeral to the same bytes). It derives no verifier's verdict, but for
+ephemeral to the same bytes).
+
+It derives the device list's verdicts with a verifier of version 3 written
+here (`DeviceList`, from R9.2 to R9.5 and designs/projects.md), which the
+checkers of the control records, of the host and native envelopes and of
+the re-signed copies read their lists with too. On
+`r9-vectors-membership-log`: every entry's verdict (valid with the state
+the list derives after it, deferred on a pending record, held with its
+unknown action, or refused with its reason) over the fourteen actions; a
+project's rules among them (designs/projects.md §2: `project_set` and
+`project_remove`, the project's id, name, address and hosts, its
+`messaging` and `repos_hash`, an id removed never set again), a host's
+machine proof on its `add_host` (§1: `secure_enclave`, `tpm2` or
+`fingerprint`), a service scope's project ids (§7), and the hold (§8: an
+entry of an action the verifier doesn't know, by a manager in effect at
+the head, holds the list there); and the address an app gives each named
+project (`addresses`). On `r9-vectors-required-verifier`: the device
+check's requirement for each unsigned entry body, or its refusal
+(designs/projects.md §9). On
 `r9-vectors-held-tail` (a pairing's list held behind a pending
-`recovery_add`, #234 item 2), whose every chain's stop, held tail's
-verdict, decision and preview head, refusal and carriage outcome it derives
-with a model of R9.5's standing written here (`HeldModel`), and each hello
-refusal's next step (a waiting host's `busy` naming the recovery), and
-`r9-vectors-host-envelope`, whose every check's verdict and reason it
-derives from the bytes, and `r9-vectors-host-route`'s relay replies and
-`service_suspended` notices, read with
-readers written here from R9.7b and the delegated host-work design III.5,
-and its `removed` section, a removed host's proof (designs/projects.md
-section 10), every verdict derived by a model written here,
-the device list and the receiver (II.4.2's checks 1
-to 6 and II.4.4's, written here from host-work-v1 §11.5), and
+`recovery_add`, #234 item 2), every chain's stop, held tail's
+verdict, decision and preview head, refusal and carriage outcome, with a
+model of R9.5's standing written here (`HeldModel`), and each hello
+refusal's next step (a waiting host's `busy` naming the recovery, a held
+host's naming the unknown action). On `r9-vectors-host-route`, the relay
+replies and `service_suspended` notices, read with readers written here
+from R9.7b and the delegated host-work design III.5, and its `removed`
+section, a removed host's proof (designs/projects.md section 10), every
+verdict derived by a model written here. On
+`r9-vectors-host-envelope`, every check's verdict and reason from the
+bytes, the device list and the receiver (II.4.2's checks 1 to 6 and
+II.4.4's, written here from host-work-v1 §11.5; two hosts exchange mail
+only while a live project with `messaging` on lists both,
+designs/projects.md §6). And
 `r9-vectors-native-envelope`, a native member's sealed object for a host's
 native mailbox (designs/offline-tasks.md §1, host-work-v1 §11.5 "Native
 envelopes"), whose every check's verdict, reason and device, every claim,
@@ -49,10 +69,18 @@ binding proof (delegated host-work III.5 (b); its orders Atem's proposal,
 7209922243), Astation's three posted examples included (their digests and
 both signatures), and `r9-vectors-resigned-copy`, whose every copy check's
 code and detail, or copy, it derives from the bytes (host-work-v1 §11.1
-condition (c), Astation #114), each copy's verify_control verdict derived
-from the replayed chain (its `checks` only a cross-check). The other files' `expect` and each `reason` are checked
-by the Rust runner (`crates/atem-client/tests/vectors.rs`) and the binding
-suites.
+condition (c), Astation #114), each record's parse and verify_control
+verdict derived on each of the file's chains. And
+`r9-vectors-host-work-control` (delegated host-work I.5.3 to I.5.5; a
+control record names a service, never a host): each record's parse, read
+or refused with its code, and its verify_control verdict on each of its
+chains (valid with its signer, pending or refused with its reason); each
+sequence step's verification on the step's list, the bound and O1's
+signed-time rule; and, from host-work-v1 §11.1 ("Resets"), the snapshot
+checker's answers and the stops in force of its `snapshots`, from those
+derived verdicts. The other per-effect results of its sequences, and the
+other files' `expect` and each `reason`, are checked by the Rust runner
+(`crates/atem-client/tests/vectors.rs`) and the binding suites.
 It also recomputes every Station report id of the acknowledgment fixtures
 (`r9-control-ack-*`, host-work-v1 §11.4): the known answers of the
 reference ledger's `report_id`, and derives their `expect_counts` (the
@@ -60,10 +88,7 @@ ledger's counts) and their reports (every report each step makes, in
 order, a final's `not_before` included, what the Station sends at each
 `expect_report`, and each `expect_start`: a revocation's start from the
 own revoke's `revoked_at_ms` or `issued_at`, lowered by every learned
-date) from the steps; from host-work-v1 §11.1 ("Resets"), the
-snapshot checker's answers and the stops in force of
-`r9-vectors-host-work-control`'s `snapshots` (each record's verdict taken
-from its `checks`, as the bound and O1 take each step's result); and, from host-work-v1 §4 and §11.2, the
+date) from the steps; and, from host-work-v1 §4 and §11.2, the
 verdicts of `host-work/requests-v1`'s requests that name a task (the
 owner's ops naming a host sender's selector task among them), of its `work`
 results (a completed status whose result names its task's own reply among
@@ -123,11 +148,11 @@ Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 Prints one line per case and exits non-zero on any mismatch. Each vectors
 file has its own checker in CHECKERS; a file without one isn't checked here
 yet (`crates/atem-client/tests/vectors.rs` runs every file or names its
-runner: `r9-vectors-required-verifier`, which holds no cryptographic value,
-runs in `crates/atem-client/tests/required_verifier.rs`).
+runner).
 """
 
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -153,6 +178,14 @@ MAX_BODY_BYTES = 4096
 
 class NotStrict(ValueError):
     pass
+
+
+class Refused(Exception):
+    """A reader's refusal, with the code it gives."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 
 def _no_duplicates(pairs):
@@ -416,7 +449,7 @@ KEY_LABELS = {
     "dev-desk/enc": "dev-desk enc",
     "recovery/R": "recovery kit R",
     "recovery-2/R": "recovery-kit-2",
-    # The delegated host-work actions (II.2.2, II.3.1, II.4.1).
+    # Hosts' later generations, a second host and the host encryption keys.
     "host-a-enc-1/enc": "host-a host_enc_key 1",
     "host-a-enc-2/enc": "host-a host_enc_key 2",
     "host-a-enc-3/enc": "host-a host_enc_key 3",
@@ -528,41 +561,904 @@ SET_PATHS = {
     ("scope", "sessions"),
     ("scope", "ops"),
     ("project", "hosts"),
-    ("project", "ops"),
 }
 SEQUENCE_PATHS = {("k_backup", "kids")}
+MAX_BACKUP_KIDS = 8
 
-# Signatures that must NOT verify with the key the chain names for their
-# signer: a corrupted signature, a body signed by another Ed25519 key, and a
-# recovery_add signed by the replaced recovery key (kit 1 after K7_current).
-BAD_SIGNATURES = {
-    "X8_badsig": "the signature is corrupted",
-    "R7_wrong_key": "signed by another Ed25519 key",
-    "R8_oldkit": "signed by the replaced recovery key",
+# A verifier of version 3 (R9.2 "How a verifier reports itself",
+# designs/projects.md §8): the fields every entry has, and each action it
+# knows with the fields of its own.
+VERIFIER_VERSION = 3
+ENTRY_FIELDS = ("type", "v", "account_id", "genesis_hash", "seq", "prev_hash", "action", "signer", "signed_at")
+ACTION_FIELDS = {
+    "genesis": ("member", "recovery_key"),
+    "add": ("member",),
+    "recovery_add": ("member",),
+    "remove": ("device_id",),
+    "set_roles": ("device_id", "roles", "scope", "expires_at"),
+    "add_host": ("host",),
+    "remove_host": ("host_id",),
+    "host_enc_key": ("host_id", "host_trust_gen", "enc_key", "enc_sig", "retire_previous"),
+    "set_recovery_key": ("recovery_key", "kit"),
+    "recovery_approve": ("target",),
+    "recovery_veto": ("target",),
+    "k_backup": ("k_backup",),
+    "project_set": ("project",),
+    "project_remove": ("project_id",),
 }
+KNOWN_ACTIONS = sorted(ACTION_FIELDS, key=str.encode)
+VERIFIER_ACTION = r"[a-z][a-z0-9_]{0,31}"
+
+ENTRY_ID = r"[A-Za-z0-9._:-]{1,128}"
+ENTRY_KID = r"[A-Za-z0-9._:-]{1,64}"
+ENTRY_HASH = r"[0-9a-f]{64}"
+ENTRY_UUID_V4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+ENTRY_SESSION = r"ses-[a-z2-7]{12}"
+NATIVE_ROLES = {"control", "manage", "view"}
+SCOPE_OPS = ("approval", "interrupt", "launch", "message", "notify", "prompt", "rule_revoke", "stop", "terminal", "view")
+SERVICE_MAX_LIFETIME_MS = 90 * 24 * 60 * 60 * 1000
+MAX_ENTRIES, MAX_MEMBERS, MAX_HOSTS, MAX_PROJECTS = 1024, 256, 64, 64
+PROJECT_FIELDS = ("id", "name", "address", "hosts", "messaging", "repos_hash")
+MAX_PROJECT_ADDRESS = 32
+RESERVED_ADDRESS = "astation"
+ED25519_D = -121665 * pow(121666, -1, ED25519_P) % ED25519_P
+ED25519_SQRT_M1 = pow(2, (ED25519_P - 1) // 4, ED25519_P)
 
 
-def check_arrays(case, value, path=(), out_of_order=None):
-    """Every array is at a set or sequence path and canonical for it. With
-    `out_of_order` (a vector refused `array_not_canonical`), a set out of
-    order is collected there instead of failing."""
+def ascii_lower(text):
+    return "".join(ch.lower() if ch.isascii() else ch for ch in text)
+
+
+def entry_nat(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**53 - 1
+
+
+def entry_field(obj, name):
+    if name not in obj:
+        raise Refused("malformed")
+    return obj[name]
+
+
+def entry_str(obj, name):
+    value = entry_field(obj, name)
+    if not isinstance(value, str):
+        raise Refused("malformed")
+    return value
+
+
+def entry_u64(obj, name):
+    value = entry_field(obj, name)
+    if not entry_nat(value):
+        raise Refused("malformed")
+    return value
+
+
+def entry_hex(value):
+    if not isinstance(value, str) or re.fullmatch(ENTRY_HASH, value) is None:
+        raise Refused("malformed")
+    return value
+
+
+def entry_b64u(value):
+    if not isinstance(value, str):
+        raise Refused("malformed")
+    try:
+        return b64u_decode(value)
+    except ValueError:
+        raise Refused("malformed")
+
+
+def entry_only(obj, allowed):
+    """R9.1: no field a signed body doesn't have."""
+    if any(key not in allowed for key in obj):
+        raise Refused("unknown_field")
+
+
+def ed25519_key_ok(public):
+    """A point of the curve (RFC 8032 5.1.3, the sign of x aside) that isn't
+    of small order."""
+    p = ED25519_P
+    y = (int.from_bytes(public, "little") & ((1 << 255) - 1)) % p
+    x2 = (y * y - 1) * pow(ED25519_D * y * y + 1, -1, p) % p
+    x = pow(x2, (p + 3) // 8, p)
+    if x * x % p != x2:
+        x = x * ED25519_SQRT_M1 % p
+    if x * x % p != x2:
+        return False
+    for _ in range(3):  # 8 P, by three doublings
+        shared = ED25519_D * x * x * y * y % p
+        x, y = 2 * x * y * pow(1 + shared, -1, p) % p, (y * y + x * x) * pow(1 - shared, -1, p) % p
+    return (x, y) != (0, 1)
+
+
+def entry_key(value, algs):
+    """A key object, exactly {alg, pub}, a valid key of its algorithm, and
+    the algorithm one its field is pinned to (R9.1)."""
+    if not isinstance(value, dict) or len(value) != 2:
+        raise Refused("malformed")
+    alg, public = value.get("alg"), value.get("pub")
+    if not isinstance(alg, str) or not isinstance(public, str) or alg not in ("p256", "ed25519", "x25519"):
+        raise Refused("malformed")
+    raw = entry_b64u(public)
+    if alg == "p256":
+        ok = len(raw) == 65 and raw[0] == 4
+        if ok:
+            try:
+                ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw)
+            except ValueError:
+                ok = False
+    elif alg == "ed25519":
+        ok = len(raw) == 32 and ed25519_key_ok(raw)
+    else:
+        ok = len(raw) == 32
+    if not ok:
+        raise Refused("bad_key")
+    if alg not in algs:
+        raise Refused("wrong_alg")
+    return {"alg": alg, "pub": public}
+
+
+def entry_check_value(value, path=()):
+    """R9.1 and R9.2 "Arrays" over a body: no `null` anywhere, an array only
+    at a set path (strings strictly ascending by bytes) or the sequence path
+    (1 to 8 strings, each once)."""
+    if value is None:
+        raise Refused("malformed")
     if isinstance(value, dict):
-        for key, inner in value.items():
-            check_arrays(case, inner, path + (key,), out_of_order)
+        for key in sorted(value):
+            entry_check_value(value[key], path + (key,))
     elif isinstance(value, list):
-        if path in SET_PATHS:
-            raw = [v.encode() for v in value]
-            canonical = raw == sorted(set(raw))
-            if out_of_order is None:
-                case.check(canonical, f"{'.'.join(path)} a canonical set")
-            elif not canonical:
-                out_of_order.append(".".join(path))
-        elif path in SEQUENCE_PATHS:
-            case.check(len(value) == len(set(value)), f"{'.'.join(path)} without duplicates")
+        ok = all(isinstance(item, str) for item in value)
+        if ok and path in SET_PATHS:
+            raw = [item.encode() for item in value]
+            ok = all(a < b for a, b in zip(raw, raw[1:]))
+        elif ok and path in SEQUENCE_PATHS:
+            ok = 1 <= len(value) <= MAX_BACKUP_KIDS and len(set(value)) == len(value)
         else:
-            case.fail(f"{'.'.join(path)}: no array is allowed there")
-        for inner in value:
-            check_arrays(case, inner, path + ("[]",), out_of_order)
+            ok = False
+        if not ok:
+            raise Refused("array_not_canonical")
+
+
+def entry_signed(wire):
+    """The wire object before its action is read (R9.1, R9.2): {body, sig[,
+    kit_sig]}, the signatures base64url, the body an atem-membership-entry
+    at v 1 with no null and canonical arrays, its jcs at most 4096 bytes,
+    and a kit_sig exactly on a set_recovery_key with kit current. Returns
+    (jcs, sig, kit_sig)."""
+    if not isinstance(wire, dict) or "body" not in wire:
+        raise Refused("malformed")
+    sig = entry_b64u(wire.get("sig"))
+    body = wire["body"]
+    if not isinstance(body, dict) or body.get("type") != "atem-membership-entry":
+        raise Refused("malformed")
+    if not entry_nat(body.get("v")) or body["v"] != 1:
+        raise Refused("malformed")
+    entry_check_value(body)
+    try:
+        text = jcs(body)
+    except NotStrict:
+        raise Refused("malformed")
+    if len(text.encode()) > MAX_BODY_BYTES:
+        raise Refused("too_large")
+    kit_sig = entry_b64u(wire["kit_sig"]) if "kit_sig" in wire else None
+    takes_kit_sig = body.get("action") == "set_recovery_key" and body.get("kit") == "current"
+    if takes_kit_sig and kit_sig is None:
+        raise Refused("kit_sig_missing")
+    if kit_sig is not None and not takes_kit_sig:
+        raise Refused("kit_sig_unexpected")
+    if any(key not in ("body", "sig", "kit_sig") for key in wire):
+        raise Refused("malformed")
+    return text, sig, kit_sig
+
+
+def entry_device_id(value):
+    if not isinstance(value, str) or re.fullmatch(ENTRY_ID, value) is None or value == "recovery":
+        raise Refused("malformed")
+    return value
+
+
+def entry_native_roles(roles):
+    if any(role not in NATIVE_ROLES for role in roles) or "view" not in roles:
+        raise Refused("bad_roles")
+    return set(roles)
+
+
+def entry_strings(value):
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise Refused("malformed")
+    return value
+
+
+def entry_scope(value):
+    """A service's scope (R9.6, designs/projects.md §7): exactly hosts (1
+    to 16 ids), projects? (1 to 64 project ids, each a lowercase UUID v4),
+    sessions? (1 to 64 session ids) and ops (of R9.6's ten, with view)."""
+    if not isinstance(value, dict):
+        raise Refused("bad_scope")
+    entry_only(value, ("hosts", "projects", "sessions", "ops"))
+
+    def items(name, most, ok):
+        if name not in value:
+            return None
+        found = value[name]
+        if not isinstance(found, list) or not 1 <= len(found) <= most:
+            raise Refused("bad_scope")
+        if not all(isinstance(item, str) and ok(item) for item in found):
+            raise Refused("bad_scope")
+        return list(found)
+
+    scope = {
+        "hosts": items("hosts", 16, lambda item: re.fullmatch(ENTRY_ID, item) is not None),
+        "projects": items("projects", 64, lambda item: re.fullmatch(ENTRY_UUID_V4, item) is not None),
+        "sessions": items("sessions", 64, lambda item: re.fullmatch(ENTRY_SESSION, item) is not None),
+        "ops": items("ops", len(SCOPE_OPS), lambda item: item in SCOPE_OPS),
+    }
+    if scope["hosts"] is None or scope["ops"] is None or "view" not in scope["ops"]:
+        raise Refused("bad_scope")
+    return scope
+
+
+def entry_service_expiry(signed_at, expires_at):
+    if expires_at > signed_at + SERVICE_MAX_LIFETIME_MS:
+        raise Refused("service_expiry")
+
+
+def entry_member(value, signed_at):
+    if not isinstance(value, dict):
+        raise Refused("malformed")
+    member = {
+        "device_id": entry_device_id(entry_field(value, "device_id")),
+        "key": entry_key(entry_field(value, "auth_key"), ("p256", "ed25519")),
+    }
+    roles = entry_strings(entry_field(value, "roles"))
+    kind = entry_str(value, "kind")
+    if kind == "native":
+        entry_only(value, ("device_id", "kind", "auth_key", "enc_key", "roles"))
+        member["enc_key"] = entry_key(entry_field(value, "enc_key"), ("x25519",))
+        member.update(native=True, roles=entry_native_roles(roles))
+    elif kind == "service":
+        entry_only(value, ("device_id", "kind", "auth_key", "roles", "scope", "expires_at"))
+        if roles != ["service"]:
+            raise Refused("bad_roles")
+        expires_at = entry_u64(value, "expires_at")
+        entry_service_expiry(signed_at, expires_at)
+        member.update(native=False, roles=set(), scope=entry_scope(entry_field(value, "scope")), expires_at=expires_at)
+    else:
+        raise Refused("malformed")
+    return member
+
+
+def entry_machine(value):
+    """A host's machine proof (designs/projects.md §1): {kind: secure_enclave
+    | tpm2, key} with a P-256 key, or {kind: fingerprint, value} with 64
+    lowercase hex characters; exactly the members of its kind."""
+    if not isinstance(value, dict) or not isinstance(value.get("kind"), str):
+        raise Refused("malformed")
+    if value["kind"] in ("secure_enclave", "tpm2"):
+        entry_only(value, ("kind", "key"))
+        return {"kind": value["kind"], "key": entry_key(entry_field(value, "key"), ("p256",))}
+    if value["kind"] == "fingerprint":
+        entry_only(value, ("kind", "value"))
+        return {"kind": "fingerprint", "value": entry_hex(entry_field(value, "value"))}
+    raise Refused("malformed")
+
+
+def project_name_ok(name):
+    """1 to 256 bytes of UTF-8 with no control character (U+0000 to U+001F,
+    U+007F to U+009F)."""
+    return 1 <= len(name.encode()) <= 256 and not any(ord(ch) <= 0x1F or 0x7F <= ord(ch) <= 0x9F for ch in name)
+
+
+def project_address_ok(address):
+    """1 to 32 of [A-Za-z0-9-], and not `astation` in any ASCII case."""
+    return re.fullmatch(r"[A-Za-z0-9-]{1,32}", address) is not None and ascii_lower(address) != RESERVED_ADDRESS
+
+
+def project_address(name, taken):
+    """The address an app gives a project named `name` beside the live
+    projects' addresses `taken` (designs/projects.md §2; Atem's proposal for
+    how): the name's ASCII letters and digits as written, every other run of
+    characters one `-`, none at either end, cut to 32 characters; `project`
+    when nothing is left; when that is taken, ignoring ASCII case, or is
+    `astation`, the first free of `<address>-2`, `<address>-3`, ..., the
+    address cut so that each stays within 32."""
+    cut = lambda text, most: text[:most].rstrip("-")
+    taken = {ascii_lower(address) for address in taken} | {RESERVED_ADDRESS}
+    base = ""
+    for ch in name:
+        if ch.isascii() and ch.isalnum():
+            base += ch
+        elif base and not base.endswith("-"):
+            base += "-"
+    base = cut(base, MAX_PROJECT_ADDRESS) or "project"
+    if ascii_lower(base) not in taken:
+        return base
+    n = 2
+    while ascii_lower(cut(base, MAX_PROJECT_ADDRESS - len(f"-{n}")) + f"-{n}") in taken:
+        n += 1
+    return cut(base, MAX_PROJECT_ADDRESS - len(f"-{n}")) + f"-{n}"
+
+
+def entry_project(value):
+    """A project_set's project by designs/projects.md §2's table: exactly its
+    six fields (another is unknown_field), anything else bad_project."""
+    if not isinstance(value, dict):
+        raise Refused("bad_project")
+    entry_only(value, PROJECT_FIELDS)
+
+    def text(name, ok):
+        found = value.get(name)
+        if not isinstance(found, str) or not ok(found):
+            raise Refused("bad_project")
+        return found
+
+    project = {
+        "id": text("id", lambda t: re.fullmatch(ENTRY_UUID_V4, t) is not None),
+        "name": text("name", project_name_ok),
+        "address": text("address", project_address_ok),
+    }
+    hosts = value.get("hosts")
+    if not isinstance(hosts, list) or len(hosts) > 64:
+        raise Refused("bad_project")
+    if not all(isinstance(host, str) and re.fullmatch(ENTRY_ID, host) is not None for host in hosts):
+        raise Refused("bad_project")
+    if not isinstance(value.get("messaging"), bool):
+        raise Refused("bad_project")
+    project.update(hosts=list(hosts), messaging=value["messaging"])
+    if "repos_hash" in value:
+        if not isinstance(value["repos_hash"], str) or re.fullmatch(ENTRY_HASH, value["repos_hash"]) is None:
+            raise Refused("bad_project")
+        project["repos_hash"] = value["repos_hash"]
+    return project
+
+
+def read_entry(wire):
+    """An entry as a verifier of version 3 reads it, before its chain: the
+    wire object, R9.2's common fields, and its action's own fields by its
+    rules (a project's, a host's machine and a scope's project ids by
+    designs/projects.md §1, §2 and §7). Raises Refused with the code a
+    verifier gives (`membership_invalid`'s detail)."""
+    text, sig, kit_sig = entry_signed(wire)
+    body = wire["body"]
+    action = entry_str(body, "action")
+    if action not in ACTION_FIELDS:
+        raise Refused("malformed")
+    entry_only(body, ENTRY_FIELDS + ACTION_FIELDS[action])
+    account_id = entry_str(body, "account_id")
+    if not 1 <= len(account_id.encode()) <= 128:
+        raise Refused("malformed")
+    genesis_hash = entry_hex(body["genesis_hash"]) if "genesis_hash" in body else None
+    seq = entry_u64(body, "seq")
+    if seq == 0:
+        raise Refused("malformed")
+    prev_hash = entry_hex(entry_field(body, "prev_hash"))
+    signer = entry_str(body, "signer")
+    if signer != "recovery" and re.fullmatch(ENTRY_ID, signer) is None:
+        raise Refused("malformed")
+    signed_at = entry_u64(body, "signed_at")
+    entry = {
+        "action": action,
+        "account_id": account_id,
+        "genesis_hash": genesis_hash,
+        "seq": seq,
+        "prev_hash": prev_hash,
+        "signer": signer,
+        "jcs": text,
+        "sig": sig,
+        "kit_sig": kit_sig,
+        "hash": sha256(enc(["atem-membership-hash-v1", text])).hex(),
+    }
+
+    if action in ("genesis", "add", "recovery_add"):
+        member = entry["member"] = entry_member(entry_field(body, "member"), signed_at)
+        if action != "add" and not (member["native"] and member["roles"] == NATIVE_ROLES):
+            raise Refused("bad_roles")
+        if action == "genesis":
+            if seq != 1 or prev_hash != "0" * 64 or genesis_hash is not None or signer != member["device_id"]:
+                raise Refused("bad_genesis")
+            entry["recovery_key"] = entry_key(entry_field(body, "recovery_key"), ("ed25519",))
+    elif action == "remove":
+        entry["device_id"] = entry_device_id(entry_field(body, "device_id"))
+    elif action == "set_roles":
+        roles = entry_strings(entry_field(body, "roles"))
+        if roles == ["service"]:
+            if "scope" not in body:
+                raise Refused("bad_scope")
+            scope = entry_scope(body["scope"])
+            expires_at = entry_u64(body, "expires_at")
+            entry_service_expiry(signed_at, expires_at)
+            entry["change"] = {"native": False, "scope": scope, "expires_at": expires_at}
+        else:
+            if "scope" in body or "expires_at" in body:
+                raise Refused("bad_roles")
+            entry["change"] = {"native": True, "roles": entry_native_roles(roles)}
+        entry["device_id"] = entry_device_id(entry_field(body, "device_id"))
+    elif action == "add_host":
+        host = entry_field(body, "host")
+        if not isinstance(host, dict):
+            raise Refused("malformed")
+        entry_only(host, ("host_id", "host_trust_gen", "host_key", "machine"))
+        host_id = entry_str(host, "host_id")
+        if re.fullmatch(ENTRY_ID, host_id) is None or entry_u64(host, "host_trust_gen") == 0:
+            raise Refused("malformed")
+        entry["host"] = {
+            "host_id": host_id,
+            "gen": host["host_trust_gen"],
+            "key": entry_key(entry_field(host, "host_key"), ("ed25519",)),
+            "machine": entry_machine(host["machine"]) if "machine" in host else None,
+        }
+    elif action in ("remove_host", "host_enc_key"):
+        entry["host_id"] = entry_str(body, "host_id")
+        if re.fullmatch(ENTRY_ID, entry["host_id"]) is None:
+            raise Refused("malformed")
+        if action == "host_enc_key":
+            entry["gen"] = entry_u64(body, "host_trust_gen")
+            if entry["gen"] == 0:
+                raise Refused("malformed")
+            entry["enc_key"] = entry_key(entry_field(body, "enc_key"), ("x25519",))
+            entry["enc_sig"] = entry_b64u(entry_str(body, "enc_sig"))
+            # Absent means false, so `false` has one form: omitted (R9.1).
+            if len(entry["enc_sig"]) != 64 or body.get("retire_previous", True) is not True:
+                raise Refused("malformed")
+            entry["retire_previous"] = "retire_previous" in body
+    elif action == "set_recovery_key":
+        entry["recovery_key"] = entry_key(entry_field(body, "recovery_key"), ("ed25519",))
+        entry["kit"] = entry_str(body, "kit")
+        if entry["kit"] not in ("current", "lost"):
+            raise Refused("malformed")
+    elif action in ("recovery_approve", "recovery_veto"):
+        entry["target"] = entry_hex(entry_field(body, "target"))
+    elif action == "k_backup":
+        record = entry_field(body, "k_backup")
+        if not isinstance(record, dict):
+            raise Refused("malformed")
+        entry_only(record, ("blob_version", "kids", "recovery_key", "backup_hash"))
+        if entry_u64(record, "blob_version") == 0:
+            raise Refused("malformed")
+        if any(re.fullmatch(ENTRY_KID, kid) is None for kid in entry_strings(entry_field(record, "kids"))):
+            raise Refused("malformed")
+        entry["k_backup"] = {
+            "blob_version": record["blob_version"],
+            "recovery_key": entry_key(entry_field(record, "recovery_key"), ("ed25519",)),
+        }
+        entry_hex(entry_field(record, "backup_hash"))
+    elif action == "project_set":
+        entry["project"] = entry_project(entry_field(body, "project"))
+    elif action == "project_remove":
+        entry["project_id"] = entry_field(body, "project_id")
+        if not isinstance(entry["project_id"], str) or re.fullmatch(ENTRY_UUID_V4, entry["project_id"]) is None:
+            raise Refused("bad_project")
+
+    # The recovery key signs a recovery_add and nothing else (R9.5).
+    if (signer == "recovery") != (action == "recovery_add"):
+        raise Refused("recovery_signer_action")
+    if genesis_hash is None and action != "genesis":
+        raise Refused("malformed")
+    return entry
+
+
+def read_unknown_entry(wire):
+    """An entry of an action this verifier doesn't know (designs/projects.md
+    §8), or None: R9.2's common fields in their forms, a well-formed action
+    name that isn't a known one, no null, a jcs of at most 4096 bytes.
+    Nothing else of it is read, so no array rule applies to it."""
+    if not isinstance(wire, dict) or not isinstance(wire.get("body"), dict):
+        return None
+    body = wire["body"]
+    try:
+        sig = entry_b64u(wire.get("sig"))
+        if body.get("type") != "atem-membership-entry" or not entry_nat(body.get("v")) or body["v"] != 1:
+            return None
+        action = entry_str(body, "action")
+        if re.fullmatch(VERIFIER_ACTION, action) is None or action in ACTION_FIELDS:
+            return None
+        account_id = entry_str(body, "account_id")
+        signer = entry_str(body, "signer")
+        if not 1 <= len(account_id.encode()) <= 128 or (signer != "recovery" and re.fullmatch(ENTRY_ID, signer) is None):
+            return None
+        unknown = {
+            "action": action,
+            "account_id": account_id,
+            "signer": signer,
+            "sig": sig,
+            "genesis_hash": entry_hex(entry_field(body, "genesis_hash")),
+            "seq": entry_u64(body, "seq"),
+            "prev_hash": entry_hex(entry_field(body, "prev_hash")),
+        }
+        entry_u64(body, "signed_at")
+        unknown["jcs"] = jcs(body)
+    except (Refused, NotStrict):  # a field out of its form; jcs refuses a null
+        return None
+    if unknown["seq"] == 0 or len(unknown["jcs"].encode()) > MAX_BODY_BYTES:
+        return None
+    return unknown
+
+
+class DeviceList:
+    """One verifier's device list (R9.2 to R9.5, designs/projects.md §1, §2,
+    §8, §10, the delegated host-work design II.4.1), written here from
+    those rules: what its entries derive (members and their standing, the
+    recovery key and the pending records, hosts, their machine proofs and
+    encryption keys, the live and the removed projects), the next entry's
+    verdict (`check`: valid, deferred on a pending record, or invalid with
+    the verifier's code), and what holds it (`hold_failures`)."""
+
+    def __init__(self, genesis):
+        member = genesis["member"]
+        self.account_id, self.genesis_hash = genesis["account_id"], genesis["hash"]
+        self.head = (1, genesis["hash"])
+        self.hashes = {1: genesis["hash"]}  # seq -> entry hash
+        self.add_hosts = {}  # (host_id, host_trust_gen) -> its add_host's seq
+        self.members = {member["device_id"]: dict(member, status="active")}
+        self.recovery_key = genesis["recovery_key"]
+        self.retired_keys, self.used_keys = [], [genesis["recovery_key"]]
+        self.pending_keys = {}  # a kit: "lost" replacement's entry hash -> its key
+        self.records = {}  # pending-type entry hash -> {state, reason, signer, subject}
+        self.hosts = {}  # host_id -> {host_id, gen, key, machine, removed, epoch}
+        self.enc_keys, self.enc_keys_set = {}, {}  # host_id -> {current, previous?}; every key set since its add_host
+        self.k_backup = None
+        self.projects, self.removed_projects = {}, set()
+        self.entries = [genesis]
+
+    def copy(self):
+        return copy.deepcopy(self)
+
+    def manager(self, device_id):
+        member = self.members.get(device_id)
+        return member is not None and member["native"] and "manage" in member["roles"] and member["status"] == "active"
+
+    def _enrolled(self, device_id):
+        """The entries that made `device_id` a member: its genesis or add,
+        or a recovery_add once it took effect."""
+        return [
+            entry
+            for entry in self.entries
+            if entry["action"] in ("genesis", "add", "recovery_add")
+            and entry["member"]["device_id"] == device_id
+            and (entry["action"] != "recovery_add" or self.records[entry["hash"]]["state"] == "active")
+        ]
+
+    def keys_ever(self, device_id):
+        """Every auth_key the list ever held for a device id, each with the
+        seq of the entry that enrolled it."""
+        return [(entry["seq"], entry["member"]["key"]) for entry in self._enrolled(device_id)]
+
+    def was_manager(self, device_id):
+        """Whether a device id held manage at some point of the list: it
+        entered as a native manager, or a set_roles gave it manage."""
+        entered = any(entry["member"]["native"] and "manage" in entry["member"]["roles"] for entry in self._enrolled(device_id))
+        return entered or any(
+            entry["action"] == "set_roles" and entry["device_id"] == device_id and entry["change"]["native"] and "manage" in entry["change"]["roles"]
+            for entry in self.entries
+        )
+
+    def current_host(self, host_id):
+        host = self.hosts.get(host_id)
+        return host if host is not None and not host["removed"] else None
+
+    def _recovery_signature(self, sig, message):
+        """A signature of the recovery key: the current key's, a pending
+        replacement's (deferred on it), a replaced key's (retired) or none."""
+        ok = lambda key: verify(key["alg"], b64u_decode(key["pub"]), sig, message)
+        if ok(self.recovery_key):
+            return None
+        for record, key in self.pending_keys.items():
+            if ok(key):
+                return record
+        raise Refused("recovery_key_retired" if any(ok(key) for key in self.retired_keys) else "bad_signature")
+
+    def _target(self, device_id):
+        """The target of a remove or set_roles: a current member, or a
+        pending recovery_add's subject (the entry then waits for it)."""
+        target = self.members.get(device_id)
+        if target is None or target["status"] in ("cancelled", "removed"):
+            raise Refused("not_a_member")
+        return target, target["record"] if target["status"] == "pending" else None
+
+    def _last_manager(self, device_id):
+        return not any(self.manager(other) for other in self.members if other != device_id)
+
+    def check(self, entry):
+        """The next entry's verdict: ("valid",), ("deferred", record) or
+        ("invalid", code), R9.2's checks in their order and then the
+        action's."""
+        try:
+            deferred = self._check(entry)
+        except Refused as refusal:
+            return ("invalid", refusal.code)
+        return ("deferred", deferred) if deferred else ("valid",)
+
+    def _check(self, entry):
+        if entry["account_id"] != self.account_id:
+            raise Refused("wrong_account")
+        if entry["genesis_hash"] != self.genesis_hash:
+            raise Refused("genesis_mismatch")
+        if entry["seq"] != self.head[0] + 1:
+            raise Refused("wrong_seq")
+        if entry["seq"] > MAX_ENTRIES:
+            raise Refused("log_full")
+        if entry["prev_hash"] != self.head[1]:
+            raise Refused("wrong_prev_hash")
+        action = entry["action"]
+        deferred = None
+        signing_input = enc(["atem-membership-entry-v1", entry["jcs"]])
+        if entry["signer"] == "recovery":
+            deferred = self._recovery_signature(entry["sig"], signing_input)
+        else:
+            signer = self.members.get(entry["signer"])
+            if signer is None or not signer["native"] or "manage" not in signer["roles"]:
+                raise Refused("signer_not_manager")
+            if signer["status"] == "pending":
+                deferred = signer["record"]
+            elif signer["status"] != "active":
+                raise Refused("signer_not_manager")
+            if not verify(signer["key"]["alg"], b64u_decode(signer["key"]["pub"]), entry["sig"], signing_input):
+                raise Refused("bad_signature")
+        if action == "set_recovery_key" and entry["kit"] == "current":
+            on = self._recovery_signature(entry["kit_sig"], enc(["atem-recovery-cosign-v1", entry["jcs"]]))
+            deferred = deferred or on
+
+        if action == "genesis":
+            raise Refused("bad_genesis")
+        if action in ("add", "recovery_add"):
+            if entry["member"]["device_id"] in self.members:
+                raise Refused("device_id_reused")
+            if sum(m["status"] in ("active", "pending") for m in self.members.values()) >= MAX_MEMBERS:
+                raise Refused("log_full")
+        elif action == "remove":
+            target, on = self._target(entry["device_id"])
+            deferred = deferred or on
+            if target["native"] and "manage" in target["roles"] and self._last_manager(entry["device_id"]):
+                raise Refused("last_manager")
+        elif action == "set_roles":
+            target, on = self._target(entry["device_id"])
+            deferred = deferred or on
+            change = entry["change"]
+            if target["native"] != change["native"]:
+                raise Refused("bad_roles")
+            still_manager = change["native"] and "manage" in change["roles"]
+            if target["native"] and "manage" in target["roles"] and not still_manager and self._last_manager(entry["device_id"]):
+                raise Refused("last_manager")
+        elif action == "add_host":
+            earlier = self.hosts.get(entry["host"]["host_id"])
+            if earlier is not None and earlier["gen"] >= entry["host"]["gen"]:
+                raise Refused("host_trust_gen_not_increasing")
+            if (earlier is None or earlier["removed"]) and sum(not h["removed"] for h in self.hosts.values()) >= MAX_HOSTS:
+                raise Refused("log_full")
+        elif action == "remove_host":
+            if self.current_host(entry["host_id"]) is None:
+                raise Refused("not_a_host")
+        elif action == "set_recovery_key":
+            if entry["recovery_key"] in self.used_keys:
+                raise Refused("recovery_key_reused")
+        elif action in ("recovery_approve", "recovery_veto"):
+            record = self.records.get(entry["target"])
+            if record is None:
+                raise Refused("not_a_recovery_entry")
+            if action == "recovery_approve" and record["signer"] == entry["signer"]:
+                raise Refused("self_approval")
+        elif action == "k_backup":
+            if self.k_backup is not None and entry["k_backup"]["blob_version"] <= self.k_backup["blob_version"]:
+                raise Refused("blob_version_not_increasing")
+            if entry["k_backup"]["recovery_key"] not in [self.recovery_key, *self.pending_keys.values()]:
+                raise Refused("k_backup_kit_not_current")
+        elif action == "project_set":
+            # designs/projects.md §2, in its order.
+            project = entry["project"]
+            address = ascii_lower(project["address"])
+            if project["id"] in self.removed_projects:
+                raise Refused("project_removed")
+            if any(self.current_host(host) is None for host in project["hosts"]):
+                raise Refused("not_a_host")
+            if any(pid != project["id"] and ascii_lower(live["address"]) == address for pid, live in self.projects.items()):
+                raise Refused("address_taken")
+            if project["id"] not in self.projects and len(self.projects) >= MAX_PROJECTS:
+                raise Refused("too_many_projects")
+        elif action == "project_remove":
+            if entry["project_id"] not in self.projects:
+                raise Refused("not_a_project")
+        elif action == "host_enc_key":
+            # II.4.1: a current host, its newest add_host's generation, the
+            # host's enc_sig with that add_host's key, a key never set since.
+            host = self.current_host(entry["host_id"])
+            if host is None:
+                raise Refused("not_a_host")
+            if entry["gen"] != host["gen"]:
+                raise Refused("host_trust_gen_not_current")
+            enc_pub = b64u_decode(entry["enc_key"]["pub"])
+            binding = enc(["atem-host-enc-key-v1", self.account_id, unhex(self.genesis_hash), entry["host_id"], u64(entry["gen"]), enc_pub])
+            if not verify("ed25519", b64u_decode(host["key"]["pub"]), entry["enc_sig"], binding):
+                raise Refused("bad_enc_sig")
+            if enc_pub in self.enc_keys_set.get(entry["host_id"], ()):
+                raise Refused("enc_key_reused")
+        return deferred
+
+    def decide(self, on, state, reason):
+        """A pending record's decision: its subject in effect or cancelled, or
+        its key the recovery key (which cancels every pending recovery_add,
+        signed by the key it replaces)."""
+        record = self.records[on]
+        record["state"], record["reason"] = state, reason
+        if record["subject"] is not None:
+            self.members[record["subject"]]["status"] = state
+            return
+        key = self.pending_keys.pop(on)
+        if state == "active":
+            self._replace_recovery_key(key)
+
+    def _replace_recovery_key(self, key):
+        self.retired_keys.append(self.recovery_key)
+        self.recovery_key = key
+        for on, record in self.records.items():
+            if record["state"] == "pending" and record["subject"] is not None:
+                self.decide(on, "cancelled", "kit_replaced")
+
+    def wait_ended(self):
+        """Every pending record's 24 h over, in the entries' order (R9.5)."""
+        for on, record in self.records.items():
+            if record["state"] == "pending":
+                self.decide(on, "active", "wait_ended")
+
+    def apply(self, entry):
+        """Appends a checked entry: its own effect, a pending record, and
+        the decision it makes of one still pending."""
+        action, h = entry["action"], entry["hash"]
+        if action == "add":
+            self.members[entry["member"]["device_id"]] = dict(entry["member"], status="active")
+        elif action == "recovery_add":
+            subject = entry["member"]["device_id"]
+            self.members[subject] = dict(entry["member"], status="pending", record=h)
+            self.records[h] = {"state": "pending", "reason": None, "signer": entry["signer"], "subject": subject}
+        elif action == "remove":
+            self.members[entry["device_id"]]["status"] = "removed"
+        elif action == "set_roles":
+            self.members[entry["device_id"]].update({k: v for k, v in entry["change"].items() if k != "native"})
+        elif action == "add_host":
+            host = entry["host"]
+            earlier = self.current_host(host["host_id"])
+            # A current host paired again keeps its epoch and its projects.
+            self.hosts[host["host_id"]] = dict(host, removed=False, epoch=earlier["epoch"] if earlier else entry["seq"])
+            self.add_hosts[(host["host_id"], host["gen"])] = entry["seq"]
+            self._void_enc_keys(host["host_id"])
+        elif action == "remove_host":
+            self.hosts[entry["host_id"]]["removed"] = True
+            # Out of every live project at once (designs/projects.md §10).
+            for project in self.projects.values():
+                project["hosts"] = [host for host in project["hosts"] if host != entry["host_id"]]
+            self._void_enc_keys(entry["host_id"])
+        elif action == "set_recovery_key":
+            self.used_keys.append(entry["recovery_key"])
+            if entry["kit"] == "current":
+                self._replace_recovery_key(entry["recovery_key"])
+            else:
+                self.pending_keys[h] = entry["recovery_key"]
+                self.records[h] = {"state": "pending", "reason": None, "signer": entry["signer"], "subject": None}
+        elif action in ("recovery_approve", "recovery_veto"):
+            # A decision acts only while its target is pending here (R9.5).
+            if self.records[entry["target"]]["state"] == "pending":
+                state, reason = ("active", "approved") if action == "recovery_approve" else ("cancelled", "vetoed")
+                self.decide(entry["target"], state, reason)
+        elif action == "k_backup":
+            self.k_backup = entry["k_backup"]
+        elif action == "project_set":
+            self.projects[entry["project"]["id"]] = dict(entry["project"])
+        elif action == "project_remove":
+            del self.projects[entry["project_id"]]
+            self.removed_projects.add(entry["project_id"])
+        elif action == "host_enc_key":
+            public = b64u_decode(entry["enc_key"]["pub"])
+            key = {"enc_kid": enc_kid(public), "pub": entry["enc_key"]["pub"], "seq": entry["seq"], "host_trust_gen": entry["gen"]}
+            keys = {"current": key}
+            if entry["host_id"] in self.enc_keys:  # one previous key only
+                replaced = self.enc_keys[entry["host_id"]]["current"]
+                keys["previous"] = dict(replaced, retired=entry["retire_previous"], replaced_at_seq=entry["seq"])
+            self.enc_keys[entry["host_id"]] = keys
+            self.enc_keys_set.setdefault(entry["host_id"], set()).add(public)
+        self.head = (entry["seq"], h)
+        self.hashes[entry["seq"]] = h
+        self.entries.append(entry)
+
+    def _void_enc_keys(self, host_id):
+        """A newer add_host of the host, or its remove_host: no key until an
+        entry for the new generation (II.4.1)."""
+        self.enc_keys.pop(host_id, None)
+        self.enc_keys_set.pop(host_id, None)
+
+    def hold_failures(self, unknown):
+        """Why an entry of an unknown action doesn't hold this list
+        (designs/projects.md §8); empty when it does: this list's account
+        and genesis, the next seq chained to the head, signed by a native
+        manager in effect here, the signature verifying."""
+        failures = [
+            what
+            for what, ok in (
+                ("account", unknown["account_id"] == self.account_id),
+                ("genesis", unknown["genesis_hash"] == self.genesis_hash),
+                ("seq", unknown["seq"] == self.head[0] + 1),
+                ("prev_hash", unknown["prev_hash"] == self.head[1]),
+                ("signer", self.manager(unknown["signer"])),
+            )
+            if not ok
+        ]
+        if "signer" not in failures:
+            key = self.members[unknown["signer"]]["key"]
+            message = enc(["atem-membership-entry-v1", unknown["jcs"]])
+            if not verify(key["alg"], b64u_decode(key["pub"]), unknown["sig"], message):
+                failures.append("signature")
+        return failures
+
+    def messaging_projects(self, a, b):
+        """The live projects with messaging that hold both hosts, by id
+        (designs/projects.md §6); none for a host and itself."""
+        if a == b:
+            return []
+        return sorted(
+            (pid for pid, p in self.projects.items() if p["messaging"] and a in p["hosts"] and b in p["hosts"]),
+            key=str.encode,
+        )
+
+    def state(self):
+        """What the vectors' `expect` states of a list: the current hosts
+        and their generation, their machine proofs (only when one has one),
+        the live projects by id, each as it stands, the removed ids, the
+        pairs of hosts that may message each other with the projects that
+        grant it, and the hosts' encryption keys."""
+        current = sorted((host_id for host_id, host in self.hosts.items() if not host["removed"]), key=str.encode)
+        state = {
+            "hosts": {host_id: self.hosts[host_id]["gen"] for host_id in current},
+            "projects": {pid: {k: v for k, v in p.items() if k != "id"} for pid, p in self.projects.items()},
+            "removed_projects": sorted(self.removed_projects, key=str.encode),
+            "messaging": [
+                {"hosts": [a, b], "projects": self.messaging_projects(a, b)}
+                for i, a in enumerate(current)
+                for b in current[i + 1 :]
+                if self.messaging_projects(a, b)
+            ],
+            "host_enc_keys": copy.deepcopy(self.enc_keys),
+        }
+        machines = {host_id: self.hosts[host_id]["machine"] for host_id in current if self.hosts[host_id]["machine"]}
+        if machines:
+            state["machines"] = machines
+        return state
+
+
+def entry_verdict(devices, wire):
+    """What a verifier whose list is `devices` (None: it has none, and takes
+    a genesis) makes of a wire entry: ("valid",), ("deferred", record),
+    ("invalid", code), or ("hold", {seq, action}) for an entry it can't read
+    that holds its list. With the entry as read (None when it doesn't read)
+    and, for an entry of an unknown action that doesn't hold, why not."""
+    try:
+        entry = read_entry(wire)
+    except Refused as refusal:
+        unknown = read_unknown_entry(wire) if devices is not None else None
+        failures = devices.hold_failures(unknown) if unknown is not None else None
+        if failures == []:
+            return ("hold", {"seq": unknown["seq"], "action": unknown["action"]}), None, None
+        return ("invalid", refusal.code), None, failures
+    if devices is not None:
+        return devices.check(entry), entry, None
+    if entry["action"] != "genesis":
+        return ("invalid", "bad_genesis"), entry, None
+    key = entry["member"]["key"]
+    self_signed = verify(key["alg"], b64u_decode(key["pub"]), entry["sig"], enc(["atem-membership-entry-v1", entry["jcs"]]))
+    return (("valid",) if self_signed else ("invalid", "bad_signature")), entry, None
+
+
+def device_list(wires):
+    """The verifier's list after a chain from its genesis, each entry valid
+    on those before it."""
+    devices = None
+    for index, wire in enumerate(wires):
+        verdict, entry, _ = entry_verdict(devices, wire)
+        if verdict != ("valid",):
+            raise ValueError(f"entry {index + 1} of the chain isn't valid on those before it: {verdict}")
+        if devices is None:
+            devices = DeviceList(entry)
+        else:
+            devices.apply(entry)
+    return devices
 
 
 def host_key_name(host_id, host_trust_gen):
@@ -570,31 +1466,26 @@ def host_key_name(host_id, host_trust_gen):
 
 
 class Replay:
-    """The keys a chain names, replayed from its genesis: members' keys, the
-    current recovery key (a `kit: "current"` replacement takes effect at
-    once, a `kit: "lost"` one is still pending), and hosts' keys by
-    generation. Authority (roles, removals, waits) is the verifier's."""
+    """The hosts' keys a chain names, by host id and generation. Authority
+    (removals, waits) is the verifier's."""
 
     def __init__(self, bodies):
-        self.members, self.hosts, self.recovery = {}, {}, None
+        self.hosts = {}
         for body in bodies:
-            action = body["action"]
-            if action in ("genesis", "add", "recovery_add"):
-                member = body["member"]
-                self.members[member["device_id"]] = member["auth_key"]
-            if action == "genesis":
-                self.recovery = body["recovery_key"]
-            if action == "set_recovery_key" and body["kit"] == "current":
-                self.recovery = body["recovery_key"]
-            if action == "add_host":
+            if body["action"] == "add_host":
                 host = body["host"]
                 self.hosts[(host["host_id"], host["host_trust_gen"])] = host["host_key"]
 
-    def signer_key(self, signer):
-        return self.recovery if signer == "recovery" else self.members.get(signer)
-
 
 def check_membership_log(file, data, report, context):
+    """The device list's vectors: every entry's jcs, signing input and
+    entry_hash, and its verdict derived with the verifier written above. A
+    chained vector is judged on log L and its `chain`: held with its
+    unknown_action, refused with its reason, or valid with the state the
+    list derives after it (`expect`). Any other is judged on its own
+    ancestry (through prev_hash), as it stands and with every wait before it
+    over: accepted (valid, or deferred on a pending record), or refused.
+    And `addresses`: the address an app gives each named project."""
     keys = context["keys"]
     context["membership_log"] = data
     vectors = data["log"] + data["others"]
@@ -609,67 +1500,94 @@ def check_membership_log(file, data, report, context):
         by_hash.setdefault(vector["entry_hash"], vector)
     genesis_hash = data["genesis_hash"]
     context["genesis_hash"] = unhex(genesis_hash)
-    geneses = {v["entry_hash"] for v in vectors if v["entry"]["body"]["action"] == "genesis"}
     log_labels = [v["label"] for v in data["log"]]
 
     def ancestry(body):
-        """The bodies before `body`, genesis first (through prev_hash)."""
-        chain = []
+        """The labels of the entries before `body`, genesis first (through
+        prev_hash)."""
+        labels = []
         while body["seq"] > 1:
             prev = by_hash.get(body["prev_hash"])
             if prev is None or prev["entry"]["body"]["seq"] != body["seq"] - 1:
                 raise ValueError(f"prev_hash {body['prev_hash'][:12]}… names no entry at seq {body['seq'] - 1}")
             body = prev["entry"]["body"]
-            chain.append(body)
-        return list(reversed(chain))
+            labels.append(prev["label"])
+        return labels[::-1]
 
+    lists = {}
+
+    def devices_after(labels):
+        """The verifier's list after the entries `labels`, each valid on
+        those before it."""
+        labels = tuple(labels)
+        if labels not in lists:
+            before = devices_after(labels[:-1]) if len(labels) > 1 else None
+            verdict, entry, _ = entry_verdict(before, by_label[labels[-1]]["entry"])
+            if verdict != ("valid",):
+                raise ValueError(f"{labels[-1]} isn't valid after {', '.join(labels[:-1]) or 'nothing'}: {verdict}")
+            lists[labels] = DeviceList(entry) if before is None else before.copy()
+            if before is not None:
+                lists[labels].apply(entry)
+        return lists[labels]
+
+    derived = context["membership_verdicts"] = {}
     for vector in vectors:
         label = vector["label"]
         with report.case(file, label) as case:
             wire = vector["entry"]
-            case.check(set(wire) <= {"body", "sig", "kit_sig"} and {"body", "sig"} <= set(wire), "wire {body, sig[, kit_sig]}")
             body = wire["body"]
-            case.equal((body.get("type"), body.get("v")), ("atem-membership-entry", 1), "type and v")
-            case.equal(body["account_id"], data["account_id"], "account_id")
             text = jcs(body)
             if "jcs" in vector:
                 case.equal(text, vector["jcs"], "jcs")
             else:
                 case.check(True, "jcs computed")
-            case.check(len(text.encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
-            if vector.get("reason") == "array_not_canonical":
-                out_of_order = []
-                check_arrays(case, body, out_of_order=out_of_order)
-                case.check(bool(out_of_order), f"{', '.join(out_of_order) or 'no set'} out of order (array_not_canonical)")
-            else:
-                check_arrays(case, body)
             signing_input = enc(["atem-membership-entry-v1", text])
             if "signing_input_hex" in vector:
                 case.equal(signing_input.hex(), vector["signing_input_hex"], "signing input")
             case.equal(sha256(enc(["atem-membership-hash-v1", text])).hex(), vector["entry_hash"], "entry_hash")
 
-            # Where it sits: genesis, or after an entry of the file.
-            if body["action"] == "genesis":
-                case.check("genesis_hash" not in body and body["seq"] == 1 and body["prev_hash"] == "0" * 64, "genesis position")
+            # Where it is judged, and the verdict derived there.
+            chained = "chain" in vector
+            before = log_labels + vector["chain"] if chained else ancestry(body)
+            where = f"L + [{', '.join(vector['chain'])}]" if chained else "its ancestry"
+            devices = devices_after(before) if before else None
+            verdict, entry, unheld = entry_verdict(devices, wire)
+            derived[label] = verdict
+            refused = verdict[1] if verdict[0] == "invalid" else None
+            if chained and "hold" in vector:
+                case.equal(verdict, ("hold", vector["hold"]), f"held on {where}: unknown_action")
+                case.check("valid" not in vector and "expect" not in vector, "neither valid nor expect")
+            elif chained and vector.get("valid") is False:
+                case.equal(verdict, ("invalid", vector["reason"]), f"refused on {where}")
+                case.check(vector["note"].endswith(vector["reason"]), "its note names the reason")
+                case.check("expect" not in vector, "no expect")
+                if unheld:
+                    case.check(True, f"no hold ({', '.join(unheld)})")
+            elif chained:
+                case.equal(verdict, ("valid",), f"valid on {where}")
+                if verdict == ("valid",) and "expect" in vector:
+                    after = devices.copy()
+                    after.apply(entry)
+                    case.equal(after.state(), vector["expect"], "the state the list derives after it")
+                    case.check("valid" not in vector, "expect in place of valid")
+                else:
+                    case.equal(vector.get("valid"), True, "valid: true")
             else:
-                case.check(body.get("genesis_hash") in geneses, "genesis_hash names a genesis of the file")
-            before = ancestry(body)
-            if before:
-                case.equal(before[0].get("genesis_hash"), None, "chains back to a genesis")
-                genesis_body = before[0]
-                case.equal(
-                    sha256(enc(["atem-membership-hash-v1", jcs(genesis_body)])).hex(),
-                    body.get("genesis_hash"),
-                    "chains back to its genesis_hash",
-                )
-            if "chain" in vector:
-                labels = log_labels + vector["chain"]
-                for index, (a, b) in enumerate(zip(labels, labels[1:])):
-                    if by_label[b]["entry"]["body"]["prev_hash"] != by_label[a]["entry_hash"]:
-                        case.fail(f"chain: {b} doesn't follow {a}")
-                case.equal(body["prev_hash"], by_label[labels[-1]]["entry_hash"], "follows L + chain")
-                case.equal(body["seq"], len(labels) + 1, "seq after L + chain")
-            replay = Replay(before)
+                later = verdict
+                if devices is not None and any(record["state"] == "pending" for record in devices.records.values()):
+                    waited = devices.copy()
+                    waited.wait_ended()
+                    later = entry_verdict(waited, wire)[0]
+                if vector.get("valid") is False:
+                    while_waiting = f"; {verdict[0]} while its waits run" if later != verdict else ""
+                    case.check(later[0] == "invalid", f"refused on {where} ({later[-1]}{while_waiting})", f"got {later}")
+                    if "reason" in vector:
+                        case.equal(later[-1], vector["reason"], "its reason")
+                else:
+                    case.check("reason" not in vector, "no reason")
+                    case.check(verdict[0] in ("valid", "deferred"), f"{verdict[0]} on {where}", f"got {verdict}")
+                    if later != verdict:
+                        case.check(later[0] in ("valid", "deferred"), f"{later[0]} with its waits over", f"got {later}")
 
             # The keys it carries are test keys.
             carried = []
@@ -695,40 +1613,32 @@ def check_membership_log(file, data, report, context):
                 if own and body.get("genesis_hash", vector["entry_hash"]) == genesis_hash:
                     case.equal(name, expected, "the key of its device or host")
 
-            # The signature, with the key the chain names for the signer.
-            signer_key = replay.signer_key(body["signer"]) if body["action"] != "genesis" else body["member"]["auth_key"]
-            if signer_key is None:
-                case.fail(f"no key for signer {body['signer']}")
-            else:
-                ok = verify(signer_key["alg"], b64u_decode(signer_key["pub"]), b64u_decode(wire["sig"]), signing_input)
-                if label in BAD_SIGNATURES:
-                    case.check(not ok, f"{signer_key['alg']} signature refused ({BAD_SIGNATURES[label]})")
-                    case.equal(vector.get("valid"), False, "valid: false")
-                else:
-                    case.check(ok, f"{signer_key['alg']} signature by {body['signer']}")
-            if label == "R8_oldkit":
-                case.check(
-                    verify("ed25519", keys.public("recovery", "sign"), b64u_decode(wire["sig"]), signing_input),
-                    "it verifies with kit 1's key",
-                )
+            # A refused entry is refused for its reason alone: its signature
+            # still verifies with the key its list holds for its signer,
+            # unless the signature is what the verdict refuses.
+            signer = body.get("signer")
+            if refused is not None and devices is not None:
+                key = devices.recovery_key if signer == "recovery" else (devices.members.get(signer) or {}).get("key")
+                if key is not None:
+                    ok = verify(key["alg"], b64u_decode(key["pub"]), b64u_decode(wire["sig"]), signing_input)
+                    for_its_signature = refused in ("bad_signature", "recovery_key_retired") or unheld == ["signature"]
+                    case.check(
+                        ok != for_its_signature,
+                        f"{key['alg']} signature by {signer}" if ok else f"the signature isn't {signer}'s",
+                        "it verifies" if ok else "it doesn't verify",
+                    )
             if label == "E7_retry":
                 case.check(wire["sig"] != by_label["E7"]["entry"]["sig"], "another signature than E7's")
                 case.equal(vector["entry_hash"], by_label["E7"]["entry_hash"], "the same entry as E7")
 
-            # The recovery key's co-signature (R9.5).
+            # The recovery key's co-signature (R9.5): its input.
             if "kit_sig" in wire:
                 cosign_input = enc(["atem-recovery-cosign-v1", text])
                 case.equal(cosign_input.hex(), vector.get("kit_signing_input_hex"), "kit signing input")
-                case.check(
-                    body["action"] == "set_recovery_key" and body["kit"] == "current", "kit_sig only on kit current"
-                )
-                case.check(
-                    verify("ed25519", b64u_decode(replay.recovery["pub"]), b64u_decode(wire["kit_sig"]), cosign_input),
-                    "kit_sig by the current recovery key",
-                )
 
-            # The host's enc_sig over its encryption key (II.4.1), wherever
-            # the binding's own fields parse (`enc_sig_input_hex` given).
+            # The input of a host's enc_sig over its encryption key (II.4.1),
+            # wherever the binding's own fields parse (`enc_sig_input_hex`
+            # given).
             if body["action"] == "host_enc_key" and "enc_sig_input_hex" not in vector:
                 gen = body["host_trust_gen"]
                 broken = (
@@ -739,9 +1649,8 @@ def check_membership_log(file, data, report, context):
                     or len(b64u_decode(body["enc_sig"])) != 64
                 )
                 case.check(broken, "no enc_sig input: its binding's fields don't parse")
-                case.check(vector.get("reason") in ("malformed", "wrong_alg"), "refused for the binding's shape")
+                case.check(refused in ("malformed", "wrong_alg"), "refused for the binding's shape")
             elif body["action"] == "host_enc_key":
-                enc_pub = b64u_decode(body["enc_key"]["pub"])
                 enc_input = enc(
                     [
                         "atem-host-enc-key-v1",
@@ -749,61 +1658,113 @@ def check_membership_log(file, data, report, context):
                         unhex(body["genesis_hash"]),
                         body["host_id"],
                         u64(body["host_trust_gen"]),
-                        enc_pub,
+                        b64u_decode(body["enc_key"]["pub"]),
                     ]
                 )
                 case.equal(enc_input.hex(), vector.get("enc_sig_input_hex"), "enc_sig input")
-                host_key = replay.hosts.get((body["host_id"], body["host_trust_gen"]))
-                if host_key is not None:
-                    host_pub = b64u_decode(host_key["pub"])
-                else:  # the host isn't in the chain: its test key
-                    host_pub = keys.public(host_key_name(body["host_id"], body["host_trust_gen"]), "host_key")
-                ok = verify("ed25519", host_pub, b64u_decode(body["enc_sig"]), enc_input)
-                if vector.get("reason") == "bad_enc_sig":
-                    case.check(not ok, "enc_sig refused (bad_enc_sig)")
-                else:
-                    case.check(ok, "enc_sig by the host_key of its generation")
-                # A reused key replays the very binding an earlier entry of
-                # its chain carried (bodies are public).
-                if vector.get("reason") == "enc_key_reused":
-                    earlier = [
-                        b["seq"]
-                        for b in before
-                        if b["action"] == "host_enc_key"
-                        and b["host_id"] == body["host_id"]
-                        and b["host_trust_gen"] == body["host_trust_gen"]
-                        and b["enc_key"] == body["enc_key"]
-                        and b["enc_sig"] == body["enc_sig"]
-                    ]
-                    case.check(bool(earlier), f"replays the enc_sig of seq {earlier[0] if earlier else '?'}")
-
-            # What a verifier derives: key ids, and keys as their entries set them.
-            for host_id, state in vector.get("expect", {}).get("host_enc_keys", {}).items():
-                after = before + [body]
-                for which in ("current", "previous"):
-                    if which not in state:
-                        continue
-                    info = state[which]
-                    public = b64u_decode(info["pub"])
-                    case.equal(enc_kid(public), info["enc_kid"], f"{host_id} {which} enc_kid")
-                    setter = after[info["seq"] - 1]
-                    case.check(
-                        setter["action"] == "host_enc_key"
-                        and setter["host_id"] == host_id
-                        and setter["enc_key"]["pub"] == info["pub"]
-                        and setter["host_trust_gen"] == info["host_trust_gen"],
-                        f"{host_id} {which} key set at seq {info['seq']}",
-                    )
-
-            if vector.get("valid") is False:
-                # Not derived here: the verdict and its reason are checked
-                # by the Rust runner and the binding suites (R9.12).
-                case.check(True, f"refused ({vector.get('reason', 'see note')}; verdict not derived here)")
 
     with report.case(file, "log L") as case:
         case.equal(by_label["E1"]["entry_hash"], genesis_hash, "genesis_hash = E1's entry_hash")
         case.equal(data["head"], {"seq": 6, "hash": by_label["E6"]["entry_hash"]}, "head = (6, E6)")
         case.equal(log_labels, ["E1", "E2", "E3", "E4", "E5", "E6"], "E1..E6 in order")
+
+    with report.case(file, "coverage") as case:
+        codes = {verdict[1] for verdict in derived.values() if verdict[0] == "invalid"}
+        for code in ("bad_project", "project_removed", "not_a_host", "address_taken", "too_many_projects", "not_a_project"):
+            case.check(code in codes, f"{code} derived")
+        held = [label for label, verdict in derived.items() if verdict[0] == "hold"]
+        case.check(bool(held), f"an unknown action holds the list ({', '.join(held)})")
+        unread = [v["label"] for v in vectors if v["entry"]["body"]["action"] not in ACTION_FIELDS]
+        case.check(any(derived.get(label) == ("invalid", "malformed") for label in unread), "one that doesn't hold is malformed")
+        accepted = [v["entry"]["body"] for v in vectors if derived.get(v["label"]) == ("valid",)]
+        machines = {body["host"]["machine"]["kind"] for body in accepted if "machine" in body.get("host", {})}
+        case.equal(sorted(machines), ["fingerprint", "secure_enclave", "tpm2"], "each kind of machine proof accepted")
+        case.check(any("projects" in body.get("scope", {}) for body in accepted), "a service scope with project ids accepted")
+
+    for index, c in enumerate(data["addresses"]):
+        with report.case(file, f"address {index}") as case:
+            address = project_address(c["name"], c["taken"])
+            case.equal(address, c["address"], f"{c['name'][:40]!r} beside {len(c['taken'])} taken: {address}")
+            case.check(project_address_ok(address), "an address by the rule")
+            case.check(ascii_lower(address) not in {ascii_lower(t) for t in c["taken"]}, "not a taken one")
+
+
+# ------------------------------------------ r9-vectors-required-verifier
+
+# The scope ops a service's entry waits for the device check with, and the
+# first verifier version that accepts an entry the check covers
+# (designs/projects.md §9).
+CHECKED_OPS = {"launch", "message", "notify"}
+CHECKED_SINCE = 3
+
+
+def required_version(body_json):
+    """The device check's requirement for one unsigned entry body
+    (designs/projects.md §9), or Refused with the code a verifier gives a
+    body of that shape: the text strict I-JSON within 16 KiB (malformed),
+    then the body read as a received entry's (read_entry) beside a
+    placeholder signature, and a placeholder kit_sig on a set_recovery_key
+    with kit current. {action, minimum_version} for a project_set, a
+    project_remove, and a service's add or set_roles whose scope holds
+    launch, message or notify; None for every other entry."""
+    body = vr_strict(body_json, VR_MAX_OBJECT_BYTES)
+    wire = {"body": body, "sig": b64u_encode(bytes(64))}
+    if isinstance(body, dict) and body.get("action") == "set_recovery_key" and body.get("kit") == "current":
+        wire["kit_sig"] = wire["sig"]
+    entry = read_entry(wire)
+    action = entry["action"]
+    if action == "add":
+        scope = None if entry["member"]["native"] else entry["member"]["scope"]
+    elif action == "set_roles":
+        scope = None if entry["change"]["native"] else entry["change"]["scope"]
+    else:
+        scope = None
+    checked = action in ("project_set", "project_remove") or (scope is not None and bool(CHECKED_OPS & set(scope["ops"])))
+    return {"action": action, "minimum_version": CHECKED_SINCE} if checked else None
+
+
+def check_required_verifier(file, data, report, context):
+    """Every case's answer derived here from designs/projects.md §9 and the
+    entry reader (required_version): the requirement, null for an entry that
+    doesn't wait for the device check, or the refusal's code. A label
+    starting with a capital letter is that entry of
+    r9-vectors-membership-log: its body's jcs, and a refusal there is the
+    verdict that file's checker derived for the signed entry."""
+    mlog = context["membership_log"]
+    entries = {v["label"]: v["entry"] for v in mlog["log"] + mlog["others"]}
+    verdicts = context["membership_verdicts"]
+    seen, required, refused, ops = set(), set(), set(), set()
+    for c in data["cases"]:
+        label = c["label"]
+        with report.case(file, f"case {label}") as case:
+            case.check(label not in seen, "a label of its own")
+            seen.add(label)
+            try:
+                got = {"requirement": required_version(c["body_json"])}
+            except Refused as e:
+                got = {"reject": True, "reason": e.code}
+                refused.add(e.code)
+            case.equal(got, {k: v for k, v in c.items() if k not in ("label", "body_json", "note")}, f"derived: {got}")
+            if got.get("requirement") is not None:
+                required.add(got["requirement"]["action"])
+                body = json.loads(c["body_json"])
+                if body["action"] in ("add", "set_roles"):
+                    scope = body["member"]["scope"] if body["action"] == "add" else body["scope"]
+                    ops |= CHECKED_OPS & set(scope["ops"])
+            if label[0].isupper():
+                case.check(label in entries, "an entry of r9-vectors-membership-log")
+                if label in entries:
+                    case.equal(c["body_json"], jcs(entries[label]["body"]), "its body's jcs")
+                    if "reason" in got:
+                        case.equal(verdicts.get(label), ("invalid", got["reason"]), "the signed entry's verdict there")
+    with report.case(file, "coverage") as case:
+        case.equal(sorted(required), ["add", "project_remove", "project_set", "set_roles"], "each action the check covers required")
+        case.check(
+            {"malformed", "too_large", "unknown_field", "array_not_canonical", "wrong_alg", "bad_scope", "bad_project"} <= refused,
+            "the shapes a verifier refuses",
+            f"got {sorted(refused)}",
+        )
+        case.equal(ops, CHECKED_OPS, "each op that waits for the check in a required scope")
 
 
 # ------------------------------------------- r9-vectors-host-work-control
@@ -813,23 +1774,217 @@ LOG_L = ["E1", "E2", "E3", "E4", "E5", "E6"]
 MAX_RECORD_IDS = 256
 # The control vectors' records by label, for the sequence checks.
 CONTROL_BY_LABEL = {}
+CONTROL_TYPE = "atem-host-work-control"
+CONTROL_LABEL = "atem-host-work-control-v1"
+# A control record's body fields (delegated host-work I.5.3).
+CONTROL_FIELDS = {
+    "type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key", "signer",
+    "action", "interrupt_running", "record_id", "issued_at", "about",
+}
+CONTROL_ACTIONS = ("cover", "revoke", "hold", "release", "interrupt_running")
+# The body types R9.1's signed objects have.
+SIGNED_TYPES = {
+    "atem-membership-entry", "atem-browser-grant", "atem-push-hint", "atem-seen", "atem-host-route",
+    "atem-host-work-control", "atem-envelope", "atem-result", "atem-native-envelope", "atem-verifier-report",
+    "atem-signer-report", "atem-station-binding", "atem-custody",
+}
 
 
 def by_label_of(label):
     return CONTROL_BY_LABEL[label]
 
 
-def signer_key_in(replay, signer):
-    """The key a chain names for a record's `signer` (`member:<id>`,
-    `service:<id>`, `host:<id>`: the newest generation's host key), or None
-    when the chain doesn't hold it."""
-    kind, _, name = signer.partition(":")
-    if kind in ("member", "service"):
-        return replay.members.get(name)
-    if kind == "host":
-        gens = [gen for (host_id, gen) in replay.hosts if host_id == name]
-        return replay.hosts[(name, max(gens))] if gens else None
-    return None
+def control_no_null_or_array(value):
+    """R9.1 over a control record's body, which has no array: null_value or
+    array_not_canonical for the first one met, keys in byte order."""
+    if value is None:
+        raise Refused("null_value")
+    if isinstance(value, list):
+        raise Refused("array_not_canonical")
+    if isinstance(value, dict):
+        for key in sorted(value, key=str.encode):
+            control_no_null_or_array(value[key])
+
+
+def control_object(body):
+    """R9.1's object rules over a control record's body, or Refused with
+    the reader's code: an object whose `type` is a string (malformed), one
+    R9.1 knows (unknown_type) and this one (wrong_type: another type's own
+    rules aren't read here), `v` 1 (malformed), no null (null_value) and no
+    array (array_not_canonical), its jcs canonical (not_canonical) and at
+    most 4096 bytes (too_large)."""
+    if not isinstance(body, dict) or not isinstance(body.get("type"), str):
+        raise Refused("malformed")
+    if body["type"] != CONTROL_TYPE:
+        raise Refused("wrong_type" if body["type"] in SIGNED_TYPES else "unknown_type")
+    if type(body.get("v")) is not int or body["v"] != 1:
+        raise Refused("malformed")
+    control_no_null_or_array(body)
+    try:
+        text = jcs(body)
+    except NotStrict:
+        raise Refused("not_canonical")
+    if len(text.encode()) > MAX_BODY_BYTES:
+        raise Refused("too_large")
+
+
+def control_fields(body):
+    """A control record's fields (delegated host-work I.5.3) over a body
+    that passed control_object, or Refused with the first failure in the
+    reader's order: a field outside the fourteen (unknown_field); `about`
+    an object (malformed) of `integration_id` and `by` only (unknown_field);
+    then, each `malformed`: `account_id` 1 to 128 bytes, `genesis_hash` 64
+    lowercase hex, `principal` `service:<device id>`, `signer` the
+    principal or `member:<device id>`, `action` one of the five, `origin`
+    in its exact form, `feed_id` a UUID v4, `principal_key` 64 lowercase
+    hex, `interrupt_running` a boolean on a revoke (on any other action it
+    is field_not_allowed), `record_id` a UUID v4, `issued_at` an integer
+    within 2^53 - 1, `about.by` 1 to 32 of [a-z_], `about.integration_id`
+    an id. Returns the body."""
+    if not set(body) <= CONTROL_FIELDS:
+        raise Refused("unknown_field")
+    about = body.get("about")
+    if not isinstance(about, dict):
+        raise Refused("malformed")
+    if not set(about) <= {"integration_id", "by"}:
+        raise Refused("unknown_field")
+
+    def text_of(value, pattern):
+        return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+    def need(ok):
+        if not ok:
+            raise Refused("malformed")
+
+    account = body.get("account_id")
+    need(isinstance(account, str) and 1 <= len(account.encode()) <= 128)
+    need(text_of(body.get("genesis_hash"), HEX64))
+    need(sr_device_id(body.get("principal"), "service:"))
+    need(body.get("signer") == body["principal"] or sr_device_id(body.get("signer"), "member:"))
+    need(body.get("action") in CONTROL_ACTIONS)
+    need(relay_origin_ok(body.get("origin")))
+    need(text_of(body.get("feed_id"), UUID_V4))
+    need(text_of(body.get("principal_key"), HEX64))
+    if body["action"] == "revoke":
+        need(isinstance(body.get("interrupt_running"), bool))
+    elif "interrupt_running" in body:
+        raise Refused("field_not_allowed")
+    need(text_of(body.get("record_id"), UUID_V4))
+    need(vr_int(body.get("issued_at")))
+    need(text_of(about.get("by"), r"[a-z_]{1,32}"))
+    need(text_of(about.get("integration_id"), OPAQUE_ID))
+    return body
+
+
+def read_control_body(body):
+    """A control record's body as its reader takes it: R9.1's object rules
+    (control_object), then its fields (control_fields)."""
+    control_object(body)
+    return control_fields(body)
+
+
+def read_control_record(wire):
+    """A wire control record as its reader takes it, or Refused with the
+    reader's code: {body, sig} with the sig base64url (malformed), the
+    body's object rules, nothing beside the two (kit_sig_unexpected for a
+    kit_sig, malformed for anything else), then the body's fields. Returns
+    (body, sig)."""
+    if not isinstance(wire, dict) or "body" not in wire or not isinstance(wire.get("sig"), str):
+        raise Refused("malformed")
+    try:
+        sig = b64u_decode(wire["sig"])
+    except ValueError:
+        raise Refused("malformed")
+    control_object(wire["body"])
+    if "kit_sig" in wire:
+        try:
+            b64u_decode(wire["kit_sig"])
+        except ValueError:
+            raise Refused("malformed")
+        raise Refused("kit_sig_unexpected")
+    if set(wire) != {"body", "sig"}:
+        raise Refused("malformed")
+    return control_fields(wire["body"]), sig
+
+
+def control_verdict(body, sig, devices):
+    """verify_control (delegated host-work I.5.4) of a record as read, on
+    the list `devices`: {verdict: valid, signer} (with key_seq, the seq of
+    the entry that enrolled the key, for the principal's own key), or
+    {verdict: pending | refused, reason}. In its order: the account
+    (wrong_account). The principal's own key signs every action: the
+    principal a member (principal_unknown, pending) that is a service
+    (not_a_service), the key it ever had whose SHA-256 is `principal_key`
+    (key_mismatch), the signature (bad_signature). A `member:` signer signs
+    only a revoke or an interrupt_running (signer_not_allowed) and must be
+    a native manager in effect at the head; one that no later entry can
+    make one (removed, cancelled, or a service) is refused before the
+    principal is looked at, one the list doesn't hold yet (none, or a
+    recovery_add still waiting: signer_unknown, pending) and an active
+    native without manage after it; then the signature. A signer that
+    isn't a manager is removed_manager when it held manage at some point
+    and a key it ever had verifies the record, bad_signature when none
+    does, signer_not_allowed when it never held manage."""
+    message = enc([CONTROL_LABEL, jcs(body)])
+
+    def refused(reason):
+        return {"verdict": "refused", "reason": reason}
+
+    def pending(reason):
+        return {"verdict": "pending", "reason": reason}
+
+    def signed_by(key):
+        return verify(key["alg"], b64u_decode(key["pub"]), sig, message)
+
+    def service_key():
+        """(seq, key) of the principal's key the body names, or a verdict."""
+        name = body["principal"][len("service:"):]
+        member = devices.members.get(name)
+        if member is None:
+            return pending("principal_unknown")
+        if member["native"]:
+            return refused("not_a_service")
+        named = [(seq, key) for seq, key in devices.keys_ever(name) if sha256(b64u_decode(key["pub"])).hex() == body["principal_key"]]
+        return named[0] if named else refused("key_mismatch")
+
+    if (body["account_id"], body["genesis_hash"]) != (devices.account_id, devices.genesis_hash):
+        return refused("wrong_account")
+    if body["signer"] == body["principal"]:
+        found = service_key()
+        if isinstance(found, dict):
+            return found
+        if not signed_by(found[1]):
+            return refused("bad_signature")
+        return {"verdict": "valid", "signer": body["signer"], "key_seq": found[0]}
+
+    if body["action"] not in ("revoke", "interrupt_running"):
+        return refused("signer_not_allowed")
+    name = body["signer"][len("member:"):]
+    member = devices.members.get(name)
+
+    def not_a_manager():
+        if not devices.was_manager(name):
+            return refused("signer_not_allowed")
+        return refused("removed_manager" if any(signed_by(key) for _, key in devices.keys_ever(name)) else "bad_signature")
+
+    if devices.manager(name):
+        standing = "manager"
+    elif member is None or member["status"] == "pending":
+        standing = "unknown"
+    elif member["native"] and member["status"] == "active":
+        standing = "not a manager"
+    else:
+        return not_a_manager()
+    found = service_key()
+    if isinstance(found, dict):
+        return found
+    if standing == "unknown":
+        return pending("signer_unknown")
+    if standing == "not a manager":
+        return not_a_manager()
+    if not signed_by(member["key"]):
+        return refused("bad_signature")
+    return {"verdict": "valid", "signer": body["signer"]}
 
 
 def test_key_of(keys, name):
@@ -840,24 +1995,34 @@ def test_key_of(keys, name):
 
 
 def check_host_work_control(file, data, report, context):
-    """Control records (delegated host-work I.5.3): every body's jcs, its
-    signing input and signature (by the test key named, and that key is the
-    one the chain names for the body's signer wherever the chain holds
-    it), each service record's principal_key against the r9_svc of the
-    principal's auth_key on the record's own chains, each step's position against the stations, and
-    the record digests a sequence's state keeps (by principal, then
-    record_id: the SHA-256 of a body of that principal with that id), each
-    `why` (of its kind, and on each effect exactly when it isn't in force),
-    and, from the steps alone, the bound (derive_bound) and O1's signed-time
-    rule (derive_hold_time). Verdicts and other per-effect results are the
-    Rust runner's and the binding suites' (R9.12)."""
+    """Control records (delegated host-work I.5.3 to I.5.5): every body's
+    jcs, its signing input and signature (by the test key named, the key
+    each chain names for the body's signer wherever the chain holds it),
+    each record's parse (read_control_record: read, or refused with its
+    code) and its verdict on each of its chains (control_verdict: valid
+    with its signer, pending or refused with its reason), each service
+    record's principal_key against the r9_svc of the principal's auth_key
+    on the record's own chains; then the sequences: each step's position
+    against the stations, its record's verification on the step's list
+    (derive_verification), the record digests a sequence's state keeps (by
+    principal, then record_id: the SHA-256 of a body of that principal with
+    that id), each `why` (of its kind, and on each effect exactly when it
+    isn't in force), and, from the steps alone, the bound (derive_bound)
+    and O1's signed-time rule (derive_hold_time); and the snapshot cases
+    (derive_snapshot). The other per-effect results of a sequence's steps
+    are the Rust runner's and the binding suites' (R9.12)."""
     keys = context["keys"]
     mlog = context["membership_log"]
     # The chains name membership-log labels, or this file's own entries.
-    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"] + data.get("entries", [])}
+    wires = {v["label"]: v["entry"] for v in mlog["log"] + mlog["others"] + data["entries"]}
+    lists = {}
 
-    def replay(chain):
-        return Replay([entries[label] for label in LOG_L + list(chain)])
+    def devices(chain):
+        """The verifier's list after log L and a chain."""
+        chain = tuple(chain)
+        if chain not in lists:
+            lists[chain] = device_list([wires[label] for label in LOG_L + list(chain)])
+        return lists[chain]
 
     with report.case(file, "entries") as case:
         check_report_entries(case, data, mlog)
@@ -866,17 +2031,27 @@ def check_host_work_control(file, data, report, context):
         case.equal(data["account_id"], mlog["account_id"], "log L's account_id")
         case.equal(data["genesis_hash"], mlog["genesis_hash"], "log L's genesis_hash")
     with report.case(file, "services") as case:
-        replay_l = replay([])
         for name, service in data["services"].items():
             public = b64u_decode(service["auth_key"]["pub"])
             case.equal(sha256(public).hex(), service["r9_svc"], f"{name} r9_svc = SHA-256 of its auth_key")
-            case.equal(service["auth_key"], replay_l.members.get(name), f"{name}'s auth_key in log L")
-            case.equal(entries[LOG_L[service["seq"] - 1]]["member"]["device_id"], name, f"enrolled at seq {service['seq']}")
+            case.equal(devices([]).keys_ever(name), [(service["seq"], service["auth_key"])], f"{name}'s auth_key in log L, enrolled at seq {service['seq']}")
 
     context["host_work_control"] = data
     by_label = {}
     jcs_by_record_id = {}
+    verdicts = {}  # (label, chain) -> the verdict derived
+    parse_codes, verdict_kinds = set(), set()
     stations = {(station["origin"], station["feed_id"]) for station in data["stations"].values()}
+
+    def verdict_on(label, chain):
+        """A record's verdict on L + chain, derived (control_verdict); a
+        record its parse refuses has none."""
+        key = (label, tuple(chain))
+        if key not in verdicts:
+            body, sig = read_control_record(by_label[label]["record"])
+            verdicts[key] = control_verdict(body, sig, devices(chain))
+        return verdicts[key]
+
     for vector in data["records"]:
         label = vector["label"]
         by_label[label] = vector
@@ -884,17 +2059,34 @@ def check_host_work_control(file, data, report, context):
             wire = vector["record"]
             case.equal(sorted(wire), ["body", "sig"], "wire {body, sig}")
             body = wire["body"]
-            case.equal((body.get("type"), body.get("v")), ("atem-host-work-control", 1), "type and v")
+            case.equal((body.get("type"), body.get("v")), (CONTROL_TYPE, 1), "type and v")
             text = jcs(body)
             case.equal(text, vector["jcs"], "jcs")
             case.check(len(text.encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
             jcs_by_record_id.setdefault((body["principal"], body["record_id"]), set()).add(text)
-            signing_input = enc(["atem-host-work-control-v1", text])
+            signing_input = enc([CONTROL_LABEL, text])
             case.equal(signing_input.hex(), vector["signing_input_hex"], "signing input")
 
-            # The signature, by the test key named.
+            # The parse: read, or refused with its code.
+            try:
+                read_control_record(wire)
+                parse_error = None
+            except Refused as refusal:
+                parse_error = refusal.code
+                parse_codes.add(parse_error)
+            case.equal(parse_error, vector.get("parse_error"), "the record's parse" + (f": refused {parse_error}" if parse_error else ": read"))
+            case.check((parse_error is None) == ("checks" in vector), "checks exactly for a record its parse reads")
+
+            # Its verdict on each of its chains.
             checks = vector.get("checks", [])
-            reasons = {c.get("reason") for c in checks}
+            derived = [dict(verdict_on(label, c["chain"]), chain=c["chain"]) for c in checks]
+            if checks:
+                case.equal(derived, checks, "verify_control on each chain: " + ", ".join(v.get("reason", v["verdict"]) for v in derived))
+            reasons = {v.get("reason") for v in derived}
+            verdict_kinds.update(v.get("reason") or ("valid by " + v["signer"].partition(":")[0]) for v in derived)
+            chains = [c["chain"] for c in checks] or [[]]
+
+            # The signature, by the test key named.
             alg, public = test_key_of(keys, vector["signed_with"])
             ok = verify(alg, public, b64u_decode(wire["sig"]), signing_input)
             if "bad_signature" in reasons:
@@ -902,13 +2094,13 @@ def check_host_work_control(file, data, report, context):
             else:
                 case.check(ok, f"{alg} signature by {vector['signed_with']}")
             # That key is the one each chain names for the signer, where it holds one.
-            for chain in [c["chain"] for c in checks] or [[]]:
-                named = signer_key_in(replay(chain), body["signer"])
+            for chain in chains:
+                named = devices(chain).members.get(body["signer"].partition(":")[2])
                 if named is None:
                     case.check(True, f"{body['signer']} not in L + {chain}")
                 else:
                     case.equal(
-                        (named["alg"], b64u_decode(named["pub"])),
+                        (named["key"]["alg"], b64u_decode(named["key"]["pub"])),
                         (alg, public),
                         f"{body['signer']}'s key in L + {chain}",
                     )
@@ -919,11 +2111,9 @@ def check_host_work_control(file, data, report, context):
             # record the parse refuses, which has none).
             if "r9_svc" in vector:
                 kind, _, name = body["principal"].partition(":")
-                chains = [c["chain"] for c in checks] or [[]]
-                held = [k for k in (replay(chain).members.get(name) for chain in chains) if k is not None]
+                held = [m["key"] for m in (devices(chain).members.get(name) for chain in chains) if m is not None and not m["native"]]
                 case.check(kind == "service" and bool(held), "a service one of its chains holds")
-                key = held[0]
-                r9_svc = sha256(b64u_decode(key["pub"])).hex()
+                r9_svc = sha256(b64u_decode(held[0]["pub"])).hex()
                 case.equal(r9_svc, vector["r9_svc"], "r9_svc = SHA-256 of the principal's auth_key")
                 if "key_mismatch" in reasons:
                     case.check(body["principal_key"] != r9_svc, "principal_key names another key (key_mismatch)")
@@ -934,8 +2124,13 @@ def check_host_work_control(file, data, report, context):
                     (body["account_id"], body["genesis_hash"]) != (data["account_id"], data["genesis_hash"]),
                     "another account or genesis (wrong_account)",
                 )
-            if "parse_error" in vector:
-                case.check(True, f"refused at parse ({vector['parse_error']}; not derived here)")
+    with report.case(file, "verdicts") as case:
+        case.equal(parse_codes, {"malformed", "unknown_field", "field_not_allowed"}, "the parse's refusals")
+        case.equal(
+            verdict_kinds,
+            {"valid by service", "valid by member", "principal_unknown", "signer_unknown"} | WHY_VERIFIER_REFUSED,
+            "every verdict of verify_control: valid by each kind of signer, each pending and each refusal reason",
+        )
 
     CONTROL_BY_LABEL.clear()
     CONTROL_BY_LABEL.update(by_label)
@@ -963,14 +2158,13 @@ def check_host_work_control(file, data, report, context):
                 case.check(pin is None or pin in ids, f"{what} {principal}: its revocation's and cover's records kept")
             if "evicted_floor" in part:
                 case.equal(len(records), MAX_RECORD_IDS, f"{what} {principal}: an evicted floor, its records full")
-            if principal.startswith("host:"):
-                case.check("hold_issued_at" not in part, f"{what} {principal}: a host principal's part keeps no hold's time")
-            else:
-                at = part.get("hold_issued_at")
-                case.check(
-                    (at is None or (isinstance(at, int) and 0 <= at <= SAFE_MAX)) and (at is not None or not part["held"]),
-                    f"{what} {principal}: hold_issued_at a safe integer, present whenever held",
-                )
+            case.check(sr_device_id(principal, "service:"), f"{what} {principal}: a service principal")
+            at = part.get("hold_issued_at")
+            case.check(
+                (at is None or (isinstance(at, int) and 0 <= at <= SAFE_MAX)) and (at is not None or not part["held"]),
+                f"{what} {principal}: hold_issued_at a safe integer, present whenever held",
+            )
+            case.check(part.get("interrupted", False) is False or "revoked_by" in part, f"{what} {principal}: interrupted only once revoked")
             case.check(all(len(feeds) == 1 for feeds in part.get("order", {}).values()), f"{what} {principal}: one feed per origin in order")
             copies, wrong = 0, []
             for record_id, digest, issued_at in records:
@@ -998,11 +2192,7 @@ def check_host_work_control(file, data, report, context):
         """What the state's part of `principal` has in force, as a step's
         `standing` writes it."""
         part = state["principals"].get(principal, {})
-        if principal.startswith("host:"):
-            interrupted = sorted(str(seq) for seq in part.get("interrupted", []))
-        else:
-            interrupted = [part["revoked_by"]] if part.get("interrupted") else []
-        out = {"held": part.get("held", False), "interrupted": interrupted}
+        out = {"held": part.get("held", False), "interrupted": part.get("interrupted", False)}
         if "revoked_by" in part:
             out["revoked"] = part["revoked_by"]
         if "coverage" in part:
@@ -1020,7 +2210,8 @@ def check_host_work_control(file, data, report, context):
                     case.check((pos["origin"], pos["feed_id"]) in stations, "a position in a station's feed")
                 standing = step["standing"]
                 case.check(
-                    {"held", "interrupted"} <= set(standing) <= {"held", "interrupted", "revoked", "coverage"},
+                    {"held", "interrupted"} <= set(standing) <= {"held", "interrupted", "revoked", "coverage"}
+                    and isinstance(standing["held"], bool) and isinstance(standing["interrupted"], bool),
                     "a standing {held, interrupted, revoked?, coverage?}",
                 )
             fill = sequence.get("fill")
@@ -1037,6 +2228,7 @@ def check_host_work_control(file, data, report, context):
             case.equal(last["standing"], standing_of(sequence["state"], principal), "the last step's standing is the state's")
             check_why(case, sequence)
             counted_before = derive_bound(case, sequence)
+            derive_verification(case, sequence, verdict_on, counted_before)
             o1_seen.update(derive_hold_time(case, sequence, counted_before))
     with report.case(file, "O1 coverage") as case:
         # The sequences must exercise the signed-time rule (O1), derived above.
@@ -1051,9 +2243,10 @@ def check_host_work_control(file, data, report, context):
             case.check(kind in o1_seen, what)
 
     answers = set()
-    for snap in data.get("snapshots", []):
+    for snap in data["snapshots"]:
         with report.case(file, snap["label"]) as case:
-            answers.add(derive_snapshot(case, snap, by_label, entries))
+            chain = snap["chain"]
+            answers.add(derive_snapshot(case, snap, by_label, lambda label: verdict_on(label, chain), devices(chain)))
     with report.case(file, "snapshot codes") as case:
         case.check(
             answers == set(SNAPSHOT_CODES) | {"consistent"},
@@ -1070,53 +2263,41 @@ SNAPSHOT_CODES = [
 ]
 
 
-def snapshot_stops(labels, verdict, by_label, entry_at):
+def snapshot_stops(labels, verdict, by_label):
     """The stops in force after the records `labels`, applied in order at
     the list's head with each record left pending applied again after the
     rest (no state machine): a service is revoked by its first valid
     `revoke`, and interrupted once revoked when any valid record of it
     carries an interrupt (a `revoke` with `interrupt_running`, or an
-    `interrupt_running`); a host principal's valid interrupt is in force at
-    its `revoke_seq` (a valid one names a revoke at or below the head)
-    unless that device-list revoke carried `interrupt_running: true`
-    itself, which interrupted with the entry. As each standing writes it:
-    `{revoked?, interrupted}`, only principals with one."""
-    revoked, interrupting, hosts = {}, set(), {}
+    `interrupt_running`). As each standing writes it: `{revoked,
+    interrupted}`, only principals with one."""
+    revoked, interrupting = {}, set()
     for label in labels:
         if verdict(label)["verdict"] != "valid":
             continue
         body = by_label[label]["record"]["body"]
         p, action = body["principal"], body["action"]
-        if p.startswith("host:"):
-            entry = entry_at(body["revoke_seq"])
-            if not entry.get("interrupt_running"):
-                hosts.setdefault(p, set()).add(str(body["revoke_seq"]))
-            continue
         if action == "revoke":
             revoked.setdefault(p, body["record_id"])
         if (action == "revoke" and body["interrupt_running"]) or action == "interrupt_running":
             interrupting.add(p)
-    out = {}
-    for p, by in revoked.items():
-        out[p] = {"interrupted": [by] if p in interrupting else [], "revoked": by}
-    for p, seqs in hosts.items():
-        out[p] = {"interrupted": sorted(seqs)}
-    return out
+    return {p: {"interrupted": p in interrupting, "revoked": by} for p, by in revoked.items()}
 
 
-def derive_snapshot(case, snap, by_label, entries):
-    """A snapshot case (Astation #114, items 2 and 6), derived from the file
-    alone: each record's verdict is its `checks` on the case's chain (the
-    Rust runner and the suites pin those). First the retained records:
+def derive_snapshot(case, snap, by_label, verdict, devices):
+    """A snapshot case (Astation #114, items 2 and 6), derived: each
+    record's verdict is control_verdict's on the case's list (`verdict`, by
+    label; `devices`, that list). First the retained records:
     invalid_retained for the first that isn't valid (reason: the
     verdict's; index: its position in retained), a removed manager's stop
-    excepted. Then record by record in publication order: invalid_record (not valid; reason: the verdict's), wrong_origin
-    (a service's record naming another origin), not_signed_anew (a cover,
-    hold or release whose wire record, body and sig, is a retained one's),
-    not_candidate_feed (a record signed anew with the service's own key,
-    signer = principal, naming another feed than the candidate; a current
-    manager's stop may name any feed of the origin, and so may a retained
-    revoke or interrupt_running carried unchanged, whoever signed it),
+    excepted. Then record by record in publication order: invalid_record
+    (not valid; reason: the verdict's), wrong_origin (a record naming
+    another origin), not_signed_anew (a cover, hold or release whose wire
+    record, body and sig, is a retained one's), not_candidate_feed (a
+    record signed anew with the service's own key, signer = principal,
+    naming another feed than the candidate; a current manager's stop may
+    name any feed of the origin, and so may a retained revoke or
+    interrupt_running carried unchanged, whoever signed it),
     cover_not_first (a covered principal's first record isn't its cover, or
     a hold or release before its principal's cover), uncovered_cover,
     not_above_mark (signed anew with the service's own key, issued at or
@@ -1124,27 +2305,25 @@ def derive_snapshot(case, snap, by_label, entries):
     snapshot's length, cover_not_first for a covered principal with no
     cover; then coverage_dropped for a provisioned service (in sorted
     order) neither covered, nor revoked by a revoke of it the snapshot
-    carries, nor removed from the device list at the head (a `remove` of it
-    in L + chain); then each effect of each retained revoke or interrupt_running
-    (valid, or a removed manager's), in the retained order (the revocation, then
-    the interrupt), not in force after the snapshot alone (snapshot_stops;
-    a service's interrupt is due once its principal is revoked by a
-    retained revoke or after the snapshot; one not yet due needs an
-    interrupt_running of its principal in the snapshot, which a new host
-    holds pending; a host principal's is in force too when its device-list
-    revoke carried interrupt_running): stop_lost
+    carries, nor removed from the device list at the head; then each
+    effect of each retained revoke or interrupt_running (valid, or a
+    removed manager's), in the retained order (the revocation, then the
+    interrupt), not in force after the snapshot alone (snapshot_stops; an
+    interrupt is due once its principal is revoked by a retained revoke or
+    after the snapshot; one not yet due needs an interrupt_running of its
+    principal in the snapshot, which a new host holds pending): stop_lost
     when that stop is valid at the head, stop_not_resigned (reason
     removed_manager) when a removed manager signed it, record_id that
-    stop. The answer must be
-    `expect`, and `in_force` the stops derived after the retained records,
-    the snapshot alone and both in order; a host that read the old feed
-    keeps every stop. Returns the answer's code, or `consistent`."""
-    got, verdict, entry_at = snapshot_answer(case, snap, by_label, entries)
+    stop. The answer must be `expect`, and `in_force` the stops derived
+    after the retained records, the snapshot alone and both in order; a
+    host that read the old feed keeps every stop. Returns the answer's
+    code, or `consistent`."""
+    got = snapshot_answer(case, snap, by_label, verdict, devices)
     case.equal(got, snap["expect"], "the answer, derived from the verdicts, the feeds, the marks and the effects")
     in_force = {
-        "retained": snapshot_stops(snap["retained"], verdict, by_label, entry_at),
-        "snapshot": snapshot_stops(snap["snapshot"], verdict, by_label, entry_at),
-        "snapshot_over_retained": snapshot_stops(snap["retained"] + snap["snapshot"], verdict, by_label, entry_at),
+        "retained": snapshot_stops(snap["retained"], verdict, by_label),
+        "snapshot": snapshot_stops(snap["snapshot"], verdict, by_label),
+        "snapshot_over_retained": snapshot_stops(snap["retained"] + snap["snapshot"], verdict, by_label),
     }
     case.equal(in_force, snap["in_force"], "in_force: the stops after the retained records, the snapshot alone and both")
     kept = all(in_force["snapshot_over_retained"].get(p) == s for p, s in in_force["retained"].items())
@@ -1152,149 +2331,118 @@ def derive_snapshot(case, snap, by_label, entries):
     return got.get("code", "consistent")
 
 
-def snapshot_answer(case, snap, by_label, entries):
-    """check_snapshot_consistency's answer for a snapshot case (derive_snapshot's
-    rules), with the verdict and entry readers it used: (answer, verdict,
-    entry_at). `by_label` holds the records (each with its `checks`),
-    `entries` the device-list bodies by label (L's and the chain's)."""
-    chain = snap["chain"]
-    replay_bodies = [entries[label] for label in LOG_L + list(chain)]
-
-    def entry_at(seq):
-        return replay_bodies[seq - 1] if 1 <= seq <= len(replay_bodies) else {}
-
-    def verdict(label):
-        found = [c for c in by_label[label].get("checks", []) if c["chain"] == chain]
-        if len(found) != 1:
-            case.fail(f"{label} has no verdict on L + {chain}")
-            return {"verdict": "unknown"}
-        return found[0]
-
+def snapshot_answer(case, snap, by_label, verdict, devices):
+    """check_snapshot_consistency's answer for a snapshot case
+    (derive_snapshot's rules). `by_label` holds the records, `verdict` gives
+    each one's verdict on the case's list by its label, `devices` is that
+    list."""
     covered, marks = set(snap["covered"]), snap["marks"]
     case.equal(sorted(covered), snap["covered"], "covered: sorted, each once")
     provisioned = snap["provisioned"]
     case.equal(sorted(set(provisioned)), provisioned, "provisioned: sorted, each once")
     case.check(all(sr_device_id(p, "service:") for p in provisioned), "provisioned: service principals")
-    removed = {b["device_id"] for b in replay_bodies if b["action"] == "remove"}
 
-    def answer():
-        def at(index, code, body=None, principal=None, reason=None, effect=None, revoke_seq=None):
-            out = {"consistent": False, "index": index, "code": code}
-            if body is not None:
-                out["record_id"] = body["record_id"]
-            if principal is not None:
-                out["principal"] = principal
-            if reason is not None:
-                out["reason"] = reason
-            if effect is not None:
-                out["effect"] = effect
-            if revoke_seq is not None:
-                out["revoke_seq"] = revoke_seq
-            return out
+    def removed(principal):
+        member = devices.members.get(principal[len("service:"):])
+        return member is not None and member["status"] == "removed"
 
-        for i, label in enumerate(snap["retained"]):
-            v = verdict(label)
-            if v["verdict"] != "valid" and v.get("reason") != "removed_manager":
-                body = by_label[label]["record"]["body"]
-                return at(i, "invalid_retained", body, body["principal"], v.get("reason"))
-        seen, covers = set(), set()
-        for i, label in enumerate(snap["snapshot"]):
+    def at(index, code, body=None, principal=None, reason=None, effect=None):
+        out = {"consistent": False, "index": index, "code": code}
+        if body is not None:
+            out["record_id"] = body["record_id"]
+        if principal is not None:
+            out["principal"] = principal
+        if reason is not None:
+            out["reason"] = reason
+        if effect is not None:
+            out["effect"] = effect
+        return out
+
+    for i, label in enumerate(snap["retained"]):
+        v = verdict(label)
+        if v["verdict"] != "valid" and v.get("reason") != "removed_manager":
             body = by_label[label]["record"]["body"]
-            p, action = body["principal"], body["action"]
-            v = verdict(label)
-            if v["verdict"] != "valid":
-                return at(i, "invalid_record", body, p, v.get("reason"))
-            # A retained record carried as it is: the same wire record, body
-            # and sig. A retained stop so carried is no record signed anew,
-            # whoever signed it; a cover, hold or release must be signed anew.
-            stop = action in ("revoke", "interrupt_running")
-            retained = any(by_label[r]["record"] == by_label[label]["record"] for r in snap["retained"])
-            anew = body["signer"] == p and not (stop and retained)
-            if "origin" in body:
-                if body["origin"] != snap["origin"]:
-                    return at(i, "wrong_origin", body, p)
-                if retained and not stop:
-                    return at(i, "not_signed_anew", body, p)
-                if anew and body["feed_id"] != snap["candidate_feed_id"]:
-                    return at(i, "not_candidate_feed", body, p)
-            first = p not in seen
-            seen.add(p)
-            if (first and action != "cover" and p in covered) or (action in ("hold", "release") and p not in covers):
-                return at(i, "cover_not_first", body, p)
-            if action == "cover" and p not in covered:
-                return at(i, "uncovered_cover", body, p)
-            if anew and (p not in marks or body["issued_at"] <= marks[p]):
-                return at(i, "not_above_mark", body, p)
-            if action == "cover":
-                covers.add(p)
-        end = len(snap["snapshot"])
-        for p in sorted(covered - covers):
-            return at(end, "cover_not_first", principal=p)
-        # A provisioned service stops needing a cover only at a revoke of it
-        # the snapshot carries (each verified at the head by now) or its
-        # removal at the head.
-        for p in provisioned:
-            revoked_here = any(
-                by_label[l]["record"]["body"]["principal"] == p and by_label[l]["record"]["body"]["action"] == "revoke"
-                for l in snap["snapshot"]
+            return at(i, "invalid_retained", body, body["principal"], v.get("reason"))
+    seen, covers = set(), set()
+    for i, label in enumerate(snap["snapshot"]):
+        body = by_label[label]["record"]["body"]
+        p, action = body["principal"], body["action"]
+        v = verdict(label)
+        if v["verdict"] != "valid":
+            return at(i, "invalid_record", body, p, v.get("reason"))
+        # A retained record carried as it is: the same wire record, body
+        # and sig. A retained stop so carried is no record signed anew,
+        # whoever signed it; a cover, hold or release must be signed anew.
+        stop = action in ("revoke", "interrupt_running")
+        retained = any(by_label[r]["record"] == by_label[label]["record"] for r in snap["retained"])
+        anew = body["signer"] == p and not (stop and retained)
+        if body["origin"] != snap["origin"]:
+            return at(i, "wrong_origin", body, p)
+        if retained and not stop:
+            return at(i, "not_signed_anew", body, p)
+        if anew and body["feed_id"] != snap["candidate_feed_id"]:
+            return at(i, "not_candidate_feed", body, p)
+        first = p not in seen
+        seen.add(p)
+        if (first and action != "cover" and p in covered) or (action in ("hold", "release") and p not in covers):
+            return at(i, "cover_not_first", body, p)
+        if action == "cover" and p not in covered:
+            return at(i, "uncovered_cover", body, p)
+        if anew and (p not in marks or body["issued_at"] <= marks[p]):
+            return at(i, "not_above_mark", body, p)
+        if action == "cover":
+            covers.add(p)
+    end = len(snap["snapshot"])
+    for p in sorted(covered - covers):
+        return at(end, "cover_not_first", principal=p)
+    # A provisioned service stops needing a cover only at a revoke of it
+    # the snapshot carries (each verified at the head by now) or its
+    # removal at the head.
+    for p in provisioned:
+        revoked_here = any(
+            by_label[l]["record"]["body"]["principal"] == p and by_label[l]["record"]["body"]["action"] == "revoke"
+            for l in snap["snapshot"]
+        )
+        if p not in covered and not revoked_here and not removed(p):
+            return at(end, "coverage_dropped", principal=p)
+    fresh = snapshot_stops(snap["snapshot"], verdict, by_label)
+    revoked = {
+        by_label[r]["record"]["body"]["principal"]
+        for r in snap["retained"]
+        if by_label[r]["record"]["body"]["action"] == "revoke"
+    }
+    for label in snap["retained"]:
+        body = by_label[label]["record"]["body"]
+        p, action = body["principal"], body["action"]
+        if action not in ("revoke", "interrupt_running"):
+            continue
+        valid = verdict(label)["verdict"] == "valid"
+        code, reason = ("stop_lost", None) if valid else ("stop_not_resigned", "removed_manager")
+        has = fresh.get(p)
+        revokes = action == "revoke"
+        interrupts = action == "interrupt_running" or (revokes and body["interrupt_running"])
+        if revokes and has is None:
+            return at(end, code, body, p, reason, "revocation")
+        # Due once its principal is revoked: then in force. Not yet due,
+        # it waits pending on a host that read the old feed, so the
+        # snapshot must hold an interrupt_running of that principal.
+        due = revokes or p in revoked or has is not None
+        if due:
+            kept = has is not None and has["interrupted"]
+        else:
+            kept = any(
+                by_label[s]["record"]["body"]["principal"] == p
+                and by_label[s]["record"]["body"]["action"] == "interrupt_running"
+                for s in snap["snapshot"]
             )
-            if p not in covered and not revoked_here and p[len("service:"):] not in removed:
-                return at(end, "coverage_dropped", principal=p)
-        fresh = snapshot_stops(snap["snapshot"], verdict, by_label, entry_at)
-        revoked = {
-            by_label[r]["record"]["body"]["principal"]
-            for r in snap["retained"]
-            if by_label[r]["record"]["body"]["action"] == "revoke"
-        }
-        for label in snap["retained"]:
-            body = by_label[label]["record"]["body"]
-            p, action = body["principal"], body["action"]
-            if action not in ("revoke", "interrupt_running"):
-                continue
-            v = verdict(label)
-            valid = v["verdict"] == "valid"
-            code, reason = ("stop_lost", None) if valid else ("stop_not_resigned", "removed_manager")
-            has = fresh.get(p, {"interrupted": []})
-            if p.startswith("host:"):
-                seq = body["revoke_seq"]
-                entry = entry_at(seq)
-                by_entry = (
-                    entry.get("action") == "host_sender_revoke"
-                    and entry.get("host_id") == p[len("host:"):]
-                    and entry.get("interrupt_running") is True
-                )
-                if not by_entry and str(seq) not in has["interrupted"]:
-                    return at(end, code, body, p, reason, "interrupt", seq)
-                continue
-            revokes = action == "revoke"
-            interrupts = action == "interrupt_running" or (revokes and body["interrupt_running"])
-            if revokes and "revoked" not in has:
-                return at(end, code, body, p, reason, "revocation")
-            # Due once its principal is revoked: then in force. Not yet due,
-            # it waits pending on a host that read the old feed, so the
-            # snapshot must hold an interrupt_running of that principal.
-            due = revokes or p in revoked or "revoked" in has
-            if due:
-                kept = bool(has["interrupted"])
-            else:
-                kept = any(
-                    by_label[s]["record"]["body"]["principal"] == p
-                    and by_label[s]["record"]["body"]["action"] == "interrupt_running"
-                    for s in snap["snapshot"]
-                )
-            if interrupts and not kept:
-                return at(end, code, body, p, reason, "interrupt")
-        return {"consistent": True}
-
-    return answer(), verdict, entry_at
+        if interrupts and not kept:
+            return at(end, code, body, p, reason, "interrupt")
+    return {"consistent": True}
 
 
 # Applied::why's codes (host-work-v1 §11.1), by what they explain.
-WHY_PENDING = {"principal_unknown", "signer_unknown", "revoke_not_in_list", "list_frozen", "not_revoked", "revoke_not_applied"}
-WHY_VERIFIER_REFUSED = {
-    "wrong_account", "bad_signature", "key_mismatch", "signer_not_allowed",
-    "removed_manager", "host_key_signed", "not_a_service", "not_a_revoke",
-}
+WHY_PENDING = {"principal_unknown", "signer_unknown", "list_frozen", "not_revoked"}
+WHY_VERIFIER_REFUSED = {"wrong_account", "bad_signature", "key_mismatch", "signer_not_allowed", "removed_manager", "not_a_service"}
 WHY_STATE_REFUSED = {"order", "after_revoke", "not_newer", "not_after_hold"}
 WHY_EVIDENCE = WHY_VERIFIER_REFUSED | {"collision", "possible_replay"}
 WHY_CODES = WHY_PENDING | WHY_VERIFIER_REFUSED | WHY_STATE_REFUSED | {"collision", "possible_replay"}
@@ -1358,9 +2506,9 @@ def derive_bound(case, sequence):
     revocation and cover records, not the ones in force at each step,
     which only matters were a pin to change during an eviction), and it
     takes each step's result as written: which records verification
-    refuses or keeps pending, and that a frozen list or a failed
-    verification comes before the floor, are outside it (the Rust runner
-    and the suites check those)."""
+    refuses or keeps pending is derive_verification's, and that a frozen
+    list comes before the floor is outside it (the Rust runner and the
+    suites check that)."""
     initial = sequence.get("initial", {}).get("principals", {})
     final = sequence["state"]["principals"]
     ids, issued, floor, revoked, pins, evicted = {}, {}, {}, {}, {}, {}
@@ -1455,8 +2603,8 @@ def derive_hold_time(case, sequence, counted_before):
     that came from `initial`, or from a hold read from `another_feed` than
     the release's, at `no_position`, or under a `colliding_id`.
 
-    Its limits, as derive_bound's: each step's verification and feed order
-    are taken as written (the Rust runner and the suites check those)."""
+    Its limits, as derive_bound's: each step's feed order is taken as
+    written (the Rust runner and the suites check it)."""
     initial = sequence.get("initial", {}).get("principals", {})
     final = sequence["state"]["principals"]
     time, held, revoked, source = {}, {}, {}, {}
@@ -1527,14 +2675,53 @@ def derive_hold_time(case, sequence, counted_before):
         "else is refused with why not_after_hold (no other step has it)" + (f" (not: steps {wrong})" if wrong else ""),
     )
     for principal in sorted(time):
-        if principal.startswith("host:"):
-            continue
         case.equal(
             final.get(principal, {}).get("hold_issued_at"),
             time[principal],
             f"{principal}: hold_issued_at, the newest issued_at of every hold verified while not revoked",
         )
     return seen
+
+
+def derive_verification(case, sequence, verdict_on, counted_before):
+    """Each step's record verified on the step's list (control_verdict on
+    log L and the step's chain), as a state takes it: a record it counted
+    already under that id with that very body is a `duplicate`, nothing
+    verified (`counted_before`, from derive_bound, and the digest the id
+    counted with); else one the verifier holds pending is `pending` with
+    its reason and no evidence, one it refuses is `refused` as evidence
+    with its reason, and a valid one carries no reason of the verifier's.
+    No list of the vectors' steps is frozen, and each is the state's own
+    account's."""
+    counted = {}
+    for principal, part in sequence.get("initial", {}).get("principals", {}).items():
+        for record_id, digest, _ in part["records"]:
+            counted[(principal, record_id)] = digest
+    verifier_reasons = WHY_VERIFIER_REFUSED | {"principal_unknown", "signer_unknown"}
+    wrong = []
+    for i, step in enumerate(sequence["steps"], 1):
+        body = by_label_of(step["record"])["record"]["body"]
+        key, digest = (body["principal"], body["record_id"]), sha256(jcs(body).encode()).hex()
+        expect = step["expect"]
+        got = (expect["result"], expect["evidence"], expect.get("why"))
+        verdict = verdict_on(step["record"], step["chain"])
+        if counted_before[i - 1] and counted.get(key) == digest:
+            ok = got == ("duplicate", False, None)
+        elif verdict["verdict"] == "pending":
+            ok = got == ("pending", False, verdict["reason"])
+        elif verdict["verdict"] == "refused":
+            ok = got == ("refused", True, verdict["reason"])
+        else:
+            ok = got[2] not in verifier_reasons
+        if not ok:
+            wrong.append(i)
+        if got[0] in ("applied", "duplicate") and not got[1] and not counted_before[i - 1]:
+            counted[key] = digest
+    case.check(
+        not wrong,
+        "each step's record verified on its list: pending with the verifier's reason, refused as evidence with it, "
+        "or valid and carrying none (a counted record replayed: a duplicate)" + (f" (not: steps {wrong})" if wrong else ""),
+    )
 
 
 # ------------------------------------------------ r9-control-ack-* fixtures
@@ -1695,13 +2882,12 @@ def derive_counts(case, data, records):
     `interrupt_running` it records (once per record_id), and each ack it
     takes (not refused, committed) counts, for the link's host, every
     effect of a tracked record whose result is `applied` or `duplicate`,
-    once per principal, effect (an interrupt at a host principal's
-    revoke_seq) and host, through the first record that said so; a cover,
-    hold or release, a pending or refused result, the cursor and the feed
-    the ack names count nothing. A `replica` step counts once, a step with
-    `commit: false` not at all, a restart keeps what was committed. Each
-    `expect_counts` must be those counts, sorted by principal, effect
-    (revocation first), revoke_seq and host."""
+    once per principal, effect and host, through the first record that said
+    so; a cover, hold or release, a pending or refused result, the cursor
+    and the feed the ack names count nothing. A `replica` step counts once,
+    a step with `commit: false` not at all, a restart keeps what was
+    committed. Each `expect_counts` must be those counts, sorted by
+    principal, effect (revocation first) and host."""
     hosts = {name: link["host_id"] for name, link in data["setup"]["links"].items()}
     tracked, counts, wrong = {}, {}, []
 
@@ -1710,20 +2896,17 @@ def derive_counts(case, data, records):
             return
         if "control_record" in step:
             body = records[step["control_record"]]
-            effects = {"revoke": ["revocation", "interrupt"] if body.get("interrupt_running") else ["revocation"],
-                       "interrupt_running": ["interrupt"]}.get(body["action"])
-            if effects is not None:
-                tracked.setdefault(body["record_id"], (body["principal"], effects, body.get("revoke_seq")))
+            if body["action"] in ("revoke", "interrupt_running"):
+                tracked.setdefault(body["record_id"], body["principal"])
         if "control_ack" in step and "refused" not in step:
             host = hosts[step["link"]]
             for result in step["control_ack"]["results"]:
                 if result.get("record_id") not in tracked:
                     continue
-                principal, effects, revoke_seq = tracked[result["record_id"]]
+                principal = tracked[result["record_id"]]
                 for e in result["effects"]:
                     if e["result"] in ("applied", "duplicate"):
-                        seq = revoke_seq if e["effect"] == "interrupt" else None
-                        counts.setdefault((principal, e["effect"], seq, host), result["record_id"])
+                        counts.setdefault((principal, e["effect"], host), result["record_id"])
         if "replica" in step:
             apply(step["replica"])
         for inner in step.get("either_order", []):
@@ -1742,13 +2925,11 @@ def derive_counts(case, data, records):
                 tracked, counts = saved
             if "expect_counts" in step:
                 checked += 1
-                keys = sorted(counts, key=lambda k: (k[0], COUNT_EFFECTS[k[1]], -1 if k[2] is None else k[2], k[3]))
-                want = []
-                for principal, effect, seq, host in keys:
-                    count = {"effect": effect, "host": host, "principal": principal, "record_id": counts[(principal, effect, seq, host)]}
-                    if seq is not None:
-                        count["revoke_seq"] = seq
-                    want.append(count)
+                keys = sorted(counts, key=lambda k: (k[0], COUNT_EFFECTS[k[1]], k[2]))
+                want = [
+                    {"effect": effect, "host": host, "principal": principal, "record_id": counts[(principal, effect, host)]}
+                    for principal, effect, host in keys
+                ]
                 if step["expect_counts"] != want:
                     wrong.append(f"{where}{i}")
 
@@ -2182,7 +3363,7 @@ def check_push_hint(file, data, report, context):
     entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
     replay = Replay([entries[label] for label in LOG_L])
     host_alg, host_public = test_key_of(keys, "host-a")
-    named = signer_key_in(replay, "host:host-a")
+    named = replay.hosts[("host-a", max(g for (h, g) in replay.hosts if h == "host-a"))]
     with report.case(file, "host key") as case:
         case.equal((named["alg"], b64u_decode(named["pub"])), (host_alg, host_public), "host-a's host_key in log L")
         case.equal(data["verifier_now"] > 0, True, "verifier_now")
@@ -3863,18 +5044,6 @@ def check_key_ops(file, data, report, context):
             case.equal(verified, c["verified"], "the report answers the expected enabling and K proves it")
 
 
-# R9.2's table of actions, in its order: the eleven of version 1 (v0.8.2 to
-# v0.8.5's rules), then delegated host work's five. A verifier of version 2
-# knows exactly these (R9.2 "How a verifier reports itself"; Atem's
-# proposal, for Astation's agreement).
-R9_2_ACTIONS = (
-    "genesis", "add", "remove", "set_roles", "add_host", "remove_host", "recovery_add",
-    "set_recovery_key", "recovery_approve", "recovery_veto", "k_backup",
-    "project_set", "project_remove", "host_sender_revoke", "host_sender_readmit", "host_enc_key",
-)
-VERIFIER_ACTION = r"[a-z][a-z0-9_]{0,31}"
-
-
 def verifier_ok(v):
     """A welcome's `verifier` as R9.2 and R9.8 write it: exactly version (1 to
     2^32 - 1) and actions (1-64 names of the grammar, sorted by bytes, each
@@ -3904,7 +5073,7 @@ def check_delegated_wire(file, data, report, context):
     answers' enc_sig is verified with host-a's host_key of log L over the
     enc() input built here, every exchange of host_enc_key_new gets the one
     pending key with its own request echoed, and the release's own verifier
-    is R9.2's sixteen actions at version 2."""
+    is R9.2's fourteen actions at version 3."""
     ID = r"[A-Za-z0-9._:-]{1,128}"
 
     def whole(case):
@@ -4043,18 +5212,25 @@ def check_delegated_wire(file, data, report, context):
         return "verifier" not in data_ or verifier_ok(data_["verifier"])
 
     with report.case(file, "verifier") as case:
-        actions = sorted(R9_2_ACTIONS, key=str.encode)
-        case.equal(data["verifier"], {"version": 2, "actions": actions}, "this release's verifier: version 2, R9.2's sixteen actions")
-        logged = context["membership_log"]
-        seen = {v["entry"]["body"].get("action") for v in logged["log"] + logged["others"]}
-        case.equal(sorted(seen, key=str.encode), actions, "every action of r9-vectors-membership-log, and only those")
+        case.equal(
+            data["verifier"],
+            {"version": VERIFIER_VERSION, "actions": KNOWN_ACTIONS},
+            f"this release's verifier: version {VERIFIER_VERSION}, the {len(KNOWN_ACTIONS)} actions it knows",
+        )
+        logged, verdicts = context["membership_log"], context["membership_verdicts"]
+        accepted, others = set(), set()
+        for v in logged["log"] + logged["others"]:
+            took = verdicts.get(v["label"], ("invalid",))[0] in ("valid", "deferred")
+            (accepted if took else others).add(v["entry"]["body"].get("action"))
+        case.equal(sorted(accepted, key=str.encode), KNOWN_ACTIONS, "the actions of the entries it accepts in r9-vectors-membership-log")
+        case.check(bool(others - set(KNOWN_ACTIONS)), f"an action it doesn't know there, held or refused ({', '.join(sorted(others - set(KNOWN_ACTIONS)))})")
         case.check(verifier_ok(data["verifier"]), "reported by the welcome's rules")
     with report.case(file, "welcome verifier") as case:
         valid = [c for c in data["welcome"] if c["valid"] and "message" in c]
         case.check(any("verifier" not in c["message"]["data"] for c in valid), "a welcome without verifier")
         case.check(any(c["message"]["data"].get("verifier") == data["verifier"] for c in valid), "a welcome with this release's")
         case.check(
-            any(set(c["message"]["data"].get("verifier", {}).get("actions", [])) - set(R9_2_ACTIONS) for c in valid),
+            any(set(c["message"]["data"].get("verifier", {}).get("actions", [])) - set(KNOWN_ACTIONS) for c in valid),
             "a welcome naming an action this release doesn't know, read",
         )
     with report.case(file, "welcome display_name") as case:
@@ -4088,7 +5264,7 @@ def check_delegated_wire(file, data, report, context):
     mlog = context["membership_log"]
     entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
     replay = Replay([entries[label] for label in LOG_L])
-    named = signer_key_in(replay, "host:host-a")
+    named = replay.hosts[("host-a", max(g for (h, g) in replay.hosts if h == "host-a"))]
     binding = data["host_enc_key_binding"]
     with report.case(file, "host_enc_key binding") as case:
         case.equal(binding["genesis_hash"], context["genesis_hash"].hex(), "log L's genesis")
@@ -4159,6 +5335,17 @@ MAX_MAIL_OBJECT_BYTES = 512 * 1024  # one mailbox call (owner choice 13)
 MAX_LIFETIME_MS = 24 * 3600 * 1000
 MAX_CREATED_AHEAD_MS = 60_000
 MAIL_REFUSAL_CODES = {"forbidden", "unauthorized", "stale_target", "invalid_request", "request_id_reused", "busy"}
+# The reasons a receiver's verdict names (II.4.2's checks, II.4.4's return
+# grant details, designs/projects.md §6).
+MAIL_REASONS = {
+    "malformed", "wrong_kind", "pin_mismatch", "not_for_this_host", "recipient_generation_not_current",
+    "enc_key_not_accepted", "unknown_sender", "removed_sender", "stale_sender_generation", "generation_ahead",
+    "no_messaging_project", "signed_at_head_wrong_hash", "not_the_recipient", "bad_signature", "bad_times",
+    "lifetime_too_long", "expired", "created_too_far_ahead", "sealed_hash_mismatch", "open_failed",
+    "plaintext_null", "plaintext_too_large", "plaintext_malformed", "plaintext_mismatch",
+    "attachments_not_allowed", "invalid_message", "does_not_answer_outbox_row", "result_id_mismatch",
+    "result not delivered: no project with messaging holds both hosts", "result not delivered: sender removed",
+}
 UUID_V5 = r"[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 MAIL_HOST_ID = r"[A-Za-z0-9._:-]{1,128}"
 HEX64 = r"[0-9a-f]{64}"
@@ -4486,39 +5673,13 @@ def mail_plaintext(kind, plain):
     return None, value
 
 
-class MailList:
-    """What a receiver's device list says about hosts, replayed from its
-    entries (log L and a chain): current and removed hosts with the key of
-    their newest add_host, the seq of each (host, generation)'s add_host, the
-    sending state (authorized(g) at the first add_host or a readmit, revoked
-    at a revoke; a removal keeps it), and each entry's hash."""
-
-    def __init__(self, account_id, genesis_hash, vectors):
-        self.account_id, self.genesis_hash = account_id, genesis_hash
-        self.current, self.removed, self.add_hosts, self.senders, self.hashes = {}, {}, {}, {}, {}
-        self.head = 0
-        for vector in vectors:
-            body = vector["entry"]["body"]
-            seq, action = body["seq"], body["action"]
-            self.head = seq
-            self.hashes[seq] = vector["entry_hash"]
-            if action == "add_host":
-                host = body["host"]
-                self.current[host["host_id"]] = (host["host_trust_gen"], b64u_decode(host["host_key"]["pub"]))
-                self.removed.pop(host["host_id"], None)
-                self.add_hosts[(host["host_id"], host["host_trust_gen"])] = seq
-                self.senders.setdefault(host["host_id"], ("authorized", seq))
-            elif action == "remove_host":
-                self.removed[body["host_id"]] = self.current.pop(body["host_id"])
-            elif action == "host_sender_revoke":
-                self.senders[body["host_id"]] = ("revoked", seq)
-            elif action == "host_sender_readmit":
-                self.senders[body["host_id"]] = ("authorized", seq)
-
-
 def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, outbox):
     """The receiver's verdict on a mailbox object (II.4.2 checks 1 to 6, and
     for a result II.4.4's), from the spec: (verdict, opened plaintext).
+    `hosts` is the receiver's device list (a `DeviceList`): its hosts,
+    current or removed, with the key of their newest add_host, the seq of
+    each (host, generation)'s add_host, each entry's hash, and whether a
+    live project with messaging holds two hosts (designs/projects.md §6).
     `receiver_keys` maps each kid it accepts to its secret; `generated` is
     every kid it made at its generation."""
     body = wire.get("body")
@@ -4556,7 +5717,7 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
     # The key part waits when the head is beyond this host's and the key is
     # one it made: its own new host_enc_key may be in the entries it lacks.
     head = body["signed_at_head"]
-    ahead = head["seq"] > hosts.head
+    ahead = head["seq"] > hosts.head[0]
     secret = receiver_keys.get(recipient["enc_kid"])
     if secret is None and not ahead:
         return refused("enc_key_not_accepted")
@@ -4586,24 +5747,23 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
             return refused("enc_key_not_accepted")
         return {"verdict": "pending", "host_id": sid, "host_trust_gen": sgen}, None
 
-    removed = sid not in hosts.current
-    known = hosts.current.get(sid) or hosts.removed.get(sid)
+    known = hosts.hosts.get(sid)
     if known is None:
         return wait(None) if ahead else refused("unknown_sender")
-    newest, key = known
+    removed, newest, key = known["removed"], known["gen"], b64u_decode(known["key"]["pub"])
     if sgen < newest:
         return refused("stale_sender_generation")
     generation_ahead = sgen > newest
-    state, at = hosts.senders[sid]
+    # The sender may message this host at this list's head. A result of one
+    # that may not is kept as data, not refused.
+    may_message = not removed and bool(hosts.messaging_projects(sid, receiver["host_id"]))
     if not ahead:
         if removed and (envelope or generation_ahead):
             return refused("removed_sender")
         if generation_ahead:
             return refused("generation_ahead")
-        if state == "revoked" and envelope:
-            return refused("revoked_sender")
-        if state == "authorized" and head["seq"] < at:
-            return refused("signed_at_head_before_generation")
+        if not may_message and envelope:
+            return refused("no_messaging_project")
         added = hosts.add_hosts.get((sid, sgen))
         if added is None or added > head["seq"]:
             return refused("generation_ahead")
@@ -4616,7 +5776,6 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
         if removed and envelope and not generation_ahead:
             return refused(mail_times(body, now) or "removed_sender")
         return wait(None if generation_ahead else key)
-    standing = "revoked" if state == "revoked" else "removed" if removed else "current"
     if secret is None:
         return refused("enc_key_not_accepted")
     # 4. The signature, with the key of the sender's newest add_host, and the
@@ -4668,16 +5827,17 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
     )
     if not answers:
         return authenticated("does_not_answer_outbox_row")
-    if standing == "current":
+    if may_message:
         return {"verdict": "accepted", "sender": principal}, plain
-    detail = f"result not delivered: sender {standing}"
-    return {"verdict": "not_delivered", "sender": principal, "reason": detail}, plain
+    detail = "sender removed" if removed else "no project with messaging holds both hosts"
+    return {"verdict": "not_delivered", "sender": principal, "reason": f"result not delivered: {detail}"}, plain
 
 
 def check_host_envelope(file, data, report, context):
     """Envelopes and results between hosts (delegated host-work II.4.2,
-    II.4.4; host-work-v1 §11.5). The entries: chained on log L, hashed and
-    signed by dev-mac, each enc_sig by the host. Each object: its body's jcs
+    II.4.4; host-work-v1 §11.5). The entries: hashed, signed by dev-mac,
+    and valid on log L and their chain by the verifier written above. Each
+    object: its body's jcs
     and size, the signing input, the signature (by the test key it names, by
     nobody over a body changed after signing), `info` from the body's fields,
     `sealed_hash`, the open with the recipient key, the plaintext and its
@@ -4692,27 +5852,27 @@ def check_host_envelope(file, data, report, context):
     account_id, genesis = data["account_id"], data["genesis_hash"]
     entries = {v["label"]: v for v in data["entries"]}
     objects = {v["label"]: v for v in data["objects"]}
-    dev_mac = b64u_decode(log_l[0]["entry"]["body"]["member"]["auth_key"]["pub"])
 
     with report.case(file, "account") as case:
         case.equal((account_id, genesis), (mlog["account_id"], mlog["genesis_hash"]), "log L's account and genesis")
         case.check(len(entries) == len(data["entries"]) and len(objects) == len(data["objects"]), "labels used once")
 
-    def chain_of(labels):
-        return log_l + [entries[label] for label in labels]
+    lists = {}
+
+    def list_after(labels):
+        """The receiver's device list: log L and the entries `labels`."""
+        labels = tuple(labels)
+        if labels not in lists:
+            lists[labels] = device_list([v["entry"] for v in log_l] + [entries[label]["entry"] for label in labels])
+        return lists[labels]
 
     for vector in data["entries"]:
         with report.case(file, vector["label"]) as case:
             body = vector["entry"]["body"]
-            before = chain_of(vector["chain"])
-            text = jcs(body)
-            case.check(len(text.encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
-            case.equal(sha256(enc(["atem-membership-hash-v1", text])).hex(), vector["entry_hash"], "entry_hash")
-            case.equal((body["seq"], body["prev_hash"]), (len(before) + 1, before[-1]["entry_hash"]), "follows L + chain")
-            case.equal((body["account_id"], body["genesis_hash"], body["signer"]), (account_id, genesis, "dev-mac"), "account, genesis, signer")
-            signing_input = enc(["atem-membership-entry-v1", text])
-            case.check(verify("p256", dev_mac, b64u_decode(vector["entry"]["sig"]), signing_input), "p256 signature by dev-mac")
-            hosts = MailList(account_id, genesis, before)
+            case.equal(sha256(enc(["atem-membership-hash-v1", jcs(body)])).hex(), vector["entry_hash"], "entry_hash")
+            verdict = entry_verdict(list_after(vector["chain"]), vector["entry"])[0]
+            case.equal(verdict, ("valid",), f"valid on L + [{', '.join(vector['chain'])}]")
+            case.equal(body["signer"], "dev-mac", "signed by dev-mac")
             if body["action"] == "add_host":
                 host = body["host"]
                 name = host_key_name(host["host_id"], host["host_trust_gen"])
@@ -4720,10 +5880,6 @@ def check_host_envelope(file, data, report, context):
             if body["action"] == "host_enc_key":
                 enc_pub = b64u_decode(body["enc_key"]["pub"])
                 case.check(keys.name_of(enc_pub) is not None, f"enc_key is a test key ({keys.name_of(enc_pub)})")
-                enc_input = enc(["atem-host-enc-key-v1", account_id, unhex(genesis), body["host_id"], u64(body["host_trust_gen"]), enc_pub])
-                gen, host_key = hosts.current[body["host_id"]]
-                case.equal(gen, body["host_trust_gen"], "the host's newest generation")
-                case.check(verify("ed25519", host_key, b64u_decode(body["enc_sig"]), enc_input), "enc_sig by the host's key")
 
     plaintexts = {}
     for vector in data["objects"]:
@@ -4783,28 +5939,32 @@ def check_host_envelope(file, data, report, context):
                 reason, _ = mail_plaintext(body["type"], plain)
                 case.equal(reason, None, "a builder's plaintext: strict, canonical, within its bound")
 
+    verdicts = []
     for check in data["checks"]:
         with report.case(file, f"check {check['label']}") as case:
-            hosts = MailList(account_id, genesis, chain_of(check["chain"]))
+            hosts = list_after(check["chain"])
             receiver = check["receiver"]
             receiver_keys = {enc_kid(keys.public(name, "enc")): unhex(keys.keys[name]["enc"]["secret_hex"]) for name in receiver["keys"]}
             generated = {enc_kid(keys.public(name, "enc")) for name in receiver["generated"]}
             wire = objects[check["object"]]["object"]
             got, plain = mail_verdict(wire, check["call"], hosts, receiver_keys, generated, receiver, check["now"], check.get("outbox"))
+            verdicts.append((check, got))
             case.equal(got, check["expect"], f"{check['call']} on L + {len(check['chain'])}: {got['verdict']} {got.get('reason', '')}")
             if plain is not None:
                 case.equal(plain, plaintexts.get(check["object"]), "the plaintext the object sealed")
     with report.case(file, "coverage") as case:
-        reasons = {c["expect"].get("reason") for c in data["checks"]} - {None}
-        verdicts = {c["expect"]["verdict"] for c in data["checks"]}
-        case.equal(verdicts, {"open", "pending", "refused", "refused_authenticated", "accepted", "not_delivered"}, "every verdict")
-        case.check(len(reasons) >= 31, f"{len(reasons)} reasons")
-        case.check("result_id_mismatch" in reasons, "result_id_mismatch")
+        reasons = {got.get("reason") for _, got in verdicts} - {None}
+        case.equal(
+            {got["verdict"] for _, got in verdicts},
+            {"open", "pending", "refused", "refused_authenticated", "accepted", "not_delivered"},
+            "every verdict",
+        )
+        case.equal(reasons, MAIL_REASONS, f"each of the {len(MAIL_REASONS)} reasons derived")
         # A result failing both the result_id check and the row's: its
         # reply names another task's result_id, and the row doesn't list
         # its task. The result_id check runs first (Atem's reading, agreed).
         both = []
-        for c in data["checks"]:
+        for c, got in verdicts:
             plain = plaintexts.get(c["object"])
             if c["call"] != "accept_result" or plain is None:
                 continue
@@ -4812,7 +5972,7 @@ def check_host_envelope(file, data, report, context):
             if value.get("kind") != "result":
                 continue
             if value["reply"]["result_id"] != result_id_of(value["task_id"]) and value["task_id"] not in c["outbox"]["task_ids"]:
-                both.append((c["label"], c["expect"].get("reason")))
+                both.append((c["label"], got.get("reason")))
         case.check(both and all(reason == "result_id_mismatch" for _, reason in both), f"a result failing both checks is result_id_mismatch ({both})")
     with report.case(file, "status forms") as case:
         forms = set()
@@ -5400,12 +6560,10 @@ def check_native_envelope(file, data, report, context):
                 name = m["device_id"]
                 case.equal(b64u_decode(m["auth_key"]["pub"]), keys.public(name, "auth"), f"{name}'s auth key")
             if body["action"] == "host_enc_key":
-                hosts = MailList(account_id, genesis, before)
-                enc_pub = b64u_decode(body["enc_key"]["pub"])
-                gen, host_key = hosts.current[body["host_id"]]
-                case.equal(gen, body["host_trust_gen"], "the host's newest generation")
-                enc_input = enc(["atem-host-enc-key-v1", account_id, unhex(genesis), body["host_id"], u64(body["host_trust_gen"]), enc_pub])
-                case.check(verify("ed25519", host_key, b64u_decode(body["enc_sig"]), enc_input), "enc_sig by the host's key")
+                # The host's newest generation, its enc_sig by that add_host's
+                # key, a key never set since: the verifier's own checks.
+                verdict = entry_verdict(device_list([v["entry"] for v in before]), vector["entry"])[0]
+                case.equal(verdict, ("valid",), "valid on L + chain")
 
     def key_of(name_part):
         name, part = name_part.split("/")
@@ -5493,7 +6651,7 @@ def check_native_envelope(file, data, report, context):
                 lst = NativeList(account_id, genesis, chain, check.get("wait_ended", False))
                 got, plain = native_verdict(wire, lst, receiver, receiver_keys, generated, check["now"])
             else:
-                hosts = MailList(account_id, genesis, chain)
+                hosts = device_list([v["entry"] for v in chain])
                 got, plain = mail_verdict(wire, check["call"], hosts, receiver_keys, generated, receiver, check["now"], None)
             case.equal(got, check["expect"], f"{check['call']} on L + {len(check['chain'])}: {got['verdict']} {got.get('reason', '')}")
             if plain is not None:
@@ -5555,20 +6713,10 @@ SAFE_MAX = 2**53 - 1
 RELAY_ID = r"[A-Za-z0-9._:-]{1,128}"
 RELAY_EFFECTS = ["revocation", "interrupt", "hold", "release", "cover"]
 RELAY_RESULTS = ["applied", "duplicate", "pending", "refused"]
-# Wire rule 3 and 4: the effects a record's result names, in this order; a
-# host sender's revoke entry's.
+# Wire rule 3: the effects a record's result names, in this order.
 RECORD_EFFECT_SETS = [["cover"], ["revocation"], ["revocation", "interrupt"], ["hold"], ["release"], ["interrupt"]]
-ENTRY_EFFECT_SETS = [["revocation"], ["revocation", "interrupt"]]
 STATION_TO_HOST_OPS = ["control_sync_result", "heads", "membership_fetch_result", "control_sync_refused", "membership_fetch_refused", "control_ack_refused"]
 HOST_TO_STATION_OPS = ["control_sync", "control_ack", "membership_fetch"]
-
-
-class Refused(Exception):
-    """A reader's refusal, with the code it gives."""
-
-    def __init__(self, code):
-        super().__init__(code)
-        self.code = code
 
 
 def relay_parse(text):
@@ -5780,21 +6928,8 @@ def _read_control_ack(v):
     _relay_exact(v, ["type", "op", "account_id", "genesis_hash", "host_id", "host_trust_gen", "origin", "feed_id", "cursor", "results"])
     parsed = []
     for result in _relay_array(v, "results", RELAY_MAX_ITEMS):
-        if not isinstance(result, dict):
-            raise Refused("malformed")
-        has_record, has_entry = "record_id" in result, "entry" in result
-        if has_record == has_entry:
-            raise Refused("malformed")  # wire rule 4: exactly one of two forms
-        if has_record:
-            _relay_exact(result, ["record_id", "effects"])
-            record_id, effects = _relay_text(result, "record_id"), _relay_effects(result)
-            parsed.append(("record", record_id, None, None, effects))
-        else:
-            _relay_exact(result, ["entry", "applied_seq", "effects"])
-            entry = _relay_exact(result["entry"], ["seq", "entry_hash"])
-            seq = _relay_uint(entry, "seq")
-            _relay_hex32(_relay_text(entry, "entry_hash"))
-            parsed.append(("entry", None, seq, _relay_uint(result, "applied_seq"), _relay_effects(result)))
+        _relay_exact(result, ["record_id", "effects"])
+        parsed.append((_relay_text(result, "record_id"), _relay_effects(result)))
     account_id = _relay_text(v, "account_id")
     _relay_hex32(_relay_text(v, "genesis_hash"))
     host_id = _relay_text(v, "host_id")
@@ -5805,25 +6940,14 @@ def _read_control_ack(v):
         raise Refused("malformed")
     _relay_origin(origin)
     _relay_uuid4(feed)
-    records, entries = set(), set()
-    for kind, record_id, seq, applied_seq, effects in parsed:
-        names = [e for e, _ in effects]
-        if kind == "record":
-            _relay_uuid4(record_id)
-            if names not in RECORD_EFFECT_SETS:
-                raise Refused("malformed")  # wire rule 3
-            fresh = record_id not in records
-            records.add(record_id)
-        else:
-            if seq < 1 or names not in ENTRY_EFFECT_SETS:
-                raise Refused("malformed")
-            # wire rule 5: applied or duplicate only once applied_seq reached seq
-            if any(o in ("applied", "duplicate") for _, o in effects) and applied_seq < seq:
-                raise Refused("malformed")
-            fresh = seq not in entries
-            entries.add(seq)
-        if not fresh:
+    records = set()
+    for record_id, effects in parsed:
+        _relay_uuid4(record_id)
+        if [e for e, _ in effects] not in RECORD_EFFECT_SETS:
+            raise Refused("malformed")  # wire rule 3
+        if record_id in records:
             raise Refused("malformed")  # wire rule 6: nothing twice
+        records.add(record_id)
 
 
 def _read_membership_fetch(v):
@@ -6007,7 +7131,6 @@ def check_station_calls(file, data, report, context):
 
     stations = {(s["origin"], s["feed_id"]) for s in control["stations"].values()}
     records = {compact_ijson(v["record"]): v for v in control["records"]}
-    entries = {e["label"]: e for e in mlog["log"] + mlog["others"]}
     log_entries = mlog["log"]
     head = mlog["head"]
 
@@ -6097,17 +7220,9 @@ def check_station_calls(file, data, report, context):
                     case.check(all(w in WHY_CODES for w in whys), "each reason a code of the vocabulary", f"got {whys}")
                 for result in f["results"]:
                     effects = [e["effect"] for e in result["effects"]]
-                    if "record_id" in result:
-                        bodies = by_id.get(result["record_id"])
-                        if bodies is not None:
-                            case.check(effects in [record_effects(b) for b in bodies], f"{result['record_id'][-4:]}: the effects its {bodies[0]['action']} carries", f"got {effects}")
-                    else:
-                        entry = next((e for e in entries.values() if e["entry_hash"] == result["entry"]["entry_hash"]), None)
-                        case.check(entry is not None, "an entry of the device-list vectors")
-                        if entry is not None:
-                            body = entry["entry"]["body"]
-                            case.equal((body["seq"], body["action"]), (result["entry"]["seq"], "host_sender_revoke"), "its seq and a host sender's revoke")
-                            case.equal(effects, ["revocation", "interrupt"] if body["interrupt_running"] else ["revocation"], "the effects its revoke carries")
+                    bodies = by_id.get(result["record_id"])
+                    if bodies is not None:
+                        case.check(effects in [record_effects(b) for b in bodies], f"{result['record_id'][-4:]}: the effects its {bodies[0]['action']} carries", f"got {effects}")
             if op == "membership_fetch":
                 fetch_after = f["after"]
             if op == "membership_fetch_result":
@@ -7258,7 +8373,10 @@ def check_removed_routes(file, data, report, context):
 
     chains = {tuple(v["chain"]) for v in removed["valid"] + removed["invalid"]}
     with report.case(file, "removed: the chains") as case:
-        dev_mac = Replay(log_l).members["dev-mac"]
+        dev_mac = next(
+            body["member"]["auth_key"] for body in log_l
+            if body["action"] in ("genesis", "add") and body["member"]["device_id"] == "dev-mac"
+        )
         for chain in sorted(chains):
             base = list(log_l)
             for label in chain:
@@ -7817,7 +8935,7 @@ def check_verifier_report(file, data, report, context):
     process."""
     keys = context["keys"]
     mlog = context["membership_log"]
-    inventory = {"version": 2, "actions": sorted(R9_2_ACTIONS, key=str.encode)}
+    inventory = {"version": VERIFIER_VERSION, "actions": KNOWN_ACTIONS}
     entries = {e["label"]: e for e in data["entries"]}
     with report.case(file, "entries") as case:
         check_report_entries(case, data, mlog)
@@ -7918,12 +9036,6 @@ SR_VERIFY_ORDER = [
     "signer_mismatch", "slot_mismatch", "challenge_mismatch", "recovery_mismatch", "records_mismatch",
     "processes_mismatch", "expired",
 ]
-CONTROL_LABEL = "atem-host-work-control-v1"
-# A control record's body fields (record.rs, delegated host-work I.5.3).
-CONTROL_FIELDS = {
-    "type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key", "signer",
-    "action", "interrupt_running", "revoke_seq", "record_id", "issued_at", "about",
-}
 
 
 def sr_device_id(text, prefix):
@@ -7945,49 +9057,13 @@ def sr_flat(value):
 
 
 def sr_control_body(value):
-    """A control record's body exactly as ControlBody::from_json reads it
-    (R9.1's object rules, then I.5.3's two forms), or Refused("malformed")."""
-    if not isinstance(value, dict) or not sr_flat(value):
+    """A control record's body as the builder reads a journal's: the
+    control vectors' reader (read_control_body), every refusal of it
+    `malformed`."""
+    try:
+        return read_control_body(value)
+    except Refused:
         raise Refused("malformed")
-    if value.get("type") != "atem-host-work-control" or type(value.get("v")) is not int or value["v"] != 1:
-        raise Refused("malformed")
-    if len(jcs(value).encode()) > MAX_BODY_BYTES or not set(value) <= CONTROL_FIELDS:
-        raise Refused("malformed")
-    about = value.get("about")
-    if not isinstance(about, dict) or not set(about) <= {"integration_id", "by"}:
-        raise Refused("malformed")
-    account = value.get("account_id")
-    ok = isinstance(account, str) and 1 <= len(account.encode()) <= 128
-    ok = ok and isinstance(value.get("genesis_hash"), str) and re.fullmatch(HEX64, value["genesis_hash"]) is not None
-    principal, signer, action = value.get("principal"), value.get("signer"), value.get("action")
-    service = sr_device_id(principal, "service:")
-    host = isinstance(principal, str) and principal.startswith("host:") and re.fullmatch(OPAQUE_ID, principal[5:]) is not None
-    ok = ok and (service or host)
-    ok = ok and (signer == principal or sr_device_id(signer, "member:"))
-    ok = ok and action in ("cover", "revoke", "hold", "release", "interrupt_running")
-    if ok and service:
-        ok = (
-            relay_origin_ok(value.get("origin"))
-            and isinstance(value.get("feed_id"), str) and re.fullmatch(UUID_V4, value["feed_id"]) is not None
-            and isinstance(value.get("principal_key"), str) and re.fullmatch(HEX64, value["principal_key"]) is not None
-            and "revoke_seq" not in value
-            and (isinstance(value.get("interrupt_running"), bool) if action == "revoke" else "interrupt_running" not in value)
-            and isinstance(about.get("integration_id"), str) and re.fullmatch(OPAQUE_ID, about["integration_id"]) is not None
-        )
-    elif ok:
-        ok = (
-            action == "interrupt_running"
-            and not {"origin", "feed_id", "principal_key", "interrupt_running"} & set(value)
-            and "integration_id" not in about
-            and vr_int(value.get("revoke_seq"), 1)
-        )
-    ok = ok and isinstance(value.get("record_id"), str) and re.fullmatch(UUID_V4, value["record_id"]) is not None
-    ok = ok and vr_int(value.get("issued_at"))
-    by = about.get("by")
-    ok = ok and isinstance(by, str) and re.fullmatch(r"[a-z_]{1,32}", by) is not None
-    if not ok:
-        raise Refused("malformed")
-    return value
 
 
 # Why a body isn't one of the plan's records, in the order the predicate
@@ -7999,12 +9075,10 @@ def sr_plan_record(body, lst, member, origin):
     """The plan predicate (B2) on a control-record body as sr_control_body
     reads it, from the file's note: None when it is one of the plan's
     records by `member:<member>` at `origin` (a service's revoke or
-    interrupt_running naming `origin`, or a host principal's
-    interrupt_running, which names none), else why not, in the order
-    checked: another_account, another_genesis, another_signer, then
-    another_origin. This member's cover, hold or release is
-    Refused("malformed") (judged after the signer, before the origin: a
-    native manager signs none)."""
+    interrupt_running naming `origin`), else why not, in the order checked:
+    another_account, another_genesis, another_signer, then another_origin.
+    This member's cover, hold or release is Refused("malformed") (judged
+    after the signer, before the origin: a native manager signs none)."""
     if body["account_id"] != lst.account_id:
         return "another_account"
     if body["genesis_hash"] != lst.genesis_hash:
@@ -8013,9 +9087,7 @@ def sr_plan_record(body, lst, member, origin):
         return "another_signer"
     if body["action"] in ("cover", "hold", "release"):
         raise Refused("malformed")
-    if body["principal"].startswith("service:"):
-        return None if body["origin"] == origin else "another_origin"
-    return None
+    return None if body["origin"] == origin else "another_origin"
 
 
 def sr_of_plan(body, lst, member, origin):
@@ -8433,7 +9505,7 @@ def check_signer_report(file, data, report, context):
         case.equal(sorted(reasons), sorted(SR_OUT_OF_PLAN), "every reason")
         labels = {c["label"] for c in data["plan_predicate"]}
         for label in (
-            "service_revoke", "service_interrupt", "host_interrupt", "host_interrupt_at_another_origin",
+            "service_revoke", "service_interrupt", "about_a_host",
             "another_origin", "another_member", "another_account", "another_genesis", "cover", "hold", "release",
             "hold_at_another_origin", "frozen_list", "demoted_manager", "origin_not_exact", "member_a_service",
         ):
@@ -8479,149 +9551,46 @@ RC_CODES = [
 ]
 RC_INTENT_FIELDS = [
     "about.by", "about.integration_id", "account_id", "action", "genesis_hash", "interrupt_running", "origin",
-    "principal", "principal_key", "revoke_seq",
+    "principal", "principal_key",
 ]
 
 
 def rc_read(text):
     """A control record as check_resigned_copy reads one: strict I-JSON
-    within 16 KiB, exactly body and sig, the body exactly a control
-    record's (sr_control_body), or Refused("malformed")."""
-    value = vr_strict(text, VR_MAX_OBJECT_BYTES)
-    if not isinstance(value, dict) or sorted(value) != ["body", "sig"]:
-        raise Refused("malformed")
-    body = sr_control_body(value["body"])
+    within 16 KiB, then the control vectors' reader (read_control_record),
+    every refusal of either `malformed`. Returns (body, sig)."""
     try:
-        sig = b64u_decode(value["sig"])
-    except ValueError:
+        return read_control_record(vr_strict(text, VR_MAX_OBJECT_BYTES))
+    except Refused:
         raise Refused("malformed")
-    return body, sig
-
-
-def rc_keys_ever(lst, bodies, device_id):
-    """Every auth_key `device_id` had in the list's history (an add, the
-    genesis, or a recovery_add that took effect)."""
-    keys = []
-    for body in bodies:
-        if body["action"] in ("genesis", "add") and body["member"]["device_id"] == device_id:
-            keys.append(body["member"]["auth_key"])
-        if body["action"] == "recovery_add" and body["member"]["device_id"] == device_id and device_id in lst.recovered:
-            keys.append(body["member"]["auth_key"])
-    return keys
 
 
 def rc_intent(o, c, candidate):
     """The stop intent field by field in the body's order: (code, detail)
-    of the first that differs, or the feed a service's copy names (None for
-    a host principal's)."""
+    of the first that differs, or the feed the copy names."""
     for field in ("account_id", "genesis_hash", "origin"):
-        if o.get(field) != c.get(field):
+        if o[field] != c[field]:
             return ("intent_mismatch", field), None
-    feed = None
-    if "feed_id" in o:
-        if c["feed_id"] == o["feed_id"]:
-            feed = "original"
-        elif c["feed_id"] == candidate:
-            feed = "candidate"
-        else:
-            return ("feed_mismatch", None), None
-    for field in ("principal", "principal_key", "action", "interrupt_running", "revoke_seq"):
+    if c["feed_id"] == o["feed_id"]:
+        feed = "original"
+    elif c["feed_id"] == candidate:
+        feed = "candidate"
+    else:
+        return ("feed_mismatch", None), None
+    for field in ("principal", "principal_key", "action", "interrupt_running"):
         if o.get(field) != c.get(field):
             return ("intent_mismatch", field), None
     for sub in ("integration_id", "by"):
-        if o["about"].get(sub) != c["about"].get(sub):
+        if o["about"][sub] != c["about"][sub]:
             return ("intent_mismatch", f"about.{sub}"), None
     return None, feed
 
 
-def rc_verify_control(body, sig, lst, bodies):
-    """verify_control's verdict on a control record, derived here from the
-    replayed list (I.5.4): the account; the principal's own key (a host's
-    never; a service's from its history, its principal_key naming it); a
-    member: signer's standing (a current native manager signs revoke and
-    interrupt_running only; one not yet in the list waits; a native without
-    manage, or one that lost it or was removed, is refused once what the
-    list doesn't hold yet waited); the principal (a service of the list with
-    the key named; a host's revoke_seq naming its host_sender_revoke); the
-    signature. {"verdict": "valid", "signer"} or {"verdict", "reason"}."""
-    def refused(reason):
-        return {"verdict": "refused", "reason": reason}
-
-    def pending(reason):
-        return {"verdict": "pending", "reason": reason}
-
-    if body["account_id"] != lst.account_id or body["genesis_hash"] != lst.genesis_hash:
-        return refused("wrong_account")
-    message = enc([CONTROL_LABEL, jcs(body)])
-
-    def signed(key):
-        return verify(key["alg"], b64u_decode(key["pub"]), sig, message)
-
-    principal, signer = body["principal"], body["signer"]
-
-    def service_key(pid):
-        member = lst.members.get(pid)
-        if member is None:
-            return pending("principal_unknown")
-        if member["kind"] != "service":
-            return refused("not_a_service")
-        for key in rc_keys_ever(lst, bodies, pid):
-            if sha256(b64u_decode(key["pub"])).hex() == body.get("principal_key"):
-                return key
-        return refused("key_mismatch")
-
-    def principal_check():
-        if principal.startswith("service:"):
-            key = service_key(principal[len("service:"):])
-            return key if "verdict" in key else None
-        host_id, seq = principal[len("host:"):], body["revoke_seq"]
-        if seq <= len(bodies):
-            entry = bodies[seq - 1]
-            ok = entry["action"] == "host_sender_revoke" and entry.get("host_id") == host_id
-            return None if ok else refused("not_a_revoke")
-        added = any(b["action"] == "add_host" and b["host"]["host_id"] == host_id for b in bodies)
-        return pending("revoke_not_in_list" if added else "principal_unknown")
-
-    if signer == principal:
-        if principal.startswith("host:"):
-            return refused("host_key_signed")
-        key = service_key(principal[len("service:"):])
-        if "verdict" in key:
-            return key
-        return {"verdict": "valid", "signer": principal} if signed(key) else refused("bad_signature")
-    device_id = signer[len("member:"):]
-    if body["action"] not in ("revoke", "interrupt_running"):
-        return refused("signer_not_allowed")
-    member = lst.members.get(device_id)
-
-    def not_a_manager():
-        if device_id not in lst.managed:
-            return "signer_not_allowed"
-        return "removed_manager" if any(signed(k) for k in rc_keys_ever(lst, bodies, device_id)) else "bad_signature"
-
-    if member is not None and member["standing"] == "active" and member["kind"] == "native" and "manage" in member["roles"]:
-        standing = "manager"
-    elif member is None or member["standing"] == "pending":
-        standing = "unknown"
-    elif member["kind"] == "native" and member["standing"] == "active":
-        standing = "not_manager"
-    else:
-        return refused(not_a_manager())
-    wrong = principal_check()
-    if wrong is not None:
-        return wrong
-    if standing == "unknown":
-        return pending("signer_unknown")
-    if standing == "not_manager":
-        return refused(not_a_manager())
-    return {"verdict": "valid", "signer": signer} if signed(member["auth_key"]) else refused("bad_signature")
-
-
-def rc_check(c, lst, bodies, copy_verdict):
+def rc_check(c, devices, frozen):
     """check_resigned_copy, from the file's note: {"code", "detail"?} of the
-    first check that fails, or the copy. `copy_verdict` gives the copy's
-    verify_control verdict on the case's list (rc_verify_control, derived
-    here; the file's `checks` only cross-check it)."""
+    first check that fails, or the copy. `devices` is the case's list
+    (`frozen`: its carriage froze it); the copy's verify_control verdict is
+    control_verdict's on it."""
     def refused(code, detail=None):
         return {"code": code, **({"detail": detail} if detail is not None else {})}
 
@@ -8630,12 +9599,12 @@ def rc_check(c, lst, bodies, copy_verdict):
     except Refused:
         return refused("malformed", "original")
     try:
-        k, _ = rc_read(c["copy_json"])
+        k, ksig = rc_read(c["copy_json"])
     except Refused:
         return refused("malformed", "copy")
     if re.fullmatch(UUID_V4, c["candidate_feed_id"]) is None:
         return refused("malformed", "candidate_feed_id")
-    if lst.frozen:
+    if frozen:
         return refused("malformed", "list frozen")
     if o["action"] not in ("revoke", "interrupt_running"):
         return refused("not_a_stop")
@@ -8643,18 +9612,17 @@ def rc_check(c, lst, bodies, copy_verdict):
     # at some seq, its signature under any key it had; never the principal's
     # own key.
     if o["signer"] == o["principal"]:
-        kind = "host_key_signed" if o["principal"].startswith("host:") else "service_key_signed"
-        return refused("original_invalid", kind)
+        return refused("original_invalid", "service_key_signed")
     signer_id = o["signer"][len("member:"):]
-    keys = rc_keys_ever(lst, bodies, signer_id)
+    keys = [key for _, key in devices.keys_ever(signer_id)]
     if not keys:
         return refused("original_invalid", "unknown_signer")
-    if signer_id not in lst.managed:
+    if not devices.was_manager(signer_id):
         return refused("original_invalid", "not_a_manager")
     message = enc([CONTROL_LABEL, jcs(o)])
     if not any(verify(key["alg"], b64u_decode(key["pub"]), osig, message) for key in keys):
         return refused("original_invalid", "bad_signature")
-    v = copy_verdict()
+    v = control_verdict(k, ksig, devices)
     if v["verdict"] != "valid":
         return refused("copy_invalid", v["reason"])
     if not v["signer"].startswith("member:"):
@@ -8664,34 +9632,46 @@ def rc_check(c, lst, bodies, copy_verdict):
     mismatch, feed = rc_intent(o, k, c["candidate_feed_id"])
     if mismatch is not None:
         return refused(*mismatch)
-    out = {
+    return {
         "original_record_id": o["record_id"], "copy_record_id": k["record_id"], "signer": v["signer"],
-        "principal": k["principal"], "action": k["action"],
+        "principal": k["principal"], "action": k["action"], "feed": feed,
     }
-    if feed is not None:
-        out["feed"] = feed
-    return out
 
 
 def check_resigned_copy(file, data, report, context):
     """Every case's answer derived here from the file's note (check_resigned_copy,
-    host-work-v1 §11.1 condition (c)): the chain's entries; each record's
-    jcs, signing input and signature by its test key; each case's refusal
-    code and detail, or its copy, from the bytes (the strict reading, the
-    action, the original's signature under its signer's keys from the list's
-    history, the stop intent field by field), the copy's verify_control
-    verdict taken from its `checks`; and each checker_passes case: the
-    snapshot checker's answer (snapshot_answer, the control vectors' rules)
-    consistent while the copy check refuses."""
+    host-work-v1 §11.1 condition (c)): the chain's entries, each valid to
+    the device-list verifier on those before it; each record's jcs, signing
+    input and signature by its test key, its parse and its verify_control
+    verdict on each of the file's chains (the control vectors' reader and
+    control_verdict); each case's refusal code and detail, or its copy,
+    from the bytes (the strict reading, the action, the original's
+    signature under its signer's keys from the list's history, the copy's
+    verify_control verdict, the stop intent field by field); and each
+    checker_passes case: the snapshot checker's answer (snapshot_answer,
+    the control vectors' rules) consistent while the copy check refuses."""
     keys = context["keys"]
     mlog = context["membership_log"]
     by_label = {r["label"]: r for r in data["records"]}
+    wires = {e["label"]: e["entry"] for e in data["entries"]}
+    lists = {}
+
+    def devices(chain):
+        """The verifier's list after log L and the file's entries `chain`."""
+        if tuple(chain) not in lists:
+            lists[tuple(chain)] = device_list([v["entry"] for v in mlog["log"]] + [wires[label] for label in chain])
+        return lists[tuple(chain)]
+
+    def frozen(c):
+        return report_list(c, data, mlog, VrList).frozen
+
     with report.case(file, "entries") as case:
         check_report_entries(case, data, mlog)
-        hs7 = next(v["entry"] for v in mlog["others"] if v["label"] == "HS7_revoke")
-        entries_by_label = {e["label"]: e for e in data["entries"]}
-        case.equal(jcs(entries_by_label["RC7_hs7_revoke"]["entry"]), jcs(hs7), "RC7_hs7_revoke is HS7_revoke, byte for byte")
         case.equal(data["codes"], RC_CODES, "the codes in their order")
+    chains = [e["on"] + [e["label"]] for e in data["entries"]]
+    with report.case(file, "chains") as case:
+        for chain in chains:
+            case.check(devices(chain) is not None, f"L + {chain}: each entry valid on those before it")
     for rec in data["records"]:
         with report.case(file, f"record {rec['label']}") as case:
             wire = rec["record"]
@@ -8704,64 +9684,54 @@ def check_resigned_copy(file, data, report, context):
                 verify(entry.get("alg", "ed25519"), keys.public(name, part), b64u_decode(wire["sig"]), enc([CONTROL_LABEL, text])),
                 f"signed by {rec['signed_with']}",
             )
-            if "parse_error" in rec:
-                try:
-                    rc_read(json.dumps(wire))
-                    case.fail("its record_id or a field out of its grammar: refused")
-                except Refused:
-                    case.check(True, "refused by the strict reading")
-            else:
-                case.equal(enc([CONTROL_LABEL, text]).hex(), rec["signing_input_hex"], "signing input")
-                # Each verdict derived here from the replayed chain; `checks`
-                # is the cross-check.
-                for check in rec["checks"]:
-                    chain = {"chain": check["chain"]}
-                    derived = rc_verify_control(wire["body"], b64u_decode(wire["sig"]), report_list(chain, data, mlog, SrList), report_bodies(data, mlog, check["chain"]))
-                    case.equal(derived, {k: check[k] for k in ("verdict", "signer", "reason") if k in check}, f"verify_control on L + {check['chain']}")
-    codes, fields = set(), set()
+            try:
+                body, sig = read_control_record(wire)
+            except Refused as e:
+                case.equal(e.code, rec.get("parse_error"), f"refused {e.code} by the strict reading")
+                case.check("checks" not in rec, "no verdict for a record that doesn't read")
+                continue
+            case.check("parse_error" not in rec, "read by the strict reading")
+            case.equal(enc([CONTROL_LABEL, text]).hex(), rec["signing_input_hex"], "signing input")
+            case.equal([check["chain"] for check in rec["checks"]], [[]] + chains, "a verdict on L and on each of the file's chains")
+            for check in rec["checks"]:
+                derived = control_verdict(body, sig, devices(check["chain"]))
+                derived.pop("key_seq", None)
+                case.equal(dict(derived, chain=check["chain"]), check, f"verify_control on L + {check['chain']}")
+    codes, fields, feeds = set(), set(), set()
     for c in data["cases"]:
         with report.case(file, f"case {c['label']}") as case:
-            lst = report_list(c, data, mlog, SrList)
-            bodies = report_bodies(data, mlog, c["chain"])
-
-            def copy_verdict():
-                k, ksig = rc_read(c["copy_json"])
-                return rc_verify_control(k, ksig, lst, bodies)
-
             for key in ("original", "copy"):
                 if key in c:
                     case.equal(c[f"{key}_json"], jcs(by_label[c[key]]["record"]), f"{key}_json is {c[key]}")
-            got = rc_check(c, lst, bodies, copy_verdict)
+            got = rc_check(c, devices(c["chain"]), frozen(c))
             want = c["expect"] if "expect" in c else {k: c[k] for k in ("code", "detail") if k in c}
             case.equal(got, want, "the answer, derived from the bytes")
             if "code" in got:
                 codes.add(got["code"])
                 if got["code"] == "intent_mismatch":
                     fields.add(got["detail"])
+            else:
+                feeds.add(got["feed"])
     with report.case(file, "coverage") as case:
         case.equal(sorted(codes), sorted(RC_CODES), "every code")
         case.equal(sorted(fields), RC_INTENT_FIELDS, "each field of the stop intent mismatched once")
-        valid = [c for c in data["cases"] if "expect" in c]
-        case.check({c["expect"].get("feed") for c in valid} == {"original", "candidate", None}, "both feeds and a host principal's")
-    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
+        case.equal(feeds, {"original", "candidate"}, "a copy on each feed")
     for p in data["checker_passes"]:
         with report.case(file, f"checker passes {p['label']}") as case:
             snap = dict(p["snapshot"], chain=p["chain"])
-            got, _, _ = snapshot_answer(case, snap, by_label, entries)
+            lst = devices(p["chain"])
+
+            def verdict(label):
+                return control_verdict(*read_control_record(by_label[label]["record"]), lst)
+
+            got = snapshot_answer(case, snap, by_label, verdict, lst)
             case.equal(got, snap["expect"], "the snapshot checker's answer")
             case.equal(got, {"consistent": True}, "consistent")
-            lst = report_list(p, data, mlog, SrList)
-            bodies = report_bodies(data, mlog, p["chain"])
             pair = {
                 "original_json": jcs(by_label[p["original"]]["record"]), "copy_json": jcs(by_label[p["copy"]]["record"]),
                 "candidate_feed_id": p["candidate_feed_id"],
             }
-
-            def copy_verdict():
-                k, ksig = rc_read(pair["copy_json"])
-                return rc_verify_control(k, ksig, lst, bodies)
-
-            case.equal(rc_check(pair, lst, bodies, copy_verdict), {"code": p["code"], "detail": p["detail"]}, "the copy check refuses it")
+            case.equal(rc_check(pair, lst, frozen(p)), {"code": p["code"], "detail": p["detail"]}, "the copy check refuses it")
 
 
 # ----------------------------------------------- r9-vectors-station-binding
@@ -12158,14 +13128,17 @@ def check_held_model(base, on, tail):
 def hello_refusal_next_step(message):
     """What a client does after a host refused its hello with `message`, a
     session `error` as sent (session-v1 R9.11; R9.5 "A host paired during
-    the recovery", #234 item 2): read as a client's reader reads it (`op`
-    `error`, `code` a string, the optional fields well typed, `entry_hash`
-    64 lowercase hex), else None; then `busy` with both `entry_hash` and
-    `effective_at` is a host waiting for the account's recovery
-    (`host_waits_for_recovery`), a plain `busy` otherwise; `recovery_pending`
-    with both is this device's own wait, else stop; `membership_invalid`
-    with `need_before` and `membership_incomplete` reconnect; anything else
-    stops."""
+    the recovery", #234 item 2; designs/projects.md §8): read as a client's
+    reader reads it (`op` `error`, `code` a string, the optional fields well
+    typed, `entry_hash` 64 lowercase hex, `unknown_action` an object with a
+    `seq` of 1 to 2^53 - 1 and a well-formed action name, its other members
+    ignored), else None; then `busy` with `unknown_action` is a host whose
+    list is held there (`host_needs_update`), whatever else it carries; with
+    both `entry_hash` and `effective_at` a host waiting for the account's
+    recovery (`host_waits_for_recovery`); a plain `busy` otherwise;
+    `recovery_pending` with both is this device's own wait, else stop;
+    `membership_invalid` with `need_before` and `membership_incomplete`
+    reconnect; anything else stops."""
     if not isinstance(message, dict) or message.get("type") != "session":
         return None
     data = message.get("data")
@@ -12180,8 +13153,16 @@ def hello_refusal_next_step(message):
             return None
     if "entry_hash" in data and not (isinstance(data["entry_hash"], str) and re.fullmatch(HEX64, data["entry_hash"])):
         return None
+    unknown = data.get("unknown_action")
+    if "unknown_action" in data:
+        if not isinstance(unknown, dict) or not u64(unknown.get("seq")) or not 1 <= unknown["seq"] <= 2**53 - 1:
+            return None
+        if not isinstance(unknown.get("action"), str) or re.fullmatch(VERIFIER_ACTION, unknown["action"]) is None:
+            return None
     code, entry_hash, effective_at = data["code"], data.get("entry_hash"), data.get("effective_at")
     if code == "busy":
+        if unknown is not None:
+            return {"type": "host_needs_update", "seq": unknown["seq"], "action": unknown["action"]}
         if entry_hash is not None and effective_at is not None:
             return {"type": "host_waits_for_recovery", "entry_hash": entry_hash, "effective_at": effective_at}
         return {"type": "retry_later"}
@@ -12305,14 +13286,15 @@ def check_held_tail(file, data, report, context):
     r7 = entry_hash_of(entries["R7"])
     with report.case(file, "hello refusals") as case:
         refusals = data["hello_refusals"]
-        waits = [v for v in refusals if (v["next"] or {}).get("type") == "host_waits_for_recovery"]
+        steps = [hello_refusal_next_step(v["error"]) for v in refusals]
+        waits = [step for step in steps if (step or {}).get("type") == "host_waits_for_recovery"]
         case.check(bool(waits), "a host waiting for the account's recovery")
-        case.check(all(v["next"]["entry_hash"] == r7 for v in waits), "the recovery it waits for is R7")
-        case.check(any(v["next"] is None for v in refusals), "a refusal the client doesn't read")
-        for kind in ("retry_later", "wait_for_recovery", "reconnect", "stop"):
-            case.check(any((v["next"] or {}).get("type") == kind for v in refusals), f"a {kind}")
-        for v in refusals:
-            case.equal(hello_refusal_next_step(v["error"]), v["next"], v["case"])
+        case.check(all(step["entry_hash"] == r7 for step in waits), "the recovery it waits for is R7")
+        case.check(any(step is None for step in steps), "a refusal the client doesn't read")
+        for kind in ("host_needs_update", "retry_later", "wait_for_recovery", "reconnect", "stop"):
+            case.check(any((step or {}).get("type") == kind for step in steps), f"a {kind}")
+        for v, step in zip(refusals, steps):
+            case.equal(step, v["next"], v["case"])
 
 
 # ---------------------------------------------------------------------- main
@@ -12321,6 +13303,7 @@ def check_held_tail(file, data, report, context):
 CHECKERS = [
     ("r9-vectors-keys", check_keys),
     ("r9-vectors-membership-log", check_membership_log),
+    ("r9-vectors-required-verifier", check_required_verifier),
     ("r9-vectors-held-tail", check_held_tail),
     ("r9-vectors-host-route", check_host_route),
     ("r9-vectors-host-work-control", check_host_work_control),

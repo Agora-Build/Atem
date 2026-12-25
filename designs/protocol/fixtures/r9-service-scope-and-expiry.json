@@ -4,7 +4,7 @@
   "kind": "scenario",
   "side": "host",
   "log": "r9-vectors-membership-log",
-  "note": "R9.6: a service sees only in-scope sessions (another project is unknown_session), may prompt but not type (no terminal op), gets no approval cards without the approval op, and is fenced at expiry by the timer and refused at admission afterwards.",
+  "note": "R9.6: a service sees only in-scope sessions (one outside its scope's sessions is unknown_session), may prompt but not type (no terminal op), gets no approval cards without the approval op, and is fenced at expiry by the timer and refused at admission afterwards.",
   "setup": {
     "host": {
       "account_id": "acct-test-1",
@@ -20,20 +20,20 @@
       "E2",
       "E3",
       "E4",
-      "E5"
+      "E5",
+      "E6",
+      "SV7_sessions"
     ],
     "sessions": [
       {
         "session_id": "ses-aaaaaaaaaaaa",
         "process_gen": "22222222-2222-4222-8222-222222222222",
-        "chat": true,
-        "project": "h1.b982533d.abababababababababababababababababababababababababababababababab"
+        "chat": true
       },
       {
         "session_id": "ses-bbbbbbbbbbbb",
         "process_gen": "33333333-3333-4333-8333-333333333333",
-        "chat": true,
-        "project": "h1.b982533d.cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        "chat": true
       }
     ],
     "clients": [
@@ -193,7 +193,7 @@
       "for_ms": 0
     },
     {
-      "set_wall_clock": 1794992004000
+      "set_wall_clock": 1796212804000
     },
     {
       "expect": "svc",

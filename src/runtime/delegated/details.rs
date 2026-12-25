@@ -13,19 +13,20 @@ pub const REVOCATIONS_NOT_YET_CHECKED: &str = "revocations not yet checked";
 /// admission), its Station's gate or caught-up channel open. A contract
 /// text clients may match: a change needs a new feature name.
 pub const WAITING_FOR_THE_STATIONS_MAILBOX: &str = "waiting for the Station's mailbox";
-/// `blocked`: the last carriage or fetch stopped at a deferred entry.
+/// `blocked`: the last carriage or fetch stopped at a deferred entry, or
+/// the list is held at an action this build doesn't know
+/// (designs/projects.md §8).
 pub const DEVICE_LIST_UPDATE_PENDING: &str = "device list update pending";
-/// `blocked`: a locked cred agent leaves the project scope pending.
-pub const WAITING_FOR_UNLOCK: &str = "waiting for unlock";
 /// `blocked` (Atem's addition, for Astation): the session journal halted
 /// with the device list usable; the session host's own text (session-v1
 /// §I), until the restart.
 pub use crate::session_protocol::host::DETAIL_JOURNAL_HALTED as JOURNAL_HALTED;
 /// `cancelled`: a `revoke` record, an R9 removal, or a host sender's
-/// `host_sender_revoke`, `remove_host` or new membership epoch.
+/// `remove_host` or new membership epoch.
 pub const SENDER_REVOKED: &str = "sender revoked";
-/// `failed`: the current grant (or a host sender's projects) no longer
-/// covers the task.
+/// `failed`: the current grant no longer covers the task, or a host
+/// sender and this host are no longer in one project with messaging on
+/// (designs/projects.md §6).
 pub const AUTHORIZATION_NARROWED: &str = "sender's authorization narrowed";
 /// `failed`: the route's revision, principals or profile changed.
 pub const ROUTE_CHANGED: &str = "route changed";
@@ -116,12 +117,11 @@ pub use crate::session_protocol::host::DETAIL_WITHDRAWN_BY_HOST as WITHDRAWN_BY_
 
 /// Every text, in the table's order.
 #[cfg(test)]
-pub const ALL: [&str; 28] = [
+pub const ALL: [&str; 27] = [
     PAUSED,
     REVOCATIONS_NOT_YET_CHECKED,
     WAITING_FOR_THE_STATIONS_MAILBOX,
     DEVICE_LIST_UPDATE_PENDING,
-    WAITING_FOR_UNLOCK,
     JOURNAL_HALTED,
     SENDER_REVOKED,
     AUTHORIZATION_NARROWED,
@@ -194,7 +194,6 @@ mod tests {
             (blocked, vec![REVOCATIONS_NOT_YET_CHECKED]),
             (blocked, vec![WAITING_FOR_THE_STATIONS_MAILBOX]),
             (blocked, vec![DEVICE_LIST_UPDATE_PENDING]),
-            (blocked, vec![WAITING_FOR_UNLOCK]),
             (blocked, vec![JOURNAL_HALTED]),
             ("`cancelled`", vec![SENDER_REVOKED]),
             (failed, vec![AUTHORIZATION_NARROWED]),

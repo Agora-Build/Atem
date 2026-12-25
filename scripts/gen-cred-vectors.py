@@ -41,8 +41,8 @@ commit of `commits` (the confirmation it asks, its rows, manifests,
 directory and keys to grant, byte for byte with the case's nonces, or why
 it is refused); and a model of the device list's projects gives `holders`
 (which host is called for which key, and what a change to the list calls
-for). `remote_label` and `project_key_of_remote` are written again from
-`atem_client::project`.
+for). `remote_label` and `repo_key_of_remote` are written again from
+`atem_client::repo`.
 
 Usage:
   python3 -I scripts/gen-cred-vectors.py OUT.json          # write
@@ -329,12 +329,12 @@ def ascii_lower(name):
     return name.translate({c: c + 32 for c in range(ord("A"), ord("Z") + 1)})
 
 
-# Unicode's White_Space, the data `atem_client::project` reads a remote by.
+# Unicode's White_Space, the data `atem_client::repo` reads a remote by.
 WHITE_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
 
 
 def remote_label(url):
-    """`atem_client::project::remote_label`, written again from its doc."""
+    """`atem_client::repo::remote_label`, written again from its doc."""
     u = url.strip(WHITE_SPACE)
     if "://" in u:
         rest = u[u.index("://") + 3 :]
@@ -363,15 +363,15 @@ def remote_label(url):
     return None if hidden or excluded or ascii_lower(label[:6]) == "local:" else label
 
 
-def project_key_of_remote(url):
+def repo_key_of_remote(url):
     label = remote_label(url)
     return ascii_lower(label) if label is not None else None
 
 
 def repo_key_ok(key):
-    """`atem_client::project::is_repo_key`: exactly what the normalizer makes
+    """`atem_client::repo::is_repo_key`: exactly what the normalizer makes
     of some remote."""
-    return project_key_of_remote("https://" + key) == key
+    return repo_key_of_remote("https://" + key) == key
 
 
 def i_name(index_key):
@@ -2130,7 +2130,7 @@ def build():
     ]
     remote_cases = []
     for url in remotes:
-        key = project_key_of_remote(url)
+        key = repo_key_of_remote(url)
         assert key == REPO_KEY
         remote_cases.append(
             {"remote": url, "label": remote_label(url), "repo_key": key,

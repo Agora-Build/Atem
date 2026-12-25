@@ -1240,7 +1240,7 @@ fn run_host(file: &Value, v: &Vectors, book: &Book) -> Report {
                 .map(|s| HostSession {
                     session_id: s["session_id"].as_str().unwrap().into(),
                     process_gen: s["process_gen"].as_str().unwrap().into(),
-                    project: s["project"].as_str().unwrap_or_default().into(),
+                    project: None,
                 })
                 .collect()
         })
@@ -1443,8 +1443,8 @@ fn replacement_feed_acks_are_the_hosts_results_and_settle_a_fresh_ledger() {
         let mut results = Vec::new();
         for (i, label) in snapshot.iter().enumerate() {
             let rec = record(label);
-            let t = state.apply(&rec, &l, at(&new, i as u64 + 1), 6);
-            results.push(AckResult::Record {
+            let t = state.apply(&rec, &l, at(&new, i as u64 + 1));
+            results.push(AckResult {
                 record_id: rec.record_id().to_owned(),
                 effects: t.applied.effects,
             });
@@ -1465,15 +1465,13 @@ fn replacement_feed_acks_are_the_hosts_results_and_settle_a_fresh_ledger() {
     // host-b applied S1_cover and M7 from the old feed; host-c never read it.
     let mut b = ControlState::new(&l);
     for (i, label) in ["S1_cover", "M7_revoke_interrupt"].iter().enumerate() {
-        b = b.apply(&record(label), &l, at(&old, i as u64 + 1), 6).next;
+        b = b.apply(&record(label), &l, at(&old, i as u64 + 1)).next;
     }
     let (b, ack_b) = read_new_feed(b, "host-b");
     let (c, ack_c) = read_new_feed(ControlState::new(&l), "host-c");
     let m7 = record("M7_revoke_interrupt");
     for (state, ack, result) in [(&b, &ack_b, "duplicate"), (&c, &ack_c, "applied")] {
-        let AckResult::Record { effects, .. } = &ack.results[1] else {
-            unreachable!()
-        };
+        let effects = &ack.results[1].effects;
         assert!(effects.iter().all(|e| e.result.code() == result), "{ack:?}");
         assert_eq!(
             state.standing("service:svc-discord").revoked.as_deref(),

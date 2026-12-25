@@ -877,6 +877,7 @@ fn native_envelope_vectors() -> Value {
             host_id: "host-b".into(),
             host_trust_gen: 1,
             host_key: g.public("host-b/host_key"),
+            machine: None,
         },
     };
     g.entry(
@@ -993,6 +994,7 @@ fn native_envelope_vectors() -> Value {
             host_id: "host-b".into(),
             host_trust_gen: 2,
             host_key: g.public("host-b-gen-2/host_key"),
+            machine: None,
         },
     };
     g.entry(

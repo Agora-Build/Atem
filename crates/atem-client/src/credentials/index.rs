@@ -16,8 +16,8 @@
 //! An empty salt is 32 zero bytes (RFC 5869). `scope_hmac` is 32 raw bytes
 //! inside `name_hmac`'s input, as the HMAC gave it. The ids are those of
 //! projects.md: a host's device-list id, a project's id (a lowercase UUID
-//! v4) and a repo key (`crate::project::is_repo_key`: exactly what
-//! `crate::project::project_key_of_remote` makes of a remote,
+//! v4) and a repo key (`crate::repo::is_repo_key`: exactly what
+//! `crate::repo::repo_key_of_remote` makes of a remote,
 //! `github.com/agora-build/dialf`): never empty, never a remote as typed
 //! or its original-case label (`github.com/Agora-Build/DialF`, which would
 //! give another hmac), and never a `local:` key: a reader computes no
@@ -32,7 +32,7 @@ use super::statements::id_ok;
 use super::{CredResult, Refusal};
 use crate::domain::{IDX_NAME, IDX_SCOPE};
 use crate::encoding::{Hash32, enc};
-use crate::project::is_repo_key;
+use crate::repo::is_repo_key;
 use crate::session::wire::is_uuid_v4;
 
 /// A row's scope: its kind and, for all but `global`, its id (each checked
@@ -68,7 +68,7 @@ impl Scope {
     }
 
     /// A repo's scope, for its repo key ([`is_repo_key`]: exactly what
-    /// `crate::project::project_key_of_remote` makes of some remote).
+    /// `crate::repo::repo_key_of_remote` makes of some remote).
     /// Refused (`malformed`): anything else, so an empty key, a `local:`
     /// key (a checkout with no usable remote has no repo scope), a label
     /// and a remote as typed.

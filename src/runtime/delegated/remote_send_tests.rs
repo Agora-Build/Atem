@@ -7,7 +7,6 @@ use crate::runtime::delegated::send_plan::{Me, plan};
 use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
 use atem_client::host_mail::mailbox::PutRefusal;
 use atem_client::host_mail::{VerifiedMail, unseal_envelope};
-use atem_client::membership::{ProjectOp, project_set};
 use atem_client::session::host_work::{ContextKind, ContextSnapshot, digest};
 use atem_client::{KeyId, SoftwareKeys};
 
@@ -26,16 +25,7 @@ fn list() -> TestLog {
     for host in ["a", "b", "c"] {
         crate::runtime::delegated::send_plan::tests::add_enc(&mut log, host);
     }
-    log.append(
-        MAC,
-        project_set(
-            "build",
-            ["a", "b", "c"],
-            [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt],
-            0,
-        )
-        .unwrap(),
-    );
+    log.set_project("build", &["a", "b", "c"], true);
     log
 }
 

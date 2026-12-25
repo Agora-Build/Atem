@@ -267,11 +267,11 @@ pub fn ref_pattern_ok(pattern: &str) -> bool {
 
 /// A repo as `[[repos]].repo` and this wire name it: the repo key of its
 /// `origin` (`github.com/agora-build/atem`), by the one rule for a repo key
-/// ([`crate::project::is_repo_key`]: exactly what
-/// [`crate::project::project_key_of_remote`] makes of some remote), of at
-/// most [`MAX_ROOT_PATH_BYTES`] bytes, this wire's own bound.
+/// ([`crate::repo::is_repo_key`]: exactly what
+/// [`crate::repo::repo_key_of_remote`] makes of some remote), of at most
+/// [`MAX_ROOT_PATH_BYTES`] bytes, this wire's own bound.
 pub fn is_repo_key(repo: &str) -> bool {
-    repo.len() <= MAX_ROOT_PATH_BYTES && crate::project::is_repo_key(repo)
+    repo.len() <= MAX_ROOT_PATH_BYTES && crate::repo::is_repo_key(repo)
 }
 
 /// A project key as the host reports it (a remote's, or `local:<folder
@@ -704,7 +704,7 @@ mod tests {
             longest.as_str(),
         ] {
             assert!(is_repo_key(repo), "{repo}");
-            assert!(crate::project::is_repo_key(repo), "{repo}");
+            assert!(crate::repo::is_repo_key(repo), "{repo}");
         }
         for repo in [
             "",
@@ -733,12 +733,12 @@ mod tests {
             "github.com/a\u{7f}b",
         ] {
             assert!(!is_repo_key(repo), "{repo:?}");
-            assert!(!crate::project::is_repo_key(repo), "{repo:?}");
+            assert!(!crate::repo::is_repo_key(repo), "{repo:?}");
         }
         // The bound is the wire's, not the rule's.
         let over = format!("h/{}", "a".repeat(MAX_ROOT_PATH_BYTES - 1));
         assert_eq!(over.len(), MAX_ROOT_PATH_BYTES + 1);
-        assert!(crate::project::is_repo_key(&over) && !is_repo_key(&over));
+        assert!(crate::repo::is_repo_key(&over) && !is_repo_key(&over));
     }
 
     fn create(edit: impl FnOnce(&mut CreateSpec)) -> CreateSpec {

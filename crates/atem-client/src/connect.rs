@@ -9,7 +9,7 @@
 //!                    ── finish(hello) ──▶
 //! AwaitWelcome::on_frame ◀── rec 0 ─────── welcome | session error
 //! Attached: list / acquire / submit / receipt_query / approval_seen /
-//!           revoke_grant / membership / control_records / host_enc_key_get /
+//!           revoke_grant / membership / host_enc_key_get /
 //!           unlock_get / unlock_answer, and on_frame → events
 //! ```
 //!
@@ -116,6 +116,11 @@ pub enum NextStep {
         entry_hash: crate::Hash32,
         effective_at: u64,
     },
+    /// `busy` naming an `unknown_action`: the host's device list is held at
+    /// the entry `seq`, whose `action` its Atem doesn't know
+    /// (designs/projects.md §8). The host needs an update; nothing is
+    /// served until then, so don't loop.
+    HostNeedsUpdate { seq: u64, action: String },
     /// `busy`: retry later.
     RetryLater,
     /// Anything else (`unauthorized`, `account_frozen`, a bad `sig_c`,
@@ -126,7 +131,8 @@ pub enum NextStep {
 impl NextStep {
     /// What a client does after the host refused its hello with `error`
     /// (its first record, [`ConnectError::Refused`]): the one rule the
-    /// connection applies. A `busy` with both `entry_hash` and
+    /// connection applies. A `busy` with `unknown_action` is a held host
+    /// ([`NextStep::HostNeedsUpdate`]); one with both `entry_hash` and
     /// `effective_at` is a host waiting for the account's recovery
     /// ([`NextStep::HostWaitsForRecovery`]); with either alone, or neither, a
     /// plain `busy`.
@@ -143,8 +149,12 @@ impl NextStep {
                 },
                 _ => NextStep::Stop,
             },
-            code::BUSY => match (error.entry_hash, error.effective_at) {
-                (Some(entry_hash), Some(effective_at)) => NextStep::HostWaitsForRecovery {
+            code::BUSY => match (&error.unknown_action, error.entry_hash, error.effective_at) {
+                (Some(unknown), _, _) => NextStep::HostNeedsUpdate {
+                    seq: unknown.seq,
+                    action: unknown.action.clone(),
+                },
+                (None, Some(entry_hash), Some(effective_at)) => NextStep::HostWaitsForRecovery {
                     entry_hash,
                     effective_at,
                 },
@@ -434,10 +444,7 @@ impl AwaitWelcome {
             Incoming::Error(error) => {
                 self.channel.close();
                 let next = NextStep::for_refusal(&error);
-                return Err(ConnectError::Refused {
-                    error: Box::new(error),
-                    next,
-                });
+                return Err(ConnectError::Refused { error, next });
             }
             _ => {
                 self.channel.close();
@@ -452,7 +459,6 @@ impl AwaitWelcome {
         self.channel.limit_lifetime(now_ms + lifetime);
         let mut attached = Attached {
             host_work: HashMap::new(),
-            control_records: HashMap::new(),
             host_enc_key: HashSet::new(),
             host_enc_key_new: HashMap::new(),
             unlock: HashMap::new(),
@@ -590,9 +596,6 @@ enum KeysAsked {
 /// A welcomed attachment: the channel, the `welcome`, and r8's machines.
 pub struct Attached {
     host_work: HashMap<String, crate::session::host_work::Request>,
-    /// `control_records` requests awaiting their results: the request's
-    /// `id` and the `record_id`s it carried, in order.
-    control_records: HashMap<String, Vec<String>>,
     /// `host_enc_key_get` requests awaiting their answers, by `id`.
     host_enc_key: HashSet<String>,
     /// `host_enc_key_new` requests awaiting their answers: the request's
@@ -755,7 +758,7 @@ impl Attached {
     }
 
     /// Any session-family message the app built (terminal-v1, chat-v1). Host
-    /// work ops, `control_records`, `host_enc_key_get`, `host_enc_key_new`,
+    /// work ops, `host_enc_key_get`, `host_enc_key_new`,
     /// `unlock_get` and `unlock_answer`, and `work_resume`, `work_done` and
     /// `activity_list`, are checked first, as their own
     /// methods check them: against the features the host advertised, with
@@ -780,9 +783,6 @@ impl Attached {
             && matches!(data["op"].as_str(), Some("key_get" | "key_put"))
         {
             return self.send_keys_message(message, now_ms);
-        }
-        if message["type"] == "session" && data["op"] == "control_records" {
-            return self.send_control_records_message(message, now_ms);
         }
         if message["type"] == "session" && data["op"] == "host_enc_key_get" {
             return self.send_host_enc_key_get_message(message, now_ms);
@@ -882,12 +882,11 @@ impl Attached {
     }
 
     /// Whether `id` names a request still waiting for its answer, in any of
-    /// the request maps (host work, `control_records`, `host_enc_key_get`,
+    /// the request maps (host work, `host_enc_key_get`,
     /// `host_enc_key_new`, the unlock ops): one id is one pending request,
     /// so an `error{re}` can only ever name one.
     fn id_pending(&self, id: &str) -> bool {
         self.host_work.contains_key(id)
-            || self.control_records.contains_key(id)
             || self.host_enc_key.contains(id)
             || self.host_enc_key_new.contains_key(id)
             || self.unlock.contains_key(id)
@@ -1170,58 +1169,6 @@ impl Attached {
         let id = new_id();
         let frame = self.seal(&crate::session::r9::membership_op(&id, entries), now_ms)?;
         Ok((id, frame))
-    }
-
-    /// `control_records{records}`: control records carried to the host on
-    /// the open channel (a native member's op; send `membership` up to the
-    /// head first, [`crate::session::r9::control_records_op`]). Only to a host
-    /// that advertised `host.senders` ("host feature not available"
-    /// otherwise: nothing is sealed). The host answers one
-    /// `control_records_result` with a result per record, which arrives as a
-    /// `session` [`Event::Family`] message once it answers this request, in
-    /// the order sent.
-    pub fn send_control_records(
-        &mut self,
-        records: &[crate::control::ControlRecord],
-        now_ms: u64,
-    ) -> Result<(String, Vec<u8>), ConnectError> {
-        let id = new_id();
-        let message =
-            crate::session::r9::control_records_op(&id, records).map_err(ConnectError::Request)?;
-        let frame = self.send(&message, now_ms)?;
-        Ok((id, frame))
-    }
-
-    /// A `control_records` message, however it was built: read as the host
-    /// reads it, sent only to a host that advertised `host.senders` and
-    /// tracked until its result comes ([`Attached::on_frame`] takes no
-    /// result nobody asked for).
-    fn send_control_records_message(
-        &mut self,
-        message: &Value,
-        now_ms: u64,
-    ) -> Result<Vec<u8>, ConnectError> {
-        let senders = crate::session::host_work::SENDERS_FEATURE;
-        if !self.welcome.features.iter().any(|f| f == senders) {
-            return Err(ConnectError::Request("host feature not available"));
-        }
-        let request =
-            crate::session::r9::ControlRecordsRequest::decode(message.to_string().as_bytes())
-                .map_err(ConnectError::Request)?;
-        if self.id_pending(&request.id) {
-            return Err(ConnectError::Request("duplicate control records id"));
-        }
-        if self.control_records.len() >= 64 {
-            return Err(ConnectError::Request("too many control records requests"));
-        }
-        let frame = self.seal(message, now_ms)?;
-        let record_ids = request
-            .records
-            .iter()
-            .map(|r| r.record_id().to_owned())
-            .collect();
-        self.control_records.insert(request.id, record_ids);
-        Ok(frame)
     }
 
     /// `host_enc_key_get`: a native manager asks the host for the encryption
@@ -1750,22 +1697,6 @@ impl Attached {
                     request: None,
                 })]);
             }
-            Incoming::ControlRecordsResult(result) => {
-                let bound = self
-                    .control_records
-                    .get(&result.re)
-                    .is_some_and(|record_ids| result.answers(&result.re, record_ids));
-                if !bound {
-                    return Err(ConnectError::Malformed("unbound control records result"));
-                }
-                self.control_records.remove(&result.re);
-                return Ok(vec![Event::Family(FamilyMessage {
-                    family: "session".into(),
-                    data: Some(result.to_json()["data"].clone()),
-                    binding: None,
-                    request: None,
-                })]);
-            }
             Incoming::HostEncKey(answer) => {
                 let w = &self.welcome;
                 // A get's answer for a get, a new key's for that new
@@ -1866,7 +1797,6 @@ impl Attached {
             Incoming::Error(error) => {
                 if let Some(re) = &error.re {
                     self.host_work.remove(re);
-                    self.control_records.remove(re);
                     self.host_enc_key.remove(re);
                     self.host_enc_key_new.remove(re);
                     self.unlock.remove(re);
@@ -1887,9 +1817,9 @@ impl Attached {
                     );
                 if fence {
                     self.channel.close();
-                    events.push(Event::Fenced(error));
+                    events.push(Event::Fenced(*error));
                 } else {
-                    events.push(Event::Error(error));
+                    events.push(Event::Error(*error));
                 }
                 return Ok(events);
             }

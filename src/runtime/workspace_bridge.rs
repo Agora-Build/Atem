@@ -73,7 +73,7 @@ const CONTROL_CHANGED: &str = "its sender's control changed while its workspace 
 /// A launch past its expiry, its workspace not ready.
 const EXPIRED_UNREADY: &str = "it expired before its workspace was ready";
 /// A launch past its expiry, its workspace ready, while it waited for its
-/// scope's comparison, its class or a removal's hold.
+/// class or a removal's hold.
 const EXPIRED_WAITING: &str = "it expired before it could start";
 /// `[workspaces] max` created workspaces exist (or are being prepared).
 const CREATED_FULL: &str = crate::runtime::workspaces::prepare::FULL;
@@ -106,9 +106,6 @@ const RECORD_UNCHECKED: &str = "the workspace's record can't be checked";
 const WORKSPACE_UNCHECKED: &str = crate::runtime::workspaces::lifecycle::UNCHECKED;
 /// A scoped caller's `projects` don't hold the workspace's project.
 const OUT_OF_SCOPE: &str = "the workspace's project isn't in the caller's scope";
-/// A scoped caller's comparison with the workspace's project is pending.
-pub(in crate::runtime) const SCOPE_PENDING: &str =
-    "the workspace's project is being compared with the caller's scope";
 pub(in crate::runtime) fn forbidden(detail: &'static str) -> HostWorkError {
     HostWorkError {
         code: "forbidden",
@@ -154,8 +151,7 @@ impl From<&WorkspaceRow> for Spot {
 /// A launch whose workspace is being created ([`HostBridge::launch_create`]):
 /// its order, its workspace's id, and, once that is ready, the directory and
 /// its facts, while what can clear holds the launch (its sender connected,
-/// its caller's scope compared, its class decided:
-/// [`HostBridge::hand_create`]).
+/// its class decided: [`HostBridge::hand_create`]).
 pub(in crate::runtime) struct CreateLaunch {
     order: LaunchOrder,
     id: String,
@@ -185,15 +181,6 @@ impl CreateLaunch {
             },
         }
     }
-}
-
-/// Whether a caller's scope holds a project ([`HostBridge::project_scope`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::runtime) enum InScope {
-    Yes,
-    No,
-    /// Its keyed hash isn't made yet.
-    Pending,
 }
 
 impl HostBridge {
@@ -479,68 +466,37 @@ impl HostBridge {
         }
     }
 
-    /// Whether `a`'s scope covers a launch into a workspace of `project`
-    /// (designs/agent-workspaces.md §2, "An integration"): its `projects`
-    /// scope holds the project's keyed hash, `busy` while that comparison
-    /// is pending; `local`, natives and unscoped callers always. The
-    /// project is hashed as a probe (bounded: a refused launch keeps
-    /// nothing for good); an accepted launch keeps it (`keep_project`).
+    /// Whether `a`'s scope covers a launch into a workspace whose repo key
+    /// is `repo_key` (designs/agent-workspaces.md §2, "An integration"):
+    /// its `projects` scope holds the project a session there belongs to
+    /// ([`HostBridge::project_scope`]); `local`, natives and unscoped
+    /// callers always.
     ///
-    /// A project that couldn't be read (`None`, ruling R10: never guessed)
+    /// A repo key that couldn't be read (`None`, ruling R10: never guessed)
     /// is out of every `projects` scope: `busy` for a scoped caller (the
-    /// read is tried again), a launch with no project for the others.
-    fn workspace_in_scope(
-        &mut self,
-        a: &Sender,
-        project: Option<&str>,
-    ) -> Result<(), HostWorkError> {
-        let Some(project) = project else {
+    /// read is tried again), a launch with none for the others.
+    fn workspace_in_scope(&self, a: &Sender, repo_key: Option<&str>) -> Result<(), HostWorkError> {
+        let Some(repo_key) = repo_key else {
             return match projects_scoped(a) {
                 true => Err(busy(PROJECT_UNREAD)),
                 false => Ok(()),
             };
         };
-        match self.project_scope(a, project, false) {
-            InScope::Yes => Ok(()),
-            InScope::Pending => Err(busy(SCOPE_PENDING)),
-            InScope::No => Err(forbidden(OUT_OF_SCOPE)),
+        match self.project_scope(a, repo_key) {
+            true => Ok(()),
+            false => Err(forbidden(OUT_OF_SCOPE)),
         }
     }
 
-    /// Whether `a`'s scope holds `project` (designs/agent-workspaces.md
-    /// §2, "An integration"): always for `local`, natives and unscoped
-    /// callers; for one scoped to `projects`, when it lists the project's
-    /// keyed hash, `Pending` until that hash is made. The project is hashed
-    /// as a probe: a launch's (`listing` false) or a list's or a browse's
-    /// (`listing`), each bounded ([`KeptProjects`]).
-    pub(in crate::runtime) fn project_scope(
-        &mut self,
-        a: &Sender,
-        project: &str,
-        listing: bool,
-    ) -> InScope {
-        let Some(authority) = a.remote() else {
-            return InScope::Yes;
-        };
-        let key = crate::runtime::project_scope::task_project_key(project);
-        if projects_scoped(a) {
-            let kept = &mut self.work.kept_projects;
-            if listing {
-                kept.listed(&mut self.projects, project);
-            } else {
-                kept.probe(&mut self.projects, project);
-            }
-        }
-        let host = self.host.context().atem_device_id.clone();
-        let matches = |entry: &str| self.projects.matches(&key, entry);
-        if authority.session_in_scope(&host, &key, &matches) {
-            return InScope::Yes;
-        }
-        // In scope if every comparison still pending matched: it waits.
-        if authority.session_in_scope(&host, &key, &|entry| matches(entry).or(Some(true))) {
-            return InScope::Pending;
-        }
-        InScope::No
+    /// Whether `a`'s scope holds the workspaces whose repo key is
+    /// `repo_key` (designs/agent-workspaces.md §2, "An integration"):
+    /// always for `local`, natives and unscoped callers; for one scoped to
+    /// `projects`, when it lists the project a session launched there
+    /// belongs to (designs/projects.md §4). A `sessions` scope covers no
+    /// workspace.
+    pub(in crate::runtime) fn project_scope(&self, a: &Sender, repo_key: &str) -> bool {
+        let host = &self.host.context().atem_device_id;
+        a.in_scope(host, "", recorded_project(repo_key).as_deref())
     }
 
     /// Whether `route` reaches a session in workspace `id` (its spot, as
@@ -732,7 +688,7 @@ impl HostBridge {
                 return Err(forbidden(OUT_OF_SCOPE));
             }
             CreateKind::Empty => {
-                atem_client::project::local_project_key(path.rsplit('/').next().unwrap_or(&path))
+                atem_client::repo::local_folder_key(path.rsplit('/').next().unwrap_or(&path))
             }
         };
         self.workspace_in_scope(a, Some(&project))?;
@@ -844,9 +800,9 @@ impl HostBridge {
     /// launch is ([`HostBridge::hand_launch`]), its record naming the
     /// project read from the workspace, once its class is decided (waits
     /// while it can't be: never a v1 launch in its place), its sender is
-    /// connected, and its caller's scope holds that project (a comparison
-    /// pending waits; one the scope doesn't hold, or a project that couldn't
-    /// be read for a caller scoped to `projects`, fails it). A delegated
+    /// connected, and its caller's scope holds that project (one the scope
+    /// doesn't hold, or a project that couldn't be read for a caller scoped
+    /// to `projects`, fails it). A delegated
     /// sender's launch goes as accepted (no channel of its sender needed:
     /// design I.4.3); any other is bound to its principal's current
     /// authority on a live channel ([`HostBridge::create_sender`]: the one
@@ -927,13 +883,11 @@ impl HostBridge {
         if facts.project.is_none() && projects_scoped(sender) {
             return self.fail_create(request, PROJECT_UNREAD);
         }
-        match self.workspace_in_scope(sender, facts.project.as_deref()) {
-            Ok(()) => {}
-            Err(refusal) if refusal.code == "forbidden" => {
-                return self.fail_create(request, OUT_OF_SCOPE);
-            }
-            // Compared once the hash is made.
-            Err(_) => return,
+        if self
+            .workspace_in_scope(sender, facts.project.as_deref())
+            .is_err()
+        {
+            return self.fail_create(request, OUT_OF_SCOPE);
         }
         let Some(store) = self.work.store.as_ref() else {
             return;
@@ -1007,8 +961,7 @@ impl HostBridge {
 
     /// Whether a workspace's preparation job runs: a restart waits for it,
     /// as for a session starting (never for a ready workspace whose launch
-    /// waits for its scope's comparison or its sender's class, nor for one
-    /// waiting for its turn).
+    /// waits for its sender's class, nor for one waiting for its turn).
     pub(in crate::runtime) fn creating_workspaces(&self) -> bool {
         self.work.preparing.busy()
     }

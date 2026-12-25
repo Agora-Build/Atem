@@ -9,10 +9,9 @@
 //!
 //! Each test is one focused scenario: approvals reaching a service with
 //! the `approval` op; session and host restrictions; live renewal and
-//! narrowing; a grant's revocation beside a service; `K` rotation with a
-//! service attached; a service refused as the reconciler of a held host;
-//! and the current contract that a service with control may `revoke_grant`
-//! a browser companion.
+//! narrowing; a grant's revocation beside a service; a service refused as
+//! the reconciler of a held host; and the current contract that a service
+//! with control may `revoke_grant` a browser companion.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -45,9 +44,6 @@ struct Rig {
     _station: support::station::Online,
     runtime: Option<Child>,
     log: TestLog,
-    /// The project-hash table in place of the cred agent
-    /// (`ATEM_TEST_PROJECT_HASHES`, debug builds), when set.
-    projects: Option<PathBuf>,
 }
 
 /// What the device list holds besides the Mac and this host.
@@ -71,7 +67,7 @@ impl Rig {
     /// this host, a phone (control), `svc-bot` (`prompt`), `svc-appr`
     /// (`approval`) and `svc-view` (`view` only), then `more`. `held`: a
     /// recorded device-list write fault (the start is held, §R9.3).
-    fn new(more: impl FnOnce(&mut TestLog), projects: Option<PathBuf>, held: bool) -> Rig {
+    fn new(more: impl FnOnce(&mut TestLog), held: bool) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret("services host seed");
@@ -95,7 +91,6 @@ impl Rig {
             _station: station,
             runtime: None,
             log,
-            projects,
         };
         rig.start();
         // A held host reads no feed.
@@ -116,11 +111,6 @@ impl Rig {
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", &self.astation.url)
             .env("ASTATION_RELAY_URL", self.astation.relay_base())
-            .envs(
-                self.projects
-                    .iter()
-                    .map(|p| ("ATEM_TEST_PROJECT_HASHES", p)),
-            )
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -397,7 +387,7 @@ impl Dev {
 /// `forbidden`; a view-only one likewise.
 #[test]
 fn an_approval_reaches_a_service_with_the_approval_op_which_answers_it() {
-    let rig = Rig::new(|_| {}, None, false);
+    let rig = Rig::new(|_| {}, false);
     let (sid, fake) = rig.agent();
     let mut router = Router::new(&rig.astation);
     let log = &rig.log;
@@ -485,9 +475,11 @@ fn an_approval_reaches_a_service_with_the_approval_op_which_answers_it() {
 /// refused at admission (`unauthorized` "out of scope"); one restricted to
 /// a session sees only that session (here enrolled live, carried by the
 /// Mac after the session started), and one restricted to another session
-/// sees nothing and gets `unknown_session` for this one.
+/// sees nothing and gets `unknown_session` for this one; so does one
+/// restricted to a project (designs/projects.md §7), this host's own
+/// included: a session belongs to no project.
 #[test]
-fn session_and_host_restrictions_scope_what_a_service_sees() {
+fn session_host_and_project_restrictions_scope_what_a_service_sees() {
     let wall = r9log::host_now().wall_ms;
     let mut rig = Rig::new(
         |log| {
@@ -501,8 +493,15 @@ fn session_and_host_restrictions_scope_what_a_service_sees() {
                 &ServiceScope::new([HOST]).sessions(Some(["ses-zzzzzzzzzzzz"])),
                 wall + HOUR,
             );
+            let project = log.set_project("build", &[HOST], false);
+            log.enroll_service(
+                "svc-project",
+                &ServiceScope::new([HOST])
+                    .ops(["prompt"])
+                    .projects(Some([project])),
+                wall + HOUR,
+            );
         },
-        None,
         false,
     );
     let (sid, _fake) = rig.agent();
@@ -561,15 +560,26 @@ fn session_and_host_restrictions_scope_what_a_service_sees() {
         &rig.log,
         &service("svc-other-session"),
     );
-    assert!(other.sessions(&mut router).is_empty());
-    // A target it can't see, with the Mac's binding: unknown_session.
-    let mut target = m.read(&sid);
-    target["attachment_gen"] = json!(other.a.welcome().attachment_gen);
-    let refused = other.request(
-        &mut router,
-        json!({"op": "receipt_query", "binding": target, "request_ids": [uuid()]}),
-    );
-    assert_eq!(refused["code"], "unknown_session", "{refused}");
+    next_init();
+    let mut project = Dev::connect(&mut router, "project", &rig.log, &service("svc-project"));
+    let w = project
+        .a
+        .welcome()
+        .scope
+        .clone()
+        .expect("a service's scope");
+    assert_eq!(w.projects, Some(vec![r9log::project_id("build")]), "{w:?}");
+    for dev in [&mut other, &mut project] {
+        assert!(dev.sessions(&mut router).is_empty());
+        // A target it can't see, with the Mac's binding: unknown_session.
+        let mut target = m.read(&sid);
+        target["attachment_gen"] = json!(dev.a.welcome().attachment_gen);
+        let refused = dev.request(
+            &mut router,
+            json!({"op": "receipt_query", "binding": target, "request_ids": [uuid()]}),
+        );
+        assert_eq!(refused["code"], "unknown_session", "{refused}");
+    }
 }
 
 /// §R9.3 step 4 with services: any `set_roles` fences the service's live
@@ -582,7 +592,7 @@ fn session_and_host_restrictions_scope_what_a_service_sees() {
 /// `control`: prompts and leases are `forbidden`.
 #[test]
 fn live_renewal_and_narrowing_fence_the_service_and_readmit_it_under_the_new_grant() {
-    let mut rig = Rig::new(|_| {}, None, false);
+    let mut rig = Rig::new(|_| {}, false);
     let (sid, _fake) = rig.agent();
     let mut router = Router::new(&rig.astation);
     let mut m = Dev::connect(&mut router, "mac", &rig.log, &mac());
@@ -663,7 +673,7 @@ fn live_renewal_and_narrowing_fence_the_service_and_readmit_it_under_the_new_gra
 /// is untouched (still listed, still answering).
 #[test]
 fn a_grant_revocation_fences_the_browser_and_leaves_the_service_alone() {
-    let mut rig = Rig::new(|_| {}, None, false);
+    let mut rig = Rig::new(|_| {}, false);
     let (sid, _fake) = rig.agent();
     let wall = r9log::host_now().wall_ms;
     let grant_id = "bbbbbbbb-1111-4111-8111-000000000001";
@@ -720,155 +730,13 @@ fn a_grant_revocation_fences_the_browser_and_leaves_the_service_alone() {
     );
 }
 
-/// §R9.6 and §R9.13 item 4 (`K` rotation with a service attached): the
-/// project-hash table stands in for the cred agent
-/// (`ATEM_TEST_PROJECT_HASHES`), its hashes made by the shared core's
-/// `project_hash` over the session's launch project (`local:home`).
-/// Controls that must not see the session: a scope under a generation the
-/// agent doesn't hold yet (until it does), a scope naming another
-/// project's hash (never), and a scope left on the old generation after
-/// that generation is dropped (from then on).
-///
-/// 1. Old generation only: `svc-proj` and `svc-old-only` (old hash) see
-///    the session; `svc-next` (new hash) and `svc-foreign` don't.
-/// 2. The new generation installed, the old retained: `svc-next` comes
-///    into scope; `svc-proj` stays attached and in scope.
-/// 3. The Mac re-issues `svc-proj` with both generations' hashes, then
-///    narrows it to the new one: each `set_roles` fences and readmits it,
-///    and it keeps seeing the session.
-/// 4. The old generation dropped: `svc-old-only` leaves the scope at the
-///    host's next retention check, `svc-proj` (re-issued) keeps it.
-#[test]
-#[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
-fn k_rotation_with_a_service_attached_re_issues_its_scope() {
-    use atem_client::backup::BackupKey;
-    use atem_client::project::{local_project_key, project_hash};
-    let key = |kid: &str, byte: u8| BackupKey {
-        kid: kid.into(),
-        k: zeroize::Zeroizing::new([byte; 32]),
-    };
-    let project = local_project_key("home");
-    let old = project_hash(&key("aaaa0001", 1), &project).unwrap();
-    let new = project_hash(&key("bbbb0002", 2), &project).unwrap();
-    let foreign = project_hash(&key("aaaa0001", 1), &local_project_key("elsewhere")).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let table = dir.path().join("projects.json");
-    let write = |kids: &[(&str, &str)]| {
-        let mut by_kid = serde_json::Map::new();
-        for (kid, hash) in kids {
-            by_kid.insert(kid.to_string(), json!(hash));
-        }
-        let tmp = dir.path().join("projects.tmp");
-        std::fs::write(&tmp, json!({project.clone(): by_kid}).to_string()).unwrap();
-        std::fs::rename(&tmp, &table).unwrap();
-    };
-    write(&[("aaaa0001", &old)]);
-    let wall = r9log::host_now().wall_ms;
-    let scoped = |hashes: &[&str]| {
-        ServiceScope::new([HOST])
-            .ops(["prompt"])
-            .projects(Some(hashes.iter().map(|h| h.to_string())))
-    };
-    let (o, n, f) = (old.clone(), new.clone(), foreign.clone());
-    let mut rig = Rig::new(
-        move |log| {
-            log.enroll_service("svc-proj", &scoped(&[&o]), wall + HOUR);
-            log.enroll_service("svc-old-only", &scoped(&[&o]), wall + HOUR);
-            log.enroll_service("svc-next", &scoped(&[&n]), wall + HOUR);
-            log.enroll_service("svc-foreign", &scoped(&[&f]), wall + HOUR);
-        },
-        Some(table.clone()),
-        false,
-    );
-    let (sid, _fake) = rig.agent();
-    let mut router = Router::new(&rig.astation);
-    let mut m = Dev::connect(&mut router, "mac", &rig.log, &mac());
-    let mut devs = Vec::new();
-    for id in ["svc-proj", "svc-old-only", "svc-next", "svc-foreign"] {
-        next_init();
-        devs.push(Dev::connect(&mut router, id, &rig.log, &service(id)));
-    }
-    let [mut svc, mut old_only, mut next, mut foreign_svc]: [Dev; 4] =
-        devs.try_into().ok().unwrap();
-
-    // 1. The old generation only.
-    svc.sees(&mut router, &sid);
-    old_only.sees(&mut router, &sid);
-    within("the new kid to be pending", || {
-        std::fs::read_to_string(rig.sandbox.dir.path().join("runtime.log"))
-            .unwrap_or_default()
-            .contains("project scopes under bbbb0002 pending")
-    });
-    assert!(
-        next.sessions(&mut router).is_empty(),
-        "no key for the new kid yet"
-    );
-    assert!(
-        foreign_svc.sessions(&mut router).is_empty(),
-        "another project"
-    );
-
-    // 2. The new generation installed, the old one retained: the scope
-    // under the new kid comes in (learned after the retry); nothing is
-    // fenced.
-    write(&[("aaaa0001", &old), ("bbbb0002", &new)]);
-    next.sees(&mut router, &sid);
-    assert!(
-        !svc.gather(&mut router, Duration::from_millis(300))
-            .iter()
-            .any(|v| v["__fenced"] == true)
-    );
-    svc.sees(&mut router, &sid);
-    assert!(foreign_svc.sessions(&mut router).is_empty());
-
-    // 3. Re-issued with both generations' hashes (a widening: a
-    // set_roles), then narrowed to the new one (never paced).
-    let both = rig
-        .log
-        .set_service("svc-proj", &scoped(&[&old, &new]), wall + HOUR);
-    m.carry(&mut router, &[both]);
-    assert_eq!(svc.fenced(&mut router)["detail"], "roles changed");
-    next_init();
-    let mut svc = Dev::connect(&mut router, "proj-2", &rig.log, &service("svc-proj"));
-    svc.sees(&mut router, &sid);
-    let current = atem_client::membership::service_grant(&rig.log.log, "svc-proj")
-        .unwrap()
-        .0
-        .clone();
-    let narrowing = rig.log.narrow_service(
-        "svc-proj",
-        &ServiceScope::of(&current).projects(Some([new.as_str()])),
-        None,
-    );
-    m.carry(&mut router, &[narrowing]);
-    assert_eq!(svc.fenced(&mut router)["detail"], "roles changed");
-    next_init();
-    let mut svc = Dev::connect(&mut router, "proj-3", &rig.log, &service("svc-proj"));
-    svc.sees(&mut router, &sid);
-
-    // 4. The old generation dropped: the scope still on it leaves at the
-    // host's next retention check; the re-issued one stays.
-    write(&[("bbbb0002", &new)]);
-    let deadline = Instant::now() + Duration::from_secs(40);
-    while old_only.sessions(&mut router).contains(&sid) {
-        assert!(
-            Instant::now() < deadline,
-            "a scope under a dropped generation kept matching"
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    svc.sees(&mut router, &sid);
-    next.sees(&mut router, &sid);
-    assert!(foreign_svc.sessions(&mut router).is_empty());
-}
-
 /// §R9.3 "Held": only a managing native device reconciles a held host. A
 /// service (`svc-bot`, with control) connecting to a held host is refused
 /// `busy` "device list not reconciled" and the hold and its fault record
 /// stay; the Mac then reconciles and the service is admitted.
 #[test]
 fn a_service_is_refused_as_the_reconciler_of_a_held_host() {
-    let rig = Rig::new(|_| {}, None, true);
+    let rig = Rig::new(|_| {}, true);
     let mut router = Router::new(&rig.astation);
     let fault = rig
         .sandbox
@@ -913,7 +781,7 @@ fn a_service_is_refused_as_the_reconciler_of_a_held_host() {
 /// (`forbidden`). A change to this rule must change this test on purpose.
 #[test]
 fn a_service_with_control_may_revoke_a_browser_grant_current_contract() {
-    let mut rig = Rig::new(|_| {}, None, false);
+    let mut rig = Rig::new(|_| {}, false);
     let (sid, _fake) = rig.agent();
     let wall = r9log::host_now().wall_ms;
     let grant_id = "bbbbbbbb-2222-4222-8222-000000000002";

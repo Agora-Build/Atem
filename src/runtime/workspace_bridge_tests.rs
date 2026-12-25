@@ -254,10 +254,7 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
         let session = &rig.sessions[&sid];
         assert_eq!(session.cwd, root.join("proj-a"));
         assert_eq!(session.workspace_id.as_deref(), Some(ws.id.as_str()));
-        assert_eq!(
-            rig.bridge.projects.key_of(sid.as_str()),
-            Some("local:proj-a")
-        );
+        assert_eq!(rig.bridge.repos.key_of(sid.as_str()), Some("local:proj-a"));
         let record = crate::runtime::worker::read_record(&crate::runtime::worker::record_path(
             &root.join("runtime"),
             sid.as_str(),
@@ -472,13 +469,13 @@ fn ws_the_worker_refuses_another_directory_than_resolved() {
     });
 }
 
-/// Spec §2, "An integration": a service scoped to `projects` launches only
-/// into a workspace whose project its scope holds: `busy` while that
-/// comparison is pending (the project kept hashed from then on), then
-/// `forbidden` out of scope and a launch in scope. The phone (unscoped)
-/// launches anywhere at once.
+/// designs/projects.md §4, §7: a service whose scope has `projects`
+/// launches only a session that belongs to one of them, and a workspace
+/// belongs to no project here: its launch anywhere is `forbidden`, nothing
+/// reserved. The same service without `projects`, and the phone, launch
+/// anywhere.
 #[test]
-fn ws_a_scoped_service_launches_only_into_its_projects() {
+fn ws_a_service_scoped_to_projects_launches_nowhere() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, "");
@@ -486,26 +483,21 @@ fn ws_a_scoped_service_launches_only_into_its_projects() {
             std::fs::create_dir_all(root.join(name)).unwrap();
         }
         let service = ws_scoped_service(&mut rig, &["launch", "view"]);
-        let pending = ws_refused(
-            "busy",
-            "the workspace's project is being compared with the caller's scope",
-        );
-        for (name, entry) in [("proj-b", WS_OTHER), ("proj-a", WS_PROJECT)] {
-            let (_, first) = ws_launch(&mut rig, &service, ws_at(root, name));
-            assert_eq!(first.unwrap_err(), pending, "{name}");
-            let key = crate::runtime::project_scope::task_project_key(&format!("local:{name}"));
-            rig.until(|r| r.bridge.projects.matches(&key, entry).is_some())
-                .await;
+        for name in ["proj-a", "proj-b"] {
+            let (id, out) = ws_launch(&mut rig, &service, ws_at(root, name));
+            assert_eq!(
+                out.unwrap_err(),
+                ws_refused(
+                    "forbidden",
+                    "the workspace's project isn't in the caller's scope"
+                ),
+                "{name}"
+            );
+            let store = rig.bridge.work.store.as_ref().unwrap();
+            assert!(store.launch(&id).unwrap().is_none(), "nothing reserved");
         }
-        let (_, out) = ws_launch(&mut rig, &service, ws_at(root, "proj-b"));
-        assert_eq!(
-            out.unwrap_err(),
-            ws_refused(
-                "forbidden",
-                "the workspace's project isn't in the caller's scope"
-            )
-        );
-        let (_, inside) = ws_launch(&mut rig, &service, ws_at(root, "proj-a"));
+        let unscoped = ws_service_as(&["launch", "view"], false);
+        let (_, inside) = ws_launch(&mut rig, &unscoped, ws_at(root, "proj-a"));
         assert!(
             matches!(inside, Ok(ResultBody::Launch { .. })),
             "{inside:?}"
@@ -558,7 +550,7 @@ fn ws_routes_reach_sessions_by_workspace() {
         );
         assert_eq!(rig.sessions[&outside].workspace_id, None);
         assert_eq!(
-            rig.bridge.projects.key_of(outside.as_str()),
+            rig.bridge.repos.key_of(outside.as_str()),
             Some("local:elsewhere"),
             "its launch project, as before"
         );
@@ -845,26 +837,53 @@ fn ws_the_repo_configuration_decision_is_checked_again_at_spawn() {
     });
 }
 
-/// The scoped service of these tests: `svc-proj`, scoped to `local:proj-a`'s
-/// keyed hash (`WS_PROJECT`), with `ops`, on the pinned list; the bridge's
-/// hashes from a table agent (`local:proj-a`, `local:proj-b`). Its
-/// authority.
+/// The scoped service of these tests: `svc-proj`, its scope naming one
+/// project (designs/projects.md §7), with `ops`, on the list the rig's
+/// host pins. Its authority.
 fn ws_scoped_service(rig: &mut LocalRig, ops: &[&str]) -> Authority {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
-    use crate::session_protocol::membership::{HostPin, MembershipHost};
-    let root = rig.root.clone();
+    let log = ws_service_log(ops, true);
+    ws_pin(rig, &log);
+    ws_service_of(&log)
+}
+
+/// `svc-proj` with `ops` and no `projects` in its scope, on the list the
+/// rig's host pins. Its authority.
+fn ws_unscoped_service(rig: &mut LocalRig, ops: &[&str]) -> Authority {
+    let log = ws_service_log(ops, false);
+    ws_pin(rig, &log);
+    ws_service_of(&log)
+}
+
+/// `svc-proj`'s authority with `ops`, scoped to the project `proj-a` when
+/// `scoped`, as a channel of its would hold it (nothing pinned).
+fn ws_service_as(ops: &[&str], scoped: bool) -> Authority {
+    ws_service_of(&ws_service_log(ops, scoped))
+}
+
+/// The tests' list with `svc-proj` holding `ops`: scoped to the project
+/// `proj-a` when `scoped`.
+fn ws_service_log(ops: &[&str], scoped: bool) -> TestLog {
     let mut log = TestLog::genesis("acct", &secret("workspaces astation"));
     log.add_host("host", 1, &secret("workspaces host"));
     log.add_native("dev-phone", &["control", "view"]);
+    let project = log.set_project("proj-a", &["host"], false);
+    let listed = [project.as_str()];
+    let projects: Option<&[&str]> = scoped.then_some(&listed);
     log.add_service_projects(
         "svc-proj",
         &["host"],
-        Some(&[WS_PROJECT]),
+        projects,
         None,
         ops,
         now().wall_ms + 3_600_000,
     );
-    let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
+    log
+}
+
+/// `log`, pinned by the rig's host.
+fn ws_pin(rig: &mut LocalRig, log: &TestLog) {
+    use crate::session_protocol::membership::{HostPin, MembershipHost};
+    let pairing = crate::profile::Sources::in_dir(&rig.root.join("profile"))
         .paths
         .pairing;
     MembershipHost::pin(
@@ -884,10 +903,10 @@ fn ws_scoped_service(rig: &mut LocalRig, ops: &[&str]) -> Authority {
         sessions: &mut rig.sessions,
     });
     rig.bridge.pairing = None;
-    rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-        agent: ws_table(),
-        astation_id: "astation-test".into(),
-    }));
+}
+
+/// `svc-proj`'s authority on `log`.
+fn ws_service_of(log: &TestLog) -> Authority {
     Authority::resolve(
         &log.log,
         &Principal::Service {
@@ -900,155 +919,6 @@ fn ws_scoped_service(rig: &mut LocalRig, ops: &[&str]) -> Authority {
         &|_| false,
     )
     .unwrap()
-}
-
-/// The kid of the scoped service's project entries.
-const WS_KID: &str = "0a0b0c0d";
-/// `local:proj-a`'s keyed hash, the scoped service's one project.
-const WS_PROJECT: &str =
-    "h1.0a0b0c0d.1111111111111111111111111111111111111111111111111111111111111111";
-/// `local:proj-b`'s keyed hash.
-const WS_OTHER: &str =
-    "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
-
-/// A cred agent hashing the tests' projects.
-fn ws_table() -> Arc<crate::runtime::project_scope::TableAgent> {
-    let agent = crate::runtime::project_scope::TableAgent::new(true);
-    agent.table.lock().unwrap().extend([
-        (("local:proj-a".into(), WS_KID.into()), WS_PROJECT.into()),
-        (("local:proj-b".into(), WS_KID.into()), WS_OTHER.into()),
-    ]);
-    agent
-}
-
-/// Review I3: a projects-scoped service's own v1 task stays its to read
-/// after a restart, once its session is gone: the query keeps the task's
-/// project hashed (as a delegated task's), `busy` while that comparison is
-/// pending, then answered; another service's query stays `forbidden`.
-#[test]
-fn ws_a_scoped_senders_task_is_read_after_a_restart() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        ws_configure(
-            &mut rig,
-            "[[routes]]\nid = \"rs\"\nrevision = 1\nprofile_id = \"p\"\n\
-             principals = [\"service:svc-proj\"]\n",
-        );
-        let service = ws_scoped_service(&mut rig, &["notify", "prompt", "view"]);
-        let sid = ws_session(&mut rig, &root.join("proj-a")).await;
-        rig.until(|r| r.bridge.projects.matches(sid.as_str(), WS_PROJECT) == Some(true))
-            .await;
-        let host = rig.bridge.work_host();
-        let task_id = uuid::Uuid::new_v4().to_string();
-        let enqueue = hw::Request::Enqueue {
-            v: 1,
-            id: uuid::Uuid::new_v4().to_string(),
-            host: host.clone(),
-            route_id: "rs".into(),
-            route_revision: 1,
-            task: hw::WorkTask {
-                task_id: task_id.clone(),
-                workflow_id: uuid::Uuid::new_v4().to_string(),
-                target: wire::Target {
-                    account_id: host.account_id.clone(),
-                    atem_device_id: host.atem_device_id.clone(),
-                    host_trust_gen: host.host_trust_gen,
-                    session_id: sid.to_string(),
-                    process_gen: rig.sessions[&sid].process_gen.clone(),
-                },
-                expires_at: host_now().wall_ms + 60_000,
-                prompt: "WS_SCOPED_TASK".into(),
-                context: vec![],
-                attachments: vec![],
-            },
-        };
-        let ask = |rig: &mut LocalRig, req: &hw::Request| {
-            rig.bridge.work_request_as(
-                "att-ws",
-                req,
-                Sender::Remote(Box::new(service.clone())),
-                &mut Cx {
-                    client: &rig.app.astation_client,
-                    sessions: &mut rig.sessions,
-                },
-            )
-        };
-        assert!(matches!(
-            ask(&mut rig, &enqueue),
-            Ok(ResultBody::Work { .. })
-        ));
-        // A restart: the hashes and what was kept are this run's; the
-        // session is gone.
-        rig.sessions.remove(&sid);
-        rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-            agent: ws_table(),
-            astation_id: "astation-test".into(),
-        }));
-        rig.bridge.work.kept_projects = KeptProjects::default();
-        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
-        let query = hw::Request::WorkQuery {
-            v: 1,
-            id: uuid::Uuid::new_v4().to_string(),
-            host: host.clone(),
-            task_id: task_id.clone(),
-        };
-        assert_eq!(ask(&mut rig, &query).unwrap_err(), "busy".into());
-        let key = crate::runtime::project_scope::task_project_key("local:proj-a");
-        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT) == Some(true))
-            .await;
-        assert!(matches!(ask(&mut rig, &query), Ok(ResultBody::Work { .. })));
-        // The enqueue's retry is answered the same way.
-        assert!(matches!(
-            ask(&mut rig, &enqueue),
-            Ok(ResultBody::Work { .. })
-        ));
-    });
-}
-
-/// Review M5: the projects kept hashed for work are bounded (the least
-/// recently used forgotten first), and a launch's probes stay apart and
-/// bounded: a refused launch keeps nothing for good; an accepted one moves
-/// its project to the kept ones.
-#[test]
-fn ws_kept_projects_are_bounded() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, task_project_key};
-    let mut projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-        agent: ws_table(),
-        astation_id: "astation-test".into(),
-    }));
-    let mut kept = KeptProjects::default();
-    let registered =
-        |projects: &ProjectScopes, p: &str| projects.key_of(&task_project_key(p)).is_some();
-    for i in 0..MAX_PROBED_PROJECTS + 6 {
-        kept.probe(&mut projects, &format!("local:probe-{i}"));
-    }
-    assert_eq!(kept.counts(), (0, MAX_PROBED_PROJECTS, 0));
-    assert!(
-        !registered(&projects, "local:probe-0"),
-        "the oldest probe forgotten"
-    );
-    let newest = format!("local:probe-{}", MAX_PROBED_PROJECTS + 5);
-    assert!(registered(&projects, &newest));
-    kept.keep(&mut projects, &newest);
-    assert_eq!(kept.counts(), (1, MAX_PROBED_PROJECTS - 1, 0));
-    for i in 0..MAX_KEPT_PROJECTS + 3 {
-        kept.keep(&mut projects, &format!("local:task-{i}"));
-    }
-    assert_eq!(kept.counts().0, MAX_KEPT_PROJECTS);
-    assert!(
-        !registered(&projects, &newest),
-        "the least recently kept forgotten"
-    );
-    assert!(!registered(&projects, "local:task-0"));
-    assert!(registered(
-        &projects,
-        &format!("local:task-{}", MAX_KEPT_PROJECTS + 2)
-    ));
-    // A kept one probed again stays kept, no probe added.
-    let probes = kept.counts().1;
-    kept.probe(&mut projects, "local:task-1000");
-    assert_eq!(kept.counts().1, probes);
 }
 
 /// Review N1 (Task 2's round 3 moves records): a session's spot follows its
@@ -1201,8 +1071,7 @@ fn ws_a_local_launch_decides_a_clones_configuration_without_a_record() {
 /// Git can't read (here a worktree whose gitdir is gone) leaves the
 /// directory's project unread: a scoped caller's launch there is `busy`
 /// (never `forbidden`, never `local:<folder>`), a native's goes ahead with
-/// no project, and its session is in no `projects` scope; a service whose
-/// scope holds `local:<folder>`'s hash never matches it.
+/// no project, and its session is in no `projects` scope.
 #[test]
 fn ws_a_project_that_cannot_be_read_is_never_guessed() {
     local_test(async |root| {
@@ -1210,26 +1079,7 @@ fn ws_a_project_that_cannot_be_read_is_never_guessed() {
         ws_configure(&mut rig, "");
         std::fs::create_dir_all(root.join("broken/sub")).unwrap();
         std::fs::write(root.join("broken/.git"), "gitdir: /nowhere/at/all\n").unwrap();
-        // The service holds `local:proj-a` (WS_PROJECT); the table also
-        // answers for the folder names a guess would have used.
         let service = ws_scoped_service(&mut rig, &["launch", "view"]);
-        let agent = ws_table();
-        agent
-            .table
-            .lock()
-            .unwrap()
-            .insert(("local:broken".into(), WS_KID.into()), WS_PROJECT.into());
-        agent
-            .table
-            .lock()
-            .unwrap()
-            .insert(("local:sub".into(), WS_KID.into()), WS_PROJECT.into());
-        rig.bridge.projects = crate::runtime::project_scope::ProjectScopes::new(Arc::new(
-            crate::runtime::project_scope::CredAgentHasher {
-                agent,
-                astation_id: "astation-test".into(),
-            },
-        ));
         for path in ["broken", "broken/sub"] {
             let (id, out) = ws_launch(&mut rig, &service, ws_at(root, path));
             assert_eq!(
@@ -1269,10 +1119,12 @@ fn ws_a_project_that_cannot_be_read_is_never_guessed() {
         let own = rig.bridge.take_remote_launches();
         assert_eq!(own[0].workspace.project, None);
         let sid = ws_spawn(&mut rig, &own[0]).await.unwrap();
-        assert!(rig.bridge.projects.key_of(sid.as_str()).is_none());
-        let service_in = service.session_in_scope("host", sid.as_str(), &|entry| {
-            rig.bridge.projects.matches(sid.as_str(), entry)
-        });
+        assert!(rig.bridge.repos.key_of(sid.as_str()).is_none());
+        let service_in = service.session_in_scope(
+            "host",
+            sid.as_str(),
+            rig.bridge.repos.project_of(sid.as_str()).as_deref(),
+        );
         assert!(!service_in, "a session with no project is in no scope");
     });
 }
@@ -1308,35 +1160,6 @@ fn ws_the_spawn_check_never_takes_an_unread_project_for_the_same() {
         assert!(unread.still(&rig.bridge.work.config));
         assert!(unread.present().is_ok());
     });
-}
-
-/// A list's keys a read is comparing are never forgotten for room: with
-/// the list's keys pinned, listing more than the bound keeps them all.
-#[test]
-fn ws_a_pinned_list_keeps_its_keys_past_the_bound() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, task_project_key};
-    let mut projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-        agent: ws_table(),
-        astation_id: "astation-test".into(),
-    }));
-    let mut kept = KeptProjects::default();
-    let names: Vec<String> = (0..MAX_LISTED_PROJECTS + 40)
-        .map(|i| format!("local:l{i}"))
-        .collect();
-    let keys: HashSet<String> = names.iter().map(|n| task_project_key(n)).collect();
-    kept.pin_lists(vec![Arc::new(keys)]);
-    for name in &names {
-        kept.listed(&mut projects, name);
-    }
-    let held =
-        |projects: &ProjectScopes, n: &String| projects.key_of(&task_project_key(n)).is_some();
-    assert!(names.iter().all(|n| held(&projects, n)), "all kept hashed");
-    // Unpinned, the next listing brings it back to the bound.
-    kept.pin_lists(Vec::new());
-    kept.listed(&mut projects, "local:after");
-    assert_eq!(kept.counts().2, MAX_LISTED_PROJECTS);
-    assert!(!held(&projects, &names[0]));
-    assert!(held(&projects, &"local:after".to_string()));
 }
 
 /// `a` sends `req` over its channel (`att-ws`), as the bridge answers it.
@@ -1479,87 +1302,54 @@ fn ws_deliveries(body: &ResultBody) -> Vec<String> {
         .collect()
 }
 
-/// Review I1: a service scoped to `projects` publishes by its sessions' own
-/// launch projects (a profile names none, and no profile's key is hashed):
-/// an agent recipient in a session of its projects is a queued task, one in
-/// another project's session is refused `forbidden`; a route's notice is
-/// stored only while `host_routes` would list that route to it (a live
-/// session of its projects, ruling R8's reading), else refused. Its
-/// `message_query` returns the stored receipt, also once the agent's
-/// session is gone (its task's project kept hashed: `busy` only until
-/// compared).
+/// designs/projects.md §7, host-work-v1 §5: a service scoped to `projects`
+/// reaches no session (a session belongs to no project here), so its
+/// `message_publish` to an agent recipient is refused `forbidden` for that
+/// recipient, and so is a route's notice (`host_routes` would list it no
+/// route: no live session in its scope, ruling R8's reading). Its
+/// `message_query` returns the stored receipt. The same service without
+/// `projects` reaches both.
 #[test]
-fn ws_a_scoped_services_messages_follow_its_sessions_projects() {
+fn ws_a_scoped_services_messages_reach_no_session() {
     use atem_client::session::messages::Destination;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(
             &mut rig,
             "[[routes]]\nid = \"rs\"\nrevision = 1\nprofile_id = \"p\"\n\
-             principals = [\"service:svc-proj\"]\n\
-             [[routes]]\nid = \"rb\"\nrevision = 1\nprofile_id = \"p\"\n\
-             principals = [\"service:svc-proj\"]\npaths = [\"proj-b\"]\n",
+             principals = [\"service:svc-proj\"]\n",
         );
         let service = ws_scoped_service(&mut rig, &["message", "notify", "prompt", "view"]);
         let a = ws_session(&mut rig, &root.join("proj-a")).await;
-        let b = ws_session(&mut rig, &root.join("proj-b")).await;
-        rig.until(|r| {
-            r.sessions[&a].is_live()
-                && r.sessions[&b].is_live()
-                && r.bridge.projects.matches(a.as_str(), WS_PROJECT) == Some(true)
-                && r.bridge.projects.matches(b.as_str(), WS_PROJECT) == Some(false)
-        })
-        .await;
-        let agent = |rig: &LocalRig, route: &str, sid: &SessionId| Destination::Agent {
-            route_id: route.into(),
+        rig.until(|r| r.sessions[&a].is_live() && r.bridge.repos.repo_of(a.as_str()).is_some())
+            .await;
+        let agent = Destination::Agent {
+            route_id: "rs".into(),
             route_revision: 1,
-            target: ws_target(rig, sid),
+            target: ws_target(&rig, &a),
         };
-        let notice = |route: &str| Destination::Project {
-            route_id: route.into(),
+        let notice = Destination::Project {
+            route_id: "rs".into(),
             route_revision: 1,
         };
-        // Agents: in a session of its projects, and in another's.
-        let tasks = ws_publish(
+        let message = ws_publish(
             &rig,
             "service:svc-proj",
-            vec![agent(&rig, "rs", &a), agent(&rig, "rs", &b)],
+            vec![agent.clone(), notice.clone()],
         );
-        let published = ws_ask(&mut rig, &service, &tasks).unwrap();
-        assert_eq!(ws_deliveries(&published), ["work", "refused:forbidden"]);
-        // Route notices: `rs` has a live session of its projects, `rb`
-        // (under `proj-b`) none.
-        let notices = ws_publish(&rig, "service:svc-proj", vec![notice("rs"), notice("rb")]);
-        let stored = ws_ask(&mut rig, &service, &notices).unwrap();
-        assert_eq!(ws_deliveries(&stored), ["stored", "refused:forbidden"]);
-        // The query returns the stored receipt.
-        let query = ws_message_query(&rig, &tasks);
-        ws_same_message(&ws_ask(&mut rig, &service, &query).unwrap(), &published);
-        let query_notices = ws_message_query(&rig, &notices);
-        assert_eq!(ws_ask(&mut rig, &service, &query_notices).unwrap(), stored);
-
-        // `a`'s session stops: `rs` has no live session of its projects
-        // now, so a new notice to it is refused.
-        let session = rig.sessions.remove(&a).unwrap();
-        let _ = session.stop();
-        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
-        assert_eq!(rig.bridge.projects.matches(a.as_str(), WS_PROJECT), None);
-        let late = ws_publish(&rig, "service:svc-proj", vec![notice("rs")]);
-        let refused = ws_ask(&mut rig, &service, &late).unwrap();
-        assert_eq!(ws_deliveries(&refused), ["refused:forbidden"]);
-        // Its first message is still its to read: by its task's project,
-        // `busy` until that is compared.
-        let query = ws_message_query(&rig, &tasks);
+        let published = ws_ask(&mut rig, &service, &message).unwrap();
         assert_eq!(
-            ws_ask(&mut rig, &service, &query).unwrap_err(),
-            "busy".into()
+            ws_deliveries(&published),
+            ["refused:forbidden", "refused:forbidden"]
         );
-        let key = crate::runtime::project_scope::task_project_key("local:proj-a");
-        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT) == Some(true))
-            .await;
-        // Its task waits now (its session gone), so its state moved.
-        let query = ws_message_query(&rig, &tasks);
+        // The query returns the stored receipt.
+        let query = ws_message_query(&rig, &message);
         ws_same_message(&ws_ask(&mut rig, &service, &query).unwrap(), &published);
+        // The same service without `projects` reaches both.
+        let unscoped = ws_service_as(&["message", "notify", "prompt", "view"], false);
+        let message = ws_publish(&rig, "service:svc-proj", vec![agent, notice]);
+        let published = ws_ask(&mut rig, &unscoped, &message).unwrap();
+        assert_eq!(ws_deliveries(&published), ["work", "stored"]);
     });
 }
 
@@ -1570,7 +1360,7 @@ fn ws_a_scoped_services_messages_follow_its_sessions_projects() {
 /// reaches it with `work_enqueue` through a route naming it (its task's
 /// project `""`), and local collaboration reaches it; a service scoped to
 /// `projects` never sees or reaches it. A delegated task of project `""`
-/// is that session's only when it was admitted under no `projects` scope.
+/// is that session's.
 #[test]
 fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
     use crate::runtime::delegated::{Admission, DelegatedSender};
@@ -1593,7 +1383,7 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
         assert_eq!(launch.workspace.project, None);
         let sid = ws_spawn(&mut rig, &launch).await.unwrap();
         rig.until(|r| r.sessions[&sid].is_live()).await;
-        assert_eq!(rig.bridge.projects.project_of(sid.as_str()), Some(None));
+        assert_eq!(rig.bridge.repos.repo_of(sid.as_str()), Some(None));
 
         // `host_routes`: the native sees it on `direct`; the scoped service
         // doesn't (and so isn't shown `rp` at all: ruling R8).
@@ -1677,7 +1467,7 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
             "local collaboration reaches it"
         );
         // The delegated start check: a task of project `""` is the
-        // session's only when admitted under no `projects` scope.
+        // session's.
         let blocker = |rig: &mut LocalRig, record: &WorkRecord| {
             rig.bridge.delegated_session_blocker(
                 record,
@@ -1689,7 +1479,7 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
         };
         let unavailable = Some("target session unavailable");
         assert_ne!(blocker(&mut rig, &record), unavailable);
-        let admission = |scope: serde_json::Value| Admission {
+        record.delegated = Some(Admission {
             principal: "member:dev-phone".into(),
             principal_key: String::new(),
             sender: DelegatedSender::Native {
@@ -1699,19 +1489,12 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
             route_id: "rp".into(),
             route_revision: 1,
             ops_at_admission: vec![],
-            scope_at_admission: scope,
+            scope_at_admission: serde_json::Value::Null,
             grant_expires_at: None,
             device_list_seq: 1,
-            projects_matched: vec![],
-            host: None,
             mailbox: None,
-        };
-        record.delegated = Some(admission(serde_json::Value::Null));
+        });
         assert_ne!(blocker(&mut rig, &record), unavailable);
-        record.delegated = Some(admission(
-            serde_json::json!({"ops": ["notify", "prompt"], "projects": [WS_PROJECT]}),
-        ));
-        assert_eq!(blocker(&mut rig, &record), unavailable);
     });
 }
 
@@ -1732,7 +1515,7 @@ fn ws_messages_dont_take_direct() {
         );
         let phone = ws_phone();
         let sid = rig.sid.clone();
-        rig.until(|r| r.bridge.projects.project_of(sid.as_str()).is_some())
+        rig.until(|r| r.bridge.repos.repo_of(sid.as_str()).is_some())
             .await;
         let agent = |rig: &LocalRig, route: &str| Destination::Agent {
             route_id: route.into(),
@@ -1807,10 +1590,8 @@ fn ws_an_origin_whose_spot_isnt_noted_waits() {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, "");
         let sid = ws_session(&mut rig, &root.join("proj-a")).await;
-        rig.until(|r| {
-            r.sessions[&sid].is_live() && r.bridge.projects.project_of(sid.as_str()).is_some()
-        })
-        .await;
+        rig.until(|r| r.sessions[&sid].is_live() && r.bridge.repos.repo_of(sid.as_str()).is_some())
+            .await;
         let origin = Origin {
             target: ws_target(&rig, &sid),
             control_gen: rig.bridge.host.control_gen("local"),
@@ -2266,13 +2047,12 @@ fn ws_two_creates_of_a_repo_share_one_clone() {
     });
 }
 
-/// Spec §2, "An integration": a service scoped to `projects` creates only a
-/// workspace whose project its scope holds, compared before anything is
-/// made (`busy` while pending): an empty directory's key is
-/// `local:<name>` (one named by its new id is in no scope), a clone's its
-/// repo's.
+/// designs/projects.md §7: a service whose scope has `projects` creates
+/// no workspace (the workspace would belong to no project), refused before
+/// anything is made: an empty directory, named or not, and a clone alike.
+/// Without `projects` in its scope it creates.
 #[test]
-fn ws_a_scoped_create_needs_its_project_in_scope() {
+fn ws_a_service_scoped_to_projects_creates_nothing() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
@@ -2289,27 +2069,20 @@ fn ws_a_scoped_create_needs_its_project_in_scope() {
             "forbidden",
             "the workspace's project isn't in the caller's scope",
         );
-        let (_, unnamed) = ws_create(&mut rig, Some(&service), CreateSpec::default());
-        assert_eq!(unnamed.unwrap_err(), out);
-        for (name, entry) in [("proj-b", WS_OTHER), ("proj-a", WS_PROJECT)] {
-            let (_, first) = ws_create(&mut rig, Some(&service), named(name));
-            assert_eq!(
-                first.unwrap_err(),
-                ws_refused(
-                    "busy",
-                    "the workspace's project is being compared with the caller's scope"
-                ),
-                "{name}"
-            );
-            let key = crate::runtime::project_scope::task_project_key(&format!("local:{name}"));
-            rig.until(|r| r.bridge.projects.matches(&key, entry).is_some())
-                .await;
+        for (what, create) in [
+            ("unnamed", CreateSpec::default()),
+            ("named", named("proj-a")),
+            ("a clone", ws_clone("main", None)),
+        ] {
+            let (id, answer) = ws_create(&mut rig, Some(&service), create);
+            assert_eq!(answer.unwrap_err(), out, "{what}");
+            assert!(ws_record(&rig, &id).is_none(), "{what}");
         }
-        let (id, proj_b) = ws_create(&mut rig, Some(&service), named("proj-b"));
-        assert_eq!(proj_b.unwrap_err(), out);
-        assert!(ws_record(&rig, &id).is_none());
-        assert!(!root.join("proj-b").exists());
-        let (id, proj_a) = ws_create(&mut rig, Some(&service), named("proj-a"));
+        assert!(!root.join("proj-a").exists());
+        ws_close(&mut rig, "att-ws");
+        let unscoped = ws_service_as(&["launch", "view"], false);
+        ws_channel(&mut rig, "att-ws", &unscoped);
+        let (id, proj_a) = ws_create(&mut rig, Some(&unscoped), named("proj-a"));
         assert!(
             matches!(proj_a, Ok(ResultBody::Launch { .. })),
             "{proj_a:?}"
@@ -2317,42 +2090,6 @@ fn ws_a_scoped_create_needs_its_project_in_scope() {
         ws_created(&mut rig, &id).await;
         let handed = rig.bridge.take_remote_launches();
         assert_eq!(handed[0].workspace.project.as_deref(), Some("local:proj-a"));
-        // A clone's project is its repo's, which the scope doesn't hold.
-        let (_, repo) = ws_create(&mut rig, Some(&service), ws_clone("main", None));
-        assert!(repo.is_err(), "{repo:?}");
-    });
-}
-
-/// Review m2: a task recorded with no project (`""`: its workspace's
-/// couldn't be read) is out of a `projects` scope, never pending, once its
-/// session's hash isn't there; `""` is never hashed.
-#[test]
-fn ws_a_task_of_no_project_is_never_pending() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, task_project_key};
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, "");
-        let service = Sender::Remote(Box::new(ws_scoped_service(&mut rig, &["view"])));
-        let host = rig.bridge.work_host().atem_device_id;
-        assert!(
-            !rig.bridge
-                .route_target_scope(&service, &host, "ses-gone", "", true)
-        );
-        assert!(
-            rig.bridge
-                .route_target_scope(&service, &host, "ses-gone", "local:proj-a", true),
-            "a project whose hash isn't made yet is pending"
-        );
-        let mut projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-            agent: ws_table(),
-            astation_id: "astation-test".into(),
-        }));
-        let mut kept = KeptProjects::default();
-        kept.keep(&mut projects, "");
-        kept.probe(&mut projects, "");
-        kept.listed(&mut projects, "");
-        assert_eq!(kept.counts(), (0, 0, 0));
-        assert!(projects.key_of(&task_project_key("")).is_none());
     });
 }
 
@@ -2466,70 +2203,6 @@ fn ws_codex_is_refused_in_a_clone_whose_configuration_is_off() {
         assert!(matches!(opted, Ok(ResultBody::Launch { .. })), "{opted:?}");
         let handed = rig.bridge.take_remote_launches();
         assert!(!handed[0].workspace.no_repo_config);
-    });
-}
-
-/// The scoped service's hashes, with `extra` keys hashed too (a table
-/// agent: one it doesn't hold stays pending).
-fn ws_hashes(rig: &mut LocalRig, extra: &[(&str, &str)]) {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
-    let agent = ws_table();
-    agent.table.lock().unwrap().extend(
-        extra
-            .iter()
-            .map(|(key, hash)| ((key.to_string(), WS_KID.to_string()), hash.to_string())),
-    );
-    rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-        agent,
-        astation_id: "astation-test".into(),
-    }));
-}
-
-/// Review M10: a scoped caller's create is compared again, once its
-/// workspace is ready, with the project read from it: a clone whose
-/// `origin` (a `file://` URL) reads another key than the repo's fails its
-/// launch, the scope's refusal its detail, the workspace kept.
-#[test]
-fn ws_a_scoped_create_is_compared_again_with_what_it_reads() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let src = tempfile::tempdir().unwrap();
-        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
-        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
-        // Its channel (a create's launch is handed on over its sender's).
-        ws_channel(&mut rig, "att-ws", &service);
-        ws_hashes(
-            &mut rig,
-            &[
-                ("example.com/fixture/repo", WS_PROJECT),
-                ("local:named-clone", WS_OTHER),
-            ],
-        );
-        let create = CreateSpec {
-            root: Some(root.to_str().unwrap().into()),
-            path: Some("named-clone".into()),
-            ..ws_clone("main", None)
-        };
-        let key = crate::runtime::project_scope::task_project_key("example.com/fixture/repo");
-        let (_, first) = ws_create(&mut rig, Some(&service), create.clone());
-        assert!(first.is_err(), "pending first: {first:?}");
-        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT).is_some())
-            .await;
-        let (id, answer) = ws_create(&mut rig, Some(&service), create);
-        assert!(
-            matches!(answer, Ok(ResultBody::Launch { .. })),
-            "{answer:?}"
-        );
-        ws_created(&mut rig, &id).await;
-        let status = ws_record(&rig, &id).unwrap().status;
-        assert_eq!(status.state, LaunchState::Failed);
-        assert_eq!(
-            status.detail.as_deref(),
-            Some("the workspace's project isn't in the caller's scope")
-        );
-        assert!(rig.bridge.take_remote_launches().is_empty());
-        assert!(root.join("named-clone/.git").exists(), "the workspace kept");
     });
 }
 
@@ -2702,8 +2375,7 @@ fn ws_a_launch_whose_workspace_never_got_ready_recovers_failed() {
 
 /// Review M3: a restart waits only while a preparation's job runs (here a
 /// fetch whose transport takes a while): not for a create waiting for its
-/// turn, nor for a ready workspace whose launch waits for its scope's
-/// comparison.
+/// turn.
 #[test]
 fn ws_a_restart_waits_only_for_a_running_preparation() {
     local_test(async |root| {
@@ -2740,35 +2412,6 @@ fn ws_a_restart_waits_only_for_a_running_preparation() {
             ws_record(&rig, &slow).unwrap().status.detail.as_deref(),
             Some("its workspace couldn't be created: the ref couldn't be fetched")
         );
-        // A ready workspace whose launch waits for its scope: the request
-        // compared the repo's key, the clone reads another (a `file://`
-        // origin: `local:held-clone`) that the table never hashes, so its
-        // launch is held. No wait.
-        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
-        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
-        // Its channel (a create's launch is handed on over its sender's).
-        ws_channel(&mut rig, "att-ws", &service);
-        ws_hashes(&mut rig, &[("example.com/fixture/repo", WS_PROJECT)]);
-        let held = CreateSpec {
-            root: Some(root.to_str().unwrap().into()),
-            path: Some("held-clone".into()),
-            ..ws_clone("main", None)
-        };
-        let key = crate::runtime::project_scope::task_project_key("example.com/fixture/repo");
-        let _ = ws_create(&mut rig, Some(&service), held.clone());
-        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT).is_some())
-            .await;
-        let (id, answer) = ws_create(&mut rig, Some(&service), held);
-        assert!(answer.is_ok(), "{answer:?}");
-        rig.until(|r| {
-            root.join("held-clone/.git").exists() && r.bridge.work.preparing.counts() == (0, 0)
-        })
-        .await;
-        for _ in 0..5 {
-            rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
-        }
-        assert!(rig.bridge.work.creates.contains_key(&id), "held");
-        assert!(!rig.bridge.creating_workspaces());
     });
 }
 
@@ -2926,49 +2569,24 @@ fn ws_a_create_whose_sender_was_fenced_meanwhile_fails() {
 }
 
 /// Final re-review: a `{create}` rebound to a new channel of its sender is
-/// compared with that channel's scope: one narrowed meanwhile so it no
-/// longer holds the workspace's project fails the launch, the scope's
-/// refusal its detail.
+/// compared with that channel's scope: one narrowed meanwhile to
+/// `projects` (which no workspace belongs to) fails the launch, the
+/// scope's refusal its detail.
 #[test]
 fn ws_a_rebound_sender_out_of_scope_fails_its_create() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, "");
-        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        let service = ws_unscoped_service(&mut rig, &["launch", "view"]);
         ws_channel(&mut rig, "att-ws", &service);
         let named = CreateSpec {
             name: Some("proj-a".into()),
             ..CreateSpec::default()
         };
-        let key = crate::runtime::project_scope::task_project_key("local:proj-a");
-        let _ = ws_create(&mut rig, Some(&service), named.clone());
-        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT).is_some())
-            .await;
         let (id, answer) = ws_create(&mut rig, Some(&service), named);
         assert!(answer.is_ok(), "{answer:?}");
-        // Back on a new channel, its scope narrowed to another project.
-        let mut log = TestLog::genesis("acct", &secret("workspaces astation"));
-        log.add_host("host", 1, &secret("workspaces host"));
-        log.add_service_projects(
-            "svc-proj",
-            &["host"],
-            Some(&[WS_OTHER]),
-            None,
-            &["launch", "view"],
-            now().wall_ms + 3_600_000,
-        );
-        let narrowed = Authority::resolve(
-            &log.log,
-            &Principal::Service {
-                device_id: "svc-proj".into(),
-            },
-            None,
-            "host",
-            1,
-            &now(),
-            &|_| false,
-        )
-        .unwrap();
+        // Back on a new channel, its scope narrowed to a project.
+        let narrowed = ws_service_as(&["launch", "view"], true);
         ws_close(&mut rig, "att-ws");
         ws_channel(&mut rig, "att-svc-2", &narrowed);
         ws_created(&mut rig, &id).await;

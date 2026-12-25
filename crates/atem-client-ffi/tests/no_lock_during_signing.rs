@@ -188,8 +188,7 @@ fn host_core() -> HostCore {
         vec![HostSession {
             session_id: "ses-aaaaaaaaaaaa".into(),
             process_gen: "22222222-2222-4222-8222-222222222222".into(),
-            project: "h1.b982533d.abababababababababababababababababababababababababababababababab"
-                .into(),
+            project: None,
         }],
     )
 }
@@ -266,7 +265,7 @@ fn the_welcome_info_carries_the_hosts_verifier() {
         info
     };
     let ours = atem_client_ffi::log::verifier_inventory();
-    assert_eq!(ours.version, 2);
+    assert_eq!(ours.version, 3);
 
     let info = welcome(|core| {
         core.welcome_override = Some(|w| w.verifier = Some(VerifierInventory::ours()));

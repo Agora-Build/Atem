@@ -160,7 +160,7 @@ def ascii_lower(text):
     return text.translate({c: c + 32 for c in range(ord("A"), ord("Z") + 1)})
 
 
-def project_key_of_remote(url):
+def repo_key_of_remote(url):
     """The repo key of a Git remote, or None (projects.md section 3)."""
     url = url.strip(WHITE_SPACE)
     if "://" in url:
@@ -185,7 +185,7 @@ def project_key_of_remote(url):
 
 
 def repo_key_ok(key):
-    return project_key_of_remote("https://" + key) == key
+    return repo_key_of_remote("https://" + key) == key
 
 
 def build(project_id, salt, repos):
@@ -530,7 +530,7 @@ def make():
         ("https://user:TOKEN@github.com/org/repo.git", "github.com/org/repo"),
         ("https://user@github.com:8443/org/repo.git", "github.com/org/repo"),
     ]:
-        assert project_key_of_remote(remote) == key and (key is None or repo_key_ok(key)), remote
+        assert repo_key_of_remote(remote) == key and (key is None or repo_key_ok(key)), remote
         remotes.append({"remote": remote, "key": key})
 
     return {

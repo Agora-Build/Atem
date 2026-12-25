@@ -14,7 +14,7 @@
 //! Station, would read as one the host never wrote (an alarm).
 use super::*;
 use crate::runtime::custody::driver::{
-    AnswerJob, DEFERRED_STOP, Facts, LinkFacts, ListFacts, Out, Puts,
+    AnswerJob, DEFERRED_STOP, Facts, LinkFacts, ListFacts, NEEDS_UPDATE, Out, Puts,
 };
 use crate::runtime::custody::puts::{Answered, CustodyPuts};
 use atem_client::custody::Slot;
@@ -160,6 +160,9 @@ impl HostBridge {
                 Some("held")
             } else if m.faulted().is_some() {
                 Some("faulted")
+            } else if m.needs_update().is_some() {
+                // designs/projects.md §8: no rotation starts, no copy goes.
+                Some(NEEDS_UPDATE)
             } else if m.deferred_stop().is_some() {
                 Some(DEFERRED_STOP)
             } else {

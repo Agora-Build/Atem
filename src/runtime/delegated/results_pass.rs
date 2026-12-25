@@ -8,8 +8,8 @@
 //!   anything reads it; then, in one `BEGIN IMMEDIATE` transaction, its
 //!   effect and its removal from the mailbox's results. A status moves its
 //!   row and records the resolution, a refusal refuses its row, a result
-//!   records its reply (kept as data when its sender is revoked or
-//!   removed). Every status a drain holds applies before anything is
+//!   records its reply (kept as data when its sender is removed, or may
+//!   no longer message this host). Every status a drain holds applies before anything is
 //!   decided about a result that answers no row yet (ruling R49); one that
 //!   still answers none while a row to its sender has no status waits for
 //!   it (marked `waiting`, the mailbox's intake bound), as do one signed
@@ -24,8 +24,8 @@
 //!   as another host's result), only while its return grant is live (the
 //!   session runs on its route, which takes results, the message unexpired,
 //!   the task not cancelled, failed or expired) and its sender is still a
-//!   host this one takes work from (`authorized`, not removed, a current
-//!   project listing both).
+//!   host this one takes work from (not removed, a live project with
+//!   `messaging` holding both: designs/projects.md §6).
 //!   Otherwise it is kept as data, with why. A delivery queued but not
 //!   started is looked at again each pass: one whose grant or sender no
 //!   longer qualifies is cancelled and its reply kept.
@@ -33,13 +33,13 @@ use super::*;
 use crate::runtime::collab::results::{self, EarlyEnd};
 use crate::runtime::delegated::results_back::{self, Candidate, Delivering};
 use atem_client::host_mail::receive::reason::{
-    DOES_NOT_ANSWER_OUTBOX_ROW, NOT_DELIVERED_SENDER_REMOVED, NOT_DELIVERED_SENDER_REVOKED,
+    DOES_NOT_ANSWER_OUTBOX_ROW, NOT_DELIVERED_NO_MESSAGING_PROJECT, NOT_DELIVERED_SENDER_REMOVED,
 };
 use atem_client::host_mail::{
     MailBody, ResultPlain, ResultVerdict, accept_result_among, parse_object,
 };
 use atem_client::host_principal::host_principal;
-use atem_client::membership::{HostSenderState, Membership};
+use atem_client::membership::Membership;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 
@@ -70,19 +70,14 @@ enum Check {
 
 use crate::runtime::collab::results::OriginRoute;
 
-/// Why `d`'s reply isn't delivered while `list` says so (design II.4.4):
-/// its sender revoked (first, when it is removed too), removed, no longer
-/// at the `add_host` generation and membership epoch it was accepted under
+/// Why `d`'s reply isn't delivered while `list` says so
+/// (designs/projects.md §6): its sender removed, or no longer at the
+/// `add_host` generation and membership epoch it was accepted under
 /// (review M1: verified again, or removed and added again; `removed`, the
-/// key it came under being gone), or no current project lists both it and
-/// this host (`me`).
+/// key it came under being gone), or no live project whose `messaging` is
+/// `true` holds both it and this host (`me`).
 fn not_delivered(list: &Membership, me: &str, d: &Delivering) -> Option<&'static str> {
     let host_id = d.host_id.as_str();
-    match list.host_sender_state(host_id) {
-        Some(HostSenderState::Revoked { .. }) => return Some(NOT_DELIVERED_SENDER_REVOKED),
-        None => return Some(NOT_DELIVERED_SENDER_REMOVED),
-        Some(HostSenderState::Authorized { .. }) => {}
-    }
     if list
         .host(host_id)
         .is_none_or(|h| h.host_trust_gen != d.sender_gen)
@@ -90,11 +85,7 @@ fn not_delivered(list: &Membership, me: &str, d: &Delivering) -> Option<&'static
     {
         return Some(NOT_DELIVERED_SENDER_REMOVED);
     }
-    let shared = list
-        .host_projects(host_id)
-        .into_iter()
-        .any(|name| list.project_hosts(name).contains(&me));
-    (!shared).then_some(results_back::NOT_GRANTED)
+    (!list.may_message(host_id, me)).then_some(NOT_DELIVERED_NO_MESSAGING_PROJECT)
 }
 
 impl HostBridge {

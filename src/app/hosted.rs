@@ -639,6 +639,7 @@ mod tests {
         let mut log = TestLog::genesis("acct-1", &secret("custody route astation"));
         log.add_host("host-1", 1, &secret("custody route host"));
         let ready = RouteState::Ready {
+            held: false,
             id: RouteIdentity {
                 account_id: "acct-1".into(),
                 genesis_hash: log.log.genesis_hash(),
@@ -691,6 +692,7 @@ mod tests {
         let mut log = TestLog::genesis("acct-1", &secret("route astation"));
         log.add_host("host-1", 1, &secret("route host"));
         let ready = RouteState::Ready {
+            held: false,
             id: RouteIdentity {
                 account_id: "acct-1".into(),
                 genesis_hash: log.log.genesis_hash(),

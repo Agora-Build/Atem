@@ -21,11 +21,11 @@
 //!   ([`connection::ClientConnection`]); the app owns the socket and the
 //!   clock;
 //! - [`service`]: service member builders (`add`/`set_roles` action JSON,
-//!   renewal, narrowing) and the `projects` scope hash (§R9.6);
-//! - [`host_actions`]: the five device-list actions of delegated host work
-//!   (`project_set`, `project_remove`, `host_sender_revoke`,
-//!   `host_sender_readmit`, `host_enc_key`): their builders, the host's
-//!   `enc_sig` check and the log's queries over the state they derive;
+//!   renewal, narrowing) and the repo key with its `h1.` keyed hash;
+//! - [`host_actions`]: projects (designs/projects.md: `project_set`,
+//!   `project_remove`, the address made from a name) and a host's
+//!   encryption key (`host_enc_key`): their builders, the host's `enc_sig`
+//!   check and the log's queries over the state they derive;
 //! - [`control`]: control records of delegated host work (build, parse,
 //!   verify) and the reference control state with its per-effect results,
 //!   production exports for Station builders;

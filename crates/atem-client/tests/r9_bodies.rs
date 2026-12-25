@@ -76,10 +76,6 @@ fn a_grant_has_exactly_its_fields_and_a_p256_browser_key() {
             && !a.allows(Need::Op(Op::Terminal))
     );
     assert!(!a.allows(Need::RevokeGrant), "a browser never revokes");
-    assert!(
-        !a.allows(Need::ControlRecords),
-        "a browser carries no control records"
-    );
     assert!(!a.allows(Need::Alerts), "a browser is shown no alerts");
     assert!(
         !a.allows(Need::HostEncKey),
@@ -382,12 +378,15 @@ fn one_authority_check_per_request() {
     use atem_client::principal::{Denied, SessionRef};
     let v = Vectors::load();
     let book = Book::load();
-    let log = log_l(&v);
     let now = atem_client::membership::HostNow {
         wall_ms: 1_793_264_001_000,
         mono_ms: 0,
         boot_id: "b".into(),
     };
+    // svc-discord scoped to two projects (the vectors' SV7_projects).
+    let scoped = log_l(&v).evaluate(&[strict(v.wire("SV7_projects"))], &now);
+    assert!(scoped.stop.is_none(), "{:?}", scoped.stop);
+    let log = scoped.next;
     let bot = Authority::resolve(
         &log,
         &atem_client::channel::Principal::Service {
@@ -411,10 +410,6 @@ fn one_authority_check_per_request() {
         Need::Op(Op::Approval)
     );
     assert_eq!(need("session", json!({"op": "approval_seen"})), Need::Seen);
-    assert_eq!(
-        need("session", json!({"op": "control_records"})),
-        Need::ControlRecords
-    );
     assert_eq!(
         need("session", json!({"op": "message_publish"})),
         Need::Op(Op::Message)
@@ -519,20 +514,26 @@ fn one_authority_check_per_request() {
         Need::session_of(&json!({"binding": {"target": {"session_id": "ses-aaaaaaaaaaaa"}}})),
         Some("ses-aaaaaaaaaaaa")
     );
-    let abab = |e: &str| {
-        Some(e.ends_with("abababababababababababababababababababababababababababababababab"))
-    };
-    let other = |_: &str| Some(false);
     let mine = SessionRef {
         host_id: "host-a",
         session_id: "ses-aaaaaaaaaaaa",
-        project_matches: &abab,
+        project_id: Some("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"),
     };
     let theirs = SessionRef {
         host_id: "host-a",
         session_id: "ses-bbbbbbbbbbbb",
-        project_matches: &other,
+        project_id: Some("c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15"),
     };
+    let in_no_project = SessionRef {
+        host_id: "host-a",
+        session_id: "ses-cccccccccccc",
+        project_id: None,
+    };
+    assert_eq!(
+        bot.authorize(Need::Lease, Some(Some(&in_no_project))),
+        Err(Denied::UnknownSession),
+        "a session in no project is in no projects scope"
+    );
     assert_eq!(bot.authorize(Need::Lease, Some(Some(&mine))), Ok(()));
     assert_eq!(
         bot.authorize(Need::Lease, Some(Some(&theirs))),
@@ -560,13 +561,6 @@ fn one_authority_check_per_request() {
         Ok(()),
         "a member with control"
     );
-    // Control records are for native members only (the records' own
-    // signatures carry the authority; the carrier's is only to carry).
-    assert_eq!(
-        bot.authorize(Need::ControlRecords, None),
-        Err(Denied::Forbidden),
-        "a service is no native"
-    );
     let phone = Authority::resolve(
         &log,
         &atem_client::channel::Principal::Native {
@@ -579,7 +573,6 @@ fn one_authority_check_per_request() {
         &|_| false,
     )
     .unwrap();
-    assert_eq!(phone.authorize(Need::ControlRecords, None), Ok(()));
 
     // `alert_list` (design I.4.6) answers native members with `control`, the
     // members that get approval hints: a service never does, whatever its

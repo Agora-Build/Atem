@@ -157,6 +157,9 @@ impl HostBridge {
         let now_d = self.start_view().now_d_ms.unwrap_or(0);
         let host_id = self.host.context().atem_device_id.clone();
         let session = r.task.target.session_id.as_str();
+        // The project its session belongs to, by the repo key its record
+        // keeps (which outlives the session).
+        let project = crate::runtime::session_project::recorded_project(&r.project);
         rule(
             &authority.name(),
             authority.key.as_bytes(),
@@ -169,15 +172,7 @@ impl HostBridge {
                 unchecked: self.controls_unchecked(),
                 host_id: &host_id,
                 now_ms: host_now().wall_ms.max(now_d),
-                // The session's hash, else the task's launch project's
-                // (ruling T20c: kept host-private with its record, hashed
-                // under a new kid without the session).
-                projects: &|entry| {
-                    let task = crate::runtime::project_scope::task_project_key(&r.project);
-                    self.projects
-                        .matches(session, entry)
-                        .or_else(|| self.projects.matches(&task, entry))
-                },
+                project: project.as_deref(),
             },
         )
     }
@@ -324,7 +319,6 @@ impl HostBridge {
             .map_err(crate::runtime::store_busy::store_busy("work"))?
             .ok_or("forbidden")?;
         let adm = r.delegated.as_ref().ok_or("forbidden")?;
-        self.keep_task_project(&r);
         self.delegated_caller(a, &r, adm).map_err(Refused::code)?;
         let store = self.work.store.as_ref().ok_or("busy")?;
         let tx = store

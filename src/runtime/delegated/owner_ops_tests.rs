@@ -2,8 +2,8 @@
 // §11.2, §11.5; design I.4.5; Astation's asks, #120 comments 7028723996 and
 // 7082465179, the second for `reply_query`), in the bridge: the receiving
 // host of the admission tests (`sp_host`: host B with an encryption key,
-// project `build` granting a task's ops, route `rh` consenting to
-// `project:build`), B's `select` admitted through the mailbox into a task
+// project `build` holding both hosts with messaging on), B's `select`
+// admitted through the mailbox into a task
 // whose id is the selector's UUID v5, and the phone (a native member
 // holding `control`: the owner) asking over its channel.
 // Every other caller, and every v5 id that names no host sender's selector
@@ -448,7 +448,6 @@ fn every_other_caller_and_id_is_answered_as_a_missing_task() {
                     admission.sender = DelegatedSender::Native {
                         device_id: "dev-phone".into(),
                     };
-                    admission.host = None;
                 }
                 "local" => {
                     r.principal = "local".into();

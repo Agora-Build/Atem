@@ -14,8 +14,8 @@
 //!   Git failed or ran out of time: ruling R10) is left out of the answer
 //!   for every caller, with a `runtime.log` line, and read again by the
 //!   next snapshot, never shown under a guessed key. The pass then chooses
-//!   the rows (the caller's scope first, then the filters; waiting while a
-//!   comparison is pending); a second job reads the chosen rows' Git work.
+//!   the rows (the caller's scope first, then the filters); a second job
+//!   reads the chosen rows' Git work.
 //!   Nothing of it runs on the pass but the choosing. The answer is kept
 //!   for the caller's retries. Git across all of these jobs runs in at
 //!   most [`LIST_GIT_PROCESSES`] processes at once.
@@ -40,13 +40,13 @@
 //! client asks again. Every background read shares the job budget
 //! ([`JobBudget`]: given up past its deadline, a bound on those given up).
 //! A caller scoped to `projects` sees only what its scope holds, by the
-//! project key a launch there takes (`local:<name>` for a plain
-//! directory), `busy` while that comparison is pending: the workspaces,
-//! the repos, a browse's subdirectories (compared before the first
-//! [`MAX_BROWSE`] are cut). Every answer is built by the shared core's
+//! project a session launched there belongs to (designs/projects.md §4;
+//! from the repo key a launch there takes, `local:<name>` for a plain
+//! directory): the workspaces, the repos, a browse's subdirectories
+//! (compared before the first [`MAX_BROWSE`] are cut). Every answer is built by the shared core's
 //! builders, and one a reader would refuse is never sent: `busy`, and why
 //! in `runtime.log`.
-use super::workspace_bridge::{InScope, RECORDS_UNAVAILABLE, Spot, busy, forbidden};
+use super::workspace_bridge::{RECORDS_UNAVAILABLE, Spot, busy, forbidden};
 use super::*;
 use crate::runtime::workspace_launch::{GitWork, Job, JobBudget, Polled, read_all};
 use crate::runtime::workspaces::browse::{Scan, scan};
@@ -65,8 +65,6 @@ pub(in crate::runtime) const READING_PROJECTS: &str = "reading the workspaces' p
 /// The directory browsed being read off the pass: asked again shortly, the
 /// browse answers.
 pub(in crate::runtime) const READING_DIRECTORY: &str = "reading the directory";
-/// A scoped caller's comparisons with the projects it would see pending.
-const COMPARING_PROJECTS: &str = "the projects are being compared with the caller's scope";
 /// A caller allowed to launch no profile (`workspace_list`,
 /// `workspace_browse`).
 const NO_PROFILE: &str = "the caller may launch no profile";
@@ -79,7 +77,7 @@ const MAX_LIST_SCAN: usize = 1024;
 /// name, before the first [`MAX_BROWSE`] in its scope are listed (Atem's
 /// reading: no cursor; a directory with more lists those among its first
 /// [`MAX_SCOPED_SCAN`]).
-pub(in crate::runtime) const MAX_SCOPED_SCAN: usize = super::MAX_LISTED_PROJECTS;
+pub(in crate::runtime) const MAX_SCOPED_SCAN: usize = 1024;
 
 /// How long a directory's scan is kept after it was first given: a
 /// browse's listing is current to within this (a client retrying slower
@@ -310,10 +308,6 @@ struct Snapshot {
     began: Instant,
     rows: Vec<Listed>,
     cut: bool,
-    /// Its rows' projects as `projects` scopes key them
-    /// (`task_project_key`): held hashed while a read compares them
-    /// ([`KeptProjects::pin_lists`]).
-    keys: Arc<HashSet<String>>,
 }
 
 /// A list read: who asked (its principal) and its filters.
@@ -330,11 +324,8 @@ enum ListStage {
     /// [`SNAPSHOT_REUSE`] before the read.
     Snapshot,
     /// Choosing its rows on the pass: the caller's scope, then the
-    /// filters (waiting while a comparison is pending: `pending`).
-    Select {
-        snapshot: Arc<Snapshot>,
-        pending: bool,
-    },
+    /// filters.
+    Select { snapshot: Arc<Snapshot> },
     /// Reading the chosen rows' Git work off the pass.
     Work {
         rows: Vec<Listed>,
@@ -487,7 +478,6 @@ impl ListReads {
             began,
             rows: Vec::new(),
             cut: false,
-            keys: Default::default(),
         }));
     }
 
@@ -589,15 +579,10 @@ fn read_records(state: &Path, roots: &Roots, slots: &Slots) -> Result<Snapshot, 
         }
         listed.push(Listed { row, at, project });
     }
-    let keys = listed
-        .iter()
-        .map(|l| crate::runtime::project_scope::task_project_key(&l.project))
-        .collect();
     Ok(Snapshot {
         began,
         rows: listed,
         cut,
-        keys: Arc::new(keys),
     })
 }
 
@@ -651,7 +636,8 @@ impl HostBridge {
     }
 
     /// The live sessions `a` may see (`host_routes`' and `list`'s rule: in
-    /// its scope, a `projects` scope by the session's launch project).
+    /// its scope, a `projects` scope by the project the session belongs
+    /// to).
     fn sessions_seen<'s>(
         &self,
         a: &Sender,
@@ -660,9 +646,7 @@ impl HostBridge {
         let host_id = self.host.context().atem_device_id.clone();
         sessions
             .values()
-            .filter(|s| {
-                s.is_live() && authority_session(a, &host_id, s.id.as_str(), &self.projects)
-            })
+            .filter(|s| s.is_live() && self.authority_session(a, &host_id, s.id.as_str()))
             .collect()
     }
 
@@ -675,7 +659,7 @@ impl HostBridge {
     /// ([`HostBridge::list_reads_pass`]): `busy`, "reading the workspaces'
     /// projects", until it is done; then its answer, kept for retries. Its
     /// rows are checked again for `a`'s scope as it is now (one no longer
-    /// in it left out, `busy` while a comparison is pending), and its
+    /// in it left out), and its
     /// sessions are those live now that `a` may see.
     pub(in crate::runtime) fn workspace_list(
         &mut self,
@@ -720,9 +704,6 @@ impl HostBridge {
         let Some(read) = self.work.lists.reads.iter_mut().find(|r| r.key == key) else {
             return Err(busy(READING_PROJECTS));
         };
-        if let ListStage::Select { pending: true, .. } = read.stage {
-            return Err(busy(COMPARING_PROJECTS));
-        }
         let ListStage::Done {
             rows,
             repos,
@@ -739,8 +720,7 @@ impl HostBridge {
     }
 
     /// A list read's answer for `a` now: its rows and repos still in `a`'s
-    /// scope (`busy` while a comparison is pending), each row with the
-    /// live sessions there `a` may see.
+    /// scope, each row with the live sessions there `a` may see.
     fn list_answer(
         &mut self,
         a: &Sender,
@@ -755,16 +735,10 @@ impl HostBridge {
                 seen.entry(id.clone()).or_default().push(s.id.to_string());
             }
         }
-        let mut pending = false;
         let mut listed = Vec::with_capacity(rows.len());
         for (l, work) in rows {
-            match self.project_scope(a, &l.project, true) {
-                InScope::Yes => {}
-                InScope::No => continue,
-                InScope::Pending => {
-                    pending = true;
-                    continue;
-                }
+            if !self.project_scope(a, &l.project) {
+                continue;
             }
             let mut ids = seen.get(&l.row.id).cloned().unwrap_or_default();
             ids.sort();
@@ -788,10 +762,7 @@ impl HostBridge {
                     .or_else(|| work.unknown.then(|| GIT_WORK_UNKNOWN.to_string())),
             });
         }
-        let repos = match self.repos_in_scope(a, repos) {
-            Some(repos) if !pending => repos,
-            _ => return Err(busy(COMPARING_PROJECTS)),
-        };
+        let repos = self.repos_in_scope(a, repos);
         // A row left out now: the list is no longer full.
         let more = more && listed.len() == MAX_LIST;
         let roots = self.work.config.folders.clone();
@@ -803,30 +774,20 @@ impl HostBridge {
     }
 
     /// `repos` a caller may see: every one to a caller not scoped to
-    /// `projects` (the host's bounds), else only those whose key (a project
-    /// key) its scope holds (Atem's reading, for Astation); none while a
-    /// comparison is pending.
-    fn repos_in_scope(&mut self, a: &Sender, repos: Vec<RepoBound>) -> Option<Vec<RepoBound>> {
-        if !projects_scoped(a) {
-            return Some(repos);
-        }
-        let mut pending = false;
-        let mut kept = Vec::with_capacity(repos.len());
-        for repo in repos {
-            match self.project_scope(a, &repo.repo, true) {
-                InScope::Yes => kept.push(repo),
-                InScope::No => {}
-                InScope::Pending => pending = true,
-            }
-        }
-        (!pending).then_some(kept)
+    /// `projects` (the host's bounds), else only those whose key (a repo
+    /// key) names a project its scope holds (Atem's reading, for
+    /// Astation).
+    fn repos_in_scope(&self, a: &Sender, repos: Vec<RepoBound>) -> Vec<RepoBound> {
+        repos
+            .into_iter()
+            .filter(|repo| self.project_scope(a, &repo.repo))
+            .collect()
     }
 
     /// The list reads, driven each pass (and at the ask that starts one):
     /// a snapshot of the records read off the pass when a read waits for
-    /// one; each read's rows chosen on the pass (`a`'s scope first, so a
-    /// pending comparison never tells whether a filtered project exists,
-    /// then the filters), the chosen rows' Git work read off the pass; an
+    /// one; each read's rows chosen on the pass (`a`'s scope first, then
+    /// the filters), the chosen rows' Git work read off the pass; an
     /// answer dropped [`LIST_KEPT`] after it was first given, or
     /// [`LIST_UNASKED`] after it was read when never given. No record's
     /// directory is read on the pass.
@@ -850,10 +811,7 @@ impl HostBridge {
                 match self.work.lists.serving(read.began) {
                     Some(snapshot) => {
                         served = Some(snapshot.clone());
-                        read.stage = ListStage::Select {
-                            snapshot,
-                            pending: false,
-                        };
+                        read.stage = ListStage::Select { snapshot };
                     }
                     None => waiting = true,
                 }
@@ -870,7 +828,6 @@ impl HostBridge {
                         served = Some(snapshot.clone());
                         read.stage = ListStage::Select {
                             snapshot: snapshot.clone(),
-                            pending: false,
                         };
                     }
                 }
@@ -883,54 +840,36 @@ impl HostBridge {
             }
         }
         for read in &mut reads {
-            if let ListStage::Select { snapshot, .. } = &read.stage {
+            if let ListStage::Select { snapshot } = &read.stage {
                 let snapshot = snapshot.clone();
-                read.stage = match self.list_select(read, &snapshot) {
-                    Some((rows, repos, more)) => ListStage::Work {
-                        rows,
-                        repos,
-                        more,
-                        job: None,
-                        retry: Instant::now(),
-                    },
-                    None => ListStage::Select {
-                        snapshot,
-                        pending: true,
-                    },
+                let (rows, repos, more) = self.list_select(read, &snapshot);
+                read.stage = ListStage::Work {
+                    rows,
+                    repos,
+                    more,
+                    job: None,
+                    retry: Instant::now(),
                 };
             }
             if let ListStage::Work { .. } = read.stage {
                 self.list_work(read);
             }
         }
-        // The projects a read still compares stay hashed meanwhile, however
-        // many others a scoped caller's lists and browses compare.
-        let mut pins: Vec<Arc<HashSet<String>>> = Vec::new();
-        for read in &reads {
-            if let ListStage::Select { snapshot, .. } = &read.stage
-                && !pins.iter().any(|p| Arc::ptr_eq(p, &snapshot.keys))
-            {
-                pins.push(snapshot.keys.clone());
-            }
-        }
-        self.work.kept_projects.pin_lists(pins);
         self.work.lists.reads = reads;
     }
 
     /// `read`'s rows chosen from `snapshot` on the pass: the caller's
-    /// scope first (none while a comparison is pending, every row's
-    /// compared so its hash is made), then the root and project filters,
-    /// the first [`MAX_LIST`], `more` when another followed (or the
-    /// snapshot left records unread); its repos in the caller's scope.
-    #[allow(clippy::type_complexity)]
+    /// scope first, then the root and project filters, the first
+    /// [`MAX_LIST`], `more` when another followed (or the snapshot left
+    /// records unread); its repos in the caller's scope.
     fn list_select(
-        &mut self,
+        &self,
         read: &ListRead,
         snapshot: &Snapshot,
-    ) -> Option<(Vec<Listed>, Vec<RepoBound>, bool)> {
+    ) -> (Vec<Listed>, Vec<RepoBound>, bool) {
         let a = &read.asker;
         let mut rows = Vec::new();
-        let (mut pending, mut more) = (false, false);
+        let mut more = false;
         for l in &snapshot.rows {
             // A root is never a workspace: a record of a root itself (an
             // earlier build of this one recorded some) is never listed.
@@ -943,13 +882,8 @@ impl HostBridge {
             {
                 continue;
             }
-            match self.project_scope(a, &l.project, true) {
-                InScope::Yes => {}
-                InScope::No => continue,
-                InScope::Pending => {
-                    pending = true;
-                    continue;
-                }
+            if !self.project_scope(a, &l.project) {
+                continue;
             }
             if read.key.project.as_ref().is_some_and(|p| &l.project != p) {
                 continue;
@@ -971,11 +905,8 @@ impl HostBridge {
             })
             .collect();
         let repos = self.repos_in_scope(a, repos);
-        if pending {
-            return None;
-        }
         more |= snapshot.cut && rows.len() == MAX_LIST;
-        Some((rows, repos?, more))
+        (rows, repos, more)
     }
 
     /// A read in its `Work` stage: its rows' Git work read off the pass
@@ -1044,11 +975,10 @@ impl HostBridge {
     /// record's directory identity) and whether a session `a` may see runs
     /// there. A caller scoped to `projects` sees only the subdirectories
     /// whose key (the one a launch there takes: `local:<name>` for a plain
-    /// directory) its scope holds, compared before the cut among the first
-    /// [`MAX_SCOPED_SCAN`] by name.
+    /// directory) names a project its scope holds, compared before the cut
+    /// among the first [`MAX_SCOPED_SCAN`] by name.
     ///
-    /// `busy`, "reading the directory", while it is scanned off the pass;
-    /// `busy` while a scoped caller's comparison is pending.
+    /// `busy`, "reading the directory", while it is scanned off the pass.
     pub(in crate::runtime) fn workspace_browse(
         &mut self,
         a: &Sender,
@@ -1093,17 +1023,6 @@ impl HostBridge {
             .map(|meta| DirId::of(&meta))
             .collect();
         let mut entries = Vec::new();
-        let mut pending = false;
-        if scoped {
-            // Compared all at once: none is forgotten for room meanwhile.
-            let keys = scan
-                .subdirs
-                .iter()
-                .filter_map(|s| s.key.as_deref())
-                .map(crate::runtime::project_scope::task_project_key)
-                .collect();
-            self.work.kept_projects.pin_browse(keys);
-        }
         for subdir in scan.subdirs {
             // The key a launch there takes (`local:<name>` for a plain
             // directory), as a list and a launch compare it. One that
@@ -1113,13 +1032,8 @@ impl HostBridge {
                 let Some(key) = &subdir.key else {
                     continue;
                 };
-                match self.project_scope(a, key, true) {
-                    InScope::Yes => {}
-                    InScope::No => continue,
-                    InScope::Pending => {
-                        pending = true;
-                        continue;
-                    }
+                if !self.project_scope(a, key) {
+                    continue;
                 }
             }
             entries.push(BrowseEntry {
@@ -1132,9 +1046,6 @@ impl HostBridge {
                 in_use: live.iter().any(|id| id.same(&subdir.id)),
                 name: subdir.name,
             });
-        }
-        if pending {
-            return Err(busy(COMPARING_PROJECTS));
         }
         let more = entries.len() > MAX_BROWSE || (scan.more && entries.len() >= MAX_BROWSE);
         entries.truncate(MAX_BROWSE);

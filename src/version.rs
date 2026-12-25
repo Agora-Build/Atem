@@ -10,7 +10,7 @@ use crate::runtime::client::{Look, version_of};
 use std::collections::BTreeMap;
 
 /// The first line: `atem 0.8.0 (build …) · protocol r9 · device-list
-/// verifier v2 (16 actions)`: the atem-session revision this build speaks
+/// verifier v3 (14 actions)`: the atem-session revision this build speaks
 /// (designs/protocol/README.md) and its device-list verifier, the version
 /// and action count its r9 welcome reports (session-v1 R9.2 "How a verifier
 /// reports itself").
@@ -195,7 +195,7 @@ mod tests {
     fn nothing_running_is_one_line_with_the_protocol() {
         assert_eq!(
             render(OWN, &Look::NotRunning, &None),
-            "atem 0.7.2 (build 0.7.2+100.000000000-5) \u{b7} protocol r9 \u{b7} device-list verifier v2 (16 actions)\n"
+            "atem 0.7.2 (build 0.7.2+100.000000000-5) \u{b7} protocol r9 \u{b7} device-list verifier v3 (14 actions)\n"
         );
     }
 
@@ -222,7 +222,7 @@ mod tests {
     fn version_prints_the_device_list_verifier() {
         let text = render(OWN, &Look::NotRunning, &None);
         assert!(
-            text.ends_with(" \u{b7} device-list verifier v2 (16 actions)\n"),
+            text.ends_with(" \u{b7} device-list verifier v3 (14 actions)\n"),
             "{text}"
         );
         let first = first_line(OWN);
@@ -240,7 +240,7 @@ mod tests {
             text.lines()
                 .next()
                 .unwrap()
-                .ends_with("device-list verifier v2 (16 actions)"),
+                .ends_with("device-list verifier v3 (14 actions)"),
             "{text}"
         );
     }

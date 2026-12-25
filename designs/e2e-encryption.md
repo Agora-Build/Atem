@@ -212,8 +212,7 @@ this design described was never implemented):
 
 ```
 e1. field = XChaCha20-Poly1305 under K itself            # memory, skills, vault
-h1. hash  = HMAC-SHA256 under K itself                   # memory/skill project keys, content_hash,
-                                                         #   service `projects` scopes (§R9.6)
+h1. hash  = HMAC-SHA256 under K itself                   # memory/skill project keys, content_hash
 migration proof key = HKDF-SHA256(K, info = "atem-migration-proof-v1")
 I_name    = HKDF-SHA256(index_key, info = "atem-idx-name-v1")    # empty salt, 32 bytes
 I_scope   = HKDF-SHA256(index_key, info = "atem-idx-scope-v1")   # (built in the shared core: build step 5)
@@ -222,10 +221,10 @@ I_scope   = HKDF-SHA256(index_key, info = "atem-idx-scope-v1")   # (built in the
 `K` thus keys both an AEAD and an HMAC (different primitives, no known
 interaction; finding 13 below). Changing either to a derived subkey would
 change every stored `e1.` ciphertext and `h1.` hash (relay rows, project
-names, service scopes) and needs a migration. The one definition of the
-`h1.` project hash outside the cred agent is `atem_client::project`
-(`project_hash`, `project_hash_from_mac`; designs/protocol/atem-client-bindings.md
-"Service members"), checked equal to the agent's by
+names) and needs a migration. The one definition of the
+`h1.` project hash outside the cred agent is `atem_client::repo`
+(`repo_key_hash`, `repo_key_hash_from_mac`; designs/protocol/atem-client-bindings.md
+"Repo keys"), checked equal to the agent's by
 `memory::account_keys::tests::the_shared_core_project_hash_is_the_agents`.
 
 ```mermaid
@@ -2786,7 +2785,7 @@ Epoch 1's copy to dev-mac (`e1-dev-mac`, at head 6):
 | `enc` | `f72ee94fa3cf75736061091a696f23273b741cb94bc13273605a40b34596131c` |
 | `ct` | `a41d49300fa3d11eac488ce3f3fb5b5d94c2f2480ec371a9f3ba5ed23332a77eab1b947666142c4e71677b28938f10ba` |
 | `sealed_hash` | `a916a05a066d80c9943ce2e44dbce3b6c0cc47a4c08a9d4fec54f35c66beb396` |
-| signature (Ed25519, host-a) | `98bc40ff07e9d34a5a7babf435f675d16ae3ea9c51026d1b04ed6732c6a2d16f00975e6b35c76059258530f343d06e94d2b37341b1a07fdc33b8dacba8da1a08` |
+| signature (Ed25519, host-a) | `17df012e2ac2023043cd6f74896d46500644a22ff73192b37daecd4696fcd4cbc03904eb95d84f2ad0c9397f4d70681cf38f594d32bdd628a995d500409b3707` |
 
 dev-mac's grant for host-a's request for epoch 2's kid:
 
@@ -3295,8 +3294,8 @@ reading).
   that isn't retired (grants count for any listed kid); a key whose kid it
   no longer lists, or that an `on` retired, is wiped at the next
   reconcile. Keyed hashes under an older listed kid stay available until
-  then (services' `projects` scopes; once wiped, `no retained key`, and the
-  runtime drops its cached hashes under that kid). Managers drop a kid only after
+  then (a host hashes its project keys under it to name the rows still under
+  that kid, `EncryptionContext::learn_names`; once wiped, `no retained key`). Managers drop a kid only after
   `on` for its successor: rows still under a dropped kid become unreadable
   on every host.
 
@@ -3513,7 +3512,7 @@ pass (every v2 host's runtime runs one while it holds the key under
   oldest (the first the Station lists; it lists vaults by creation).
   `MIGRATION_STORES` stays 7 and the Station needs no change.
 - **Its names** take one of the two forms Atem makes
-  (`atem_client::project`, `project_directory::valid_name`): a remote's
+  (`atem_client::repo`, `project_directory::valid_name`): a remote's
   `<host>/<path>`, lowercase, no white space, every segment 1 to 256 bytes
   with no control, format, line or paragraph separator character; or
   `local:<folder>`, the folder name the same text with no `/` or
@@ -4707,7 +4706,7 @@ on the host yet.
    it says which managers may sign). A list that is held, frozen or faulted
    fails closed: exit 5, the list's state named. Find the project from the
    current repo's remote with the shared core
-   (`atem_client::project::project_key_of_remote`, its canonical lowercase
+   (`atem_client::repo::repo_key_of_remote`, its canonical lowercase
    key only: the repo key); a `local:` key, or no repository, means no
    repo scope.
 2. Fetch the directory and this device's credential grants (Station's `GET
@@ -5245,7 +5244,7 @@ Claude Code version the mode pins.
 The agent-to-proxy hop is plain HTTP on loopback by necessity; it carries
 only the session token, never the credential.)
 
-**The project.** The launch's project key, as `atem_client::project` makes
+**The project.** The launch's project key, as `atem_client::repo` makes
 it for the session (the normalized `origin` remote of its working
 directory or workspace, else `local:<folder>`). A `local:` key has no
 project scope: only global is read (#236 item 4).
@@ -5964,7 +5963,7 @@ project `…/a/bc` + name `d`).
 | `device_keys.sealed` | JSON `{version: 1, device_id, storage_kid, nonce, ciphertext}`; XChaCha20-Poly1305 under the 32-byte storage key; plaintext is the device key, the device signing key and (step 2b) `account_keys`, per account the current kid and key and the previous keys; the payload `version` is 2 when `account_keys` is present, else 1 (the unlock-auth key lives in its own 0600 file `unlock_auth_key`) | AAD `enc("atem-device-keys-v1", device_id, storage_kid)` |
 | Credential names (built in the shared core) | `HMAC-SHA256(I_name, enc(scope_hmac, ascii_lowercase(reference)))`, 32 raw bytes | — |
 | Credential scopes (built in the shared core) | `HMAC-SHA256(I_scope, x)` with `x` one of `enc("global")`, `enc("host", host_id)`, `enc("project", project_id)`, `enc("repo", repo_key)` (credentials.md "Scopes and keys"); 32 raw bytes | — |
-| Memory projects (and service `projects` scopes) | `h1.<kid>.<hex HMAC-SHA256(K, project_key)>` | — |
+| Memory projects | `h1.<kid>.<hex HMAC-SHA256(K, project_key)>` | — |
 | Astation signatures | P-256 ECDSA (Secure Enclave), SHA-256, carried as fixed 64-byte `r ‖ s`; Astation converts from the Enclave's DER and normalizes to low-S; atem rejects high-S | the statement's encoding |
 | Device, unlock-auth and recovery signatures | Ed25519, 64 bytes | the statement's encoding |
 | Safety code | `base32(SHA-256(enc("atem-safety-code-v2", device_pub, device_sign_pub, unlock_auth_pub, host_channel_pub, astation_sign_pub, astation_enc_pub, recovery_sign_pub, genesis_hash, nonce_a, nonce_s)))[:12]` after commit-then-reveal; `astation_sign_pub` is the 65-byte uncompressed point | — |
@@ -5980,7 +5979,7 @@ New atem crates: `p256` (verify), `ed25519-dalek`, `hpke`, `zeroize`.
 **Agreed (2026-12-13, Atem #236; agreed with Astation, #236 7671136081);
 built in the shared core.** These formats have one definition, in the shared
 core `atem_client::credentials` (with UniFFI and WASM exports,
-`atem_client_ffi::credentials`, as `atem_client::project` is the one
+`atem_client_ffi::credentials`, as `atem_client::repo` is the one
 definition of the `h1.` project hash):
 the host's read path, the managers' write path (Mac and phones, through the
 AtemClient pin) and the Station's structural checks all use it, so Swift and
@@ -6024,7 +6023,7 @@ Astation calls the shared core's rule, with no parser of its own.
   host's device-list `host_id`; a project's id, a lowercase UUID v4; a
   repo's key.
 - Repo key: the canonical key
-  `atem_client::project::project_key_of_remote` makes of a remote
+  `atem_client::repo::repo_key_of_remote` makes of a remote
   (`github.com/agora-build/dialf`; `is_repo_key`, projects.md §3), never
   empty, and only that: a
   `scope_hmac` is never computed over a remote as typed or its

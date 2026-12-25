@@ -91,7 +91,7 @@ impl ProjectNames {
                 names
                     .iter()
                     .filter_map(|(hash, name)| {
-                        atem_client::project::kid_of_project_hash(hash)
+                        atem_client::repo::kid_of_repo_key_hash(hash)
                             .map(|kid| (kid.to_owned(), name.clone()))
                     })
                     .collect()

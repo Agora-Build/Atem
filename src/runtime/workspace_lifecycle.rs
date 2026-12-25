@@ -44,7 +44,7 @@
 //!   the records and what the expiry and the lists last read of each
 //!   workspace's work (no Git for it), at most every [`STATUS_EVERY`].
 use super::workspace_bridge::{
-    InScope, PROJECT_UNREAD, READING_PROJECT, RECORDS_UNAVAILABLE, SCOPE_PENDING, busy, forbidden,
+    PROJECT_UNREAD, READING_PROJECT, RECORDS_UNAVAILABLE, busy, forbidden,
 };
 use super::*;
 use crate::runtime::broker::SessionState;
@@ -223,10 +223,9 @@ impl HostBridge {
         };
         let facts = self.dir_facts(&at).ok_or(busy(READING_PROJECT))?;
         let project = facts.project.ok_or(busy(PROJECT_UNREAD))?;
-        match self.project_scope(a, &project, false) {
-            InScope::Yes => Ok(project),
-            InScope::Pending => Err(busy(SCOPE_PENDING)),
-            InScope::No => Err(forbidden(NO_SUCH_WORKSPACE)),
+        match self.project_scope(a, &project) {
+            true => Ok(project),
+            false => Err(forbidden(NO_SUCH_WORKSPACE)),
         }
     }
 
