@@ -39,6 +39,9 @@ const HOUR: u64 = 3_600_000;
 struct Rig {
     sandbox: Sandbox,
     astation: FakeAstation,
+    /// The host's own Station, online: a paired host reads its control
+    /// feed, and admits a service only once it has.
+    _station: support::station::Online,
     runtime: Option<Child>,
     log: TestLog,
 }
@@ -80,13 +83,20 @@ impl Rig {
             )
             .unwrap();
         }
+        let astation = FakeAstation::start();
+        let station = support::station::Online::unproved(&astation, &log, HOST, 1);
         let mut rig = Rig {
             sandbox,
-            astation: FakeAstation::start(),
+            astation,
+            _station: station,
             runtime: None,
             log,
         };
         rig.start();
+        // A held host reads no feed.
+        if !held {
+            support::station::Online::checked(&rig.sandbox);
+        }
         rig
     }
 
@@ -754,6 +764,9 @@ fn a_service_is_refused_as_the_reconciler_of_a_held_host() {
     // new link.
     drop(m);
     drop(router);
+    // Reconciled, the host reads its Station's control feed: only then is
+    // a service admitted.
+    support::station::Online::checked(&rig.sandbox);
     let mut router = Router::new(&rig.astation);
     next_init();
     let bot = Dev::connect(&mut router, "bot-2", &rig.log, &service("svc-bot"));

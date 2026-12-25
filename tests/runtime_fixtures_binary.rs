@@ -1022,11 +1022,29 @@ impl<'a> Host<'a> {
             )
             .map_err(|e| format!("r9 handshake: {e:?}"))?;
         let welcome = channel.welcome();
+        use atem_client::session::host_work as hw;
         let features = revision::FEATURES
             .iter()
             .chain(r9::R9_FEATURES)
             .copied()
             .chain([atem_client::session::host_senders_status::FEATURE])
+            // Host work's: every pinned host hosts.
+            .chain([
+                hw::LAUNCH_FEATURE,
+                hw::WORK_FEATURE,
+                hw::REPLY_FEATURE,
+                hw::ROUTES_FEATURE,
+                atem_client::session::messages::FEATURE,
+                atem_client::session::attachments::FEATURE,
+                atem_client::session::workspace::WORKSPACES_FEATURE,
+                hw::AGENT_OPTIONS_FEATURE,
+                hw::TURN_RESULTS_FEATURE,
+                hw::DELEGATED_FEATURE,
+                hw::NATIVE_MAIL_FEATURE,
+                hw::INTERRUPT_ROLLBACK_FEATURE,
+                hw::TASK_HINTS_FEATURE,
+                hw::SENDERS_FEATURE,
+            ])
             // Unlock custody's carrier: every pinned host since its cutover.
             .chain([atem_client::session::unlock::UNLOCK_FEATURE])
             // K rotation v2's carrier: every pinned host (#234).

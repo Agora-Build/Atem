@@ -1,4 +1,4 @@
-//! Opt-in host operations. Work reaches agents only through session-v1 receipts.
+//! Host operations. Work reaches agents only through session-v1 receipts.
 use super::*;
 use crate::runtime::delegated::authority::Caller;
 use crate::runtime::delegated::feeds::{FeedStore, Feeds, StandingsPublisher};
@@ -21,9 +21,6 @@ use atem_client::session::workspace::WorkspaceSpec;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-/// The longest `paused: <reason>` detail a waiting local task carries.
-const MAX_PAUSE_DETAIL: usize = 240;
-
 /// How often the delegated clock takes a reading (host-work-v1 §11.6).
 const CLOCK_EVERY: Duration = Duration::from_secs(1);
 
@@ -31,10 +28,10 @@ const CLOCK_EVERY: Duration = Duration::from_secs(1);
 /// scheduling pass (`take_reading`).
 const READ_EVERY: Duration = Duration::from_millis(100);
 
-/// How long a custody-only host (#234: agent hosting off) waits before it
-/// tries again to open a host-work store that couldn't be opened
+/// How long a host waits before it tries again to open a host-work store
+/// that couldn't be opened, with or without a pinned device list
 /// (`work_config`; row 7's review, M3).
-pub(super) const CUSTODY_STORE_RETRY: Duration = Duration::from_secs(60);
+pub(super) const STORE_RETRY: Duration = Duration::from_secs(60);
 
 /// How often the payloads of host-work records settled a day past their
 /// deadline are dropped, and collaboration counters whose windows passed
@@ -273,7 +270,6 @@ struct WorkInputs {
     control: (usize, u64),
     local: (bool, bool, bool, String),
     config: Config,
-    config_problem: Option<String>,
     host: HostTarget,
     sessions: Vec<SessionInput>,
 }
@@ -320,18 +316,21 @@ pub(super) struct State {
     store: Option<Store>,
     /// A receipt database fault: hosting stays off until a restart.
     error: bool,
-    /// Why `runtime.toml` didn't load: hosting is off until it does.
-    config_problem: Option<String>,
+    /// What of `runtime.toml` isn't in use, and why, as last read
+    /// (`Loaded::problems`): each is logged when it first appears, and
+    /// `atem status` shows them.
+    config_problems: Vec<String>,
+    /// `runtime.toml` was read at least once (`work_config`).
+    config_read: bool,
     /// The workspace records (`runtime/workspaces.sqlite`), opened when
     /// first needed (`workspace_db`).
     workspaces: Option<crate::runtime::workspaces::WorkspaceDb>,
     /// Why they last couldn't be opened, as `runtime.log` said.
     workspaces_error: Option<String>,
-    /// With agent hosting off: why the host-work store last couldn't be
-    /// opened, and when it is tried again ([`CUSTODY_STORE_RETRY`]). Where
-    /// unlock custody runs (#234), whose delegated clock the store keeps,
-    /// `runtime.log` said it, once per reason.
-    custody_store: Option<(String, Instant)>,
+    /// A host-work store that couldn't be opened: why, as `runtime.log`
+    /// said (once per reason), and when it is tried again
+    /// ([`STORE_RETRY`]). None once it opened.
+    store_retry: Option<(String, Instant)>,
     /// Each session's workspace as recorded (by id): its root as
     /// configured and its path under it, what routes match on
     /// (`session_in_route`). A record moves (its root re-spelled, a created
@@ -506,7 +505,7 @@ pub(super) struct State {
     /// What this run delivered of the interrupt intents (memory only: a
     /// restart delivers once more to a turn still current; design I.5.7).
     intents: crate::runtime::delegated::intents::Runs,
-    /// Debug builds: host-work's scheduling passes (and paused stops) so
+    /// Debug builds: host-work's scheduling passes (and the stops without a list) so
     /// far, for the state dump (a test waits for passes, not ticks).
     #[cfg(debug_assertions)]
     pub(super) passes: u64,
@@ -571,10 +570,11 @@ impl State {
             config: Config::default(),
             store: None,
             error: false,
-            config_problem: None,
+            config_problems: Vec::new(),
+            config_read: false,
             workspaces: None,
             workspaces_error: None,
-            custody_store: None,
+            store_retry: None,
             spots: HashMap::new(),
             facts: std::sync::Mutex::new(crate::runtime::workspace_launch::DirFactsCache::new(
                 budget.clone(),
@@ -695,17 +695,19 @@ impl HostBridge {
         }
     }
 
+    /// Hosting is on whenever the host has a pinned device list: no
+    /// setting turns it off. A receipt database fault stops it until a
+    /// restart (`work_fail`); a store that couldn't be opened holds it
+    /// until an open succeeds (tried again every minute, `work_config`).
     pub fn hosting_enabled(&self) -> bool {
-        self.work.config.enabled && !self.work.error
+        self.list_pinned() && !self.work.error && self.work.store_retry.is_none()
     }
 
-    /// The launches to start now. A launch that has not started waits out a
-    /// `runtime.toml` that doesn't load and starts when
-    /// it loads again (spec section 9); hosting switched off (`enabled =
-    /// false`, a deliberate stop) and a receipt database fault, which lasts
-    /// until a restart (`work_fail`), fence it instead. Fences are evaluated
-    /// first, so what changed while it waited is not started on the old
-    /// approval (a fenced one is handed out to fail at its guard).
+    /// The launches to start now. A host without a pinned list and a
+    /// receipt database fault, which lasts until a restart (`work_fail`),
+    /// fence a launch that has not started. Fences are evaluated first, so
+    /// what changed while it waited is not started on the old approval (a
+    /// fenced one is handed out to fail at its guard).
     pub fn take_remote_launches(&mut self) -> Vec<RemoteLaunch> {
         if self.work.launches.is_empty() {
             return Vec::new();
@@ -715,17 +717,9 @@ impl HostBridge {
             return Vec::new();
         }
         self.work_fence_launches();
-        let paused = self.work.config_problem.is_some();
         // A delegated sender's launch that isn't fenced: the check at the
         // spawn boundary (design I.4.3, "Launches").
-        let delegated = self.delegated_handouts(paused);
-        let pending = &self.work.pending;
-        let waits = |id: &str| {
-            paused
-                && pending
-                    .get(id)
-                    .is_some_and(|p| p.permit.load(Ordering::SeqCst))
-        };
+        let delegated = self.delegated_handouts();
         let (mut ready, mut waiting, mut failed) = (Vec::new(), VecDeque::new(), Vec::new());
         for launch in self.work.launches.drain(..) {
             match delegated.get(&launch.request_id) {
@@ -734,7 +728,6 @@ impl HostBridge {
                 Some(delegated_launches::Handout::Fail(detail)) => {
                     failed.push((launch.request_id, *detail))
                 }
-                None if waits(&launch.request_id) => waiting.push_back(launch),
                 None => ready.push(launch),
             }
         }
@@ -880,77 +873,63 @@ impl HostBridge {
         if !self.work.available {
             return;
         }
-        if Instant::now() < self.work.refresh {
+        // A store that couldn't be opened is tried again only after a
+        // minute, with or without a list (row 7's review, M3), so a store
+        // another process holds locked never stalls every pass.
+        let held_back = self
+            .work
+            .store_retry
+            .as_ref()
+            .is_some_and(|(_, retry)| Instant::now() < *retry);
+        // A list pinned since the last read (`atem pair` on a running
+        // runtime): the host hosts from this pass on, so its store opens
+        // now, not at the next second's read.
+        let opens =
+            self.work.store.is_none() && !self.work.error && !held_back && self.list_pinned();
+        if !opens && Instant::now() < self.work.refresh {
             return;
         }
         self.work.refresh = Instant::now() + Duration::from_secs(1);
-        // An invalid file turns hosting off only while it lasts: launches
-        // not started wait, requests are `busy` and queued local tasks wait
-        // as `paused` (`work_pass`); nothing is fenced.
-        let config = match Config::load_checked(&self.work.dir) {
-            Ok((config, roots)) => {
-                // The roots this load checked on disk (hosting on), for
-                // this pass's lookups (`work_roots`).
-                *self
-                    .work
-                    .roots
-                    .get_mut()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    roots.map(|roots| (config.workspaces.roots.clone(), roots));
-                if self.work.config_problem.take().is_some() {
-                    eprintln!(
-                        "atem runtime: runtime.toml is valid again; agent hosting follows it"
-                    );
-                }
-                // What the start check reads, as it loaded (Decision 16).
-                self.start_view().config = config.clone();
-                config
+        // The file is read tolerantly: one mistake never turns the host
+        // off. What holds is in use; what doesn't is skipped, logged when
+        // it first appears and shown by `atem status`.
+        let loaded = Config::load(&self.work.dir);
+        for problem in &loaded.problems {
+            if !self.work.config_problems.contains(problem) {
+                eprintln!("atem runtime: runtime.toml: {problem}");
             }
-            Err(error) => {
-                let problem = format!("{error:#}");
-                if self.work.config_problem.as_deref() != Some(problem.as_str()) {
-                    eprintln!(
-                        "atem runtime: {}",
-                        crate::runtime::host_work::refused_text(&error)
-                    );
-                }
-                self.work.config_problem = Some(problem);
-                Config::default()
-            }
-        };
-        // The sessions' spots are read again under other roots (a record
-        // follows a re-spelled root when it is checked again).
-        if self.work.config.workspaces.roots != config.workspaces.roots {
+        }
+        self.work.config_problems = loaded.problems;
+        self.work.config_read = true;
+        let config = loaded.config;
+        // The folders this load checked on disk, for this pass's lookups
+        // (`work_roots`).
+        *self
+            .work
+            .roots
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((config.folders.clone(), loaded.roots));
+        // What the start check reads, as it loaded (Decision 16).
+        self.start_view().config = config.clone();
+        // The sessions' spots are read again under other folders (a record
+        // follows a re-spelled folder when it is checked again).
+        if self.work.config.folders != config.folders {
             self.work.spots.clear();
         }
         self.work.config = config;
-        // A store that exists opens whatever hosting's state, so a control
-        // state it keeps loads with hosting off too (ruling T35d, A); on a
-        // host with a pinned list the store opens (made if need be) whatever
-        // hosting's state, for the delegated clock `D` it keeps
-        // (`ensure_clock`).
+        // On a host with a pinned list (hosting on) the store opens, made
+        // if need be; one that exists opens without a pinned list too, so a
+        // control state it keeps loads (ruling T35d, A).
         let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         let exists = state.join("host-work.sqlite").exists();
-        let wanted = self.work.config.enabled || exists || self.custody_runs();
-        // Hosting off: a store that couldn't be opened is tried again only
-        // after a minute (row 7's review, M3), so a store another process
-        // holds locked never stalls every pass. runtime.log says it only
-        // where unlock custody waits for the store.
-        let hosting_off = !self.work.config.enabled;
-        let custody_only = hosting_off && self.custody_runs();
-        let held_back = hosting_off
-            && self
-                .work
-                .custody_store
-                .as_ref()
-                .is_some_and(|(_, retry)| Instant::now() < *retry);
+        let pinned = self.list_pinned();
+        let wanted = pinned || exists;
         if wanted && !held_back && self.work.store.is_none() && !self.work.error {
             match Store::open(&state) {
                 Ok(store) => {
-                    if self.work.custody_store.take().is_some() && self.custody_runs() {
-                        eprintln!(
-                            "atem runtime: unlock custody: the host-work store opened; the delegated clock runs"
-                        );
+                    if self.work.store_retry.take().is_some() {
+                        eprintln!("atem runtime: the host-work store opened");
                     }
                     self.work.store = Some(store);
                     // Admission's failure counts are a store's (its rows'
@@ -966,32 +945,45 @@ impl HostBridge {
                     if exists {
                         self.work.kept = Some(KeptControls::Unreadable);
                     }
-                    if self.work.config.enabled {
-                        self.work_fail();
-                    } else {
-                        // Tried again after a minute. Where custody runs,
-                        // said once per reason: the delegated clock custody
-                        // dates its copies on waits for the store.
-                        let why = format!("{error:#}");
-                        if custody_only
-                            && self
-                                .work
-                                .custody_store
-                                .as_ref()
-                                .is_none_or(|(said, _)| *said != why)
-                        {
-                            eprintln!(
-                                "atem runtime: unlock custody: the host-work store ({}) can't be opened ({why}); the delegated clock waits for it, tried again every minute",
-                                state.join("host-work.sqlite").display()
-                            );
-                        }
-                        self.work.custody_store = Some((why, Instant::now() + CUSTODY_STORE_RETRY));
+                    // Nothing was written, so it is tried again after a
+                    // minute, and said once per reason. With a pinned list,
+                    // hosting and the delegated clock (which unlock custody
+                    // dates its copies on) wait for it.
+                    let why = format!("{error:#}");
+                    if self
+                        .work
+                        .store_retry
+                        .as_ref()
+                        .is_none_or(|(said, _)| *said != why)
+                    {
+                        eprintln!(
+                            "atem runtime: the host-work store ({}) can't be opened ({why}); {}tried again every minute",
+                            state.join("host-work.sqlite").display(),
+                            if pinned {
+                                "agent hosting and the delegated clock wait for it, "
+                            } else {
+                                ""
+                            }
+                        );
                     }
+                    self.work.store_retry = Some((why, Instant::now() + STORE_RETRY));
                 }
             }
         }
         self.r9
             .enable_host_work(self.hosting_enabled() && self.work.store.is_some());
+    }
+
+    /// `runtime.toml` as this runtime uses it (`atem status`'s `Folders:`
+    /// and `runtime.toml:` lines): the folders in use and what its last
+    /// read skipped; none before the first read.
+    pub fn host_config_status(&self) -> Option<crate::runtime::protocol::HostConfigStatus> {
+        self.work
+            .config_read
+            .then(|| crate::runtime::protocol::HostConfigStatus {
+                folders: self.work.config.folders.clone(),
+                problems: self.work.config_problems.clone(),
+            })
     }
 
     /// The host's device list while it is open and serving (pinned, opened,
@@ -1101,7 +1093,7 @@ impl HostBridge {
     /// the pin when that comes later, always before a service's `hello`
     /// under the list ([`HostBridge::sync_services`]).
     pub(super) fn read_kept(&mut self) {
-        let make = self.work.config.enabled && self.list_pinned();
+        let make = self.list_pinned();
         match self.work.kept {
             None => {}
             Some(KeptControls::None) if make => {}
@@ -1387,7 +1379,7 @@ impl HostBridge {
     }
 
     /// Whether `authority` may see `profile` (with `launch`, launch it):
-    /// the profile's principals and `launch` op, and a scope covering this
+    /// the `launch` op, and a scope covering this
     /// host (a `sessions` scope covers no profile, nor an empty `projects`
     /// one). A profile names no project: a `projects` scope bounds the
     /// workspaces a launch may use (`resolve_workspace`), not the profiles.
@@ -1703,11 +1695,11 @@ impl HostBridge {
                     .collect(),
             })
             .collect();
-        // `runtime.toml` holds only what a reader takes (`Config::validate`:
-        // ids, revisions up to 2^53 − 1, labels by the readers' own rule, at
-        // most 64 routes) and the registry at most 16 live sessions; a
-        // result a reader would refuse is never sent: `busy`, and why in
-        // runtime.log.
+        // `runtime.toml` holds only what a reader takes (`Config::load`
+        // skips any other entry: ids, revisions up to 2^53 − 1, labels by
+        // the readers' own rule, at most 64 routes) and the registry at
+        // most 16 live sessions; a result a reader would refuse is never
+        // sent: `busy`, and why in runtime.log.
         let listed = routes.clone();
         hw::routes_result(routes).map_err(|_| {
             self.routes_unlisted(&listed);
@@ -1868,16 +1860,6 @@ impl HostBridge {
         self.work.clock.as_ref()?.status_line()
     }
 
-    /// Whether the store holds `task_id` as a delegated task (a read that
-    /// fails: no).
-    fn delegated_task(&self, task_id: &str) -> bool {
-        self.work
-            .store
-            .as_ref()
-            .and_then(|store| store.work(task_id).ok().flatten())
-            .is_some_and(|r| r.delegated.is_some())
-    }
-
     pub(super) fn work_pass(&mut self, cx: &mut Cx) {
         self.clock_pass();
         // The workspaces' facts read off the pass since the last one, and
@@ -1903,45 +1885,17 @@ impl HostBridge {
         // of the pass opens mail.
         self.host_key_pass();
         let identity = self.work_host();
-        // A stop always wins (ruling T27a): while hosting is paused the r9
-        // engine still takes `work_interrupt`, and `work_cancel` (a stop
-        // that starts nothing: the ruling of 2026-12-18, Atem's reading for
-        // Astation's agreement), when they can be served; the rest stay
-        // `busy`. A `work_cancel` only of a delegated
-        // task (review I1): a v1 task's reads its route, which a
-        // `runtime.toml` that doesn't load can't give, so it keeps the
-        // paused `busy`, a retry, never a `forbidden` that would fence it.
-        let stops = self.stops_while_paused(&identity);
-        self.r9.enable_host_work_stops(stops);
-        // An unverified host has no identity to keep records under yet.
+        // Hosting is on whenever a device list is pinned. Without one (an
+        // unpaired or unverified host, a list that doesn't open) no channel
+        // is open and the r9 engine answers every host-work request `busy`;
+        // so it does while the store can't be opened (tried again every
+        // minute) and after a receipt database fault, until a restart.
         if !self.hosting_enabled() || identity.account_id == UNPAIRED {
             for request in self.r9.take_host_work() {
-                let served = stops
-                    && match &request.request {
-                        hw::Request::WorkInterrupt { .. } => true,
-                        hw::Request::Cancel { task_id, .. } => self.delegated_task(task_id),
-                        _ => false,
-                    };
-                let reply = if served {
-                    let reply = self.work_request(&request.attachment, &request.request, cx);
-                    // A `work_cancel` it doesn't serve after its existence and
-                    // authority checks (a task the caller may not cancel) is
-                    // `busy`, as an unknown or a v1 task's is while paused:
-                    // nothing tells them apart (§11.2's no-disclosure rule;
-                    // re-review m2).
-                    match (&request.request, reply) {
-                        (hw::Request::Cancel { .. }, Err(e)) if e.code == "forbidden" => {
-                            Err("busy".into())
-                        }
-                        (_, reply) => reply,
-                    }
-                } else {
-                    Err("busy".into())
-                };
                 self.r9.host_work_reply(
                     &request.attachment,
                     &request.request,
-                    reply,
+                    Err("busy".into()),
                     self.clock.now(),
                 );
             }
@@ -1949,8 +1903,7 @@ impl HostBridge {
             // Fenced launches stop waiting on their sign-ins.
             self.sign_in_pass();
             // A control state this host keeps for its identity loads
-            // whatever hosting's state (ruling T35d, A): a revoked service
-            // stays refused while hosting is off. Never a store moved aside
+            // whatever hosting's state (ruling T35d, A). Never a store moved aside
             // by this pass: another identity's store is replaced by hosting,
             // or by an owner's command that opens the store (ruling T35f,
             // m4), after which this identity's own loads here.
@@ -1961,24 +1914,20 @@ impl HostBridge {
                 self.feeds_reverify();
             }
             // A stop always wins: what control records' effects asked once
-            // they committed is carried out while paused too.
+            // they committed is carried out here too.
             self.effects_pass(cx);
             if Instant::now() >= self.work.scheduled {
                 self.work.scheduled = Instant::now() + Duration::from_millis(100);
-                self.pause_local_tasks();
-                // A stop always wins: the deadline's interrupt and every
-                // pending intent still run (ruling T26a); host-work
+                // A stop always wins: on a host whose device list stopped
+                // being pinned while it ran, the deadline's interrupt and
+                // every pending intent still run (ruling T26a); host-work
                 // dispatches nothing.
                 if identity.account_id != UNPAIRED {
-                    // The native mailbox's stops that start nothing (the
-                    // owner's decision of 2026-12-18), before the intents
-                    // are carried out: a plain interrupt's stop intent goes
-                    // in this pass.
-                    self.admit_native_stops(cx);
-                    self.paused_stops(cx);
+                    self.stops_without_a_list(cx);
+                    self.fail_lost_without_a_list();
                 }
                 // Host senders' statuses owed (the device list's effects
-                // change their tasks while paused too).
+                // change their tasks here too).
                 if self.kept_here() {
                     self.mail_statuses();
                 }
@@ -2146,7 +2095,6 @@ impl HostBridge {
                 self.local_attachment().to_string(),
             ),
             config: self.work.config.clone(),
-            config_problem: self.work.config_problem.clone(),
             host: self.work_host(),
             sessions: sessions
                 .values()
@@ -2259,9 +2207,6 @@ impl HostBridge {
     }
 
     fn work_fence_launches(&mut self) {
-        // Only a file that doesn't load is waited out; `enabled = false`
-        // fences (a receipt database fault already did, `work_fail`).
-        let paused = self.work.config_problem.is_some();
         let ids: Vec<String> = self.work.pending.keys().cloned().collect();
         for id in ids {
             // A delegated sender's launch: hosting §5's fences only; what
@@ -2269,7 +2214,7 @@ impl HostBridge {
             // check's at the spawn boundary, which waits or fails it, never
             // a fence (design I.4.3, "Launches"; `delegated_launches`).
             if self.work.pending[&id].delegated.is_some() {
-                if self.delegated_launch_fenced(paused) {
+                if self.delegated_launch_fenced() {
                     self.work.pending[&id].permit.store(false, Ordering::SeqCst);
                 }
                 continue;
@@ -2278,24 +2223,22 @@ impl HostBridge {
             // principal, never the channel it came on (designs/agent-auth.md
             // §4).
             if self.work.pending[&id].signing_in {
-                self.fence_sign_in_launch(&id, paused);
+                self.fence_sign_in_launch(&id);
                 continue;
             }
             let attachment = self.work.pending[&id].attachment.clone();
             let authority = self.work_authority(&attachment);
             let p = &self.work.pending[&id];
-            // A launch waits out a file that doesn't load while its
-            // sender's authority holds (the same attachment and principal,
-            // the same control generation); its approval is compared again
-            // once it loads. Hosting switched off fences it, as v0.8.2 did.
+            // Its sender's authority must hold (the same attachment and
+            // principal, the same control generation), and its profile as
+            // it was approved; a list no longer pinned fences it.
             let allowed = host_now().wall_ms < p.expires_at
                 && self.host.control_gen(&p.principal) == p.control_gen
                 && authority.as_ref().is_some_and(|a| {
                     a.name() == p.principal
-                        && (paused
-                            || self.hosting_enabled()
-                                && self.work.config.profile(&p.profile.id) == Some(&p.profile)
-                                && self.profile_allowed(&p.profile, a, true))
+                        && self.hosting_enabled()
+                        && self.work.config.profile(&p.profile.id) == Some(&p.profile)
+                        && self.profile_allowed(&p.profile, a, true)
                 });
             if !allowed {
                 p.permit.store(false, Ordering::SeqCst);
@@ -3030,58 +2973,6 @@ impl HostBridge {
         })
     }
 
-    /// While local collaboration is paused (`collab_paused`) queued and
-    /// blocked local tasks wait with the reason as their detail. They keep
-    /// their place and their return grants, and nothing is fenced: they go on
-    /// as soon as the pause is over (spec section 9). Remote tasks are not
-    /// touched (their senders' authority is rechecked as before). Run on the
-    /// scheduling pass's cadence, as `work_pass` calls it.
-    fn pause_local_tasks(&mut self) {
-        if self.work.error || !self.local_authorized() {
-            return;
-        }
-        let Some(detail) = self.local_pause_detail() else {
-            return;
-        };
-        let Some(store) = self.work.store.as_ref() else {
-            return;
-        };
-        let saved = store.active_tasks().and_then(|tasks| {
-            for mut r in tasks {
-                if r.principal == "local"
-                    && matches!(r.status.state, WorkState::Queued | WorkState::Blocked)
-                    && r.status.detail != detail
-                {
-                    r.status.detail = detail.clone();
-                    store.save_work(&r)?;
-                }
-            }
-            Ok(())
-        });
-        if saved.is_err() {
-            self.work_fail();
-        }
-    }
-
-    /// `paused: <reason>` for a local task while `runtime.toml` or a failed
-    /// receipt database pauses local collaboration; one line, bounded.
-    fn local_pause_detail(&self) -> Option<String> {
-        let paused = self.collab_paused();
-        if paused.is_empty() {
-            return None;
-        }
-        let reason = paused
-            .join("; ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let detail = format!("paused: {reason}");
-        Some(match detail.char_indices().nth(MAX_PAUSE_DETAIL) {
-            Some((end, _)) => format!("{}…", &detail[..end]),
-            None => detail,
-        })
-    }
-
     /// About once a minute, after a scheduling pass: the payloads of
     /// host-work records settled a day past their deadline go, remote and
     /// local alike (`Store::drop_payloads`; every record stays, one
@@ -3119,8 +3010,7 @@ impl HostBridge {
         crate::runtime::collab::prune_counters(&store.db, now)
     }
 
-    /// One scheduling pass. It runs only while hosting runs, so no pause
-    /// applies here (`pause_local_tasks` marks local tasks during one).
+    /// One scheduling pass. It runs only while hosting runs.
     fn schedule_work(&mut self, cx: &mut Cx) -> anyhow::Result<()> {
         let now = host_now().wall_ms;
         #[cfg(debug_assertions)]
@@ -3946,6 +3836,43 @@ impl HostBridge {
         Ok(())
     }
 
+    /// The host's device list stopped being pinned while it ran: nothing
+    /// is dispatched, but a v1 task that hasn't started and never can
+    /// fails at once, as it does with hosting on, rather than wait with no
+    /// reason until the list opens again: its sender's authority gone
+    /// (`sync_local` fenced `local`), its authorization expired or its
+    /// route changed (`work_lost`). A started one is left to its turn's
+    /// end, read once hosting runs again; a delegated one has its own stops
+    /// (`stops_without_a_list`). Only once the store was recovered, with
+    /// no receipt-database fault, on the scheduling pass's cadence.
+    fn fail_lost_without_a_list(&mut self) {
+        if self.work.error
+            || !self.work.recovered
+            // Debug builds: held by the test (`hold_host_work`).
+            || crate::runtime::test_hooks::host_work_held()
+        {
+            return;
+        }
+        let now = host_now().wall_ms;
+        let failed = (|| -> anyhow::Result<()> {
+            let Some(store) = self.work.store.as_ref() else {
+                return Ok(());
+            };
+            for mut r in store.active_tasks()? {
+                if r.delegated.is_none()
+                    && matches!(r.status.state, WorkState::Queued | WorkState::Blocked)
+                    && let Some(lost) = self.work_lost(&r.accepted(), now)
+                {
+                    self.work_fail_lost(&mut r, lost)?;
+                }
+            }
+            Ok(())
+        })();
+        if failed.is_err() {
+            self.work_fail();
+        }
+    }
+
     /// The route or profile approval a task was accepted under is no
     /// longer the one in `runtime.toml`: the route is gone or has another
     /// revision or profile, no longer names the task's principal, or its
@@ -4195,6 +4122,8 @@ mod local_tests {
     use atem_client::session::messages::{Delivery, Destination, Message, Recipient};
 
     struct LocalRig {
+        /// The start view's device list while `list_fails` holds it.
+        parked_list: Option<crate::session_protocol::membership::ListState>,
         bridge: HostBridge,
         app: App,
         sessions: BTreeMap<SessionId, BrokerSession>,
@@ -4205,10 +4134,9 @@ mod local_tests {
         root: PathBuf,
     }
 
-    /// The rig's `runtime.toml` header: version 2, hosting on, the rig's
-    /// root as its one workspace root.
+    /// The rig's `runtime.toml` header: the rig's root as its one folder.
     fn rig_toml_head(root: &Path) -> String {
-        format!("version = 2\nenabled = true\n[workspaces]\nroots = [{root:?}]\n")
+        format!("folders = [{root:?}]\n")
     }
 
     /// The worker request of a Claude session `session_id` (process
@@ -4257,6 +4185,32 @@ mod local_tests {
             )
         }
 
+        /// The rig's device list stops opening, as one that failed to open
+        /// while the runtime ran (its error recorded, the start view with
+        /// no list): nothing is hosted until `list_opens`.
+        fn list_fails(&mut self) {
+            self.bridge.membership_error = Some("the rig's device list doesn't open".into());
+            self.parked_list = self.bridge.start_view().list.take();
+            assert!(!self.bridge.hosting_enabled());
+        }
+
+        /// From here on the bridge's monotonic clock keeps its reading and
+        /// moves only with `skip` (`Clock::manual`), so a "not yet"
+        /// assertion needs no margin against real time.
+        fn manual_clock(&mut self) {
+            let now = self.bridge.clock.now();
+            self.bridge.clock = Clock::manual();
+            self.bridge.clock.skip(now);
+        }
+
+        /// The rig's device list opens again: hosting is on.
+        fn list_opens(&mut self) {
+            self.bridge.membership_error = None;
+            let list = self.parked_list.take();
+            self.bridge.start_view().list = list;
+            assert!(self.bridge.hosting_enabled());
+        }
+
         /// The worker request of a new Claude session in `cwd` (under the
         /// rig's root: in the workspace a local launch there resolves to).
         fn request_in(&self, cwd: &Path) -> SpawnRequest {
@@ -4281,16 +4235,13 @@ mod local_tests {
             std::fs::create_dir_all(&cwd).unwrap();
             let fake = root.join("fake");
             std::fs::create_dir_all(&fake).unwrap();
-            let config: Config = toml::from_str(&format!(
+            let config = Config::parsed(&format!(
                 r#"{head}
-[collab]
-send = true
 [[profiles]]
 id = "p"
 revision = 1
 label = "p"
 provider = "claude"
-principals = ["member:owner"]
 [[routes]]
 id = "r"
 revision = 1
@@ -4298,9 +4249,7 @@ profile_id = "p"
 principals = ["local"]
 "#,
                 head = rig_toml_head(root)
-            ))
-            .unwrap();
-            config.validate().unwrap();
+            ));
             let launcher = Launcher::InProcess(InProcess {
                 state: root.join("runtime"),
                 socket_dir: root.join("ws"),
@@ -4348,6 +4297,7 @@ principals = ["local"]
                 &mut cx
             ));
             let mut rig = Self {
+                parked_list: None,
                 bridge,
                 app,
                 sessions,
@@ -5465,7 +5415,7 @@ principals = ["local"]
             origin.target.process_gen = uuid::Uuid::new_v4().to_string();
             crate::runtime::collab::reserve_context(
                 rig.bridge.work.store.as_ref().unwrap(),
-                &rig.bridge.work.config.collab,
+                &crate::runtime::collab::LIMITS,
                 &message,
                 &Publication {
                     atem_id: "atem-host".into(),
@@ -5559,7 +5509,7 @@ principals = ["local"]
             origin.control_gen -= 1;
             crate::runtime::collab::reserve_context(
                 rig.bridge.work.store.as_ref().unwrap(),
-                &rig.bridge.work.config.collab,
+                &crate::runtime::collab::LIMITS,
                 &message,
                 &Publication {
                     atem_id: "atem-host".into(),
@@ -5574,53 +5524,6 @@ principals = ["local"]
             rig.until(|r| outbox_detail(r, &message) == "sender's authority changed")
                 .await;
             assert_eq!(rows(&rig, "work"), 0);
-        });
-    }
-
-    /// `[collab] send = false` refuses new sends only: a send accepted while
-    /// its context was publishing still completes.
-    #[test]
-    fn a_context_send_completes_after_sending_is_switched_off() {
-        use crate::runtime::collab::Publication;
-        use crate::runtime::collab_context::{ContextSpec, VaultRef};
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            encryption_on(root);
-            let mut message = rig.message();
-            message.recipients[0].destination = Destination::Select {
-                selectors: vec!["atem:atem-host/r".into()],
-                budget: 32,
-                launch: false,
-            };
-            crate::runtime::collab::reserve_context(
-                rig.bridge.work.store.as_ref().unwrap(),
-                &rig.bridge.work.config.collab,
-                &message,
-                &Publication {
-                    atem_id: "atem-host".into(),
-                    origin: origin_of(&rig),
-                    context: vec![ContextSpec::Vault {
-                        reference: VaultRef::parse("v-context:1@1").unwrap(),
-                    }],
-                    remote: None,
-                },
-            )
-            .unwrap();
-            rig.until(|r| {
-                outbox_detail(r, &message) == "relay unreachable; publication will retry"
-            })
-            .await;
-            rig.bridge.work.config.collab.send = false;
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            tx.send(Ok(vec![snapshot("published after send = false")]))
-                .unwrap();
-            rig.bridge
-                .work
-                .context_jobs
-                .insert(message.message_id.clone(), rx);
-            rig.until(|r| outbox_detail(r, &message) == "delivered to local queue")
-                .await;
-            assert_eq!(rows(&rig, "work"), 1);
         });
     }
 
@@ -5837,7 +5740,6 @@ principals = ["local"]
                 paths: vec![],
                 launch: Default::default(),
                 results: false,
-                auto_report: Default::default(),
             });
         let phone = Authority::resolve(
             &log.log,
@@ -6456,24 +6358,11 @@ principals = ["local"]
                     .unwrap_err()
                     .to_string()
             };
-            rig.bridge.work.config.collab.send = false;
+            rig.bridge.work.error = true;
             assert_eq!(
                 why(&mut rig),
-                "collaboration unavailable: set `[collab] send = true` in runtime.toml"
-            );
-            rig.bridge.work.config.enabled = false;
-            assert_eq!(
-                why(&mut rig),
-                "collaboration unavailable: set `enabled = true` in runtime.toml; \
-                 set `[collab] send = true` in runtime.toml"
-            );
-            rig.bridge.work.config.enabled = true;
-            rig.bridge.work.config.collab.send = true;
-            rig.bridge.work.config_problem = Some("profile `p`: bad".into());
-            assert_eq!(
-                why(&mut rig),
-                "collaboration unavailable: runtime.toml is not valid (profile `p`: bad); \
-                 fix it, then see `atem runtime check`"
+                "collaboration unavailable: agent hosting records are unavailable; \
+                 run `atem runtime restart`"
             );
         });
     }
@@ -6483,15 +6372,6 @@ principals = ["local"]
         local_test(async |root| {
             let mut bridge =
                 HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
-            bridge.work.config = Config {
-                version: 1,
-                enabled: true,
-                collab: crate::runtime::host_work::Collab {
-                    send: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
             let error = bridge
                 .collab_send(
                     "atem-host",
@@ -6504,6 +6384,28 @@ principals = ["local"]
                 error.to_string(),
                 "collaboration unavailable: pair and verify this device with Astation (`atem pair`)"
             );
+        });
+    }
+
+    /// A device list pinned while the runtime runs (`atem pair`): the host
+    /// hosts from that pass on, so its store opens at once, not at the next
+    /// second's read of `runtime.toml` (the pass between would find hosting
+    /// on with no store, which reads as a receipt-database fault).
+    #[test]
+    fn a_list_pinned_while_running_opens_the_store_at_once() {
+        local_test(async |root| {
+            let mut bridge =
+                HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
+            bridge.work.available = true;
+            bridge.work_config();
+            assert!(bridge.work.store.is_none(), "no list: no store is made");
+            assert!(!bridge.hosting_enabled());
+            // Pinned within the same second as that read.
+            bridge.list_pinned_in_test = true;
+            bridge.work_config();
+            assert!(bridge.work.store.is_some());
+            assert!(!bridge.work.error);
+            assert!(bridge.hosting_enabled());
         });
     }
 
@@ -7511,14 +7413,13 @@ principals = ["local"]
                 },
                 &mut cx
             ));
-            let config: Config = toml::from_str(&format!(
+            let config = Config::parsed(&format!(
                 r#"{head}
 [[profiles]]
 id = "p"
 revision = 1
 label = "p"
 provider = "claude"
-principals = ["browser:b"]
 [[routes]]
 id = "r"
 revision = 1
@@ -7526,10 +7427,11 @@ profile_id = "p"
 principals = ["browser:b"]
 "#,
                 head = rig_toml_head(dir.path())
-            ))
-            .unwrap();
+            ));
             bridge.work.config = config;
             bridge.work.store = Some(Store::open(&state).unwrap());
+            // Hosting is on with a pinned device list.
+            bridge.list_pinned_in_test = true;
             // The session journal's recovery, which a tick runs.
             bridge.recovered = true;
             for _ in 0..3 {
@@ -7619,8 +7521,6 @@ principals = ["browser:b"]
                 host_trust_gen: 1,
             };
             assert!(bridge.adopt_identity(&identity, &mut cx));
-            bridge.work.config.enabled = true;
-            bridge.work.config.collab.send = true;
             bridge.sync_local(&mut cx);
             let attachment = bridge.local_attachment().to_string();
             assert!(!attachment.is_empty());
@@ -7640,11 +7540,11 @@ principals = ["browser:b"]
         });
     }
 
-    /// A host with no pinned device list, agent hosting on, sets up nothing
+    /// A host with no pinned device list hosts nothing and sets up nothing
     /// of delegated host work at its first pass: no internal `host-work`
-    /// attachment, no `principals` entry, no control table and no clock row
-    /// in its store. The pin made later sets it all up in the very next
-    /// pass, services `busy` until the control feed is read.
+    /// attachment, no `principals` entry and no host-work store. The pin
+    /// made later sets it all up in the very next pass (the store with its
+    /// control tables), services `busy` until the control feed is read.
     #[test]
     fn an_unpinned_host_sets_up_nothing_of_delegated_host_work() {
         let dir = tempfile::tempdir().unwrap();
@@ -7677,22 +7577,26 @@ principals = ["browser:b"]
             };
             const CONTROL: &str =
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'control%'";
-            const MAIL: &str = "SELECT count(*) FROM sqlite_master WHERE type='table'
-                AND (name LIKE 'mailbox%' OR name LIKE 'native%')";
 
             bridge.tick(&mut app, &mut sessions, false);
-            assert!(bridge.hosting_enabled(), "hosting is on");
             assert!(!bridge.list_pinned());
+            assert!(!bridge.hosting_enabled(), "no pinned list: no hosting");
+            // The file is read all the same: its folder is in use.
+            assert_eq!(
+                bridge.host_config_status().unwrap().folders,
+                [root.to_str().unwrap()]
+            );
             assert_eq!(bridge.host_work_attachment(), None);
             assert!(!named(), "no principals entry");
-            assert_eq!(count(&bridge, CONTROL), 0, "no control table");
-            assert_eq!(count(&bridge, MAIL), 0, "no mailbox table");
-            assert_eq!(count(&bridge, "SELECT count(*) FROM clock"), 0);
+            assert!(bridge.work.store.is_none(), "no store made");
+            assert!(!journal.parent().unwrap().join("host-work.sqlite").exists());
             assert!(!bridge.controls_unchecked());
 
             // The pin comes while the runtime runs.
             bridge.list_pinned_in_test = true;
+            bridge.work.refresh = Instant::now();
             bridge.tick(&mut app, &mut sessions, false);
+            assert!(bridge.hosting_enabled(), "a pinned list: hosting is on");
             assert!(bridge.host_work_attachment().is_some());
             assert!(named());
             assert!(count(&bridge, CONTROL) > 0, "the control tables");
@@ -7700,9 +7604,8 @@ principals = ["browser:b"]
         });
     }
 
-    /// The switches in `runtime.toml` pause local work; they never fence it.
-    /// Only a real change of authority does. `[collab] send = false` is no
-    /// pause at all: it refuses new sends, and local work goes on.
+    /// A failed receipt database pauses local work; it never fences it.
+    /// Only a real change of authority does.
     #[test]
     fn a_pause_keeps_the_local_attachment_and_its_control_generation() {
         let dir = tempfile::tempdir().unwrap();
@@ -7729,8 +7632,6 @@ principals = ["browser:b"]
                 host_trust_gen: 1,
             };
             assert!(bridge.adopt_identity(&identity, &mut cx));
-            bridge.work.config.enabled = true;
-            bridge.work.config.collab.send = true;
             bridge.sync_local(&mut cx);
             let attachment = bridge.local_attachment().to_string();
             assert!(!attachment.is_empty());
@@ -7738,46 +7639,33 @@ principals = ["browser:b"]
             assert!(bridge.collab_paused().is_empty());
             let generation = bridge.host.control_gen("local");
 
-            // Each pause, then the recovery: the same attachment, the same
+            // The pause, then the recovery: the same attachment, the same
             // generation, nothing fenced.
-            let good = bridge.work.config.clone();
-            for pause in 0..3 {
-                match pause {
-                    0 => bridge.work.config.enabled = false,
-                    1 => {
-                        bridge.work.config = Config::default();
-                        bridge.work.config_problem = Some("expected a table".into());
-                    }
-                    _ => bridge.work.error = true,
-                }
-                bridge.sync_local(&mut cx);
-                assert!(!bridge.local_healthy(), "pause {pause}");
-                assert!(!bridge.collab_paused().is_empty(), "pause {pause}");
-                assert_eq!(bridge.local_attachment(), attachment, "pause {pause}");
-                assert_eq!(bridge.host.control_gen("local"), generation);
-                assert_eq!(bridge.host.attachment_principal(&attachment), Some("local"));
-                bridge.work.config = good.clone();
-                bridge.work.config_problem = None;
-                bridge.work.error = false;
-                bridge.sync_local(&mut cx);
-                assert!(bridge.local_healthy(), "pause {pause}");
-                assert!(bridge.collab_paused().is_empty(), "pause {pause}");
-                assert_eq!(bridge.local_attachment(), attachment, "pause {pause}");
-                assert_eq!(bridge.host.control_gen("local"), generation);
-            }
-
-            // Sending switched off: local work goes on as it was.
-            bridge.work.config.collab.send = false;
+            bridge.work.error = true;
+            bridge.sync_local(&mut cx);
+            assert!(!bridge.local_healthy());
+            assert!(!bridge.collab_paused().is_empty());
+            assert_eq!(bridge.local_attachment(), attachment);
+            assert_eq!(bridge.host.control_gen("local"), generation);
+            assert_eq!(bridge.host.attachment_principal(&attachment), Some("local"));
+            bridge.work.error = false;
             bridge.sync_local(&mut cx);
             assert!(bridge.local_healthy());
             assert!(bridge.collab_paused().is_empty());
             assert_eq!(bridge.local_attachment(), attachment);
             assert_eq!(bridge.host.control_gen("local"), generation);
-            bridge.work.config.collab.send = true;
+
+            // A file with problems is no pause: local work goes on as it was.
+            bridge.work.config_problems = vec!["`enabled` skipped: unknown key".into()];
+            bridge.sync_local(&mut cx);
+            assert!(bridge.local_healthy());
+            assert!(bridge.collab_paused().is_empty());
+            assert_eq!(bridge.local_attachment(), attachment);
+            assert_eq!(bridge.host.control_gen("local"), generation);
 
             // A pause that began before any attachment: it comes with the
             // recovery, and still nothing was fenced.
-            bridge.work.config.enabled = false;
+            bridge.work.error = true;
             let mut other = identity;
             other.host_trust_gen += 1;
             assert!(bridge.adopt_identity(&other, &mut cx));
@@ -7787,10 +7675,9 @@ principals = ["browser:b"]
             assert!(fenced > generation, "a new host identity fences `local`");
             bridge.sync_local(&mut cx);
             assert_eq!(bridge.host.control_gen("local"), fenced);
-            // Back with sending still off: the attachment the queued local
-            // work needs comes back too.
-            bridge.work.config.enabled = true;
-            bridge.work.config.collab.send = false;
+            // Back: the attachment the queued local work needs comes back
+            // too.
+            bridge.work.error = false;
             bridge.sync_local(&mut cx);
             assert!(!bridge.local_attachment().is_empty());
             assert_eq!(bridge.host.control_gen("local"), fenced);

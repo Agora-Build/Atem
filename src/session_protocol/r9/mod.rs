@@ -357,11 +357,6 @@ struct Attached {
     /// I.5.8, "Native senders"): its delegated tasks pass the revocation
     /// gate while this channel is open.
     caught_up: bool,
-    /// Its welcome listed `host.delegated`: while hosting is paused, the
-    /// host takes `work_interrupt` only from such a channel (ruling T27a,
-    /// Task 27 review I1). With hosting on, host-work ops are judged by the
-    /// host's current features, not the channel's welcome.
-    offered_delegated: bool,
 }
 
 enum Phase {
@@ -465,10 +460,6 @@ pub enum KeysOp {
 
 pub struct R9Host {
     host_work_enabled: bool,
-    /// While host work is off (hosting paused), `work_interrupt` and
-    /// `work_cancel` are still taken: stops (ruling T27a; `work_cancel` by
-    /// the ruling of 2026-12-18), when the runtime can serve them.
-    host_work_stops: bool,
     /// Unlock custody's carrier (`host.unlock`, session-v1 R9.15): custody
     /// runs on this host (its gate, a pinned list), as the runtime says
     /// each pass ([`R9Host::set_unlock_feature`]).
@@ -847,31 +838,6 @@ impl R9Host {
         }
     }
 
-    /// While host work is off (hosting paused), whether `work_interrupt` of
-    /// `host.delegated` is still taken and queued for the runtime: a stop
-    /// always wins (ruling T27a,
-    /// like the deadline's interrupt, T26a). The runtime says so only while
-    /// it can serve it (its store recovered, no receipt-database fault).
-    /// Only from a channel whose welcome listed `host.delegated` (one
-    /// welcomed before the pause; Task 27 review I1). So is `work_cancel`,
-    /// a stop that starts nothing (the coordinator's ruling of 2026-12-18,
-    /// Atem's reading for Astation's agreement; as the native mailbox's
-    /// `cancel` is served then), its checks unchanged; the runtime serves
-    /// it only for a delegated task, a v1 task's `busy`.
-    /// Nothing else is taken, and no welcome lists more for it.
-    pub fn enable_host_work_stops(&mut self, enabled: bool) {
-        self.host_work_stops = enabled;
-    }
-
-    /// The open channel of `attachment` was offered `host.delegated` in its
-    /// welcome.
-    fn offered_delegated(&self, attachment: &str) -> bool {
-        self.by_attachment
-            .get(attachment)
-            .and_then(|handle| self.chans.get(handle))
-            .is_some_and(|c| matches!(&c.phase, Phase::Open(a) if a.offered_delegated))
-    }
-
     /// Whether the welcome lists `host.unlock` and the unlock ops are
     /// served (session-v1 R9.15): unlock custody runs here (its gate on a
     /// host with a pinned list, `HostBridge::custody_runs`), set by the
@@ -898,7 +864,8 @@ impl R9Host {
 
     /// The features a welcome lists: the one source of what this host takes
     /// (an op of a feature not listed here is `unsupported_version`,
-    /// session-v1 §A). `host.senders.status` is also available with hosting off.
+    /// session-v1 §A). `host.senders.status` is listed whether or not host
+    /// work runs.
     pub(crate) fn advertised_features(&self) -> Vec<String> {
         let mut features: Vec<String> = crate::session_protocol::revision::FEATURES
             .iter()
@@ -1049,7 +1016,6 @@ impl R9Host {
         let revoked_path = journal_dir.map(|d| d.join(REVOKED_GRANTS_FILE));
         let mut host = R9Host {
             host_work_enabled: false,
-            host_work_stops: false,
             unlock: false,
             unlock_calls: VecDeque::new(),
             unlock_hinted: Vec::new(),
@@ -2010,9 +1976,6 @@ impl R9Host {
         effects.extend(parts.host.take_effects());
         let ctx = parts.host.context().clone();
         let features = self.advertised_features();
-        let offered_delegated = features
-            .iter()
-            .any(|f| f == atem_client::session::host_work::DELEGATED_FEATURE);
         let welcome = Welcome {
             id: new_id(),
             re: re.clone(),
@@ -2076,7 +2039,6 @@ impl R9Host {
             authority,
             grant: hello.grant.clone(),
             caught_up,
-            offered_delegated,
         }));
         self.by_attachment.insert(attachment, handle.to_string());
         effects
@@ -2494,16 +2456,6 @@ impl R9Host {
             // principal outside the op's right still learns `forbidden`),
             // before anything is read.
             let op = data.get("op").and_then(Value::as_str);
-            // A stop always wins: while hosting is paused, `work_interrupt`
-            // and `work_cancel` (a stop that starts nothing: the
-            // coordinator's ruling of 2026-12-18, Atem's reading for
-            // Astation's agreement) are still taken when the runtime can
-            // serve them, from a channel whose welcome listed
-            // `host.delegated`.
-            let stop_while_paused = !self.host_work_enabled
-                && self.host_work_stops
-                && matches!(op, Some("work_interrupt" | "work_cancel"))
-                && self.offered_delegated(att);
             let unadvertised = op
                 .and_then(delegated_features_of)
                 .filter(|features| {
@@ -2512,8 +2464,7 @@ impl R9Host {
                         .iter()
                         .any(|feature| advertised.iter().any(|f| f == feature))
                 })
-                .map(|features| features[0])
-                .filter(|_| !stop_while_paused);
+                .map(|features| features[0]);
             if matches!(
                 data.get("op").and_then(Value::as_str),
                 Some(
@@ -2541,7 +2492,7 @@ impl R9Host {
                 )
             ) {
                 // A host-work op of a feature this host doesn't advertise
-                // (`alert_list`'s; any with hosting off) is refused as every
+                // (`alert_list`'s; any while host work doesn't run) is refused as every
                 // host-work request the host can't take is (`busy`, host-work
                 // v1 §7), naming the feature; it is never decoded or queued.
                 // Advertised, it is queued for the runtime like the others.
@@ -2551,9 +2502,7 @@ impl R9Host {
                         code::BUSY,
                         Some(&format!("{feature} is not advertised")),
                     );
-                } else if !(self.host_work_enabled || stop_while_paused)
-                    || self.host_work_requests.len() >= 64
-                {
+                } else if !self.host_work_enabled || self.host_work_requests.len() >= 64 {
                     refuse(self, code::BUSY, Some("agent hosting is disabled or busy"));
                 } else {
                     use atem_client::session::host_work::Request;

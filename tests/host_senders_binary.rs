@@ -64,10 +64,9 @@ impl HostRig for Host {
 impl Host {
     /// Host `id` (its `host_key` from `seed`, its encryption key from
     /// `enc`) on `log`'s account: its pairing verified, the list pinned,
-    /// its encryption key made (the one `log` signs), agent hosting on with
-    /// a route `backend` for the owner and `local` that takes results, and
-    /// `[collab]`'s `send = true` and `collab`.
-    fn new(id: &'static str, seed: &str, enc: &str, log: &TestLog, collab: &str) -> Host {
+    /// its encryption key made (the one `log` signs), and a route `backend`
+    /// for the owner and `local` that takes results.
+    fn new(id: &'static str, seed: &str, enc: &str, log: &TestLog) -> Host {
         let sandbox = Sandbox::new();
         let config = sandbox.config();
         write_verified_pairing(&config, ACCOUNT, id, 1);
@@ -85,18 +84,12 @@ impl Host {
         let mac = format!("member:{MAC}");
         let toml = format!(
             r#"
-version = 2
-enabled = true
-{workspaces}
-[collab]
-send = true
-{collab}
+{folders}
 [[profiles]]
 id = "backend"
 revision = 1
 label = "Backend"
 provider = "claude"
-principals = [{mac:?}]
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = {env:?}
 [[routes]]
@@ -107,7 +100,7 @@ principals = [{mac:?}, "local"]
 paths = ["home"]
 results = true
 "#,
-            workspaces = support::workspaces_toml(&sandbox.home),
+            folders = support::folders_toml(&sandbox.home),
             env = env_file.to_str().unwrap(),
         );
         private(&config.join("runtime.toml"), &toml);
@@ -403,9 +396,8 @@ struct Pair {
 }
 
 impl Pair {
-    /// A and B, each with its fake agent running;
-    /// `b_collab` is B's extra `[collab]` lines.
-    fn start(b_collab: &str) -> Pair {
+    /// A and B, each with its fake agent running.
+    fn start() -> Pair {
         let mut log = TestLog::genesis(ACCOUNT, &secret("host senders astation"));
         log.add_host(A, 1, &secret("host senders a"));
         log.add_host(B, 1, &secret("host senders b"));
@@ -417,8 +409,8 @@ impl Pair {
             log.append(MAC, host.enc_key_action());
         }
         log.set_project(PROJECT, &[A, B], true);
-        let a = Host::new(A, "host senders a", "host senders a enc", &log, "");
-        let b = Host::new(B, "host senders b", "host senders b enc", &log, b_collab);
+        let a = Host::new(A, "host senders a", "host senders a enc", &log);
+        let b = Host::new(B, "host senders b", "host senders b enc", &log);
         let courier = Courier::start(a.station.clone(), b.station.clone());
         a.launch_agent();
         b.launch_agent();
@@ -448,7 +440,7 @@ impl Pair {
 /// still goes back, and the task queued behind it runs.
 #[test]
 fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
-    let mut pair = Pair::start("");
+    let mut pair = Pair::start();
     let id = pair.send(1, &format!("atem:{B}"), "HS_HELLO");
     let task = pair.b.task_of(&id);
     let tid = task.as_str().unwrap().to_owned();
@@ -533,7 +525,7 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
 /// delivery.
 #[test]
 fn a_task_on_another_host_completes_at_its_turns_end_and_its_answer_comes_back() {
-    let pair = Pair::start("");
+    let pair = Pair::start();
     let id = pair.send(1, &format!("atem:{B}"), "HS_NO_REPLY");
     let task = pair.b.task_of(&id);
     let tid = task.as_str().unwrap().to_owned();
@@ -580,7 +572,7 @@ fn a_task_on_another_host_completes_at_its_turns_end_and_its_answer_comes_back()
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_queued_task_on_another_host_is_cancelled() {
-    let pair = Pair::start("");
+    let pair = Pair::start();
     let first = pair.send(1, &format!("atem:{B}"), "HS_FIRST");
     let t1 = pair.b.task_of(&first);
     support::delegated::in_turn(&pair.b, &t1, "HS_FIRST");
@@ -622,7 +614,7 @@ fn a_queued_task_on_another_host_is_cancelled() {
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_lost_stored_on_either_side_is_put_again_and_applied_once() {
-    let pair = Pair::start("");
+    let pair = Pair::start();
     let twice = |host: &Host, id: &str| host.put_ids().iter().filter(|p| *p == id).count() == 2;
     // A's side: B admits nothing meanwhile, so A's row waits for its own
     // retry (review L7: no race with B's status accepting the row).
@@ -671,7 +663,7 @@ fn a_lost_stored_on_either_side_is_put_again_and_applied_once() {
 )]
 fn a_kill_of_the_receiving_host_after_admission_applies_once() {
     use std::os::unix::process::ExitStatusExt;
-    let mut pair = Pair::start("");
+    let mut pair = Pair::start();
     private(&pair.b.faults().join("crash_after_admission_commit"), "");
     pair.b.station().drop_done_results(1);
     let id = pair.send(1, &format!("atem:{B}"), "HS_ONCE");
@@ -750,7 +742,7 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_sender_whose_project_stops_messaging_is_refused_and_its_tasks_stopped() {
-    let mut pair = Pair::start("");
+    let mut pair = Pair::start();
     let first = pair.send(1, &format!("atem:{B}"), "HS_RUNNING");
     let t1 = pair.b.task_of(&first);
     support::delegated::in_turn(&pair.b, &t1, "HS_RUNNING");
@@ -784,34 +776,37 @@ fn a_sender_whose_project_stops_messaging_is_refused_and_its_tasks_stopped() {
     pair.b.gone();
 }
 
-/// B's `per_workflow` bounds a chain across hosts: B's agent, in the turn
-/// of A's task, sends back to A in that task's workflow; the second send
-/// is refused at send, as stage 1 refuses a local one.
+/// The built-in limit of 8 messages per workflow bounds a chain across
+/// hosts: B's agent, in the turn of A's task, sends back to A in that
+/// task's workflow; the ninth send is refused at send, as stage 1 refuses
+/// a local one.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn per_workflow_bounds_a_chain_across_hosts() {
-    let pair = Pair::start("per_workflow = 1");
+    let pair = Pair::start();
     let id = pair.send(1, &format!("atem:{B}"), "HS_CHAIN");
     let task = pair.b.task_of(&id);
     support::delegated::in_turn(&pair.b, &task, "HS_CHAIN");
-    let back = pair.b.agent(
-        1,
-        &["message", "send", "--to", &format!("atem:{A}"), "HS_BACK"],
-    );
+    let send = |n: u32, text: &str| {
+        pair.b
+            .agent(n, &["message", "send", "--to", &format!("atem:{A}"), text])
+    };
+    let back = send(1, "HS_BACK");
     assert_eq!(back["code"], 0, "{back}");
-    let again = pair.b.agent(
-        2,
-        &["message", "send", "--to", &format!("atem:{A}"), "HS_AGAIN"],
-    );
+    for n in 2..=8 {
+        let more = send(n, "HS_MORE");
+        assert_eq!(more["code"], 0, "{more}");
+    }
+    let again = send(9, "HS_AGAIN");
     assert_ne!(again["code"], 0, "{again}");
     assert!(
         again["stderr"]
             .as_str()
             .unwrap()
-            .contains("limit: 1 messages per workflow"),
+            .contains("limit: 8 messages per workflow"),
         "{again}"
     );
     let workflow: String = pair
@@ -961,7 +956,7 @@ fn publish_to_b(
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_kill_after_the_list_commit_keeps_the_stamps_window() {
-    let mut pair = Pair::start("");
+    let mut pair = Pair::start();
     let old = kid_of_slot(&key_file(&pair.b)["current"]);
     let answer = new_key_of_b(&mut pair);
     std::fs::write(pair.b.faults().join("crash_before_enc_key_promotion"), "").unwrap();
@@ -1043,7 +1038,7 @@ fn a_kill_after_the_list_commit_keeps_the_stamps_window() {
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_routine_rotation_still_opens_mail_in_flight_to_the_old_key() {
-    let mut pair = Pair::start("");
+    let mut pair = Pair::start();
     let old = kid_of_slot(&key_file(&pair.b)["current"]);
     let new = rotate_b(&mut pair, false);
     let file = key_file(&pair.b);
@@ -1079,7 +1074,7 @@ fn a_routine_rotation_still_opens_mail_in_flight_to_the_old_key() {
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_retire_previous_rotation_refuses_mail_in_flight_to_the_old_key() {
-    let mut pair = Pair::start("");
+    let mut pair = Pair::start();
     let old = kid_of_slot(&key_file(&pair.b)["current"]);
     let new = rotate_b(&mut pair, true);
     let file = key_file(&pair.b);

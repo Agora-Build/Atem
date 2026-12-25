@@ -837,7 +837,7 @@ fn a_reply_after_the_deadline_on_d_is_refused_and_the_task_stays_unresolved() {
 
 /// PR 7 review m4 (the Task 23 re-review's Minor 1): the deadline on `D`
 /// refuses a reply before any pass marks the task past it. `D` reaches the
-/// deadline with no pass run (as while hosting is paused): the task isn't
+/// deadline with no pass run: the task isn't
 /// marked yet and the wall clock is short of the deadline, yet the reply is
 /// refused `expired` and nothing is stored; later passes leave the task of
 /// unknown outcome. Compared on the wall clock alone, the reply would be

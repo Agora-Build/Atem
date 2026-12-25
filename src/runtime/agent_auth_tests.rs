@@ -8,24 +8,31 @@ use std::fs::Permissions;
 
 const SECRET: &str = "sk-secret-value";
 
-/// A version 2 file with one profile `agent` of `provider`, `extra`
-/// appended to it.
+/// A file with one profile `agent` of `provider`, `extra` appended to it.
 fn config(provider: &str, extra: &str) -> String {
     format!(
-        "version = 2\n[workspaces]\nroots = [\"~\"]\n\n[[profiles]]\nid = \"agent\"\nrevision = \
-         1\nlabel = \"Agent\"\nprovider = \"{provider}\"\nprincipals = [\"member:owner\"]\n{extra}\n"
+        "folders = [\"~\"]\n\n[[profiles]]\nid = \"agent\"\nrevision = 1\nlabel = \"Agent\"\n\
+         provider = \"{provider}\"\n{extra}\n"
     )
 }
 
+/// Why the profile is skipped (`profile `agent`: <rule>`); none when it is
+/// in use.
 fn problem(provider: &str, extra: &str) -> Option<String> {
-    let config: Config = toml::from_str(&config(provider, extra)).unwrap();
-    config.validate().err().map(|e| e.to_string())
+    let table = config(provider, extra).parse::<toml::Table>().unwrap();
+    let (config, mut problems) = Config::read(&table, None);
+    assert!(problems.len() <= 1, "{problems:?}");
+    assert_eq!(config.profile("agent").is_none(), !problems.is_empty());
+    problems
+        .pop()
+        .map(|problem| problem.replace("[[profiles]] entry 1 (`agent`) skipped", "profile `agent`"))
 }
 
 fn profile(provider: &str, extra: &str) -> Profile {
-    let mut config: Config = toml::from_str(&config(provider, extra)).unwrap();
-    config.validate().unwrap();
-    config.profiles.remove(0)
+    Config::parsed(&config(provider, extra))
+        .profile("agent")
+        .unwrap()
+        .clone()
 }
 
 fn private(path: &Path, text: &str) {
@@ -66,7 +73,7 @@ fn env(pairs: &[(&str, &str)]) -> LaunchEnv {
 }
 
 /// `pairs` over the base a launch's environment takes from the runtime's
-/// (`Profile::env`), here the test's own, never its `HOME` or `XDG_*`: a
+/// (`Profile::env_with`), here the test's own, never its `HOME` or `XDG_*`: a
 /// provider CLI the checks start with a bare environment is no launch's
 /// (the Python fakes read `not_checked` so on the Intel macOS runner).
 fn base_env(pairs: &[(&str, &str)]) -> LaunchEnv {
@@ -358,9 +365,11 @@ fn credentials_loads_for_claude_and_codex() {
 /// of `-c`/`--config`, `-p`/`--profile`, `--oss`, `--local-provider`,
 /// `--remote`, `--remote-auth-token-env`, `--enable` and `--disable`, and a
 /// subcommand (a lowercase word where Codex reads one), never a value of
-/// another option or Codex's other flags.
+/// another option or Codex's other flags. The words name a flag, never an
+/// argument's own text (one could be a secret).
 #[test]
 fn codex_args_that_route_past_the_proxy_are_refused() {
+    const SUBCOMMAND: &str = "a subcommand (a word that is no option's value)";
     let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     for (list, what) in [
         (&["-c", "model=o3"][..], "`-c`"),
@@ -382,11 +391,11 @@ fn codex_args_that_route_past_the_proxy_are_refused() {
         ),
         (&["--enable", "memories"], "`--enable`"),
         (&["--disable=x"], "`--disable`"),
-        (&["exec", "do it"], "the subcommand `exec`"),
-        (&["--search", "login"], "the subcommand `login`"),
-        (&["-m", "o3", "app-server"], "the subcommand `app-server`"),
-        (&["resume", "--last"], "the subcommand `resume`"),
-        (&["e"], "the subcommand `e`"),
+        (&["exec", "do it"], SUBCOMMAND),
+        (&["--search", "login"], SUBCOMMAND),
+        (&["-m", "o3", "app-server"], SUBCOMMAND),
+        (&["resume", "--last"], SUBCOMMAND),
+        (&["e"], SUBCOMMAND),
         (&["--", "review"], "`--`"),
         (&["--search", "--", "Fix it"], "`--`"),
     ] {
@@ -1904,65 +1913,6 @@ fn stale_private_directories_are_cleared() {
     assert!(!stale.exists());
     assert!(root.join("run-file").exists() && root.join("other").exists());
     clear_private_dirs(&dir.path().join("missing"));
-}
-
-/// `atem runtime check` (`host_work::validate`) flags `--settings` in a
-/// Claude profile's `CLAUDE_CLI_ARGS`, with the launch's own text and never
-/// the value; a Codex profile's, and a Claude profile without it, pass.
-#[test]
-fn runtime_check_flags_settings_in_cli_args() {
-    let check = |provider: &str, var: &str, value: &str| {
-        let dir = tempfile::tempdir().unwrap();
-        let vars = dir.path().join("vars.json");
-        private(&vars, &format!(r#"{{"{var}": "{value}"}}"#));
-        let extra = format!(
-            "env_names = [\"{var}\"]\nenv_file = {:?}",
-            vars.to_str().unwrap()
-        );
-        private(&dir.path().join("runtime.toml"), &config(provider, &extra));
-        crate::runtime::host_work::validate(dir.path())
-            .err()
-            .map(|e| format!("{e:#}"))
-    };
-    let error = check(
-        "claude",
-        "CLAUDE_CLI_ARGS",
-        "--verbose --settings /secret/x.json",
-    )
-    .expect("refused");
-    assert!(error.contains("checking profile `agent`"), "{error}");
-    assert!(error.contains(SETTINGS_ARGS_DETAIL), "{error}");
-    assert!(!error.contains("/secret"), "{error}");
-    assert!(check("claude", "CLAUDE_CLI_ARGS", "--verbose").is_none());
-    assert!(check("codex", "CODEX_CLI_ARGS", "--settings x").is_none());
-}
-
-/// `atem runtime check` flags a Codex profile approving `credentials`
-/// whose `CODEX_CLI_ARGS` would take Codex past the key proxy (every such
-/// launch is refused `codex_args`), with the launch's own text and never
-/// the value; the same arguments in a profile without `credentials`, and
-/// harmless ones, pass.
-#[test]
-fn runtime_check_flags_codex_args_in_a_credentials_profile() {
-    let check = |auth: &str, value: &str| {
-        let dir = tempfile::tempdir().unwrap();
-        let vars = dir.path().join("vars.json");
-        private(&vars, &format!(r#"{{"CODEX_CLI_ARGS": "{value}"}}"#));
-        let extra = format!(
-            "auth = {auth}\nenv_names = [\"CODEX_CLI_ARGS\"]\nenv_file = {:?}",
-            vars.to_str().unwrap()
-        );
-        private(&dir.path().join("runtime.toml"), &config("codex", &extra));
-        crate::runtime::host_work::validate(dir.path())
-            .err()
-            .map(|e| format!("{e:#}"))
-    };
-    let error = check(r#"["credentials"]"#, "-c model_provider=secretcorp").expect("refused");
-    assert!(error.contains("checking profile `agent`"), "{error}");
-    assert!(error.contains(CODEX_ARGS_DETAIL), "{error}");
-    assert!(!error.contains("secretcorp"), "{error}");
-    assert!(check(r#"["credentials"]"#, "--search").is_none());
-    assert!(check(r#"["oauth"]"#, "-c model_provider=secretcorp").is_none());
 }
 
 /// Codex loads `$CODEX_HOME/.env` (else `$HOME/.codex/.env`) over its

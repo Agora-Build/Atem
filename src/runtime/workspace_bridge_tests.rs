@@ -34,21 +34,18 @@ fn ws_phone() -> Authority {
 }
 
 /// The rig's `runtime.toml`, on disk too (what a guard re-reads): its root,
-/// profile `p` for the owner and the phone (and `extra` principals), its
-/// route `r` for `local`, and `routes` after it.
-fn ws_configure(rig: &mut LocalRig, extra: &[&str], routes: &str) {
-    let mut principals = vec!["member:owner", "member:dev-phone"];
-    principals.extend_from_slice(extra);
+/// profile `p`, its route `r` for `local`, and `routes` after it.
+fn ws_configure(rig: &mut LocalRig, routes: &str) {
     let text = format!(
-        "{head}[collab]\nsend = true\n[[profiles]]\nid = \"p\"\nrevision = 1\nlabel = \"p\"\n\
-         provider = \"claude\"\nprincipals = {principals:?}\n[[routes]]\nid = \"r\"\n\
+        "{head}[[profiles]]\nid = \"p\"\nrevision = 1\nlabel = \"p\"\n\
+         provider = \"claude\"\n[[routes]]\nid = \"r\"\n\
          revision = 1\nprofile_id = \"p\"\nprincipals = [\"local\"]\n{routes}",
         head = rig_toml_head(&rig.root),
     );
     let path = rig.root.join("runtime.toml");
     std::fs::write(&path, text).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let config = Config::load(&rig.root).unwrap();
+    let config = Config::loaded(&rig.root);
     // The start view gets it at once too, as `work_config` gives it: a
     // launch's check may run before the next scheduling pass.
     rig.bridge.start_view().config = config.clone();
@@ -220,7 +217,7 @@ async fn ws_session(rig: &mut LocalRig, cwd: &Path) -> SessionId {
 fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let phone = ws_phone();
         std::fs::create_dir_all(root.join("proj-a")).unwrap();
 
@@ -381,7 +378,7 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
 fn ws_the_guard_refuses_a_workspace_that_changed() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         for name in ["proj-b", "proj-c", "proj-d"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
             let (_, answer) = ws_launch_as(&mut rig, None, ws_at(root, name));
@@ -481,7 +478,7 @@ fn ws_the_worker_refuses_another_directory_than_resolved() {
 fn ws_a_service_scoped_to_projects_launches_nowhere() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &["service:svc-proj"], "");
+        ws_configure(&mut rig, "");
         for name in ["proj-a", "proj-b"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
         }
@@ -529,7 +526,6 @@ fn ws_routes_reach_sessions_by_workspace() {
         let mut rig = LocalRig::new(root).await;
         ws_configure(
             &mut rig,
-            &[],
             "[[routes]]\nid = \"rp\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"local\"]\npaths = [\"proj-a\"]\n",
         );
@@ -624,7 +620,7 @@ fn ws_routes_reach_sessions_by_workspace() {
         record.project = "local:proj-ab".into();
         assert!(!rig.bridge.work_route_allowed(&record, &Sender::Local));
         // A root no longer configured: none of its sessions is reached.
-        rig.bridge.work.config.workspaces.roots = vec![
+        rig.bridge.work.config.folders = vec![
             outside_dir
                 .path()
                 .canonicalize()
@@ -644,7 +640,7 @@ fn ws_routes_reach_sessions_by_workspace() {
 fn ws_a_local_launch_belongs_to_the_workspace_it_is_in() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let state = root.join("runtime");
         let at = |cwd: &Path| {
             std::fs::create_dir_all(cwd).unwrap();
@@ -687,9 +683,8 @@ fn ws_a_launch_waits_while_its_workspaces_project_is_read() {
         let mut rig = LocalRig::new(root).await;
         ws_configure(
             &mut rig,
-            &[],
             "[[profiles]]\nid = \"q\"\nrevision = 1\nlabel = \"q\"\nprovider = \"claude\"\n\
-             principals = [\"member:owner\"]\n[[routes]]\nid = \"q\"\nrevision = 1\n\
+             [[routes]]\nid = \"q\"\nrevision = 1\n\
              profile_id = \"q\"\nprincipals = [\"local\"]\npaths = [\"launch-q\"]\n\
              launch = \"on_message\"\n",
         );
@@ -740,7 +735,7 @@ fn ws_an_id_launches_only_into_a_ready_workspace() {
     use atem_client::session::workspace::WorkspaceState;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let phone = ws_phone();
         std::fs::create_dir_all(root.join("proj-s")).unwrap();
         let (_, answer) = ws_launch(&mut rig, &phone, ws_at(root, "proj-s"));
@@ -827,7 +822,7 @@ fn ws_the_repo_configuration_decision_is_checked_again_at_spawn() {
             )
         };
         for allowed in [true, false] {
-            ws_configure(&mut rig, &[], &repo(allowed));
+            ws_configure(&mut rig, &repo(allowed));
             let (_, answer) = ws_launch_as(&mut rig, None, ws_at(root, "clone-a"));
             assert!(
                 matches!(answer, Ok(ResultBody::Launch { .. })),
@@ -836,7 +831,7 @@ fn ws_the_repo_configuration_decision_is_checked_again_at_spawn() {
             let launch = rig.bridge.take_remote_launches().remove(0);
             assert_eq!(launch.workspace.no_repo_config, !allowed);
             assert!((launch.guard)(), "unchanged: it may start");
-            ws_configure(&mut rig, &[], &repo(!allowed));
+            ws_configure(&mut rig, &repo(!allowed));
             assert!(!(launch.guard)(), "the decision changed: fenced");
         }
     });
@@ -940,7 +935,7 @@ fn ws_a_sessions_spot_follows_its_record() {
                       principals = [\"local\"]\npaths = [\"old\"]\n\
                       [[routes]]\nid = \"rn\"\nrevision = 1\nprofile_id = \"p\"\n\
                       principals = [\"local\"]\npaths = [\"new\"]\n";
-        ws_configure(&mut rig, &[], routes);
+        ws_configure(&mut rig, routes);
         let reached = |rig: &LocalRig, sid: &SessionId, route: &str| {
             let config = &rig.bridge.work.config;
             rig.bridge.session_matches(
@@ -958,18 +953,15 @@ fn ws_a_sessions_spot_follows_its_record() {
         std::fs::write(
             root.join("runtime.toml"),
             text.replace(
-                &format!("roots = [{:?}]", root.to_str().unwrap()),
-                &format!("roots = [{respelled:?}]"),
+                &format!("folders = [{:?}]", root.to_str().unwrap()),
+                &format!("folders = [{respelled:?}]"),
             ),
         )
         .unwrap();
         rig.bridge.work.available = true;
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
-        assert_eq!(
-            rig.bridge.work.config.workspaces.roots,
-            vec![respelled.clone()]
-        );
+        assert_eq!(rig.bridge.work.config.folders, vec![respelled.clone()]);
         rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
         assert!(reached(&rig, &rig_sid, "r"), "still its route's");
         std::fs::write(root.join("runtime.toml"), &text).unwrap();
@@ -981,7 +973,7 @@ fn ws_a_sessions_spot_follows_its_record() {
         let id = crate::runtime::workspaces::new_workspace_id();
         crate::runtime::workspaces::write_marker(&ws, &id).unwrap();
         let meta = std::fs::symlink_metadata(&ws).unwrap();
-        let roots = rig.bridge.work.config.roots().unwrap();
+        let roots = rig.bridge.work.config.roots();
         rig.bridge
             .workspace_db()
             .unwrap()
@@ -1032,8 +1024,8 @@ fn ws_a_sessions_spot_follows_its_record() {
 /// Review N2: a local launch's decision on an Atem clone's own agent
 /// configuration needs no record. With the workspace records unavailable,
 /// a clone of a repo not allowing it (or of no listed repo) keeps it out,
-/// one allowing it loads it; with `runtime.toml` that doesn't load, any
-/// clone keeps it out; a directory with no clone loads its own.
+/// one allowing it loads it; a clone whose `[[repos]]` entry is skipped (a
+/// mistake in it) keeps it out; a directory with no clone loads its own.
 #[test]
 fn ws_a_local_launch_decides_a_clones_configuration_without_a_record() {
     local_test(async |root| {
@@ -1060,14 +1052,17 @@ fn ws_a_local_launch_decides_a_clones_configuration_without_a_record() {
                 false,
             ),
         ] {
-            ws_configure(&mut rig, &[], repos);
+            ws_configure(&mut rig, repos);
             let local = launch(&clone);
             assert_eq!(local.workspace, None, "no record");
             assert_eq!(local.no_repo_config, off, "{repos}");
             assert!(!launch(&plain).no_repo_config);
         }
-        std::fs::write(root.join("runtime.toml"), "version = 1\n").unwrap();
-        assert!(launch(&clone).no_repo_config, "any clone: off");
+        // The repo's entry, the file's last table, with a key Atem doesn't
+        // know: skipped whole, so the clone is of no listed repo.
+        let text = std::fs::read_to_string(root.join("runtime.toml")).unwrap();
+        std::fs::write(root.join("runtime.toml"), format!("{text}surprise = 1\n")).unwrap();
+        assert!(launch(&clone).no_repo_config, "its entry skipped: off");
         assert!(!launch(&plain).no_repo_config);
     });
 }
@@ -1081,7 +1076,7 @@ fn ws_a_local_launch_decides_a_clones_configuration_without_a_record() {
 fn ws_a_project_that_cannot_be_read_is_never_guessed() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &["service:svc-proj"], "");
+        ws_configure(&mut rig, "");
         std::fs::create_dir_all(root.join("broken/sub")).unwrap();
         std::fs::write(root.join("broken/.git"), "gitdir: /nowhere/at/all\n").unwrap();
         let service = ws_scoped_service(&mut rig, &["launch", "view"]);
@@ -1142,7 +1137,7 @@ fn ws_the_spawn_check_never_takes_an_unread_project_for_the_same() {
     use crate::runtime::workspace_launch::ResolvedWorkspace;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         std::fs::create_dir_all(root.join("proj-a")).unwrap();
         let phone = ws_phone();
         let (_, out) = ws_launch(&mut rig, &phone, ws_at(root, "proj-a"));
@@ -1321,7 +1316,6 @@ fn ws_a_scoped_services_messages_reach_no_session() {
         let mut rig = LocalRig::new(root).await;
         ws_configure(
             &mut rig,
-            &["service:svc-proj"],
             "[[routes]]\nid = \"rs\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"service:svc-proj\"]\n",
         );
@@ -1374,7 +1368,6 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
         let mut rig = LocalRig::new(root).await;
         ws_configure(
             &mut rig,
-            &["service:svc-proj"],
             "[[routes]]\nid = \"rp\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"member:dev-phone\", \"service:svc-proj\"]\n",
         );
@@ -1517,7 +1510,6 @@ fn ws_messages_dont_take_direct() {
         let mut rig = LocalRig::new(root).await;
         ws_configure(
             &mut rig,
-            &[],
             "[[routes]]\nid = \"rp\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"member:dev-phone\"]\n",
         );
@@ -1558,7 +1550,6 @@ fn ws_a_root_itself_is_never_a_workspace() {
         let root = &rig.root.clone();
         ws_configure(
             &mut rig,
-            &[],
             "[[routes]]\nid = \"q\"\nrevision = 1\nprofile_id = \"p\"\n\
              principals = [\"local\"]\n",
         );
@@ -1597,7 +1588,7 @@ fn ws_an_origin_whose_spot_isnt_noted_waits() {
     use crate::runtime::collab::results::{Origin, OriginRoute};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let sid = ws_session(&mut rig, &root.join("proj-a")).await;
         rig.until(|r| r.sessions[&sid].is_live() && r.bridge.repos.repo_of(sid.as_str()).is_some())
             .await;
@@ -1740,7 +1731,7 @@ fn ws_a_create_makes_an_empty_directory_and_launches_there() {
     use atem_client::session::workspace::{WorkspaceKind, WorkspaceState};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let (id, answer) = ws_create(&mut rig, None, CreateSpec::default());
         let ResultBody::Launch { launch } = answer.unwrap() else {
             panic!("a launch result");
@@ -1830,7 +1821,7 @@ fn ws_a_create_of_a_repo_launches_in_its_worktree_when_ready() {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"main\", \"release/*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"main\", \"release/*\"]"));
         let phone = ws_phone();
         // Its channel (a create's launch is handed on over its sender's).
         ws_channel(&mut rig, "att-ws", &phone);
@@ -1917,7 +1908,7 @@ fn ws_a_create_is_refused_before_anything_is_made() {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"release/*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"release/*\"]"));
         let other = tempfile::tempdir().unwrap();
         let unlisted = CreateSpec {
             repo: Some("example.com/fixture/other".into()),
@@ -1950,15 +1941,12 @@ fn ws_a_create_is_refused_before_anything_is_made() {
         // `max`: one made and one being prepared count.
         let head = rig_toml_head(root);
         let limited = |max: u32, min_free_gb: u32| {
-            head.replace(
-                "[workspaces]\n",
-                &format!("[workspaces]\nmax = {max}\nmin_free_gb = {min_free_gb}\n"),
-            )
+            format!("{head}[workspaces]\nmax = {max}\nmin_free_gb = {min_free_gb}\n")
         };
         let mut config = std::fs::read_to_string(root.join("runtime.toml")).unwrap();
         config = config.replace(&head, &limited(2, 0));
         std::fs::write(root.join("runtime.toml"), &config).unwrap();
-        rig.bridge.work.config = Config::load(root).unwrap();
+        rig.bridge.work.config = Config::loaded(root);
         let (first, _) = ws_create(&mut rig, None, CreateSpec::default());
         ws_created(&mut rig, &first).await;
         let (_, second) = ws_create(&mut rig, None, CreateSpec::default());
@@ -1978,7 +1966,7 @@ fn ws_a_create_is_refused_before_anything_is_made() {
             config.replace(&limited(2, 0), &limited(64, 10)),
         )
         .unwrap();
-        rig.bridge.work.config = Config::load(root).unwrap();
+        rig.bridge.work.config = Config::loaded(root);
         rig.bridge.work.free_gb = Some(9);
         let named = CreateSpec {
             name: Some("low".into()),
@@ -2008,7 +1996,7 @@ fn ws_a_failed_preparation_fails_its_launch() {
         let mut rig = LocalRig::new(root).await;
         let gone = tempfile::tempdir().unwrap();
         let url = format!("file://{}", gone.path().join("nothing.git").display());
-        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         let before: Vec<_> = std::fs::read_dir(root)
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -2038,7 +2026,7 @@ fn ws_two_creates_of_a_repo_share_one_clone() {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         let (a, _) = ws_create(&mut rig, None, ws_clone("main", None));
         let (b, _) = ws_create(&mut rig, None, ws_clone("v2/x", None));
         assert_eq!(rig.bridge.work.preparing.ids().len(), 2);
@@ -2069,7 +2057,7 @@ fn ws_a_service_scoped_to_projects_creates_nothing() {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         let service = ws_scoped_service(&mut rig, &["launch", "view"]);
         // Its channel (a create's launch is handed on over its sender's).
         ws_channel(&mut rig, "att-ws", &service);
@@ -2165,14 +2153,14 @@ fn ws_codex_is_refused_in_a_clone_whose_configuration_is_off() {
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
         let codex = "[[profiles]]\nid = \"c\"\nrevision = 1\nlabel = \"c\"\n\
-                     provider = \"codex\"\nprincipals = [\"member:owner\", \"member:dev-phone\"]\n";
+                     provider = \"codex\"\n";
         let config = |allowed: bool| {
             format!(
                 "{codex}{}agent_config = {allowed}\n",
                 ws_repo(&url, "[\"*\"]")
             )
         };
-        ws_configure(&mut rig, &[], &config(false));
+        ws_configure(&mut rig, &config(false));
         let repos = crate::runtime::workspaces::repos_dir(&root.join("runtime"));
         let bare = crate::runtime::workspaces::bare_name("example.com/fixture/repo");
         ws_fake_clone(&root.join("clone-c"), &repos, &bare);
@@ -2210,7 +2198,7 @@ fn ws_codex_is_refused_in_a_clone_whose_configuration_is_off() {
             &handed[0].workspace
         ));
         // Opted in: Codex goes ahead.
-        ws_configure(&mut rig, &[], &config(true));
+        ws_configure(&mut rig, &config(true));
         let (_, opted) = ws_launch_profile(&mut rig, None, "c", ws_at(root, "clone-c"));
         assert!(matches!(opted, Ok(ResultBody::Launch { .. })), "{opted:?}");
         let handed = rig.bridge.take_remote_launches();
@@ -2224,7 +2212,7 @@ fn ws_codex_is_refused_in_a_clone_whose_configuration_is_off() {
 fn ws_a_create_past_its_expiry_fails() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let spec = WorkspaceSpec::Create {
             create: CreateSpec {
                 name: Some("late".into()),
@@ -2247,20 +2235,17 @@ fn ws_a_create_past_its_expiry_fails() {
     });
 }
 
-/// Review M8: hosting switched off fails the launches waiting for their
-/// workspace and drops their preparations not started; a file that
-/// doesn't load is waited out.
+/// Review M8: a device list that stopped opening fails the
+/// launches waiting for their workspace and drops their preparations not
+/// started.
 #[test]
-fn ws_hosting_switched_off_fails_the_creates() {
+fn ws_a_list_that_stopped_opening_fails_the_creates() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let (waits, _) = ws_create(&mut rig, None, CreateSpec::default());
-        rig.bridge.work.config_problem = Some("runtime.toml doesn't load".into());
-        rig.bridge.work.config.enabled = false;
-        rig.bridge.prepare_pass();
-        assert!(rig.bridge.work.creates.contains_key(&waits), "waited out");
-        rig.bridge.work.config_problem = None;
+        assert!(rig.bridge.work.creates.contains_key(&waits));
+        rig.list_fails();
         rig.bridge.prepare_pass();
         assert!(rig.bridge.work.creates.is_empty());
         // None waits for its turn (one under way goes on, what it makes
@@ -2270,7 +2255,7 @@ fn ws_hosting_switched_off_fails_the_creates() {
         assert_eq!(status.state, LaunchState::Failed);
         assert_eq!(
             status.detail.as_deref(),
-            Some("hosting was switched off before its workspace was ready")
+            Some("the device list was no longer pinned before its workspace was ready")
         );
     });
 }
@@ -2282,7 +2267,7 @@ fn ws_hosting_switched_off_fails_the_creates() {
 fn ws_an_identity_change_drops_the_creates() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let host = rig.bridge.work_host();
         assert!(rig.bridge.work_store_ready(&host));
         let (id, _) = ws_create(&mut rig, None, CreateSpec::default());
@@ -2308,7 +2293,7 @@ fn ws_an_identity_change_drops_the_creates() {
 fn ws_a_launch_whose_workspace_never_got_ready_recovers_failed() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let named = |name: &str| CreateSpec {
             name: Some(name.into()),
             ..CreateSpec::default()
@@ -2397,7 +2382,7 @@ fn ws_a_restart_waits_only_for_a_running_preparation() {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         assert!(!rig.bridge.creating_workspaces());
         // Waiting for its turn (no pass yet): no wait.
         let (first, _) = ws_create(&mut rig, None, ws_clone("main", None));
@@ -2418,11 +2403,7 @@ fn ws_a_restart_waits_only_for_a_running_preparation() {
             &["config", "core.sshCommand", script.to_str().unwrap()],
         );
         git(&bare, &["config", "ssh.variant", "ssh"]);
-        ws_configure(
-            &mut rig,
-            &["service:svc-proj"],
-            &ws_repo("ssh://example.invalid/x.git", "[\"*\"]"),
-        );
+        ws_configure(&mut rig, &ws_repo("ssh://example.invalid/x.git", "[\"*\"]"));
         let (slow, _) = ws_create(&mut rig, None, ws_clone("main", None));
         rig.until(|r| r.bridge.creating_workspaces()).await;
         ws_created(&mut rig, &slow).await;
@@ -2444,7 +2425,7 @@ fn ws_a_restart_waits_only_for_a_running_preparation() {
 fn ws_a_create_follows_its_sender_to_another_channel() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &["member:dev-tablet"], "");
+        ws_configure(&mut rig, "");
         let (phone, tablet) = (ws_phone(), ws_tablet());
         let named = |name: &str| CreateSpec {
             name: Some(name.into()),
@@ -2506,7 +2487,7 @@ fn ws_a_create_follows_its_sender_to_another_channel() {
 fn ws_a_create_whose_sender_never_came_back_fails_at_its_expiry() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &["member:dev-tablet"], "");
+        ws_configure(&mut rig, "");
         let (phone, tablet) = (ws_phone(), ws_tablet());
         ws_channel(&mut rig, "att-tablet", &tablet);
         let spec = WorkspaceSpec::Create {
@@ -2552,7 +2533,7 @@ fn ws_a_create_whose_sender_never_came_back_fails_at_its_expiry() {
 fn ws_a_create_whose_sender_was_fenced_meanwhile_fails() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let phone = ws_phone();
         ws_channel(&mut rig, "att-ws", &phone);
         let named = CreateSpec {
@@ -2595,7 +2576,7 @@ fn ws_a_create_whose_sender_was_fenced_meanwhile_fails() {
 fn ws_a_rebound_sender_out_of_scope_fails_its_create() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &["service:svc-proj"], "");
+        ws_configure(&mut rig, "");
         let service = ws_unscoped_service(&mut rig, &["launch", "view"]);
         ws_channel(&mut rig, "att-ws", &service);
         let named = CreateSpec {
@@ -2626,7 +2607,7 @@ fn ws_a_rebound_sender_out_of_scope_fails_its_create() {
 fn ws_a_ready_create_that_expires_waiting_says_so() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let spec = WorkspaceSpec::Create {
             create: CreateSpec {
                 name: Some("held".into()),

@@ -39,6 +39,8 @@ fn session_reply(router: &mut Router<'_>) -> Value {
 struct Rig {
     sandbox: Sandbox,
     astation: FakeAstation,
+    /// The host's own Station, online ([`Rig::with_station`]).
+    station: Option<support::station::Online>,
     runtime: Option<Child>,
     log: TestLog,
     host_seed: [u8; 32],
@@ -48,6 +50,17 @@ impl Rig {
     /// A verified pairing as `HOST`; `pin` writes the device list (with the
     /// Mac genesis, this host, a phone and a bot) before the runtime starts.
     fn new(pin: bool, more: impl FnOnce(&mut TestLog)) -> Rig {
+        Self::build(pin, false, more)
+    }
+
+    /// [`Rig::new`] with the list pinned and the host's own Station
+    /// online: a paired host admits a service only once it read its
+    /// Station's control feed ([`Rig::start`] waits for that).
+    fn with_station(more: impl FnOnce(&mut TestLog)) -> Rig {
+        Self::build(true, true, more)
+    }
+
+    fn build(pin: bool, station: bool, more: impl FnOnce(&mut TestLog)) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret("binary host seed");
@@ -66,9 +79,11 @@ impl Rig {
             write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
         }
         let astation = FakeAstation::start();
+        let station = station.then(|| support::station::Online::unproved(&astation, &log, HOST, 1));
         Rig {
             sandbox,
             astation,
+            station,
             runtime: None,
             log,
             host_seed,
@@ -96,6 +111,9 @@ impl Rig {
         within("the runtime to listen", || {
             config.join("runtime.socket").exists()
         });
+        if self.station.is_some() {
+            support::station::Online::checked(&self.sandbox);
+        }
     }
 
     fn runtime_log(&self) -> String {
@@ -159,7 +177,7 @@ fn signed(value: &Value) -> atem_client::SignedObject {
 #[test]
 fn clients_share_the_link_and_are_fenced_one_by_one() {
     let wall = r9log::host_now().wall_ms;
-    let mut rig = Rig::new(true, |log| {
+    let mut rig = Rig::with_station(|log| {
         log.add_service("svc-old", &[HOST], None, &["view"], wall + 3_000);
         log.add_service(
             "svc-scoped",

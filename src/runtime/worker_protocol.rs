@@ -419,8 +419,7 @@ pub enum BrokerMsg {
         refusal: atem_client::session::agent_options::Refusal,
         /// Drop the credential at once, whatever the code: the session may
         /// no longer hold one (its profile no longer lists `credentials`,
-        /// hosting is off, or the host is no longer paired with its list
-        /// pinned).
+        /// or the host is no longer paired with its list pinned).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drop: bool,
     },

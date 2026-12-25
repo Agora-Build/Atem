@@ -35,6 +35,9 @@ const WAIT: Duration = Duration::from_secs(60);
 struct Rig {
     sandbox: Sandbox,
     astation: FakeAstation,
+    /// The host's own Station, online: a paired host reads its control
+    /// feed, and admits a service only once it has.
+    _station: support::station::Online,
     runtime: Option<Child>,
     log: TestLog,
     clock: Option<HostClock>,
@@ -77,14 +80,21 @@ impl Rig {
             .unwrap();
         }
         let clock = host_clock.then(|| HostClock::start(sandbox.dir.path(), "host-clock"));
+        let astation = FakeAstation::start();
+        let station = support::station::Online::unproved(&astation, &log, HOST, 1);
         let mut rig = Rig {
             sandbox,
-            astation: FakeAstation::start(),
+            astation,
+            _station: station,
             runtime: None,
             log,
             clock,
         };
         rig.start();
+        // A held host reads no feed.
+        if !held {
+            support::station::Online::checked(&rig.sandbox);
+        }
         rig
     }
 

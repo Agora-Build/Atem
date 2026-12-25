@@ -2357,9 +2357,7 @@ owner's decisions of 2026-12-12):
      `created_at`, which the runtime fills in as it builds the bodies, is
      a reading of the delegated clock `D`. **Build change:** the runtime
      builds that clock (src/runtime/host_clock/mod.rs) whenever custody
-     runs, not only with the control feeds on (built, row 7, in every
-     build since the cutover: the host-work store opened for it with agent
-     hosting off).
+     runs (built, row 7, in every build since the cutover).
   2. It builds one copy per custodian at the committed head, logs each,
      and puts each. A custodian that joins meanwhile gets this epoch too;
      one that leaves gets no more puts.
@@ -3626,8 +3624,8 @@ Also Atem's, from building the host's side (PR B):
   only while it runs); a status the agent can't give (no agent, a damaged
   book, a failed read) holds nothing (`Memory key:` says why); with no
   runtime `atem status` says the runtime migrates
-  and asks the managers (`atem runtime start`), never that either is under
-  way; at most 16 custodian calls wait for the agent, then `busy`;
+  and asks the managers (`atem agent list` starts it), never that either
+  is under way; at most 16 custodian calls wait for the agent, then `busy`;
 - an incoming v1 key message on the link (`encryptionMode`, `keyGrant`,
   `keyRequest`, `encryptionMigrationComplete`) is dropped with one
   runtime.log line per kind per socket, unanswered;
@@ -4774,8 +4772,7 @@ Astation's).
 device-list head:
 - absent from it: exit 1 (`signer_unknown`): the list may be behind. It
   catches up through any device that connects, and through the host's own
-  `membership_fetch` only with the control feeds on (opted in, or controls
-  only; account-trust.md §3.4);
+  `membership_fetch` (account-trust.md §3.4);
 - removed, demoted (no `manage`), a service, or not P-256: exit 6
   (`signer_not_manager`, `signer_not_p256`). A removal or demotion acts once
   the committed head includes it;
@@ -5389,8 +5386,9 @@ for Astation's confirmation):
 - **Which launches.** Every launch of a profile listing `credentials`:
   `host_launch` (naming it or defaulting to it), a local route's or a host
   sender's launch on message, a delegated sender's launch. A Claude profile
-  whose `args` pass `--settings` doesn't load (nor a Codex `credentials`
-  profile whose `args` pass `codex_args`'s, "Codex" below); a launch whose
+  whose `args` pass `--settings` is skipped when `runtime.toml` loads (and
+  so is a Codex `credentials` profile whose `args` pass `codex_args`'s,
+  "Codex" below); a launch whose
   arguments pass one anyway
   (`CLAUDE_CLI_ARGS`) is refused `settings_args` before anything is read,
   in every mode (agent-auth.md §1). The
@@ -5436,9 +5434,9 @@ for Astation's confirmation):
   the 30 s run on the boot-time counter, which counts a suspend, as the
   delegated clock does.
 - **Still allowed?** Each refresh first checks that the session may still
-  hold a key: hosting on (`runtime.toml` loads, `enabled`), the profile it
-  was launched with (recorded in the worker's record) still listing
-  `credentials`, a device list pinned and opening; and the resolve's step
+  hold a key: the profile it was launched with (recorded in the worker's
+  record) still in use and listing `credentials` (an entry `runtime.toml`'s
+  load skipped isn't), a device list pinned and opening; and the resolve's step
   1 (paired, verified, the list serving). Otherwise the answer is
   `cred_unavailable` marked `drop`: the credential goes at once, nothing
   read (`atem unpair` included). The launcher's own later loss of
@@ -5558,7 +5556,7 @@ refresh, lock and refusal rules:
   `fork` included: an exact list would fail open on Codex's next
   subcommand; a prompt of one lowercase word reads as one too), in
   `CODEX_CLI_ARGS` or the profile's `args` (a profile listing `credentials`
-  with them doesn't load): `codex_args`. Codex's admin configuration, which
+  with them is skipped): `codex_args`. Codex's admin configuration, which
   outranks `-c` (`/etc/codex/requirements.toml`,
   `/etc/codex/managed_config.toml`), forcing a model provider or a base URL
   (a key at any depth holding `model_provider` or ending in `base_url`,

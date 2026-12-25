@@ -122,16 +122,13 @@ impl Rig {
             &sandbox.config().join("runtime.toml"),
             &format!(
                 r#"
-version = 2
-enabled = true
-{workspaces}
+{folders}
 [[profiles]]
 id = "backend"
 revision = 1
 label = "Backend"
 provider = {provider:?}
 args = ["--profile", "oss"]
-principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
 env_names = [{env_name:?}, "FAKE_DIR", "PROVIDER_TEST_KEY"]
 env_file = {env_file:?}
 [[routes]]
@@ -140,7 +137,7 @@ revision = 1
 profile_id = "backend"
 principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
 "#,
-                workspaces = support::workspaces_toml(&sandbox.home),
+                folders = support::folders_toml(&sandbox.home),
                 env_file = env_file.to_str().unwrap()
             ),
         );
@@ -2620,17 +2617,21 @@ fn retired_databases(rig: &Rig) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A host with no device list pinned hosts nothing: it makes no host-work
+/// store.
 #[test]
-fn hosting_binds_no_records_before_the_host_is_verified() {
+fn a_host_without_a_pinned_list_makes_no_host_work_store() {
     let rig = Rig::configured_as("claude", false);
     let db = rig.sandbox.config().join("runtime/host-work.sqlite");
-    within("host work database", || db.exists());
+    within("the runtime's first passes", || {
+        runtime_log(&rig).contains("no device list pinned")
+    });
     std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(bound_identity(&rig), None);
+    assert!(!db.exists());
 }
 
-/// `runtime.toml` with a version 1 profile's `cwd`, which version 2
-/// doesn't support (designs/agent-workspaces.md §8): refused naming it.
+/// `runtime.toml` with a key a profile doesn't have (`cwd`): the entry is
+/// skipped whole, and the route of that profile with it.
 fn break_config(rig: &Rig) -> String {
     let path = rig.sandbox.config().join("runtime.toml");
     let good = std::fs::read_to_string(&path).unwrap();
@@ -2643,63 +2644,85 @@ fn break_config(rig: &Rig) -> String {
     good
 }
 
-/// What runtime.log, `atem runtime check` and `restart` say of
-/// [`break_config`]'s file.
-const BROKEN: &str = "profile `backend`: `cwd` isn't supported in version 2";
+/// What runtime.log and `atem status` say of [`break_config`]'s file.
+const BROKEN: [&str; 2] = [
+    "runtime.toml: [[profiles]] entry 1 (`backend`) skipped: unknown key `cwd`",
+    "runtime.toml: [[routes]] entry 1 (`backend`) skipped: profile_id names no profile in use",
+];
 
 fn runtime_log(rig: &Rig) -> String {
     std::fs::read_to_string(rig.sandbox.dir.path().join("runtime.log")).unwrap_or_default()
 }
 
+/// One mistake doesn't turn the host off: a profile entry with an unknown
+/// key is skipped whole (and its route), each problem written to
+/// runtime.log once and shown by `atem status`; a launch naming that
+/// profile is refused, and the host goes on serving. The file fixed, the
+/// profile is in use again with no restart.
 #[test]
-fn a_broken_runtime_toml_pauses_hosting_until_it_is_fixed() {
+fn a_bad_profile_entry_is_skipped_and_the_host_stays_on() {
     let rig = Rig::new("claude");
     let pid = rig.sandbox.runtime_pid().unwrap();
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let good = break_config(&rig);
-    within("the problem in runtime.log", || {
-        runtime_log(&rig).contains(BROKEN)
+    within("the problems in runtime.log", || {
+        BROKEN.iter().all(|line| runtime_log(&rig).contains(line))
     });
+    let (status, err, ok) = rig.sandbox.atem(&["status"]);
+    assert!(ok, "{status}{err}");
+    for line in BROKEN {
+        let line = line.replacen("runtime.toml: ", "runtime.toml:   ", 1);
+        assert!(status.contains(&line), "{status}");
+    }
+    assert!(status.contains("\nFolders:        "), "{status}");
     assert_eq!(
         dev.launch(&mut r, &uuid(), &rig.sandbox.home)["code"],
-        "busy"
+        "forbidden"
     );
+    // Still hosting: the built-in profiles answer.
+    let profiles = dev.request(&mut r, json!({"op":"host_profiles","host":host()}));
+    let ids: Vec<&str> = profiles["result"]["profiles"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{profiles}"))
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["claude", "codex"], "{profiles}");
+    // Each problem is logged when it first appears, not at every read.
+    std::thread::sleep(Duration::from_millis(2_500));
+    for line in BROKEN {
+        assert_eq!(runtime_log(&rig).matches(line).count(), 1);
+    }
 
     private(&rig.sandbox.config().join("runtime.toml"), &good);
-    within("hosting resumes", || {
-        runtime_log(&rig).contains("runtime.toml is valid again")
-    });
     let rid = uuid();
-    dev.launch(&mut r, &rid, &rig.sandbox.home);
+    within("the profile in use again", || {
+        dev.launch(&mut r, &rid, &rig.sandbox.home)["code"].is_null()
+    });
     assert_eq!(dev.launched(&mut r, &rid)["state"], "started");
     assert_eq!(rig.sandbox.runtime_pid(), Some(pid), "no restart needed");
 }
 
+/// `atem runtime restart` restarts the runtime whatever `runtime.toml`
+/// says: a file with a bad entry is no reason to keep the old one.
 #[test]
-fn runtime_restart_refuses_a_runtime_toml_that_fails_its_check() {
+fn runtime_restart_restarts_whatever_runtime_toml_says() {
     let rig = Rig::new("claude");
     let pid = rig.sandbox.runtime_pid().unwrap();
     break_config(&rig);
     let (out, err, ok) = rig.sandbox.atem(&["runtime", "restart"]);
     rig.sandbox.track();
-    assert!(!ok, "{out}{err}");
-    assert!(err.contains(BROKEN), "{err}");
-    assert!(
-        err.contains(
-            "https://github.com/Agora-Build/Atem/blob/main/designs/agent-workspaces.md (§2)"
-        ),
-        "{err}"
-    );
-    assert!(err.contains("atem runtime restart"), "{err}");
-    assert_eq!(rig.sandbox.runtime_pid(), Some(pid), "nothing was stopped");
+    assert!(ok, "{out}{err}");
+    within("the new runtime", || {
+        rig.sandbox.runtime_pid().is_some_and(|new| new != pid)
+    });
 }
 
 #[test]
 fn records_left_by_another_host_identity_are_moved_aside() {
     let mut rig = Rig::prepared("claude", |_| {});
-    // What an earlier run left: hosting enabled before this host was
-    // verified, under the runtime's `unpaired` identity.
+    // What an earlier run left under the runtime's `unpaired` identity.
     let runtime = rig.sandbox.config().join("runtime");
     std::fs::create_dir_all(&runtime).unwrap();
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2736,192 +2759,12 @@ fn records_left_by_another_host_identity_are_moved_aside() {
     assert!(log.contains("moved aside"), "{log}");
 }
 
+/// A runtime a command starts detached (`atem agent list` here) gets only
+/// the runtime's own variables and the names `runtime.toml`'s profiles
+/// approve, never the user's whole environment; it serves remote launches
+/// and tasks, and with a pinned device list it has no idle exit.
 #[test]
-fn runtime_start_and_check_require_pairing_before_any_side_effects() {
-    let sandbox = Sandbox::new();
-    for command in ["start", "check"] {
-        let (out, err, ok) = sandbox.atem(&["runtime", command]);
-        assert!(!ok, "{command}: {out}{err}");
-        assert!(err.contains("atem pair"), "{err}");
-        assert!(!sandbox.config().join("runtime.toml").exists());
-        assert!(!sandbox.config().join("runtime.lock").exists());
-        assert!(sandbox.runtime_pid().is_none());
-    }
-}
-
-#[test]
-fn runtime_start_initializes_once_and_check_does_not_start_a_runtime() {
-    let sandbox = Sandbox::new();
-    write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
-    let (out, err, ok) = sandbox.atem(&["runtime", "check"]);
-    assert!(ok, "{out}{err}");
-    assert!(sandbox.runtime_pid().is_none());
-    assert!(!sandbox.config().join("runtime.toml").exists());
-    assert!(
-        out.contains(
-            "Collaboration: inactive (agent hosting is disabled); per_hour = 30; per_workflow = 8; result_timeout = 30m"
-        ),
-        "{out}"
-    );
-    let (out, err, ok) = sandbox.atem(&["runtime", "start"]);
-    assert!(ok, "{out}{err}");
-    let pid = sandbox.runtime_pid().unwrap();
-    assert!(out.contains(&format!("pid {pid}")), "{out}");
-    assert!(out.contains("hosting disabled"), "{out}");
-    let path = sandbox.config().join("runtime.toml");
-    let original = std::fs::read_to_string(&path).unwrap();
-    let config: toml::Value = toml::from_str(&original).unwrap();
-    assert_eq!(config["enabled"].as_bool(), Some(false));
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert!(sandbox.records().is_empty());
-
-    let (out, err, ok) = sandbox.atem(&["runtime", "start"]);
-    assert!(ok, "{out}{err}");
-    assert!(out.contains("already running"), "{out}");
-    assert_eq!(sandbox.runtime_pid(), Some(pid));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-
-    private(
-        &path,
-        "version = 2\nenabled = false\ninvalid_setting = true\n",
-    );
-    for command in ["start", "check"] {
-        let (out, err, ok) = sandbox.atem(&["runtime", command]);
-        assert!(!ok, "{command}: {out}{err}");
-        assert!(err.contains("invalid runtime.toml"), "{err}");
-        assert_eq!(sandbox.runtime_pid(), Some(pid));
-    }
-    assert!(
-        std::fs::read_to_string(path)
-            .unwrap()
-            .contains("invalid_setting")
-    );
-}
-
-#[test]
-fn runtime_check_lists_collaboration_consent_and_labels() {
-    // Launch on message is for Claude Code profiles only (stage 1).
-    let rig = Rig::prepared("claude", |_| {});
-    let path = rig.sandbox.config().join("runtime.toml");
-    let config = std::fs::read_to_string(&path).unwrap();
-    private(
-        &path,
-        &format!(
-            "{config}\nlabels = [\"tag:backend\"]\nlaunch = \"on_message\"\nresults = true\nauto_report = \"final_message\"\n[instance]\nlabels = [\"project:atem\"]\n[collab]\nsend = true\nper_hour = 12\nper_workflow = 4\nresult_timeout = \"90s\"\n"
-        ),
-    );
-    let (out, err, ok) = rig.sandbox.atem(&["runtime", "check"]);
-    assert!(ok, "{out}{err}");
-    for text in [
-        "Instance labels: project:atem",
-        "Collaboration: enabled; per_hour = 12; per_workflow = 4; result_timeout = 90s",
-        "labels: tag:backend; launch: on_message; results: true; auto_report: final_message",
-        "may launch:",
-        "may send:",
-    ] {
-        assert!(out.contains(text), "missing {text}: {out}");
-    }
-    // Natives' tasks need no route (designs/task-results.md §2.5): said
-    // before the routes.
-    let direct = out
-        .find(
-            "Tasks from native members holding control: any live session (route direct; no route needed).",
-        )
-        .unwrap_or_else(|| panic!("no direct line: {out}"));
-    assert!(
-        direct < out.find("notification route(s).").unwrap(),
-        "{out}"
-    );
-    assert!(rig.sandbox.runtime_pid().is_none());
-
-    // `direct` is reserved: a route or a profile of that id is refused,
-    // naming it (hosting stays off until the owner renames it).
-    for (from, to, error) in [
-        (
-            "[[routes]]\nid = \"backend\"",
-            "[[routes]]\nid = \"direct\"",
-            "route `direct`: the id is reserved for native members' tasks; rename the route",
-        ),
-        (
-            "\"backend\"",
-            "\"direct\"",
-            "profile `direct`: the id is reserved for native members' tasks; rename the profile",
-        ),
-    ] {
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains(from), "{text}");
-        private(&path, &text.replace(from, to));
-        let (out, err, ok) = rig.sandbox.atem(&["runtime", "check"]);
-        assert!(!ok, "{out}{err}");
-        assert!(err.contains(error), "{err}");
-        private(&path, &text);
-    }
-}
-
-#[test]
-fn concurrent_runtime_start_commands_share_one_configuration_and_runtime() {
-    let sandbox = Sandbox::new();
-    write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
-    let spawn = || {
-        Command::new(env!("CARGO_BIN_EXE_atem"))
-            .args(["runtime", "start"])
-            .env_clear()
-            .envs(sandbox.env())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
-    let children = [spawn(), spawn()];
-    let outputs = children.map(|child| child.wait_with_output().unwrap());
-    sandbox.track();
-    let pid = sandbox.runtime_pid().unwrap();
-    for output in outputs {
-        let out = String::from_utf8_lossy(&output.stdout);
-        let err = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{out}{err}");
-        assert!(out.contains(&format!("pid {pid}")), "{out}");
-    }
-    let text = std::fs::read_to_string(sandbox.config().join("runtime.toml")).unwrap();
-    let config: toml::Value = toml::from_str(&text).unwrap();
-    assert_eq!(config["enabled"].as_bool(), Some(false));
-    assert!(sandbox.records().is_empty());
-}
-
-#[test]
-#[cfg_attr(not(debug_assertions), ignore = "needs the debug ATEM_TEST_BUILD hook")]
-fn runtime_start_reuses_an_existing_runtime_of_another_build() {
-    let sandbox = Sandbox::new();
-    write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_atem"))
-        .arg("runtime")
-        .env_clear()
-        .envs(sandbox.env())
-        .env("ATEM_TEST_BUILD", "0.0.1+runtime-start-fixture")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    within("the existing runtime", || sandbox.runtime_pid().is_some());
-    sandbox.track();
-    let pid = sandbox.runtime_pid().unwrap();
-    let (out, err, ok) = sandbox.atem(&["runtime", "start"]);
-    assert!(ok, "{out}{err}");
-    assert!(out.contains("0.0.1+runtime-start-fixture"), "{out}");
-    assert!(out.contains("atem runtime restart"), "{out}");
-    assert_eq!(sandbox.runtime_pid(), Some(pid));
-}
-
-#[test]
-fn runtime_start_supports_remote_launch_and_notifications_with_approved_exports() {
+fn a_detached_runtime_serves_remote_launches_with_the_approved_exports() {
     let mut rig = Rig::prepared("claude", |_| {});
     rig.station_online();
     let path = rig.sandbox.config().join("runtime.toml");
@@ -2936,7 +2779,7 @@ fn runtime_start_supports_remote_launch_and_notifications_with_approved_exports(
     env.as_object_mut().unwrap().remove("PROVIDER_TEST_KEY");
     private(&env_file, &env.to_string());
     let output = Command::new(env!("CARGO_BIN_EXE_atem"))
-        .args(["runtime", "start"])
+        .args(["agent", "list"])
         .env_clear()
         .envs(rig.sandbox.env())
         .env("ASTATION_WS", &rig.astation.url)
@@ -2958,10 +2801,10 @@ fn runtime_start_supports_remote_launch_and_notifications_with_approved_exports(
     assert_eq!(
         rig.sandbox.runtime_pid(),
         Some(pid),
-        "enabled hosting survives idle timeout"
+        "a host with a pinned list has no idle exit"
     );
 
-    let (out, err, ok) = rig.sandbox.atem(&["runtime", "start"]);
+    let (out, err, ok) = rig.sandbox.atem(&["agent", "list"]);
     assert!(ok, "{out}{err}");
     assert_eq!(rig.sandbox.runtime_pid(), Some(pid));
     let mut r = Router::new(&rig.astation);
@@ -3093,11 +2936,14 @@ fn notification_waits_for_readiness_dispatches_once_and_completes_at_its_turns_e
     rig.sandbox.track();
 }
 
+/// Pairing is the consent to launch: a profile names no principals, and
+/// whoever the device list lets launch may use it. A service without the
+/// `launch` op and a native without `control` may not.
 #[test]
-fn launch_requires_both_scoped_permission_and_local_consent() {
+fn launch_requires_the_launch_permission() {
     let rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
-    for (id, service) in [("svc-view", true), ("unapproved", false)] {
+    for (id, service) in [("svc-view", true), ("messenger", false)] {
         let mut dev = Dev::new(&mut r, &rig.log, id, service);
         assert_eq!(
             dev.launch(&mut r, &uuid(), &rig.sandbox.home)["code"],
@@ -3105,9 +2951,11 @@ fn launch_requires_both_scoped_permission_and_local_consent() {
         );
     }
     assert!(rig.sandbox.records().is_empty());
-    // Explicit hosting survives the ordinary idle timeout with no sessions.
-    std::thread::sleep(Duration::from_millis(1_200));
-    assert!(rig.sandbox.runtime_pid().is_some());
+    // A native holding `control` whom no route names may launch.
+    let mut native = Dev::new(&mut r, &rig.log, "unapproved", false);
+    let rid = uuid();
+    native.launch(&mut r, &rid, &rig.sandbox.home);
+    assert_eq!(native.launched(&mut r, &rid)["state"], "started");
 }
 
 #[test]
@@ -3764,15 +3612,15 @@ fn a_remote_task_whose_route_changed_fails_and_frees_its_session() {
 }
 
 /// `sender`'s launch, held (`hold_launches`) while `runtime.toml` becomes
-/// `paused`, then released while the pause lasts (nothing starts), and the
-/// file then becomes `resumed`: the launch's state once it was decided (as
+/// `changed` and the runtime reads it (`read` says when, given the sender's
+/// channel), then released: the launch's state once it was decided (as
 /// stored: its sender can't read a launch whose profile changed).
-fn launch_through_a_pause(
+fn launch_through_a_change(
     rig: &Rig,
     r: &mut Router,
     sender: &str,
-    paused: &str,
-    resumed: &str,
+    changed: &str,
+    mut read: impl FnMut(&mut Dev, &mut Router) -> bool,
 ) -> String {
     let held = rig.faults().join("hold_launches");
     private(&held, "");
@@ -3796,18 +3644,14 @@ fn launch_through_a_pause(
             }
         }
     });
-    private(&rig.sandbox.config().join("runtime.toml"), paused);
-    within("the pause", || {
-        dev.request(r, json!({"op":"host_profiles","host":host()}))["code"] == "busy"
-    });
-    std::fs::remove_file(&held).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    private(&rig.sandbox.config().join("runtime.toml"), changed);
+    within("the runtime read the file", || read(&mut dev, r));
     assert_eq!(
         rig.sandbox.records().len(),
         started,
-        "nothing started in the pause"
+        "nothing started while held"
     );
-    private(&rig.sandbox.config().join("runtime.toml"), resumed);
+    std::fs::remove_file(&held).unwrap();
     let state = || {
         let db = rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite"))
             .unwrap();
@@ -3833,52 +3677,65 @@ fn hooked_rig(configure: impl FnOnce(&mut TestLog)) -> (Rig, String) {
     (rig, good)
 }
 
-/// A remote launch that has not started when `runtime.toml` stops loading
-/// waits for it to load again, then starts: an invalid file is no fence.
-/// Hosting switched off (`enabled = false`) is a deliberate stop, as on
-/// v0.8.2: the launch is fenced, never starts, and ends `outcome_unknown`,
-/// even once hosting is on again.
+/// The runtime's log once it read a `runtime.toml` that isn't TOML.
+fn not_toml_read(rig: &Rig) -> bool {
+    runtime_log(rig).contains(": not TOML: ")
+}
+
+/// A remote launch that has not started when `runtime.toml` stops being
+/// TOML starts all the same: a running runtime keeps what it last loaded,
+/// the launch's own profile and folder among it. The same launch through a
+/// file whose entry for its profile is skipped (an unknown key) never
+/// starts: the spawn boundary finds its profile no longer in use.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS hook"
 )]
-fn a_remote_launch_waits_out_an_invalid_file_but_not_hosting_off() {
+fn a_remote_launch_starts_through_a_file_that_isnt_toml_but_not_a_skipped_profile() {
     let (mut rig, good) = hooked_rig(|_| {});
     rig.start();
     let mut r = Router::new(&rig.astation);
-    let invalid = good.replace(
+    let state = launch_through_a_change(&rig, &mut r, "svc-work", "folders = [\n", |_, _| {
+        not_toml_read(&rig)
+    });
+    assert_eq!(state, "started");
+    let started = rig.sandbox.records().len();
+    private(&rig.sandbox.config().join("runtime.toml"), &good);
+    let skipped = good.replace(
         "label = \"Backend\"\n",
         "label = \"Backend\"\ncwd = \"/tmp\"\n",
     );
-    let state = launch_through_a_pause(&rig, &mut r, "svc-work", &invalid, &good);
-    assert_eq!(state, "started");
-    let started = rig.sandbox.records().len();
-    let off = good.replace("enabled = true", "enabled = false");
-    let state = launch_through_a_pause(&rig, &mut r, "svc-work", &off, &good);
-    assert_eq!(state, "outcome_unknown");
+    let state = launch_through_a_change(&rig, &mut r, "svc-work", &skipped, |_, _| {
+        runtime_log(&rig).contains(BROKEN[0])
+    });
+    assert_ne!(state, "started");
     assert_eq!(rig.sandbox.records().len(), started, "nothing started");
 }
 
-/// The approval is compared when the pause ends: a launch whose profile
-/// changed meanwhile never starts.
+/// The approval is compared at the spawn boundary: a launch whose profile
+/// changed before it started never starts.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS hook"
 )]
-fn a_remote_launch_whose_profile_changed_in_a_pause_never_starts() {
+fn a_remote_launch_whose_profile_changed_never_starts() {
     let (mut rig, good) = hooked_rig(|_| {});
     rig.start();
-    let invalid = good.replace(
-        "label = \"Backend\"\n",
-        "label = \"Backend\"\ncwd = \"/tmp\"\n",
-    );
     let profile = "[[profiles]]\nid = \"backend\"\nrevision = 1";
     assert!(good.contains(profile));
     let changed = good.replace(profile, "[[profiles]]\nid = \"backend\"\nrevision = 2");
     let mut r = Router::new(&rig.astation);
-    let state = launch_through_a_pause(&rig, &mut r, "svc-work", &invalid, &changed);
+    let state = launch_through_a_change(&rig, &mut r, "svc-work", &changed, |dev, r| {
+        let profiles = dev.request(r, json!({"op":"host_profiles","host":host()}));
+        profiles["result"]["profiles"]
+            .as_array()
+            .is_some_and(|all| {
+                all.iter()
+                    .any(|p| p["id"] == "backend" && p["revision"] == 2)
+            })
+    });
     assert_ne!(state, "started");
     assert!(rig.sandbox.records().is_empty());
 }
@@ -4371,11 +4228,11 @@ fn a_projects_scoped_service_browses_lists_and_launches_nothing() {
         .to_string();
     let path = rig.sandbox.config().join("runtime.toml");
     let text = std::fs::read_to_string(&path).unwrap();
-    let workspaces = support::workspaces_toml(&rig.sandbox.home);
-    assert!(text.contains(&workspaces));
+    let folders = support::folders_toml(&rig.sandbox.home);
+    assert!(text.contains(&folders));
     private(
         &path,
-        &text.replace(&workspaces, &format!("[workspaces]\nroots = [{root:?}]\n")),
+        &text.replace(&folders, &format!("folders = [{root:?}]\n")),
     );
     rig.start();
     let mut r = Router::new(&rig.astation);
@@ -4535,8 +4392,8 @@ fn local_session_in(rig: &Rig, name: &str, cwd: &Path) -> String {
     launched["session"]["id"].as_str().unwrap().to_string()
 }
 
-/// A rig whose runtime lets agents send (`[collab] send = true`) to `peer`,
-/// a route of the same profile that lists `local` (`tag:peer`).
+/// A rig whose agents can send to `peer`, a route of the same profile that
+/// lists `local` (`tag:peer`).
 fn collab_rig() -> Rig {
     let mut rig = Rig::prepared("claude", |_| {});
     let path = rig.sandbox.config().join("runtime.toml");
@@ -4545,7 +4402,7 @@ fn collab_rig() -> Rig {
         &path,
         &format!(
             "{text}\n[[routes]]\nid = \"peer\"\nrevision = 1\nprofile_id = \"backend\"\n\
-             labels = [\"tag:peer\"]\nprincipals = [\"local\"]\n[collab]\nsend = true\n"
+             labels = [\"tag:peer\"]\nprincipals = [\"local\"]\n"
         ),
     );
     rig.start();
@@ -5189,22 +5046,19 @@ fn agent_options_rig() -> Rig {
         &rig.sandbox.config().join("runtime.toml"),
         &format!(
             r#"
-version = 2
-enabled = true
-{workspaces}
+{folders}
 [[profiles]]
 id = "backend"
 revision = 1
 label = "Backend"
 provider = "claude"
-principals = ["member:{MAC}"]
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR", "FAKE_AUTH_FILE", "FAKE_LOGIN_CODE", "FAKE_LOGIN_CODES"]
 env_file = {env_file:?}
 auth = ["oauth", "env"]
 model = "sonnet"
 models = ["sonnet", "opus"]
 "#,
-            workspaces = support::workspaces_toml(&rig.sandbox.home),
+            folders = support::folders_toml(&rig.sandbox.home),
             env_file = env_file.to_str().unwrap()
         ),
     );
@@ -5269,9 +5123,12 @@ fn an_oauth_launch_waits_for_its_sign_in_and_starts_signed_in() {
     let options = dev.request(&mut r, json!({"op":"host_agent_options","host":host()}));
     assert_eq!(
         options["result"],
-        json!({"kind":"agent_options","options":[{"profile_id":"backend",
-            "profile_revision":1,"auth":["oauth","env"],"model":"sonnet",
-            "models":["sonnet","opus"]}]}),
+        // The built-in profiles first, each its provider's minimal one.
+        json!({"kind":"agent_options","options":[
+            {"profile_id":"claude","profile_revision":1,"auth":["none"],"models":[]},
+            {"profile_id":"codex","profile_revision":1,"auth":["none"],"models":[]},
+            {"profile_id":"backend","profile_revision":1,"auth":["oauth","env"],
+            "model":"sonnet","models":["sonnet","opus"]}]}),
         "{options}"
     );
     let home = rig.sandbox.home.clone();
@@ -6165,15 +6022,12 @@ fn credentials_rig_as(
             &rig.sandbox.config().join("runtime.toml"),
             &format!(
                 r#"
-version = 2
-enabled = true
-{workspaces}
+{folders}
 [[profiles]]
 id = "keyed"
 revision = 1
 label = "Keyed"
 provider = "codex"
-principals = ["member:{MAC}"]
 env_names = ["CODEX_CLI_BIN", "FAKE_DIR", "OPENAI_API_KEY", "CODEX_API_KEY"]
 env_file = {env_file:?}
 auth = ["credentials"]
@@ -6182,12 +6036,11 @@ id = "keyed-c"
 revision = 1
 label = "Keyed -c"
 provider = "codex"
-principals = ["member:{MAC}"]
 env_names = ["CODEX_CLI_BIN", "FAKE_DIR", "CODEX_CLI_ARGS"]
 env_file = {args_file:?}
 auth = ["credentials"]
 "#,
-                workspaces = support::workspaces_toml(&rig.sandbox.home),
+                folders = support::folders_toml(&rig.sandbox.home),
                 env_file = env_file.to_str().unwrap(),
                 args_file = args_file.to_str().unwrap()
             ),
@@ -6206,20 +6059,17 @@ auth = ["credentials"]
             &rig.sandbox.config().join("runtime.toml"),
             &format!(
                 r#"
-version = 2
-enabled = true
-{workspaces}
+{folders}
 [[profiles]]
 id = "keyed"
 revision = 1
 label = "Keyed"
 provider = "claude"
-principals = ["member:{MAC}"]
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR", "ANTHROPIC_API_KEY"]
 env_file = {env_file:?}
 auth = ["credentials"]
 "#,
-                workspaces = support::workspaces_toml(&rig.sandbox.home),
+                folders = support::folders_toml(&rig.sandbox.home),
                 env_file = env_file.to_str().unwrap()
             ),
         );
@@ -6902,8 +6752,8 @@ fn walkdir(dir: &Path) -> Vec<PathBuf> {
 /// Claude Code takes no `--settings` from Atem's callers (designs/agent-auth.md
 /// §1): Atem passes it its own settings file, which a second one would
 /// replace or be ignored beside. A Claude profile whose `args` pass one
-/// doesn't load (`atem runtime check` and `atem status` name the profile,
-/// the field and why); a launch whose arguments pass one through its
+/// is skipped (`atem status` names the profile, the field and why); a
+/// launch whose arguments pass one through its
 /// environment's `CLAUDE_CLI_ARGS` is accepted, then refused with its own
 /// code, `settings_args`, before its spawn in every mode (its report
 /// `refused`, the launch `failed` with a detail), nothing started.
@@ -6923,21 +6773,18 @@ fn claude_takes_no_settings_from_a_profile_or_its_cli_args() {
     let toml = |args: &str| {
         format!(
             r#"
-version = 2
-enabled = true
-{workspaces}
+{folders}
 [[profiles]]
 id = "set"
 revision = 1
 label = "Set"
 provider = "claude"
-principals = ["member:{MAC}"]
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR", "CLAUDE_CLI_ARGS"]
 env_file = {env_file:?}
 auth = ["none", "env", "oauth", "credentials"]
 {args}
 "#,
-            workspaces = support::workspaces_toml(&rig.sandbox.home),
+            folders = support::folders_toml(&rig.sandbox.home),
             env_file = env_file.to_str().unwrap()
         )
     };
@@ -6946,20 +6793,17 @@ auth = ["none", "env", "oauth", "credentials"]
         &config,
         &toml(r#"args = ["--settings", "/etc/agent.json"]"#),
     );
-    let (out, err, ok) = rig.sandbox.atem(&["runtime", "check"]);
-    assert!(!ok, "{out}{err}");
-    assert!(
-        err.contains("profile `set`: args may not pass `--settings`: Atem passes Claude Code its own settings file"),
-        "{err}"
-    );
     let (status, _, _) = rig.sandbox.atem(&["status"]);
-    let hosting = status
+    let problem = status
         .lines()
-        .find(|l| l.starts_with("Agent hosting:"))
+        .find(|l| l.starts_with("runtime.toml:"))
         .unwrap_or_else(|| panic!("{status}"));
     assert!(
-        hosting.contains("profile `set`: args may not pass `--settings`"),
-        "{hosting}"
+        problem.contains(
+            "[[profiles]] entry 1 (`set`) skipped: args may not pass `--settings`: Atem passes \
+             Claude Code its own settings file"
+        ),
+        "{problem}"
     );
 
     private(&config, &toml(""));

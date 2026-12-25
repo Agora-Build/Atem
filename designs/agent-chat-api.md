@@ -754,8 +754,8 @@ Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or sess
   v0.8.0; `designs/account-trust.md`)
   admits several devices, services and browsers at once, each in its own
   end-to-end `atem-ch1` channel the relay can't read.
-- Remote session launch (v0.8.2) only from launch profiles the host approved
-  in `runtime.toml` (`atem runtime check` validates them; contract
+- Remote session launch (v0.8.2) only from the host's profiles (the two
+  built in, and `runtime.toml`'s), in a folder `runtime.toml` lists (contract
   [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md)); otherwise
   sessions start locally with `atem agent launch` (or the bare `atem` menu)
   and clients attach to what is already running. **Not implemented:**

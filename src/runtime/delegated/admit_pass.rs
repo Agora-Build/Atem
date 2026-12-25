@@ -813,7 +813,7 @@ impl HostBridge {
         }
         if let Err(error) = crate::runtime::collab::count_received(
             tx,
-            &self.work.config.collab,
+            &crate::runtime::collab::LIMITS,
             &message.workflow_id,
             message.created_at,
         ) {

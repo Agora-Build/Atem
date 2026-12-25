@@ -372,7 +372,7 @@ pub struct PassFailure<'a> {
 /// running): only the runtime migrates and asks the managers (re-review of
 /// PR B, M-2).
 pub const NO_RUNTIME: &str =
-    "the runtime migrates and asks the managers; start it with `atem runtime start`";
+    "the runtime migrates and asks the managers; `atem agent list` starts it";
 
 /// [`NO_RUNTIME`]'s place when a runtime runs but its status carries no
 /// key line (its device list doesn't open, a build before K rotation v2,

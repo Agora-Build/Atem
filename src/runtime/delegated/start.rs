@@ -674,8 +674,8 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
         return Err(Event::RouteChanged);
     }
     let authority = sender.authority(view)?;
-    // `launch`, no `sessions` scope, and still among the profile's
-    // principals (as `host_launch` was authorized, §3).
+    // Still `launch` with no `sessions` scope, as the device list gives
+    // it (as `host_launch` was authorized, §3).
     if !launch.profile.permits(&authority) {
         return Err(Event::Narrowed);
     }

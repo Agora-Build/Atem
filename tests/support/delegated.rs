@@ -1,7 +1,7 @@
 //! What the delegated host-work binary tests share (`delegated_binary`,
 //! `control_feed_binary`, `native_mail_binary`): an encrypted r9 client of
 //! the host ([`Dev`]), its tasks and how the host's store holds them, the
-//! fake agent's turns, and the `runtime.toml` that turns agent hosting on.
+//! fake agent's turns, and the host's `runtime.toml`.
 //! The host's ids are the test's ([`HostIds`]); its rig names its profile
 //! and fake agent ([`HostRig`]).
 
@@ -64,23 +64,20 @@ pub trait HostRig {
     }
 }
 
-/// `runtime.toml` with agent hosting on: `home`'s parent its workspace
-/// root, the profile `backend` (the fake Claude, its environment from
-/// `env_file`; its launches name `home`, `home_workspace`) and its route of
-/// the same name (any workspace), both for `principals`.
+/// The host's `runtime.toml`: `home`'s parent its folder, the profile
+/// `backend` (the fake Claude, its environment from `env_file`; its
+/// launches name `home`, `home_workspace`) and its route of the same name
+/// (any workspace) for `principals`.
 pub fn hosting_toml(home: &Path, env_file: &Path, principals: &[String]) -> String {
     let principals = format!("{principals:?}");
     format!(
         r#"
-version = 2
-enabled = true
-{workspaces}
+{folders}
 [[profiles]]
 id = "backend"
 revision = 1
 label = "Backend"
 provider = "claude"
-principals = {principals}
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = {env_file:?}
 [[routes]]
@@ -89,7 +86,7 @@ revision = 1
 profile_id = "backend"
 principals = {principals}
 "#,
-        workspaces = super::workspaces_toml(home),
+        folders = super::folders_toml(home),
         env_file = env_file.to_str().unwrap()
     )
 }

@@ -1149,8 +1149,8 @@ fn withdrawals_at_the_start_settle_from_the_event() {
 
 /// Task 19 review M3: the start view's reading of the delegated clock, and
 /// the journal's halt, follow every pass, hosting on or off (an attempt
-/// waiting `accepted` behind a turn is checked against them while hosting
-/// is switched off too).
+/// waiting `accepted` behind a turn is checked against them on a host
+/// whose device list stopped opening too).
 #[test]
 fn the_start_views_reading_follows_the_clock_with_hosting_off() {
     local_test(async |root| {
@@ -1159,8 +1159,7 @@ fn the_start_views_reading_follows_the_clock_with_hosting_off() {
         delegated(&mut rig, root, &os, true);
         passes(&mut rig, 2);
         let d = rig.bridge.start_view().now_d_ms.expect("a reading");
-        rig.bridge.work.config.enabled = false;
-        assert!(!rig.bridge.hosting_enabled());
+        rig.list_fails();
         os.pass(3_600_000);
         rig.bridge.host.journal_mut().fail_append_of(1, false);
         let effects = rig.bridge.host.fence_principal("service:other", 0);
@@ -1302,9 +1301,9 @@ fn a_model_switch_going_holds_a_delegated_task() {
 /// The implied route `direct` (designs/task-results.md §2.4): a native's
 /// delegated task naming it is admitted with route `direct`, revision 1,
 /// frozen; the start check's condition 4 passes it whatever `runtime.toml`
-/// holds (no route; its one profile edited, of another provider), and
+/// holds (no route; its session's profile edited, of another provider), and
 /// condition 6 asks no provider, workspace or route match: it runs in a
-/// session in no workspace, of a provider no profile has. The process
+/// session in no workspace, whose profile is another provider's. The process
 /// generation and the recorded project still count.
 #[test]
 fn a_delegated_task_over_direct_runs_in_any_session() {
@@ -1313,9 +1312,9 @@ fn a_delegated_task_over_direct_runs_in_any_session() {
         let os = ManualOs::at(host_now().wall_ms);
         let (phone, _) = delegated(&mut rig, root, &os, true);
         rig.bridge.work.config.routes.clear();
-        rig.bridge.work.config.profiles[0].provider = "codex".into();
-        rig.bridge.work.config.profiles[0].revision = 2;
-        rig.bridge.work.config.validate().unwrap();
+        let profile = rig.bridge.work.config.profile_mut("p");
+        profile.provider = "codex".into();
+        profile.revision = 2;
         rig.sessions.get_mut(&rig.sid).unwrap().workspace_id = None;
         // Held while its record is read (`hold_dispatch` isn't read in
         // unit tests): the gate closed, so it waits.

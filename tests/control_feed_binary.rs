@@ -3,8 +3,8 @@
 //! own device-list fetch and the sync of its own Station's control feed
 //! over its one link, and the revocation gate they open, against the fake
 //! Station (tests/support/station.rs). A temp profile with a
-//! pinned device list and agent hosting on (`runtime.toml`: a profile and a
-//! route for the Mac, the phone and the service, the fake Claude); the
+//! pinned device list (`runtime.toml`: a profile and a route for the Mac,
+//! the phone and the service, the fake Claude); the
 //! fake Astation as the relay with Astation in the room (a paired host
 //! connects only through the relay), or routing the link on its host route
 //! proof (§R9.7b); encrypted r9
@@ -35,8 +35,8 @@ use support::astation::{
 use support::delegated::WAIT;
 use support::delegated::{
     Dev, HostIds, HostRig, all_intents, complete_turn, enqueue, enqueue_data, escs, host_db,
-    hosting_toml, in_turn, input, intents, never_ran, private, record, refused_hello, replace,
-    stored, take_over, task, uuid, wait_stored,
+    hosting_toml, in_turn, input, intents, never_ran, private, record, refused_hello, stored,
+    take_over, task, uuid, wait_stored,
 };
 use support::host_clock::HostClock;
 use support::r9::{Router, write_pin};
@@ -166,7 +166,7 @@ impl Rig {
             );
         }
         write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
-        // Agent hosting on: the feeds load and sync only with it.
+        // The host's profile and route, its fake agent.
         let fake = sandbox.dir.path().join("fake");
         std::fs::create_dir_all(&fake).unwrap();
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1952,14 +1952,13 @@ fn a_later_interrupt_running_record_interrupts_a_routed_hosts_turn_after_a_takeo
 }
 
 /// Rulings T35c (review I1, I2) and T35d (A): what a revoked service and a
-/// native get from the host's r9 engine across restarts, in three states
-/// of the control state. Loaded: the revoked service's `hello` is refused
+/// native get from the host's r9 engine across restarts, in two states of
+/// the control state. Loaded: the revoked service's `hello` is refused
 /// (`unauthorized`, `revoked`), from the stored state alone (the last run's
 /// memory is gone). Damaged: every service's is `busy` (`revocations not
-/// yet checked`), as host work answers it. Started with hosting paused: the
-/// store keeps a control state of this identity, which loads anyway, so the
-/// revoked service is refused as revoked. The phone, a native member, is
-/// admitted in all three.
+/// yet checked`), as host work answers it; repaired, the revoked service
+/// is refused as revoked again. The phone, a native member, is admitted in
+/// both.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2005,73 +2004,16 @@ fn a_revoked_service_is_refused_across_restarts_and_every_service_is_busy_while_
         assert_eq!(refused_hello(&mut r, IDS, &rig.log, SVC, true), busy);
         Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     }
-    // Repaired, and started with hosting paused: the store keeps a control
-    // state of this identity, which loads anyway (ruling T35d, A).
+    // Repaired: loaded, refused as revoked again.
     rig.kill();
     rig.set_part(&principal, &revoked);
-    let toml = rig.sandbox.config().join("runtime.toml");
-    let hosting = std::fs::read_to_string(&toml).unwrap();
-    replace(&toml, "version = 2\nenabled = maybe\n");
     rig.start_again();
-    within("the pause", || {
-        rig.runtime_log()
-            .contains("agent hosting is off until it is fixed")
-    });
-    within("the feeds loaded while paused", || rig.cursor() == Some(at));
-    {
-        let mut r = Router::on(&rig.astation, rig.link());
-        assert_eq!(
-            refused_hello(&mut r, IDS, &rig.log, SVC, true),
-            ("unauthorized".to_string(), Some("revoked".to_string()))
-        );
-        Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    }
-    // Hosting back: loaded, refused as revoked again.
-    replace(&toml, &hosting);
     within("the feeds loaded", || rig.cursor() == Some(at));
     let mut r = Router::on(&rig.astation, rig.link());
     assert_eq!(
         refused_hello(&mut r, IDS, &rig.log, SVC, true),
         ("unauthorized".to_string(), Some("revoked".to_string()))
     );
-}
-
-/// Ruling T35d, A: a host that keeps no control
-/// state (hosting never configured: no `runtime.toml`, no store) refuses
-/// no service: its `hello` is admitted, the phone's too.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
-)]
-fn a_host_that_keeps_no_control_state_refuses_no_service() {
-    let mut rig = Rig::full(Via::Astation);
-    rig.kill();
-    std::fs::remove_file(rig.sandbox.config().join("runtime.toml")).unwrap();
-    // The store, if the first run made one before the kill.
-    for name in [
-        "host-work.sqlite",
-        "host-work.sqlite-wal",
-        "host-work.sqlite-shm",
-    ] {
-        let _ = std::fs::remove_file(rig.sandbox.config().join("runtime").join(name));
-    }
-    rig.start_again();
-    rig.two_passes();
-    let mut r = Router::on(&rig.astation, rig.link());
-    Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    // Unlock custody (every pinned host since its cutover) opens the store
-    // for its clock: it keeps no control state all the same.
-    let db = rig.db();
-    let tables: i64 = db
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(tables, 0, "no control state kept");
 }
 
 /// VII.A test 18 (design I.6.5, §11.4 "Station time"): a `heads` with a
@@ -2414,18 +2356,17 @@ fn a_damaged_control_part_keeps_a_services_requests_busy_until_repaired() {
 }
 
 /// Task 33 review I1, whole runtime (the gate never opens on an unread
-/// page): the link drops while hosting runs (and stays down a while:
-/// Astation refuses the next authentication), hosting pauses (a
-/// `runtime.toml` that doesn't load), the link comes back, and the Station
-/// has rolled its feed back under the same `feed_id`. The sync runs in the
-/// pause: the feed is read again from 0, and the gate opens only once that
-/// read lowered the cursor (never at the old cursor 3).
+/// page): the link drops (and stays down a while: Astation refuses the
+/// next authentication), the link comes back, and the Station has rolled
+/// its feed back under the same `feed_id`. The feed is read again from 0,
+/// and the gate opens only once that read lowered the cursor (never at the
+/// old cursor 3).
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
+fn a_reset_read_after_the_link_dropped_lowers_the_cursor_first() {
     let rig = Rig::full(Via::Astation);
     rig.cover_and_open();
     rig.append("svc-other", ControlAction::Cover);
@@ -2435,21 +2376,12 @@ fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
     rig.serve_until("the feed read to 3", |rig| {
         rig.cursor() == Some(3) && rig.gate_open()
     });
-    // The link drops, hosting on, and stays down.
+    // The link drops and stays down.
     *rig.astation.auth.lock().unwrap() = AuthReply::Deny("not now".into());
     let dropped = rig.link();
     rig.astation.close(dropped);
     rig.until_station("the link down", |s| s["link"].is_null());
     rig.two_passes();
-    // Hosting pauses.
-    replace(
-        &rig.sandbox.config().join("runtime.toml"),
-        "version = 2\nenabled = maybe\n",
-    );
-    within("the pause", || {
-        rig.runtime_log()
-            .contains("agent hosting is off until it is fixed")
-    });
     // The link comes back (Astation's next authentication: 30 s on).
     *rig.astation.auth.lock().unwrap() = AuthReply::Authenticated;
     let link = rig.next_link(dropped);
@@ -2479,12 +2411,6 @@ fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
         open
     });
     assert!(rig.reset_marks().is_empty());
-    // Hosting stayed paused throughout.
-    assert!(
-        !rig.runtime_log().contains("runtime.toml is valid again"),
-        "{}",
-        rig.runtime_log()
-    );
 }
 
 /// Ruling C1b-a (wire rule 11; Astation's "same-cursor retries" and

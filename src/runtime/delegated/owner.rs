@@ -12,8 +12,8 @@
 //!   sender's too; the same resolution again returns the recorded status;
 //!   another is refused. It is committed (`BEGIN IMMEDIATE`) before the
 //!   runtime answers. It needs no sender authority and works **whether or not
-//!   hosting is on** (ruling T23a): with hosting off nothing remote can settle
-//!   such a task, so the owner's command is the only way.
+//!   a device list is pinned** (ruling T23a): without one nothing remote can
+//!   settle such a task, so the owner's command is the only way.
 //! - **`done`'s snapshot** is taken as `atem message reply --memory/--vault`
 //!   takes one ([`collab_context::capture`], then the relay publication and
 //!   read-back), with the same rules (vault context only with the account's
@@ -199,8 +199,8 @@ impl HostBridge {
 
     /// The host-work store, for the owner's commands: open, sound and bound
     /// to this host's identity (records of an earlier identity are moved
-    /// aside, as a pass moves them). With hosting off it is kept open, so
-    /// the owner still settles what is there.
+    /// aside, as a pass moves them). Without a pinned list it is kept open,
+    /// so the owner still settles what is there.
     fn owner_store(&mut self) -> Result<&Store> {
         self.work_config();
         if self.work.error {
@@ -212,7 +212,7 @@ impl HostBridge {
             || !self.work_store_ready(&identity)
         {
             bail!(
-                "agent hosting records are unavailable (hosting off in runtime.toml, or this host isn't verified: `atem status`)"
+                "agent hosting records are unavailable (this host isn't verified: `atem status`)"
             );
         }
         Ok(self.work.store.as_ref().expect("checked above"))

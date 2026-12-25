@@ -64,7 +64,6 @@ fn host_senders_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> HostSend
                 paths: vec![],
                 launch: Default::default(),
                 results: false,
-                auto_report: Default::default(),
             });
     }
     fresh_manual_clock(rig, os);
@@ -522,7 +521,7 @@ fn a_pass_with_the_list_unmoved_reads_no_applied_seq() {
     });
 }
 
-// ── Project entries judged per entry; the effects while paused; replay ──
+// ── Project entries judged per entry; replay ──
 
 /// The owner's decision (2026-11-22; host-work-v1 §11.6): project entries
 /// are judged per entry, each on the device list as of its `seq`. B
@@ -906,36 +905,6 @@ fn leaving_and_joining_again_replayed_after_a_crash_stop_the_task_once() {
         ticks(&mut rig, 1);
         assert_eq!(applied(&rig), s.log.log.head().seq);
         assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
-    });
-}
-
-/// Design I.4.4 ("a stop always wins"): with hosting paused (`enabled =
-/// false`), host senders' device-list effects are still written and their
-/// stops carried out: B leaving the project fails its queued task and
-/// interrupts its running turn.
-#[test]
-fn device_list_effects_run_while_hosting_is_paused() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let mut s = host_senders_host(&mut rig, root, &os);
-        let running = host_running(&mut rig, &s, "HS_PAUSED_RUNNING", start).await;
-        let queued = host_task(&mut rig, &s, "HS_PAUSED_QUEUED", start + HOUR);
-        blocked(&mut rig, &queued, BEHIND).await;
-        rig.bridge.work.config.enabled = false;
-        passes(&mut rig, 1);
-        assert!(!rig.bridge.hosting_enabled());
-        sign_and_carry(&mut rig, &mut s, hs_left());
-        passes(&mut rig, 1);
-        assert_eq!(applied(&rig), s.log.log.head().seq);
-        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
-        assert_eq!(intents(&rig, &running).len(), 1);
-        passes(&mut rig, 2);
-        escs_delivered(&mut rig, 1).await;
-        settle(&mut rig).await;
-        turn_interrupted(&mut rig, &running).await;
-        assert_eq!(escs(&rig), 1);
     });
 }
 

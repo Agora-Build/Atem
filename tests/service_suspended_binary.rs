@@ -611,10 +611,13 @@ fn the_host_shows_the_text_drops_the_link_after_10_s_and_retries() {
         dropped >= Duration::from_secs(9) && dropped < Duration::from_secs(25),
         "dropped after {dropped:?}"
     );
-    assert!(
+    // The runtime prints the line, then closes the socket; the line reaches
+    // runtime.log through the log's time-prefix process, so it may land
+    // after the relay saw the close.
+    rig.within("the drop's runtime.log line", || {
         rig.runtime_log()
             .contains("didn't close this host's link within 10 s of its service_suspended")
-    );
+    });
     rig.status_line("Relay:", &format!("not connected ({SHOWN}; retrying)"));
     // The next connect: 30 s after the drop, refused at its proof.
     let refused = rig.next_link(old);
@@ -650,6 +653,13 @@ fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
     std::thread::sleep(Duration::from_millis(1_100));
     let mac = Identity::native(MAC, auth(MAC));
     let mut mac_channel = r.connect("mac-1", &rig.log, HOST, &mac).unwrap();
+    // The state dump is written at the end of the pass that welcomed the
+    // Mac; its welcome can reach this test before that.
+    rig.within("the Mac's principal in the state dump", || {
+        rig.dump()["membership"]["control_gen"]
+            .get(format!("member:{MAC}"))
+            .is_some()
+    });
     let kept = rig.kept();
     r.send_raw(
         json!({"type": "channel", "event": "close", "channel": "ph-1",

@@ -35,6 +35,9 @@ const WAIT: Duration = Duration::from_secs(60);
 struct Rig {
     sandbox: Sandbox,
     astation: FakeAstation,
+    /// The host's own Station, online: a paired host reads its control
+    /// feed, and admits a service only once it has.
+    _station: support::station::Online,
     runtime: Option<Child>,
     log: TestLog,
     /// The workers' PTY write faults (`ATEM_TEST_PTY_FAULTS`): `hold`.
@@ -67,14 +70,18 @@ impl Rig {
         write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
         let faults = sandbox.dir.path().join("pty-faults");
         std::fs::create_dir_all(&faults).unwrap();
+        let astation = FakeAstation::start();
+        let station = support::station::Online::unproved(&astation, &log, HOST, 1);
         let mut rig = Rig {
             sandbox,
-            astation: FakeAstation::start(),
+            astation,
+            _station: station,
             runtime: None,
             log,
             faults,
         };
         rig.start();
+        support::station::Online::checked(&rig.sandbox);
         rig
     }
 

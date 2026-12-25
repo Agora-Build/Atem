@@ -28,7 +28,7 @@ fn wl_create(
     use crate::runtime::workspaces::prepare::{CreatePlan, Prepared, run};
     let plan = CreatePlan {
         id: crate::runtime::workspaces::new_workspace_id(),
-        roots: rig.bridge.work_roots().unwrap(),
+        roots: rig.bridge.work_roots(),
         at: None,
         name: name.map(str::to_string),
         kind,
@@ -112,7 +112,7 @@ fn wl_busy(detail: &str) -> HostWorkError {
 fn wl_a_delete_is_answered_and_idempotent_by_its_request() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let phone = ws_phone();
         wl_settled(&mut rig).await;
         let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
@@ -168,7 +168,7 @@ fn wl_refusals_come_in_their_order() {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         let phone = ws_phone();
         let missing = wl_delete(&rig, "ws-abcdefgh2345", "req-0", None);
         assert_eq!(
@@ -177,7 +177,7 @@ fn wl_refusals_come_in_their_order() {
         );
         // An existing directory, recorded.
         std::fs::create_dir_all(root.join("proj-b")).unwrap();
-        let roots = rig.bridge.work_roots().unwrap();
+        let roots = rig.bridge.work_roots();
         let at = roots.locate(&root.join("proj-b")).unwrap();
         let existing = rig
             .bridge
@@ -250,7 +250,7 @@ fn wl_a_workspace_being_deleted_takes_no_launch() {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         let phone = ws_phone();
         let (id, dir) = wl_create(&rig, wl_worktree(&url), None);
         wl_settled(&mut rig).await;
@@ -297,7 +297,7 @@ fn wl_the_daily_expiry_and_the_status_counts() {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         let (clean, clean_dir) = wl_create(&rig, wl_worktree(&url), None);
         let (kept, kept_dir) = wl_create(&rig, wl_worktree(&url), None);
         std::fs::write(kept_dir.join("b"), "b\n").unwrap();
@@ -366,7 +366,7 @@ fn wl_a_create_waiting_to_launch_holds_its_workspace() {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &["member:dev-tablet"], &ws_repo(&url, "[\"*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         let phone = ws_phone();
         ws_channel(&mut rig, "att-tablet", &ws_tablet());
         let held = CreateSpec {
@@ -410,7 +410,7 @@ fn wl_too_many_deletes_at_once_are_busy() {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         let phone = ws_phone();
         let max = crate::runtime::workspaces::lifecycle::MAX_DELETES;
         let ids: Vec<String> = (0..=max)
@@ -453,7 +453,7 @@ fn wl_an_orderly_stop_kills_a_deletes_git() {
         let mut rig = LocalRig::new(root).await;
         let src = tempfile::tempdir().unwrap();
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
-        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
         let phone = ws_phone();
         let (id, dir) = wl_create(&rig, wl_worktree(&url), None);
         let bare = rig
@@ -505,7 +505,7 @@ fn wl_an_orderly_stop_kills_a_deletes_git() {
 fn wl_a_delete_waits_for_the_last_runs_settling() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let phone = ws_phone();
         let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
         let (id, dir) = wl_create(&rig, empty, None);
@@ -536,7 +536,7 @@ fn wl_a_delete_waits_for_the_last_runs_settling() {
 fn wl_a_delete_with_no_room_for_a_job_is_busy() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         wl_settled(&mut rig).await;
         let phone = ws_phone();
         let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
@@ -560,7 +560,7 @@ fn wl_a_delete_with_no_room_for_a_job_is_busy() {
 fn wl_a_ready_create_waits_while_its_workspace_is_held() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         wl_settled(&mut rig).await;
         let (launch, answer) = ws_create(&mut rig, None, CreateSpec::default());
         assert!(answer.is_ok(), "{answer:?}");
