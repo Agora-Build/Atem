@@ -564,9 +564,7 @@ fn stored(rig: &Rig, tid: &Value) -> Value {
 
 /// The task's whole record, as the host-work store keeps it.
 fn stored_work(rig: &Rig, tid: &Value) -> Value {
-    let db =
-        rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let db = support::open_store(&rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
     let record: String = db
         .query_row(
             "SELECT record FROM work WHERE id=?1",
@@ -2159,9 +2157,7 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
         "request_id_reused"
     );
     // The stored task kept everything but its prompt and context text.
-    let db =
-        rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let db = support::open_store(&rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
     let record: Value = db
         .query_row(
             "SELECT record FROM work WHERE id=?1",
@@ -2500,8 +2496,7 @@ fn a_missing_screenshot_holds_only_its_target_sessions_queue() {
 
 /// The host identity `runtime/host-work.sqlite` is bound to, if any.
 fn bound_identity(rig: &Rig) -> Option<Value> {
-    let db =
-        rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
+    let db = support::open_store(&rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
     db.query_row("SELECT host FROM identity WHERE id=1", [], |r| {
         r.get::<_, String>(0)
     })
@@ -3227,9 +3222,8 @@ fn launch_through_a_change(
     );
     std::fs::remove_file(&held).unwrap();
     let state = || {
-        let db = rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite"))
-            .unwrap();
-        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let db =
+            support::open_store(&rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
         let record: String = db
             .query_row("SELECT record FROM launches WHERE id=?1", [&rid], |r| {
                 r.get(0)

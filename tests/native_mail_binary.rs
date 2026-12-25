@@ -394,7 +394,7 @@ impl Rig {
 
     /// The host-work store, if the runtime made it.
     fn store_db(&self) -> Option<rusqlite::Connection> {
-        open_db(&self.sandbox.config().join("runtime/host-work.sqlite"))
+        support::open_store(&self.sandbox.config().join("runtime/host-work.sqlite"))
     }
 
     /// The host-work store (made by the runtime).
@@ -546,21 +546,6 @@ impl Drop for Rig {
             "a native mailbox call on a link that hadn't announced host.native_mail"
         );
     }
-}
-
-/// A host-work store at `path`, if there is one.
-fn open_db(path: &std::path::Path) -> Option<rusqlite::Connection> {
-    use rusqlite::OpenFlags;
-    if !path.exists() {
-        return None;
-    }
-    let db = rusqlite::Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
-    Some(db)
 }
 
 fn count_in(db: &rusqlite::Connection, table: &str) -> u64 {
@@ -1645,7 +1630,7 @@ fn a_reverify_retires_an_object_committed_but_not_admitted() {
     let verify = start_reverify(&rig);
     finish_reverify(&mut rig);
     rig.within("the store retired", || !retired_stores(&rig).is_empty());
-    let retired = open_db(&retired_stores(&rig)[0]).unwrap();
+    let retired = support::open_store(&retired_stores(&rig)[0]).unwrap();
     assert_eq!(
         inbox_of(&retired),
         [(PHONE.to_string(), object_id(&object), "task".to_string())],
@@ -1737,7 +1722,7 @@ fn a_reverify_sends_the_retired_stores_owed_done_on_the_new_link() {
     let retired = retired_stores(&rig)[0].clone();
     let before = std::fs::read(&retired).unwrap();
     let owed_there: Vec<(String, u64)> = {
-        let db = open_db(&retired).unwrap();
+        let db = support::open_store(&retired).unwrap();
         let mut q = db
             .prepare("SELECT mailbox_id, position FROM native_mailbox_dones")
             .unwrap();

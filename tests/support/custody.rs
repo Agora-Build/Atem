@@ -627,9 +627,7 @@ impl Rig {
 
     /// The host-work store, if it exists.
     pub fn db(&self) -> Option<rusqlite::Connection> {
-        let path = self.sandbox.config().join("runtime/host-work.sqlite");
-        path.exists()
-            .then(|| rusqlite::Connection::open(path).unwrap())
+        super::open_store(&self.sandbox.config().join("runtime/host-work.sqlite"))
     }
 
     // ------------------------------------------------- the cred agent

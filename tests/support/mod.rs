@@ -61,6 +61,22 @@ pub fn within(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// The store `path` the runtime made (`runtime/host-work.sqlite`), if there
+/// is one: never made here, since the runtime refuses one it didn't make
+/// private. A commit keeps the store locked while the disk syncs, which on a
+/// busy machine takes longer than SQLite's own five seconds: a read waits
+/// for it as long as [`within`].
+pub fn open_store(path: &Path) -> Option<rusqlite::Connection> {
+    use rusqlite::OpenFlags;
+    if !path.exists() {
+        return None;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = rusqlite::Connection::open_with_flags(path, flags).ok()?;
+    db.busy_timeout(Duration::from_secs(60)).unwrap();
+    Some(db)
+}
+
 /// `/proc/<pid>/stat` field 22 (Linux), `None` once the process is gone.
 pub fn start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;

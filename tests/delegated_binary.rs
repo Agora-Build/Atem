@@ -691,9 +691,7 @@ fn send_local(fake: &Path, launch: &Value, text: &str) {
 
 /// The local (stage 1) tasks in the store.
 fn local_tasks(rig: &Rig) -> Vec<Value> {
-    let db =
-        rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let db = support::open_store(&rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
     let mut q = db
         .prepare("SELECT record FROM work WHERE json_extract(record,'$.principal')='local'")
         .unwrap();
@@ -3367,8 +3365,7 @@ fn a_record_against_a_live_attempt() {
         let db = rig.sandbox.config().join("runtime/host-work.sqlite");
         let id = tid.as_str().unwrap().to_string();
         std::thread::spawn(move || {
-            let db = rusqlite::Connection::open(db).unwrap();
-            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            let db = support::open_store(&db).unwrap();
             // One sample after the stop is seen, so the last state the
             // test waited for is always among them.
             loop {

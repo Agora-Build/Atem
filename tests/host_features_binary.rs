@@ -534,15 +534,7 @@ impl Rig {
 
     /// The host-work store, read as it is (`runtime/host-work.sqlite`).
     fn db(&self) -> rusqlite::Connection {
-        let db = rusqlite::Connection::open(
-            self.sandbox
-                .config()
-                .join("runtime")
-                .join("host-work.sqlite"),
-        )
-        .unwrap();
-        db.busy_timeout(Duration::from_secs(5)).unwrap();
-        db
+        support::open_store(&self.sandbox.config().join("runtime/host-work.sqlite")).unwrap()
     }
 
     /// The host's Station calls on its link so far (§11.4's; the mailbox
