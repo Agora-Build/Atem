@@ -2,8 +2,8 @@
 
 Design only: how Atem works today, and what is planned. Implementation plans,
 review replies and handoffs were removed once their work shipped; they are in
-git history. AGENTS.md at the repository root describes the current behaviour
-in detail and wins where a design differs.
+git history. The code and its tests are the current behaviour and win where a
+design differs; AGENTS.md at the repository root says where things are.
 
 A design that also describes work not built yet marks it: a sentence or
 bullet starts with **Not implemented:**, a heading ends with "(not
