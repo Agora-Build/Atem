@@ -270,7 +270,7 @@ inside the runtime, so they only connect to the one that is running
 (`RuntimeClient::connect_existing`). They never start a runtime, never replace
 one of another build and fail with a message when none runs or its protocol
 differs, so an agent can't restart the runtime in the middle of its own task.
-`atem cred get|list|default`, and on a host in a project a memory, skill or
+`atem cred get|run|list|default`, and on a host in a project a memory, skill or
 vault command that needs the default scope, which agents run too, can't go on
 without the runtime's answer (`caller`): they wait for one that is restarting and start one
 when none runs (`RuntimeClient::reconnect`), and never replace one of another

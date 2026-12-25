@@ -1,6 +1,7 @@
-//! A profile's `env_file` read as a dotenv file (designs/agent-auth.md §1):
-//! which files are, and their strict `NAME=value` lines. Errors name the
-//! line, never its text or a value.
+//! A profile's `env_file` read as a dotenv file (designs/agent-auth.md §1),
+//! which files are, and the one of `atem cred run --env-file`
+//! (designs/credentials.md): their strict `NAME=value` lines. Errors name
+//! the line, never its text or a value.
 use anyhow::{Result, anyhow, bail};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,13 +15,22 @@ pub(super) fn reads_as_dotenv(path: &Path, bytes: &[u8]) -> bool {
         && bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
 }
 
-/// A dotenv `env_file`'s variables (§1): blank lines, comments (first
-/// non-space character `#`) and `NAME=value` lines, the value literal but
-/// for one pair of matching surrounding quotes. Each name must be in
-/// `approved`, once. Errors name the line, never its text.
+/// A dotenv `env_file`'s variables (§1), each name in `approved`.
 pub(super) fn parse_dotenv(bytes: &[u8], approved: &[String]) -> Result<BTreeMap<String, String>> {
-    const FILE: &str = "profile environment file";
-    let text = std::str::from_utf8(bytes).map_err(|_| anyhow!("{FILE} is not UTF-8"))?;
+    parse("profile environment file", bytes, Some(approved))
+}
+
+/// The variables of a dotenv file, `file` in its errors: blank lines,
+/// comments (first non-space character `#`) and `NAME=value` lines, the
+/// value literal but for one pair of matching surrounding quotes. Each name
+/// once, and in `approved` when that is given. Errors name the line, never
+/// its text.
+pub fn parse(
+    file: &str,
+    bytes: &[u8],
+    approved: Option<&[String]>,
+) -> Result<BTreeMap<String, String>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| anyhow!("{file} is not UTF-8"))?;
     let mut values = BTreeMap::new();
     for (index, line) in text.split('\n').enumerate() {
         let n = index + 1;
@@ -33,27 +43,27 @@ pub(super) fn parse_dotenv(bytes: &[u8], approved: &[String]) -> Result<BTreeMap
             .strip_prefix("export")
             .is_some_and(|rest| rest.starts_with([' ', '\t']))
         {
-            bail!("{FILE} line {n}: `export` isn't supported, only NAME=value");
+            bail!("{file} line {n}: `export` isn't supported, only NAME=value");
         }
         let Some((name, value)) = line.split_once('=') else {
-            let hint = if start.starts_with('{') {
+            let hint = if approved.is_some() && start.starts_with('{') {
                 " (a JSON environment file must begin with `{`)"
             } else {
                 ""
             };
-            bail!("{FILE} line {n} is not NAME=value{hint}");
+            bail!("{file} line {n} is not NAME=value{hint}");
         };
         if line.contains('\0') {
-            bail!("{FILE} line {n} holds a NUL byte");
+            bail!("{file} line {n} holds a NUL byte");
         }
         if name.is_empty() {
-            bail!("{FILE} line {n} has no name before `=`");
+            bail!("{file} line {n} has no name before `=`");
         }
         if name.trim_matches([' ', '\t']) != name {
-            bail!("{FILE} line {n}: spaces around the name aren't allowed");
+            bail!("{file} line {n}: spaces around the name aren't allowed");
         }
-        if !approved.iter().any(|a| a == name) {
-            bail!("{FILE} line {n}: the name is not in the profile's env_names");
+        if approved.is_some_and(|approved| !approved.iter().any(|a| a == name)) {
+            bail!("{file} line {n}: the name is not in the profile's env_names");
         }
         let value = ['"', '\'']
             .into_iter()
@@ -63,7 +73,7 @@ pub(super) fn parse_dotenv(bytes: &[u8], approved: &[String]) -> Result<BTreeMap
             })
             .unwrap_or(value);
         if values.insert(name.to_owned(), value.to_owned()).is_some() {
-            bail!("{FILE} line {n}: the name repeats an earlier line");
+            bail!("{file} line {n}: the name repeats an earlier line");
         }
     }
     Ok(values)

@@ -135,6 +135,14 @@ impl Failure {
         Self::new(3, RefusalClass::NoGrant.code(), detail)
     }
 
+    /// The failure of `word`'s lookup, one of several: it names it.
+    pub fn naming(mut self, word: &str) -> Self {
+        if !self.detail.contains(word) {
+            self.detail = format!("{word}: {}", self.detail);
+        }
+        self
+    }
+
     /// The scope the read stopped at, which the reason then starts with.
     pub fn at(mut self, scope: &Scope, words: &Words<'_>) -> Self {
         if self.scope.is_none() {

@@ -870,19 +870,20 @@ then, atem only reports findings and tells you what to do.
 ### Credential references
 
 Memory and skills refer to a credential by its **name**. Its value is read at
-use time with `atem cred get` ([credentials.md](credentials.md)).
+use time with `atem cred run` or `atem cred get`
+([credentials.md](credentials.md)).
 
 - **In memory:**
   ```
   atem memory add "DialF's OpenAI key is the credential OPENAI_API_KEY"
   ```
-- **In a skill:** scripts read the value at run time; the key never
+- **In a skill:** a script gets the value when it runs; the key never
   appears in the file.
   ```sh
-  OPENAI_API_KEY="$(atem cred get OPENAI_API_KEY)" ./deploy.sh
+  atem cred run OPENAI_API_KEY -- ./deploy.sh
   ```
 - **The secret check looks for values, not names.** A credential's name, or
-  the `atem cred get …` command, passes the check. A pasted key like `sk-…` is
+  the `atem cred …` command, passes the check. A pasted key like `sk-…` is
   still refused.
 - **Values never flow back into the store.** If an agent fetches a
   credential and later writes it into Claude's memory or a skill file, the

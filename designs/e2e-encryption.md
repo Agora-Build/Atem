@@ -4982,13 +4982,15 @@ another origin.
 ### Commands
 
 atem, read-only (needs a pairing: `auth::require_pairing`).
-Built: `atem cred get`, `atem cred list` and `atem cred default`, with the
-exit codes below (their Station calls over HTTP), `atem
+Built: `atem cred get`, `atem cred run`, `atem cred list` and `atem cred
+default`, with the exit codes below (their Station calls over HTTP), `atem
 cred unlock` and `atem cred lock`, and `atem status` shows the key state. **Not implemented:** `atem cred add`.
 
 ```
 atem cred get <name> [--repo <remote>] [--project <address>] [--global]
                       # value only → stdout (an Agora connection: its App ID)
+atem cred run <name>… [--env-file <file>] -- <command>
+                      # the command with them in its environment (credentials.md "`atem cred run`")
 atem cred list [<name or service>] [--repo <remote>] [--project <address>] [--global]
                       # name, service, where, usable here, description; never values
 atem cred default <service>[:<name>] [--clear]

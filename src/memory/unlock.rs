@@ -130,6 +130,11 @@ pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
     match command {
         // These gate themselves: a missing pairing is their exit 5.
         CredCommands::Get { name, scopes } => crate::creds::cmd::get(name, scopes.into()).await,
+        CredCommands::Run {
+            names,
+            env_file,
+            command,
+        } => crate::creds::run::run(names, env_file, command).await,
         CredCommands::List { name, scopes } => crate::creds::cmd::list(name, scopes.into()).await,
         CredCommands::Default { name, clear } => crate::creds::cmd::default(name, clear).await,
         CredCommands::Unlock => {

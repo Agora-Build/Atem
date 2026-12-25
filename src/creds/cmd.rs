@@ -376,6 +376,11 @@ impl Lookups {
         }
     }
 
+    /// Whether the command is in a session, once a read was made.
+    pub fn in_session(&self) -> bool {
+        self.caller.get().is_some_and(|c| c.place.is_some())
+    }
+
     /// The caller, from `ask` until it could tell: one whose repo or project
     /// isn't known yet is asked for again at the next read.
     pub(super) async fn caller(

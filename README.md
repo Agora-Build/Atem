@@ -164,6 +164,7 @@ and phones.
 atem cred list                          # The account's credentials and which work here, never values
 atem cred get OPENAI_API_KEY            # Its value on stdout: this repo's, project's, host's, else every host's
 atem cred get OPENAI_API_KEY --global   # Every host's only (--repo <remote>, --project <address> for others)
+atem cred run NPM_TOKEN -- npm publish  # A command with it in its environment (--env-file FILE fills in a file's)
 atem cred default Agora:prod            # What "Agora" alone means here (--clear undoes it)
 ```
 

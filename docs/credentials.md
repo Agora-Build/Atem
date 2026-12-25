@@ -141,6 +141,7 @@ atem cred list                       # every credential: where it is, whether it
 atem cred list Agora                 # one name's, or one service's
 atem cred get OPENAI_API_KEY         # its value
 atem cred get Agora:prod             # an Agora connection's App ID
+atem cred run NPM_TOKEN -- npm publish    # a command with it, for that command only
 atem cred default Agora:prod         # what "Agora" alone means here
 atem cred default Agora              # the choices, and the default in force
 atem cred default Agora --clear
@@ -179,6 +180,33 @@ or the Station can't be reached: they show the list as this host last read
 it, and say so. That copy (names, services and descriptions, no value) and
 the defaults set here are plain files under `~/.config/atem/cred/`, removed by
 `atem unpair`.
+
+### Run a command with credentials
+
+```sh
+atem cred run OPENAI_API_KEY SENTRY_DSN -- ./deploy.sh
+atem cred run Agora:prod -- atem token rtc create --channel test
+atem cred run FishAudio:demo -- ./voice-test.sh
+atem cred run --env-file app.env -- npm start
+```
+
+| Named | The command gets |
+|---|---|
+| A value | An environment variable of that name |
+| An Agora connection | `AGORA_APP_ID`: `atem token` and `atem serv` inside the command use that connection. Its certificate isn't given |
+| A connection with a base URL | `<SERVICE>_BASE_URL` and `<SERVICE>_API_KEY` (`FishAudio` gives `FISHAUDIO_BASE_URL`): a local address and a temporary token. Atem forwards each call to the service with the real key, and both end with the command |
+
+An env file holds `VAR=credential:NAME` (or `credential:Service:name`,
+`credential:Service`) lines, which Atem fills in for the command, and any
+others, which go through as they are. Atem never writes to the file. Use one
+too for a credential whose name isn't a valid variable name.
+
+If one name can't be used the command doesn't start: Atem says which, and
+exits with that name's code from the table above. Otherwise the exit code is
+the command's own. In an agent's session, a value the command prints is shown
+as `[NAME hidden by Atem]`.
+
+### When the Station refuses
 
 A Station that refuses is exit 1 with its words: `403 forbidden (this session
 names no host yet)` until Astation binds the pairing's session to this host

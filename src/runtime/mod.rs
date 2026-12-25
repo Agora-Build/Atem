@@ -13,7 +13,7 @@ pub mod commands;
 pub mod cred_launch;
 pub mod custody;
 pub mod delegated;
-mod dotenv;
+pub mod dotenv;
 mod host_attachments;
 pub mod host_bridge;
 pub mod host_clock;

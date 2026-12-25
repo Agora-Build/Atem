@@ -12,6 +12,7 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use super::cmd::Lookups;
+use super::hidden::Hidden;
 use super::place::Told;
 use super::read::{Failure, Found, Take};
 use crate::memory::cred_keys::OpenedContent;
@@ -185,7 +186,7 @@ impl Project {
     }
 }
 
-fn another_answer() -> Failure {
+pub(super) fn another_answer() -> Failure {
     Failure::unavailable("the cred agent answered with something else than was asked")
 }
 
@@ -221,12 +222,7 @@ impl Values {
                                 ..
                             }) => Ok((reference_to(&word), value)),
                             Ok(_) => Err(another_answer()),
-                            Err(mut failure) => {
-                                if !failure.detail.contains(&word) {
-                                    failure.detail = format!("{word}: {}", failure.detail);
-                                }
-                                Err(failure)
-                            }
+                            Err(failure) => Err(failure.naming(&word)),
                         },
                     )
                     .collect::<Result<_, _>>()
@@ -260,31 +256,19 @@ impl Values {
     }
 
     /// `text` with every value in it, as it is or in a JSON string, replaced
-    /// by its reference: the longest where one is part of another, and none
-    /// looked for in a reference put there.
+    /// by its reference ([`Hidden::pass`]).
     fn hide_in_text(&self, text: &str) -> String {
         let mut values = Vec::new();
-        for (reference, value) in self.0.iter().filter(|(_, v)| !v.is_empty()) {
+        for (reference, value) in &self.0 {
             let json = Zeroizing::new(serde_json::json!(value.as_str()).to_string());
-            values.push((value.clone(), reference));
-            values.push((json[1..json.len() - 1].to_string().into(), reference));
+            values.push((value.clone(), reference.clone()));
+            values.push((
+                json[1..json.len() - 1].to_string().into(),
+                reference.clone(),
+            ));
         }
-        values.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
-        let (mut out, mut rest) = (String::new(), text);
-        while let Some(next) = rest.chars().next() {
-            let here = values.iter().find(|(v, _)| rest.starts_with(v.as_str()));
-            rest = match here {
-                Some((value, reference)) => {
-                    out.push_str(reference);
-                    &rest[value.len()..]
-                }
-                None => {
-                    out.push(next);
-                    &rest[next.len_utf8()..]
-                }
-            };
-        }
-        out
+        let (out, _) = Hidden::new(values).pass(text.as_bytes(), false);
+        String::from_utf8_lossy(&out).into_owned()
     }
 }
 

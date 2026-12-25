@@ -18,13 +18,17 @@
 //! - [`cmd`]: one command's lookups, and `atem cred get`, `list` and
 //!   `default`, with the contract's exit codes ([`Exit`]);
 //! - [`agora`]: the Agora project `atem token` and `atem serv` sign for,
-//!   and what `convo.toml`'s references stand for.
+//!   and what `convo.toml`'s references stand for;
+//! - [`run`]: `atem cred run`, a command with credentials in its
+//!   environment; [`hidden`]: values replaced in a text that is shown.
 pub mod agora;
 pub mod cmd;
 pub mod floors;
+pub mod hidden;
 pub mod names;
 pub mod place;
 pub mod read;
+pub mod run;
 pub mod station;
 
 #[cfg(test)]

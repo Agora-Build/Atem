@@ -503,6 +503,19 @@ pub enum CredCommands {
         #[command(flatten)]
         scopes: CredScopes,
     },
+    /// Run a command with credentials in its environment: `atem cred run NPM_TOKEN -- npm publish`
+    Run {
+        /// A named value is the variable of its name; an Agora connection sets AGORA_APP_ID,
+        /// a connection to another service <SERVICE>_BASE_URL and <SERVICE>_API_KEY
+        #[arg(value_name = "NAME", required_unless_present = "env_file")]
+        names: Vec<String>,
+        /// Set this file's VAR=value lines too, each VAR=credential:NAME to the credential
+        #[arg(long, value_name = "FILE")]
+        env_file: Option<std::path::PathBuf>,
+        /// The command and its arguments
+        #[arg(value_name = "COMMAND", last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// List credentials by name, with where each is and the defaults (never values)
     List {
         /// Only this name or this service
@@ -2207,6 +2220,21 @@ mod tests {
                 Some(Commands::Cred { command }) => assert_eq!(format!("{command:?}"), expected),
                 _ => panic!("expected atem cred {arg}"),
             }
+        }
+        // The command after `--` is taken as it is; a name or a file is needed.
+        let run = |args: &[&str]| {
+            let args = ["atem", "cred", "run"].iter().chain(args);
+            Cli::try_parse_from(args).map(|cli| match cli.command {
+                Some(Commands::Cred { command: CredCommands::Run { names, env_file, command } }) => {
+                    (names.len(), env_file.is_some(), command.len())
+                }
+                _ => panic!("expected atem cred run"),
+            })
+        };
+        assert_eq!(run(&["A", "B", "--env-file", "f", "--", "x", "--env-file", "y"]).unwrap(), (2, true, 3));
+        assert_eq!(run(&["--env-file", "f", "--", "x"]).unwrap(), (0, true, 1));
+        for wrong in [&["--", "x"][..], &["A"], &["A", "--"], &["A", "--global", "--", "x"]] {
+            assert!(run(wrong).is_err(), "{wrong:?}");
         }
     }
 
