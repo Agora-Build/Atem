@@ -932,18 +932,23 @@ impl Unlocks {
         outcome
     }
 
-    /// The host ends its unlocks (`session`: only that session's), saying
-    /// `why`: each run ends `Withdrawn`, once no grant of it is out.
-    pub fn withdraw(&self, session: Option<&str>, why: &'static str) {
+    /// The host ends the unlocks `which` picks by their session (none: the
+    /// whole host's), saying `why`: each run ends `Withdrawn`, once no grant
+    /// of it is out.
+    pub fn withdraw(&self, which: impl Fn(Option<&str>) -> bool, why: &'static str) {
         let mut state = self.state();
+        let mut any = false;
         for run in &mut state.runs {
-            if run.live() && (session.is_none() || session_of(&run.ask) == session) {
+            if run.live() && which(session_of(&run.ask)) {
                 run.pending = Some(Pending::Ends(Outcome::Withdrawn(why)));
+                any = true;
             }
         }
-        state.settle();
-        drop(state);
-        self.changed();
+        if any {
+            state.settle();
+            drop(state);
+            self.changed();
+        }
     }
 
     /// How many runs haven't ended.

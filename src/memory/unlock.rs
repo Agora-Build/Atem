@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use crate::memory::cred_agent::{CredAgentApi, RESET, blocking, running_agent};
 use crate::memory::device_keys::UnlockAuthKey;
+use crate::memory::host_lock;
 use crate::memory::storage_key::SealedDeviceKeys;
 use crate::memory::trust::TrustStore;
 use crate::paths::CredPaths;
@@ -122,6 +123,41 @@ pub fn lock_keys_message(agent: Option<&dyn CredAgentApi>) -> Result<String> {
     }
 }
 
+/// What `atem cred lock` did.
+struct LockedByCommand {
+    message: String,
+    /// Whether the lock outlives a restart.
+    kept: Result<()>,
+}
+
+/// `atem cred lock`: writes that the host stays locked until a grant for
+/// the whole host (`host_lock`), then has the agent wipe its keys. They are
+/// wiped even when the first fails, which the command then says.
+fn lock_command(paths: &CredPaths, agent: Option<&dyn CredAgentApi>) -> Result<LockedByCommand> {
+    let now = crate::session_protocol::membership::host_now().wall_ms;
+    // Since when the keys are open, or `now` for an agent that doesn't say.
+    let opened = agent.and_then(|agent| match agent.status() {
+        Ok(status) if !status.unlocked => None,
+        Ok(status) => Some(status.open.map_or(now, |open| open.since)),
+        Err(_) => Some(now),
+    });
+    let kept = host_lock::update(paths, |kept| {
+        kept.command_since = match (opened, kept.command_since) {
+            // A second one, with nothing opened since the first.
+            (None, Some(since)) => Some(since),
+            _ => Some(now.max(opened.unwrap_or(0))),
+        };
+    });
+    Ok(LockedByCommand {
+        message: lock_keys_message(agent)?,
+        kept: kept.map(drop).map_err(|error| {
+            anyhow!(
+                "This host is locked, but `atem cred lock` couldn't be kept for after a restart: {error:#}"
+            )
+        }),
+    })
+}
+
 /// `atem cred …` (needs a pairing with Astation; the status is
 /// `atem status`). `unlock` runs in `atem runtime`, on its Astation link
 /// (`runtime/ops.rs`); `lock` stays local.
@@ -138,12 +174,13 @@ pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
         }
         CredCommands::Lock => {
             crate::auth::require_pairing("atem cred")?;
-            let message = blocking(|| lock_keys_message(running_agent().as_deref())).await?;
-            println!("{message}");
+            let paths = crate::profile::Sources::current()?.paths.cred;
+            let locked = blocking(move || lock_command(&paths, running_agent().as_deref())).await?;
+            println!("{}", locked.message);
             // The keys are wiped: the `credentials` sessions' key proxies
             // drop their credential too (designs/agent-auth.md §2).
             crate::runtime::cred_launch::tell_runtime_locked().await;
-            Ok(())
+            locked.kept
         }
     }
 }
@@ -245,6 +282,67 @@ mod tests {
             lock_keys_message(Some(agent.as_ref())).unwrap(),
             "Locked: the cred agent wiped this device's keys and stopped."
         );
+    }
+
+    #[test]
+    fn a_lock_by_command_is_kept_and_a_second_one_keeps_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _server, _) = sealed_device(dir.path(), "0a1b2c3d");
+        let before = crate::session_protocol::membership::host_now().wall_ms;
+        lock_command(&paths, None).unwrap().kept.unwrap();
+        let since = host_lock::load(&paths).command_since.unwrap();
+        assert!(since >= before);
+        host_lock::update(&paths, |kept| kept.command_since = Some(7)).unwrap();
+        let agent = agent(&paths);
+        lock_command(&paths, Some(agent.as_ref()))
+            .unwrap()
+            .kept
+            .unwrap();
+        assert_eq!(host_lock::load(&paths).command_since, Some(7));
+
+        // One after an unlock is the new lock; it locks too when it can't be
+        // kept, and says so.
+        let open = Unlocked(std::sync::atomic::AtomicBool::new(true));
+        lock_command(&paths, Some(&open)).unwrap().kept.unwrap();
+        assert!(host_lock::load(&paths).command_since.unwrap() >= since);
+        std::fs::remove_file(&paths.host_lock).unwrap();
+        std::fs::create_dir(&paths.host_lock).unwrap();
+        let open = Unlocked(std::sync::atomic::AtomicBool::new(true));
+        let locked = lock_command(&paths, Some(&open)).unwrap();
+        assert!(locked.message.starts_with("Locked"), "{}", locked.message);
+        let why = format!("{:#}", locked.kept.unwrap_err());
+        assert!(why.starts_with("This host is locked, but"), "{why}");
+        assert!(!open.status().unwrap().unlocked);
+    }
+
+    /// An agent that is open until it is told to lock.
+    struct Unlocked(std::sync::atomic::AtomicBool);
+
+    impl CredAgentApi for Unlocked {
+        fn call(
+            &self,
+            _: crate::memory::cred_agent::Request,
+        ) -> Result<crate::memory::cred_agent::Reply> {
+            bail!("only asked its status and to lock")
+        }
+
+        fn status(&self) -> Result<crate::memory::cred_agent::AgentStatus> {
+            Ok(crate::memory::cred_agent::AgentStatus {
+                unlocked: self.0.load(std::sync::atomic::Ordering::SeqCst),
+                open: None,
+                storage_kid: None,
+                custodian_held: false,
+                older_build: true,
+                build: String::new(),
+                creds: false,
+                custody: false,
+            })
+        }
+
+        fn lock_and_stop(&self) -> Result<bool> {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        }
     }
 
     #[test]

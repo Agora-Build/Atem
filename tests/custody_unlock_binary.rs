@@ -15,19 +15,30 @@
 //! (the debug host clock moved); a custodian promoted mid-unlock is hinted
 //! and asked; `forbidden` and `stale_target`; both paths at once, the
 //! first grant wins; a resend gets its first outcome; a frozen list, the
-//! link path only; the retry's two `unlock_id`s both resolved.
+//! link path only; the retry's two `unlock_id`s both resolved. And the
+//! host's lock state (session-v1 R9.17, designs/credentials.md "Unlock") as
+//! a manager's app reads it: `unlock_begin`; `host_lock`, in force over a
+//! restart and until a statement clears it; `atem cred lock`; the unlock an
+//! agent's own `atem cred get` opens for its session alone, and its denial.
 #![cfg(target_os = "linux")]
 mod support;
 
+use atem_client::credentials::Scope;
+use atem_client::credentials::verify::Device;
+use atem_client::custody::unlock::{Ask, AskedBy};
+use atem_client::membership::Action;
 use atem_client::push::UnlockReason;
+use atem_client::session::creds::{CREDS_FEATURE, CredCause, CredState, LockState};
 use atem_client::session::unlock::{AnswerBody, Denied, DeniedCode, HeldKid, UnlockPending};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
+use std::path::PathBuf;
+use support::cred_station::scenario::{Account, Books, put_value};
 use support::custodian::{Channel, Cli, Custodian, Link, locked_host, wall_ms};
-use support::custody::{HOST, OLD_KID};
+use support::custody::{ACCOUNT, HOST, OLD_KID, Rig};
 use support::r9::{Router, client_ms};
-use support::r9log::MAC;
+use support::r9log::{MAC, secret};
 
 const KEEPER: &str = "dev-keeper";
 const PHONE: &str = "dev-phone";
@@ -502,4 +513,358 @@ fn the_retrys_two_unlock_ids_are_both_resolved() {
         mac.answer(&mut router, &retry_id, &Custodian::refuse(DeniedCode::Time)),
         "ended"
     );
+}
+
+// ------------------------------------------------------- the lock state
+
+/// What a lock state says besides its state: cause, by, newest statement.
+fn why(cred: &CredState) -> (CredCause, Option<&str>, u64) {
+    (cred.cause, cred.by.as_deref(), cred.lock)
+}
+
+fn is(state: LockState) -> impl Fn(&CredState) -> bool {
+    move |cred| cred.state == state
+}
+
+/// The cred agent is gone, its keys with it: a lock stops it.
+fn agent_stops(rig: &Rig) {
+    let socket = support::profile::agent_sock(&rig.sandbox.run);
+    support::within("the cred agent to stop", || {
+        std::os::unix::net::UnixStream::connect(&socket).is_err()
+    });
+}
+
+/// `keeper`'s grant for the request it holds: the outcome.
+fn grant(rig: &Rig, router: &mut Router, keeper: &mut Channel, asked: &UnlockPending) -> String {
+    let copy = rig.station().custody_slot(HOST, KEEPER);
+    let body = keeper
+        .custodian
+        .answer(asked, copy.as_deref(), &rig.log, wall_ms());
+    keeper.answer(router, &asked.unlock_id, &body)
+}
+
+/// A manager's app opens the unlock itself (`unlock_begin`), gets the open
+/// one when it asks again, and grants it. Its lock statement then locks the
+/// host at once and keeps it locked: over a restart, and against a grant,
+/// until a newer statement clears it; an older one changes nothing.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn an_app_unlocks_the_host_and_locks_it_again() {
+    let mut rig = locked_host(vec![KEEPER], false);
+    {
+        let mut router = Router::on(&rig.astation, rig.link);
+        let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+        let features = &keeper.attached.welcome().features;
+        assert!(features.iter().any(|f| f == CREDS_FEATURE), "{features:?}");
+        keeper.cred_when(&mut router, is(LockState::Locked));
+        let asked = keeper.unlock_begin(&mut router).unwrap();
+        let person = Ask {
+            by: AskedBy::Person,
+            why: None,
+            machine: None,
+        };
+        assert_eq!(asked.ask, person);
+        let again = keeper.unlock_begin(&mut router).unwrap();
+        assert_eq!(again.unlock_id, asked.unlock_id, "the one that is open");
+        assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+        let open = keeper.cred_when(&mut router, is(LockState::Unlocked));
+        assert_eq!(why(&open), (CredCause::Grant, Some(KEEPER), 0));
+        assert_eq!(rig.custody_status()["unlocked"], true);
+        assert_eq!(
+            keeper.unlock_begin(&mut router).unwrap_err(),
+            "stale_target"
+        );
+
+        let lock = rig.log.host_lock(KEEPER, HOST, 2, (true, true));
+        assert_eq!(keeper.host_lock(&mut router, &lock), 2);
+        agent_stops(&rig);
+        let locked = keeper.cred.clone().unwrap();
+        assert_eq!(locked.state, LockState::Locked, "told before the answer");
+        assert_eq!(why(&locked), (CredCause::Manager, Some(KEEPER), 2));
+        let older = rig.log.host_lock(MAC, HOST, 1, (false, true));
+        assert_eq!(keeper.host_lock(&mut router, &older), 2);
+    }
+    rig.restart_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let locked = keeper.cred_when(&mut router, |cred| cred.lock == 2);
+    assert_eq!(locked.state, LockState::Locked);
+    assert_eq!(why(&locked), (CredCause::Manager, Some(KEEPER), 2));
+    let (status, _, _) = rig.sandbox.atem(&["status"]);
+    assert!(status.contains("(by dev-keeper)"), "{status}");
+
+    let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "refused");
+    let cleared = rig.log.host_lock(MAC, HOST, 3, (false, true));
+    assert_eq!(keeper.host_lock(&mut router, &cleared), 3);
+    let locked = keeper.cred_when(&mut router, |cred| cred.lock == 3);
+    assert_eq!(
+        locked.state,
+        LockState::Locked,
+        "it opens nothing by itself"
+    );
+    let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+    let open = keeper.cred_when(&mut router, is(LockState::Unlocked));
+    assert_eq!(why(&open), (CredCause::Grant, Some(KEEPER), 3));
+}
+
+/// `atem cred lock` locks at once, ends the unlock that is open, and its
+/// lock outlives a restart of the host (the runtime's and the cred
+/// agent's) until a grant.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_lock_by_command_lasts_until_a_grant() {
+    let mut rig = locked_host(vec![KEEPER], false);
+    let since = {
+        let mut router = Router::on(&rig.astation, rig.link);
+        let mut link = Link::default();
+        let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+        keeper.cred_when(&mut router, is(LockState::Locked));
+        let asked = keeper.unlock_begin(&mut router).unwrap();
+        assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+        keeper.cred_when(&mut router, is(LockState::Unlocked));
+        let (out, err, ok) = rig.sandbox.atem(&["cred", "lock"]);
+        assert!(ok, "{out}{err}");
+        agent_stops(&rig);
+        let locked = keeper.cred_when(&mut router, is(LockState::Locked));
+        assert_eq!(why(&locked), (CredCause::Command, None, 0));
+
+        // Locked again while an unlock is open: that unlock ends.
+        let asked = keeper.unlock_begin(&mut router).unwrap();
+        let (_, _, ok) = rig.sandbox.atem(&["cred", "lock"]);
+        assert!(ok);
+        assert_eq!(
+            link.resolved(&mut router, &rig, &asked.unlock_id),
+            UnlockReason::Expired,
+            "withdrawn"
+        );
+        assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "ended");
+        locked.since
+    };
+    rig.stop_runtime();
+    rig.stop_agent();
+    rig.start_agent();
+    rig.start_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let locked = keeper.cred_when(&mut router, |cred| cred.cause == CredCause::Command);
+    assert_eq!((locked.state, locked.since), (LockState::Locked, since));
+    let (status, _, _) = rig.sandbox.atem(&["status"]);
+    assert!(status.contains("(atem cred lock)"), "{status}");
+    let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+    keeper.cred_when(&mut router, is(LockState::Unlocked));
+}
+
+/// An agent's session that runs `atem cred get API_KEY` each time it is
+/// told, and ends when it is told.
+struct Agent {
+    _frontend: support::Frontend,
+    dir: PathBuf,
+    asked: usize,
+}
+
+impl Agent {
+    /// `first`: `hold_record`'s file: its first read runs at once, before
+    /// the runtime knows which process the agent is; removed a second later.
+    fn start(rig: &Rig, name: &str, first: Option<PathBuf>) -> Agent {
+        let dir = rig.sandbox.dir.path().join(format!("{name}-out"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let asked = usize::from(first.is_some());
+        let mut start = String::new();
+        if let Some(hold) = first {
+            std::fs::write(&hold, "").unwrap();
+            std::fs::write(dir.join("go-1"), "").unwrap();
+            start = format!("(sleep 1; rm '{}') &\n", hold.display());
+        }
+        let script = rig.sandbox.script(
+            name,
+            &format!(
+                "echo AGENT_READY
+{start}n=1
+while :; do
+  while [ ! -e \"$OUT/go-$n\" ]; do
+    [ -e \"$OUT/end\" ] && exit 0
+    sleep 0.05
+  done
+  \"$ATEM_BIN\" cred get API_KEY > \"$OUT/$n.out\" 2> \"$OUT/$n.err\" < /dev/null
+  echo $? > \"$OUT/code\"
+  mv \"$OUT/code\" \"$OUT/$n.code\"
+  n=$((n+1))
+done"
+            ),
+        );
+        let station = rig.sandbox.config().join("station.json");
+        let frontend = rig.sandbox.spawn(
+            &["agent", "launch", "claude"],
+            &rig.sandbox.home,
+            &[
+                ("CLAUDE_CLI_BIN", script.to_str().unwrap()),
+                ("ATEM_BIN", support::atem_bin().to_str().unwrap()),
+                ("OUT", dir.to_str().unwrap()),
+                ("ATEM_TEST_CRED_STATION", station.to_str().unwrap()),
+            ],
+        );
+        frontend.shows("AGENT_READY");
+        Agent {
+            _frontend: frontend,
+            dir,
+            asked,
+        }
+    }
+
+    fn read(&mut self) {
+        self.asked += 1;
+        std::fs::write(self.dir.join(format!("go-{}", self.asked)), "").unwrap();
+    }
+
+    /// The exit code, stdout and stderr of the last read.
+    fn got(&self) -> (String, String, String) {
+        let file = |what: &str| self.dir.join(format!("{}.{what}", self.asked));
+        support::within("the agent's `atem cred get`", || file("code").exists());
+        let text = |what| std::fs::read_to_string(file(what)).unwrap();
+        (text("code").trim().to_string(), text("out"), text("err"))
+    }
+
+    fn end(&self) {
+        std::fs::write(self.dir.join("end"), "").unwrap();
+    }
+}
+
+/// `API_KEY` for every host, as the Station answers this one.
+fn write_credentials(rig: &Rig) {
+    let trust = support::profile::CredPaths::in_dir(&rig.sandbox.config()).trust;
+    let trust: serde_json::Value = serde_json::from_slice(&std::fs::read(trust).unwrap()).unwrap();
+    let pinned = &trust["astations"][support::astation::ASTATION]["device_pub"];
+    let device = Device {
+        device_id: HOST.into(),
+        device_pub: STANDARD
+            .decode(pinned.as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    };
+    let manager = secret("custody astation");
+    let account = Account::for_list(rig.log.log.clone(), ACCOUNT, MAC, &manager, device);
+    let mut books = Books::new(account);
+    books.commit(vec![put_value(&Scope::Global, "API_KEY", "sk-1")]);
+    let station = rig.sandbox.config().join("station.json");
+    std::fs::write(station, books.doc().to_string()).unwrap();
+}
+
+/// On a locked host an agent's `atem cred get` asks for its session, even
+/// as the agent's first command, before its worker said which process it
+/// is. A grant opens the keys for that session alone: another session asks
+/// for its own, and once the owner denied it, asks no more; a command
+/// outside any session finds the host locked. The session's end locks them.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_CRED_STATION, ATEM_TEST_PTY_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_sessions_read_opens_the_keys_for_it_alone() {
+    let rig = locked_host(vec![KEEPER], false);
+    write_credentials(&rig);
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut link = Link::default();
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+
+    let first = Agent::start(&rig, "first", Some(rig.faults().join("hold_record")));
+    let hint = link.open_for(&mut router, &rig, KEEPER, &[]);
+    let first_id = hint.key().unlock_id.clone();
+    let asked = UnlockPending::from_data(&keeper.get(&mut router, &rig, &hint)).unwrap();
+    let AskedBy::Session { session_id } = asked.ask.by.clone() else {
+        panic!("{:?}", asked.ask)
+    };
+    assert_eq!(rig.sandbox.list()[0][0], session_id);
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+    let (code, out, err) = first.got();
+    assert_eq!((code.as_str(), out.as_str()), ("0", "sk-1"), "{err}");
+    let sessions = vec![session_id.clone()];
+    let open = keeper.cred_when(&mut router, is(LockState::Session { sessions }));
+    assert_eq!(why(&open), (CredCause::Grant, Some(KEEPER), 0));
+
+    let mut second = Agent::start(&rig, "second", None);
+    second.read();
+    let hint = link.open_for(&mut router, &rig, KEEPER, &[&first_id]);
+    let asked = UnlockPending::from_data(&keeper.get(&mut router, &rig, &hint)).unwrap();
+    assert!(
+        matches!(&asked.ask.by, AskedBy::Session { session_id: other } if *other != session_id),
+        "{:?}",
+        asked.ask
+    );
+    let second_id = asked.unlock_id.clone();
+    let denied = keeper.answer(&mut router, &second_id, &Custodian::deny(false));
+    assert_eq!(denied, "accepted");
+    let (code, out, err) = second.got();
+    assert_eq!((code.as_str(), out.as_str()), ("4", ""), "{err}");
+    second.read();
+    let (code, out, err) = second.got();
+    assert_eq!((code.as_str(), out.as_str()), ("4", ""), "{err}");
+    assert!(
+        err.contains("the owner denied an unlock for this session"),
+        "{err}"
+    );
+
+    let station = rig.sandbox.config().join("station.json");
+    let outside = std::process::Command::new(support::atem_bin())
+        .args(["cred", "get", "API_KEY"])
+        .env_clear()
+        .envs(rig.sandbox.env())
+        .env("ATEM_TEST_CRED_STATION", &station)
+        .current_dir(&rig.sandbox.home)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&outside.stderr);
+    assert_eq!(outside.status.code(), Some(4), "{err}");
+    assert!(err.contains("open for other sessions only"), "{err}");
+
+    first.end();
+    let locked = keeper.cred_when(&mut router, is(LockState::Locked));
+    assert_eq!(why(&locked), (CredCause::SessionEnd, None, 0));
+    second.end();
+}
+
+/// A host that reads its own removal in the device list locks, whatever
+/// unlocked it, then deletes its keys; `atem status`
+/// says why.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_removed_host_deletes_its_keys() {
+    let mut rig = locked_host(vec![KEEPER], false);
+    {
+        let mut router = Router::on(&rig.astation, rig.link);
+        let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+        keeper.cred_when(&mut router, is(LockState::Locked));
+        let asked = keeper.unlock_begin(&mut router).unwrap();
+        assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+        keeper.cred_when(&mut router, is(LockState::Unlocked));
+    }
+    let cred = support::profile::CredPaths::in_dir(&rig.sandbox.config());
+    assert!(cred.device_keys_sealed.exists());
+    let removal = Action::RemoveHost {
+        host_id: HOST.into(),
+    };
+    let removal = rig.log.append(MAC, removal);
+    let carried = rig.carry(vec![removal]);
+    assert!(carried.starts_with("Committed"), "{carried}");
+    support::within("the removed host's keys deleted", || {
+        !cred.device_keys_sealed.exists() && !cred.unlock_auth_key.exists()
+    });
+    agent_stops(&rig);
+    rig.serve_until("atem status saying why", |rig| {
+        let (status, _, _) = rig.sandbox.atem(&["status"]);
+        status.contains("(removed, or refused by the Station)")
+    });
 }

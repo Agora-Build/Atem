@@ -300,10 +300,12 @@ JSON lines, `{"v":1,"op":…,"request_id"?:…}`. Terminal bytes are base64.
 | `status` | client / runtime | read-only → `status {status}`: the link (`astation`, `transport` local/relay, `relay` label `<host> as <atem_id>`, `retrying`, `reauthenticating`), `list_pinned` (a device list is pinned and opened), `journal_halted`, `host_error`, `adopting`, `sessions` (each with its worker's `worker_build`); never a secret |
 | `caller` | client / runtime | which session the client runs in, by its verified process ancestry (every request judged by that waits while the client's agent is still being launched or adopted) → `caller {place?: {session, repo?, project?}, untold?}`: where its credentials are looked up from, or `untold`, why its repo and project can't be told yet; nothing in no session |
 | `restart` / `restarting` | client / runtime | the runtime exits after this pass so the client can start its own build, which adopts the workers; refused (`error`, "An Astation operation is running…") while an operation runs |
-| `astation_op` | client | `request_id`, `kind` (`pair`, `cred_unlock`), `options` (`owner_only`) |
+| `astation_op` | client | `request_id`, `kind` (`pair`, `cred_unlock`), `options` (`for_credential`: the unlock a credential read needs, for the agent session it runs in) |
 | `print` | runtime | `request_id`, `level` (info/warn/error), `text` |
 | `ask` / `answer` | runtime / client | `request_id`, `question_id`, `kind` (yes_no, text), `text` → `answer` `{request_id, question_id, value}`; `value` is `{"kind":"yes"}`, `{"kind":"no"}`, `{"kind":"text","text":…}`, or why there is none: `{"kind":"no_terminal","text":…}`, `{"kind":"unanswered","text":…}` |
-| `done` | runtime | `request_id`, `ok`, `error?`; a second `astation_op` while one runs gets `done` with `ok: false` ("another pairing or unlock is in progress") |
+| `done` | runtime | `request_id`, `ok`, `error?` |
+| `cred_lock` | client | `atem cred lock` locked the keys: the `credentials` sessions drop their credential and every open unlock ends → `notice` |
+| `host_lock` | client | `lock`: this host's newest lock statement, as a credential read got it from the Station → `notice` once it was judged (and the host locked, with `locked` set), or `error` |
 
 Backpressure: at most 256 KiB of unsent output per frontend; beyond that the
 runtime drops the stream and sends a fresh restore snapshot. When a session's
@@ -323,8 +325,12 @@ and writes through a UI trait (`print`, `ask`) instead of `println!` and
 `/dev/tty`; the CLI renders `print`, reads `ask` answers from `/dev/tty`, and
 exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
 
-- **One operation at a time.** `pair` and `cred_unlock` are serialized; a second request while one runs is refused ("another pairing or
-  unlock is in progress").
+- **What runs side by side.** A pairing runs alone: an operation asked
+  while it runs, or a pairing asked while another runs, is refused ("another
+  pairing or unlock is in progress"). One unlock runs for the whole host and
+  one for each agent session; a second request for the same joins the running
+  one, and an unlock ends when its last client leaves, unless a manager's app
+  began it (session-v1 R9.17).
 - **Reply routing.** While an operation is active, the handshake and key
   messages (`verifyKeys`, `deviceVerified`, `verifyAbort`, `unlockGrant`,
   `unlockDenied`, and pairing replies; the `storageKey*` messages are gone

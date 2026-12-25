@@ -3850,8 +3850,8 @@ proof's signature verifies under a host key the list held for that host
 id, the Station still answers `membership_fetch` on that link for 60
 seconds, up to and including the entry that removed the host and nothing
 newer, answers nothing else there, and then closes the link. The entries
-are a carriage like any other (R9.3). Atem's host doesn't use the window
-yet: on `unknown_host` it drops the link and retries (session-v1 R9.7b).
+are a carriage like any other (R9.3). Atem's host reads them on the
+refused link before it drops it (session-v1 R9.7b).
 
 **A host held at an unknown action** (projects.md §8: its device list
 stopped at an entry whose action this build doesn't know) proves its

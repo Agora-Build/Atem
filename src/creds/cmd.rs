@@ -29,6 +29,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use atem_client::account_key::SignedStatement;
 use atem_client::credentials::list::Entry;
 use atem_client::credentials::verify::Device;
 use atem_client::credentials::{NamesList, Reference, Scope};
@@ -238,6 +239,22 @@ fn station(
     HttpStation::new(&base, &local.device.device_id, &session)
         .map(|s| Box::new(s) as Box<dyn CredStation + Send>)
         .map_err(Failure::station)
+}
+
+/// This host's newest lock statement as the Station keeps it, if any
+/// (`GET device`): what the runtime asks each time its Station link comes
+/// up. Blocking.
+#[cfg_attr(test, allow(dead_code))]
+pub fn newest_lock() -> Result<Option<SignedStatement>, Failure> {
+    let src = crate::profile::Sources::current()
+        .map_err(|e| not_ready(format!("the atem config can't be read: {e:#}")))?;
+    let view = station(&src, &local(&src)?)?
+        .device()
+        .map_err(Failure::station)?;
+    view.lock
+        .as_ref()
+        .map(super::lock::statement_of)
+        .transpose()
 }
 
 /// The selected Station's origin and the pairing's session.
@@ -464,6 +481,13 @@ impl Lookups {
             off_runtime(move || {
                 let station = station(&src, &local)?;
                 let first = station.device().map_err(Failure::station)?;
+                // Locked by it, the host is found locked below.
+                super::lock::heed(
+                    &local.list,
+                    &local.device.device_id,
+                    &local.cred,
+                    first.lock.as_ref(),
+                )?;
                 Ok(Probed {
                     station,
                     first: std::sync::Mutex::new(Some(first)),

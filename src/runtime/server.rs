@@ -1892,12 +1892,28 @@ impl Server {
                     },
                 );
             }
+            // Answered once it was judged (`host_pass`).
+            ClientMsg::HostLock { lock } => {
+                let signed = crate::creds::lock::statement_of(&lock).map_err(|f| f.detail);
+                let given = match (signed, self.bridge.as_mut()) {
+                    (Ok(signed), Some(bridge)) => bridge.lock_statement(signed, id),
+                    (Ok(_), None) => Err("this runtime has no session host".into()),
+                    (Err(why), _) => Err(why),
+                };
+                if let Err(why) = given {
+                    self.error(id, why, "host_lock");
+                }
+            }
             ClientMsg::CredLock => {
-                let told = super::cred_launch::drop_all(&mut self.sessions);
+                let told = super::cred_launch::drop_all(
+                    &mut self.sessions,
+                    atem_client::session::agent_options::Refusal::CredLocked,
+                );
                 if told > 0 {
-                    eprintln!(
-                        "atem runtime: the keys were locked: {told} credentials session(s) dropped their credential"
-                    );
+                    eprintln!("atem runtime: {}", super::cred_launch::dropped(told));
+                }
+                if let Some(bridge) = self.bridge.as_mut() {
+                    bridge.locked_by_command();
                 }
                 self.send(
                     id,
@@ -1988,6 +2004,7 @@ impl Server {
             workspaces: self.bridge.as_ref().and_then(HostBridge::workspaces_status),
             custody: self.bridge.as_ref().and_then(HostBridge::custody_status),
             custody_progress: self.bridge.as_ref().and_then(HostBridge::custody_progress),
+            locked: self.bridge.as_ref().and_then(HostBridge::locked_status),
             keys: self.bridge.as_ref().and_then(HostBridge::keys_status),
             projects: self.bridge.as_ref().and_then(HostBridge::projects_status),
             host_config: self
@@ -2118,6 +2135,50 @@ impl Server {
         waiters.join(id, request_id, out);
     }
 
+    /// What the pass left of the lock state to the server: the reads whose
+    /// lock statement was judged, and the whole host's unlock a custodian
+    /// asked for, which goes on whoever waits for it.
+    fn lock_requests(&mut self) {
+        let Some(bridge) = self.bridge.as_mut() else {
+            return;
+        };
+        let (heeded, wanted) = (bridge.take_heeded(), bridge.take_unlock_wanted());
+        for (client, judged) in heeded {
+            match judged {
+                Ok(()) => self.send(
+                    client,
+                    &RuntimeMsg::Notice {
+                        text: crate::creds::lock::HEEDED.into(),
+                    },
+                ),
+                Err(why) => self.error(client, why, "host_lock"),
+            }
+        }
+        if !wanted {
+            return;
+        }
+        let op = Op::Unlock(Ask {
+            by: AskedBy::Person,
+            why: None,
+            machine: None,
+        });
+        if let Some(running) = self.ops.iter_mut().find(|running| running.op.serves(&op)) {
+            running.kept = true;
+        } else if self.op_blocked(&op) {
+            self.unlock_not_open();
+        } else {
+            eprintln!("atem runtime: atem cred unlock for a manager's app");
+            self.run_op(op, true);
+        }
+    }
+
+    /// No unlock of the whole host is open, nor will the one asked for be.
+    fn unlock_not_open(&mut self) {
+        if let Some(bridge) = self.bridge.as_mut() {
+            bridge.no_unlock();
+        }
+    }
+
     /// Whether `op` can't run beside the running ones: a pairing runs alone.
     fn op_blocked(&self, op: &Op) -> bool {
         self.ops
@@ -2193,8 +2254,12 @@ impl Server {
                     self.op_waiting.retain(|(waiting, _)| *waiting != op);
                     self.app.op_left();
                     let kind = ended.op.kind();
-                    if let Some(sid) = ended.op.session().filter(|_| denied) {
-                        self.denied_unlocks.insert(sid.to_string());
+                    match (&ended.op, ended.op.session()) {
+                        (Op::Unlock(_), None) => self.unlock_not_open(),
+                        (_, Some(sid)) if denied => {
+                            self.denied_unlocks.insert(sid.to_string());
+                        }
+                        _ => {}
                     }
                     eprintln!(
                         "atem runtime: {} {}",
@@ -2371,6 +2436,7 @@ impl Server {
                 }
             }
         }
+        self.lock_requests();
         // The `credentials` sessions' refreshes their workers asked for,
         // resolved off the async threads (`cred_launch`).
         if self

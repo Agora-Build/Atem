@@ -21,6 +21,7 @@ use crate::paths::CredPaths;
 use crate::profile::Sources;
 use crate::records::PairingRecord;
 use crate::runtime::client::Look;
+use crate::runtime::protocol::LockedStatus;
 
 /// `atem pair` on a profile that is paired and verified (after the status).
 pub const ALREADY_PAIRED: &str = "Already paired. Replace the pairing: atem unpair, then atem pair";
@@ -237,12 +238,84 @@ pub fn verification(keys: &CredPaths, astation_id: &str) -> Verification {
     }
 }
 
-/// The credentials line, and the notes printed after the block;
-/// `runtime_differs`: Atem's runtime is another build than this atem.
+/// Since when the keys are open, for whom and by whose grant; an agent of
+/// another build says none of it.
+fn open_text(status: &AgentStatus, when: impl Fn(u64) -> String) -> String {
+    let Some(open) = &status.open else {
+        return "unlocked".into();
+    };
+    let what = match &open.sessions {
+        None => "unlocked".to_string(),
+        Some(ids) => {
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            format!("locked, except for session {}", ids.join(", "))
+        }
+    };
+    let by = open.by.as_ref().map(|by| format!(", granted by {by}"));
+    format!(
+        "{what} since {}{}",
+        when(open.since),
+        by.unwrap_or_default()
+    )
+}
+
+/// The cause of a removed host's lock (`CredCause::Removed`).
+const REMOVED: &str = atem_client::session::creds::CredCause::Removed.as_str();
+
+/// The lock as the running runtime holds it.
+fn told_locked(runtime: &Look) -> Option<LockedStatus> {
+    match runtime {
+        Look::Running {
+            status: Some(status),
+            ..
+        } => status.locked.clone(),
+        _ => None,
+    }
+}
+
+/// Since when and why the keys are locked, as the running runtime holds it,
+/// else as the lock that outlives a restart says; plain `locked` with
+/// neither.
+fn locked_text(keys: &CredPaths, runtime: &Look, when: impl Fn(u64) -> String) -> String {
+    use crate::memory::host_lock::{self, InForce};
+    use atem_client::session::creds::CredCause;
+    let kept = || {
+        Some(match host_lock::load(keys).in_force()? {
+            InForce::Command { since } => LockedStatus {
+                since,
+                cause: CredCause::Command.as_str().into(),
+                by: None,
+            },
+            InForce::Manager { since, by } => LockedStatus {
+                since,
+                cause: CredCause::Manager.as_str().into(),
+                by: Some(by),
+            },
+        })
+    };
+    let Some(locked) = told_locked(runtime).or_else(kept) else {
+        return "locked".into();
+    };
+    let why = match CredCause::of_str(&locked.cause) {
+        Some(CredCause::Start) => "Atem's runtime started".to_string(),
+        Some(CredCause::Command) => "atem cred lock".into(),
+        Some(CredCause::Manager) => format!("by {}", locked.by.as_deref().unwrap_or("a manager")),
+        Some(CredCause::SessionEnd) => "the session it was unlocked for ended".into(),
+        Some(CredCause::Removed) => "removed, or refused by the Station".into(),
+        _ => locked.cause.clone(),
+    };
+    format!("locked since {} ({why})", when(locked.since))
+}
+
+/// The credentials line: this host's lock state, since when and why; and
+/// the notes printed after the block. `runtime_differs`: Atem's runtime is
+/// another build than this atem.
 fn credentials_line(
     keys: &CredPaths,
     agent: Option<&Result<AgentStatus, String>>,
+    runtime: &Look,
     runtime_differs: bool,
+    when: impl Fn(u64) -> String,
 ) -> (Line, Vec<String>) {
     let status = match agent {
         None => None,
@@ -273,9 +346,14 @@ fn credentials_line(
                 && !status.older_build
                 && !before_custody =>
         {
-            "unlocked (storage key not yet held by custodians)"
+            let open = open_text(status, when);
+            format!("{open} (storage key not yet held by custodians)")
         }
-        Some(status) if status.unlocked => "unlocked",
+        Some(status) if status.unlocked => open_text(status, when),
+        // It deleted its keys: their files aren't missing.
+        _ if told_locked(runtime).is_some_and(|locked| locked.cause == REMOVED) => {
+            locked_text(keys, runtime, when)
+        }
         _ => {
             let problem = TrustStore::load_from(&keys.trust)
                 .ok()
@@ -291,9 +369,9 @@ fn credentials_line(
             }
             if crate::memory::verification::has_device_keys(keys) {
                 // No running agent holds them unlocked: locked.
-                "locked"
+                locked_text(keys, runtime, when)
             } else {
-                "not set up"
+                "not set up".into()
             }
         }
     };
@@ -482,7 +560,13 @@ fn gather_report(
     let (pairing_line, verification_line) = pairing_lines(src, paired.as_ref());
     let runtime_differs = matches!(runtime, Look::Running { welcome, .. }
         if welcome.build != crate::memory::cred_agent::build_id());
-    let (credentials, notes) = credentials_line(&src.paths.cred, agent, runtime_differs);
+    let (credentials, notes) = credentials_line(
+        &src.paths.cred,
+        agent,
+        runtime,
+        runtime_differs,
+        local_datetime,
+    );
     let (authorization, relay, local_agents) = runtime_lines(runtime);
     let device_list = match runtime {
         Look::Running { .. } => device_list_line(runtime, local_datetime),
@@ -1277,6 +1361,7 @@ pub(crate) mod tests {
         unlocked: bool,
         custodian_held: bool,
         build: String,
+        open: Option<crate::memory::cred_agent::Opening>,
     }
 
     impl StubAgent {
@@ -1285,6 +1370,7 @@ pub(crate) mod tests {
                 unlocked,
                 custodian_held: true,
                 build: crate::memory::cred_agent::build_id().to_string(),
+                open: None,
             }
         }
     }
@@ -1294,7 +1380,7 @@ pub(crate) mod tests {
             match request {
                 Request::Status => Ok(Reply::Status {
                     unlocked: self.unlocked,
-                    open: None,
+                    open: self.open.clone(),
                     storage_kid: Some("0a1b2c3d".into()),
                     custodian_held: self.custodian_held,
                     build: self.build.clone(),
@@ -2012,6 +2098,88 @@ pub(crate) mod tests {
         );
     }
 
+    /// designs/credentials.md "Lock states": since when and why, from the
+    /// agent while the keys are open, else from the running runtime, else
+    /// from the lock that outlives a restart.
+    #[test]
+    fn the_lock_state_says_since_when_and_why() {
+        use crate::memory::cred_agent::Opening;
+        let dir = tempfile::tempdir().unwrap();
+        write_paired(dir.path(), ASTATION);
+        write_trust(dir.path(), Some(ASTATION), None);
+        write_device_keys(dir.path());
+        let src = Sources::in_dir(dir.path());
+        let cred = &src.paths.cred;
+        let at = |ms: u64| ms.to_string();
+        let line = |agent: Option<&StubAgent>, runtime: &Look| {
+            let agent = agent.map(|agent| agent.status().map_err(|e| e.to_string()));
+            let line = credentials_line(cred, agent.as_ref(), runtime, false, at);
+            line.0.value
+        };
+        let open = |sessions: Option<&[&str]>, by: Option<&str>| StubAgent {
+            open: Some(Opening {
+                since: 70,
+                by: by.map(str::to_string),
+                sessions: sessions.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
+            }),
+            ..StubAgent::new(true)
+        };
+        assert_eq!(
+            line(Some(&open(None, Some("dev-mac"))), &Look::NotRunning),
+            "unlocked since 70, granted by dev-mac"
+        );
+        let paired_now = StubAgent {
+            custodian_held: false,
+            ..open(None, None)
+        };
+        assert_eq!(
+            line(Some(&paired_now), &Look::NotRunning),
+            "unlocked since 70 (storage key not yet held by custodians)"
+        );
+        assert_eq!(
+            line(
+                Some(&open(Some(&["ses-1", "ses-2"]), Some("dev-phone"))),
+                &Look::NotRunning
+            ),
+            "locked, except for session ses-1, ses-2 since 70, granted by dev-phone"
+        );
+
+        let runtime = |cause: &str, by: Option<&str>| {
+            running(RuntimeStatus {
+                locked: Some(LockedStatus {
+                    since: 90,
+                    cause: cause.into(),
+                    by: by.map(str::to_string),
+                }),
+                ..RuntimeStatus::default()
+            })
+        };
+        assert_eq!(
+            line(None, &runtime("start", None)),
+            "locked since 90 (Atem's runtime started)"
+        );
+        assert_eq!(
+            line(None, &runtime("manager", Some("dev-phone"))),
+            "locked since 90 (by dev-phone)"
+        );
+        assert_eq!(line(None, &Look::NotRunning), "locked");
+        let by_command = |kept: &mut crate::memory::host_lock::KeptLock| {
+            kept.command_since = Some(80);
+        };
+        crate::memory::host_lock::update(cred, by_command).unwrap();
+        assert_eq!(
+            line(Some(&StubAgent::new(false)), &Look::NotRunning),
+            "locked since 80 (atem cred lock)"
+        );
+        // A removed host deleted its key files.
+        std::fs::remove_file(&cred.device_keys).unwrap();
+        assert!(line(None, &runtime("start", None)).starts_with("broken"));
+        assert_eq!(
+            line(None, &runtime("removed", None)),
+            "locked since 90 (removed, or refused by the Station)"
+        );
+    }
+
     /// Astation's 6b: `atem unpair`, then `atem pair` with the same
     /// Astation. The old verification stays in `cred/state.json` until the
     /// new ceremony's pin, so until then the Verification line says the
@@ -2666,7 +2834,7 @@ pub(crate) mod tests {
             "{:?}",
             broken.notes
         );
-        std::fs::remove_file(&cred.device_keys_sealed).unwrap();
+        std::fs::remove_file(&cred.device_keys).unwrap();
         write_device_keys(dir.path());
         // Since the cutover a pairing starts its custody state: custody
         // pending until its first rotation (the plain keys on disk).

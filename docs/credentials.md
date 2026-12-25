@@ -93,7 +93,10 @@ atem cred unlock
 atem status
 ```
 
-Lock wipes keys from memory and stops the agent. Unlock starts the current
+Lock wipes keys from memory and stops the agent. The host then stays locked,
+also after a restart, until you approve an unlock. A manager's app can lock it
+too, for one that is offline as soon as it is back. `atem status` says since
+when it is locked and why. Unlock starts the current
 agent and requests a custodian's fresh approval. An older locked agent is replaced
 automatically; an older unlocked agent is retained until you perform these
 steps. A host paired before unlock custody doesn't do
@@ -170,7 +173,7 @@ code says what happened:
 | 1 | Anything else: the Station can't be reached or refuses, a service has no default here, the repos of one of this host's projects aren't read yet, Atem's runtime can't be started |
 | 2 | `No such credential`: not in the account's list |
 | 3 | `No access here`: it is for other repos, projects or hosts (named), or a scope on the way to it has a key this host hasn't been given |
-| 4 | `Locked`: from a terminal outside an agent session it asks for the unlock first |
+| 4 | `Locked`: it asked for the unlock and got none. An agent session asks for itself alone, and not again once you denied it; a script outside a session doesn't ask |
 | 5 | `Not paired`: or not verified, or no usable device list |
 | 6 | A check of what the Station sent failed |
 

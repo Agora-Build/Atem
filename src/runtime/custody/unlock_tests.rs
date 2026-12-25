@@ -878,9 +878,10 @@ fn the_host_withdraws_its_unlocks() {
         ask(Some("ses-1")),
         rig.request(U2, "5c6d7e8f"),
     );
-    rig.unlocks.withdraw(Some("ses-2"), "the session ended");
+    let of = |sid: &'static str| move |session: Option<&str>| session == Some(sid);
+    rig.unlocks.withdraw(of("ses-2"), "the session ended");
     assert_eq!(rig.unlocks.open_runs(), 2, "another session's");
-    rig.unlocks.withdraw(Some("ses-1"), "the session ended");
+    rig.unlocks.withdraw(of("ses-1"), "the session ended");
     assert_eq!(
         rig.unlocks.outcome(one),
         Some(Outcome::Withdrawn("the session ended"))
@@ -896,7 +897,7 @@ fn the_host_withdraws_its_unlocks() {
     assert!(rig.unlocks.take_lock_due());
     assert!(!rig.unlocks.take_lock_due());
 
-    rig.unlocks.withdraw(None, "this host was locked");
+    rig.unlocks.withdraw(|_| true, "this host was locked");
     assert_eq!(
         rig.unlocks.outcome(host),
         Some(Outcome::Withdrawn("this host was locked"))

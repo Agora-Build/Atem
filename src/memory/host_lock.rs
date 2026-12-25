@@ -32,6 +32,14 @@ pub enum InForce {
     Manager { since: u64, by: String },
 }
 
+impl InForce {
+    pub fn since(&self) -> u64 {
+        match self {
+            InForce::Command { since } | InForce::Manager { since, .. } => *since,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeptLock {
     /// The newest statement applied.
@@ -67,17 +75,21 @@ impl KeptLock {
             .map(|applied| applied.statement.signer.as_str())
     }
 
+    /// The lock of the newest statement, while it has `locked` set.
+    pub fn by_manager(&self) -> Option<InForce> {
+        let applied = self.applied.as_ref()?;
+        Some(InForce::Manager {
+            since: applied.at,
+            by: self.locked_by()?.to_string(),
+        })
+    }
+
     /// The lock that outlives a restart. One by command stays by command
     /// when a manager's app signs a statement for it.
     pub fn in_force(&self) -> Option<InForce> {
-        if let Some(since) = self.command_since {
-            return Some(InForce::Command { since });
-        }
-        let applied = self.applied.as_ref()?;
-        applied.statement.locked.then(|| InForce::Manager {
-            since: applied.at,
-            by: applied.statement.signer.clone(),
-        })
+        self.command_since
+            .map(|since| InForce::Command { since })
+            .or_else(|| self.by_manager())
     }
 
     fn parse(raw: &[u8]) -> Result<KeptLock> {

@@ -26,6 +26,7 @@ pub mod custody_grant;
 pub mod custody_unlock;
 pub mod cred_keys;
 pub mod host_lock;
+pub mod removed_host;
 pub mod account_keys;
 pub mod retired_kids;
 pub mod project_names;
