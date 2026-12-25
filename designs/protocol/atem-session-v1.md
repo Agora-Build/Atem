@@ -6524,8 +6524,8 @@ check (`Need::Unlock`), `unsupported_version`, `invalid_request`, `forbidden`
 `unlocked`). The client core sends none of them to a host that doesn't list the
 feature, and takes only the answer to what it asked. `unlock_begin`'s
 `unlock_pending` echoes its `id` in `re`, and its request must read and name the
-channel's host, as `unlock_get`'s must (R9.15). The host's lock state is no request's answer: it is the welcome's `cred`, sent to
-native members only, and `cred_changed{id, cred}` to each attached one when it
+channel's host, as `unlock_get`'s must (R9.15). The host's lock state is no
+request's answer: it is the welcome's `cred`, sent to native members only, and `cred_changed{id, cred}` to each attached one when it
 changes. A `cred` is at most
 16 KiB of `jcs`. Built in the shared core
 (`atem_client::session::creds`, `connect::Attached::send_cred_requests`,

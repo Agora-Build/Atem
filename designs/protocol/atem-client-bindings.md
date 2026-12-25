@@ -1558,17 +1558,17 @@ and reads nothing under it, and no Atem label equals either.
 `ClientConnection::send_unlock_get(unlock_id, hinted, now)` (WASM
 `sendUnlockGet`) with the hint's `UnlockPlain{request_hash}` (an
 `unlock_pending` whose request isn't the hinted one fails `on_frame`
-`malformed` and closes the channel: show the owner nothing; so does one, for
-`send_unlock_begin` too, whose request doesn't read or names another host than
-the channel's) and
+`malformed` and closes the channel: show the owner nothing) and
 `send_unlock_answer(unlock_id, body, now)` with an `UnlockAnswerBody`:
 `Grant{grant}` or `Denied{denied: UnlockDenied{code, reason, revoked?,
 held?}}` (`unlock_denied(code, reason)` checks a reason; "Deny and revoke"
 is `OwnerDenied` with `revoked: true`, then the manager commits
 `remove_host`); both refused (`Request` "host feature not available",
 nothing sealed) without `host.unlock`, and a hand-built `unlock_get`
-through `send_json` is refused. Their answers arrive as `session`
-`Family` events: `unlock_pending_read(message_json)` →
+through `send_json` is refused. The answer to `send_unlock_get` or
+`send_unlock_begin` also fails `on_frame` `malformed` when its request
+doesn't read or names another host than the channel's. Their answers arrive as
+`session` `Family` events: `unlock_pending_read(message_json)` →
 `UnlockPendingInfo{id, re, unlock_id, request, signature, request_hash,
 ask}` (`ask` below; `unlock_pending_matches(pending, hinted)`), `unlock_result_read` →
 `UnlockResultInfo{id, re, unlock_id, outcome}` (`Accepted`, `Recorded`,
