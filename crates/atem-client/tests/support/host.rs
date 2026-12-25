@@ -177,6 +177,15 @@ impl StandInKeys {
     }
 }
 
+/// The `ask` of the stand-in host's unlocks.
+pub fn asked_by_a_person() -> atem_client::custody::unlock::Ask {
+    atem_client::custody::unlock::Ask {
+        by: atem_client::custody::unlock::AskedBy::Person,
+        why: None,
+        machine: None,
+    }
+}
+
 /// An unlock the stand-in host asks its custodians about: the request's
 /// bytes and signature, and whether it is still open.
 #[derive(Debug, Clone)]
@@ -1029,6 +1038,7 @@ impl HostConn {
                             &get.unlock_id,
                             &unlock.request,
                             &unlock.signature,
+                            asked_by_a_person(),
                         )
                         .unwrap();
                         if let Some(rewrite) = core.unlock_pending_override {
@@ -1146,6 +1156,7 @@ impl HostConn {
                                 unlock_id,
                                 &unlock.request,
                                 &unlock.signature,
+                                asked_by_a_person(),
                             )
                             .unwrap()
                             .to_json(),

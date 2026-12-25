@@ -9,6 +9,7 @@ use super::*;
 use crate::session_protocol::membership::r9log::{self, MAC, enc};
 use atem_client::SignedObject;
 use atem_client::connect::{Event as CEvent, Identity};
+use atem_client::custody::unlock::{Ask, AskedBy};
 use atem_client::encoding::Hash32;
 use atem_client::push::{
     self as cpush, Identity as PushIdentity, UnlockHint, UnlockHintState, UnlockPlain,
@@ -210,7 +211,12 @@ fn a_custodians_ops_reach_the_runtime_and_its_answers_reach_the_custodian() {
         (get.id.as_str(), get.unlock_id.as_str()),
         (get_id.as_str(), U1)
     );
-    let pending = UnlockPending::new(&get.id, U1, STATEMENT, &[9; 64]).unwrap();
+    let ask = Ask {
+        by: AskedBy::Person,
+        why: None,
+        machine: None,
+    };
+    let pending = UnlockPending::new(&get.id, U1, STATEMENT, &[9; 64], ask).unwrap();
     rig.engine.unlock_reply(
         &calls[0].attachment,
         pending.to_json().to_string().as_bytes(),

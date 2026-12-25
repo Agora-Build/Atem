@@ -1375,7 +1375,9 @@ fn vec_unlocks(now: u64) -> [VecUnlock; 3] {
 /// from the file's other fields, whose bytes never move): every value from
 /// the crate's own builders, ephemerals derived from labels, ids fixed.
 fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
-    use atem_client::custody::unlock::{DeniedCode, GrantWire, HeldKid};
+    use atem_client::custody::unlock::{
+        Ask, AskedBy, DeniedCode, GrantWire, HeldKid, MachineProof,
+    };
     use atem_client::session::unlock::{
         AnswerBody, Denied, UnlockError, UnlockOutcome, UnlockPending, UnlockResult, unlock_answer,
         unlock_get,
@@ -1865,6 +1867,11 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         unlock_id: UNLOCK_ID.into(),
         request: statement.clone(),
         signature,
+        ask: Ask {
+            by: AskedBy::Person,
+            why: None,
+            machine: None,
+        },
     }
     .to_json();
     op_case("unlock_pending", "unlock_pending", true, pending.clone());
@@ -1874,6 +1881,13 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         unlock_id: UNLOCK_ID.into(),
         request: vec![0x61; 1024],
         signature,
+        ask: Ask {
+            by: AskedBy::Session {
+                session_id: "ses-abcdefgh2345".into(),
+            },
+            why: Some("A session needs FISH_AUDIO_DEMO_KEY".into()),
+            machine: Some(MachineProof::Tpm2 { sig: [0x5a; 64] }),
+        },
     }
     .to_json();
     op_case(
@@ -1911,6 +1925,14 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         (
             "unlock_pending_needs_a_signature",
             edited(&pending, &|m| drop_key(m, "signature")),
+        ),
+        (
+            "unlock_pending_needs_an_ask",
+            edited(&pending, &|m| drop_key(m, "ask")),
+        ),
+        (
+            "unlock_pending_ask_of_a_session_needs_its_id",
+            edited(&pending, &|m| m["data"]["ask"] = json!({"by": "session"})),
         ),
         (
             "unlock_pending_request_id",

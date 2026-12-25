@@ -243,6 +243,9 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         // A host's unlock request, by its unlock-auth key: the host's own
         // signing (the cred agent's key), never an app's; over fields.
         SignLabel::UnlockRequest => (SigningPurpose::HostSigning, None),
+        // A host's machine proof for one unlock request, by the machine's
+        // hardware key: the host's own signing too; over fields.
+        SignLabel::MachineProof => (SigningPurpose::HostSigning, None),
         // A control record (delegated host-work I.5.3), by its signer.
         SignLabel::HostWorkControl => {
             let body = body();
@@ -847,8 +850,8 @@ mod tests {
     /// custodian's grant has its own purpose, `UnlockGrant`, which asks a
     /// fresh confirmation every time ("A custodian's checks of an unlock
     /// request"; its `body_json` comes from `UnlockGrantRequest`, which
-    /// knows the confirmations); a host's request is the host's own
-    /// signing, never an app's.
+    /// knows the confirmations); a host's request, and its machine proof,
+    /// are the host's own signing, never an app's.
     #[test]
     fn the_unlock_statements_name_their_purposes() {
         let grant = SigningInput::fields(SignLabel::UnlockGrantV2, &[b"acct-1", b"dev-mac"]);
@@ -863,12 +866,17 @@ mod tests {
         assert!(request.purpose.needs_fresh_confirmation());
         assert_eq!(request.label, "atem-unlock-grant-v2");
         assert_eq!(request.body_json, None);
-        let unlock = SigningInput::fields(SignLabel::UnlockRequest, &[b"acct-1", b"host-a"]);
-        let request = sign_request(&KeyId::new("k"), &unlock);
-        assert_eq!(request.purpose, SigningPurpose::HostSigning);
-        assert!(!request.fresh_confirmation);
-        assert_eq!(request.label, "atem-unlock-request-v1");
-        assert_eq!(request.body_json, None);
+        for (label, text) in [
+            (SignLabel::UnlockRequest, "atem-unlock-request-v1"),
+            (SignLabel::MachineProof, "atem-machine-proof-v1"),
+        ] {
+            let unlock = SigningInput::fields(label, &[b"acct-1", b"host-a"]);
+            let request = sign_request(&KeyId::new("k"), &unlock);
+            assert_eq!(request.purpose, SigningPurpose::HostSigning);
+            assert!(!request.fresh_confirmation);
+            assert_eq!(request.label, text);
+            assert_eq!(request.body_json, None);
+        }
     }
 
     /// K rotation v2's statements (e2e-encryption.md "K rotation v2

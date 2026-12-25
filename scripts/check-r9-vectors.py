@@ -3683,14 +3683,37 @@ def unlock_denied_ok(d):
     return True
 
 
+def unlock_ask_ok(ask):
+    """An unlock's ask {by, session_id?, why?, machine?}
+    (designs/credentials.md "Unlock"): session_id exactly with `session`,
+    why a service text, machine {kind, sig} of 64 bytes in standard base64 or
+    {kind: "fingerprint", value} of 64 lowercase hex."""
+    if not isinstance(ask, dict) or not set(ask) <= {"by", "session_id", "why", "machine"}:
+        return False
+    if ask.get("by") not in ("auto", "person", "session") or ("session_id" in ask) != (ask["by"] == "session"):
+        return False
+    if "session_id" in ask and not (isinstance(ask["session_id"], str) and re.fullmatch(ENTRY_SESSION, ask["session_id"])):
+        return False
+    if "why" in ask and not service_text_ok(ask["why"]):
+        return False
+    if "machine" in ask:
+        m = ask["machine"]
+        if not isinstance(m, dict):
+            return False
+        if m.get("kind") in ("secure_enclave", "tpm2"):
+            return set(m) == {"kind", "sig"} and len(std_b64(m["sig"], 64) or b"") == 64
+        return m.get("kind") == "fingerprint" and set(m) == {"kind", "value"} and isinstance(m["value"], str) and re.fullmatch(r"[0-9a-f]{64}", m["value"]) is not None
+    return True
+
+
 def unlock_op_ok(op, message):
     """Whether the reader of `op` takes `message`."""
     if op == "unlock_get":
         d = unlock_data(message, op, ["id", "unlock_id"])
         return d is not None and _uuid4(d["id"]) and _uuid4(d["unlock_id"])
     if op == "unlock_pending":
-        d = unlock_data(message, op, ["id", "re", "unlock_id", "request", "signature"])
-        if d is None or not all(_uuid4(d[k]) for k in ("id", "re", "unlock_id")):
+        d = unlock_data(message, op, ["id", "re", "unlock_id", "request", "signature", "ask"])
+        if d is None or not all(_uuid4(d[k]) for k in ("id", "re", "unlock_id")) or not unlock_ask_ok(d["ask"]):
             return False
         request, signature = std_b64(d["request"], 1024), std_b64(d["signature"], 64)
         return request is not None and len(request) >= 1 and signature is not None and len(signature) == 64

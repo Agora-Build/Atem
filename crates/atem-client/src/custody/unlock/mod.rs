@@ -6,6 +6,9 @@
 //! - [`request`]: `atem-unlock-request-v1` (step 2a's, unchanged), its
 //!   strict reader, [`request_hash`] and the seal's [`unlock_info`]
 //!   (`atem-unlock-info-v1`);
+//! - [`ask`]: what an unlock says about itself ([`Ask`]: who asks, for
+//!   which session, why) with the machine proof ([`MachineProof`]) and a
+//!   custodian's check of it ([`verify_machine_proof`]);
 //! - [`check`]: a custodian's checks of a request, 1 to 7 in the design's
 //!   order ([`check_request`]), its [`DeniedCode`]s and the [`Verdict`]
 //!   with the confirmations the owner gives; a custodian on a frozen list
@@ -25,12 +28,16 @@
 //!
 //! Every Atem reading here, for Astation's agreement, is marked where it is
 //! made.
+pub mod ask;
 pub mod check;
 pub mod grant;
 pub mod request;
 pub mod run;
 pub mod window;
 
+pub use ask::{
+    Ask, AskedBy, MachineProof, MachineRefusal, machine_proof_input, verify_machine_proof,
+};
 pub use check::{
     CheckedRequest, Confirmation, DeniedCode, HeldKid, Mode, REQUEST_WINDOW_MS, RequestRefusal,
     Verdict, check_request,
