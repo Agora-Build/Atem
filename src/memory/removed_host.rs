@@ -1,41 +1,23 @@
 //! What a host its account removed deletes (designs/credentials.md "A
 //! removed host"): once it verified its own `remove_host` and its cred
 //! agent holds no key any more. A pairing afterwards starts from fresh keys.
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::memory::trust::TrustStore;
+use crate::memory::verification::wipe_file;
 use crate::paths::CredPaths;
 
-/// Deletes this host's device keys, its copy of the list of names and its
-/// defaults, and its channel key. Nothing left to delete is no error: it
-/// runs once more each time the runtime starts.
+/// Deletes this host's device keys, those of earlier pairings too
+/// (`<name>.retired-<stamp>`), its copy of the list of names, its defaults
+/// and its channel key. Nothing left to delete is no error: it runs once
+/// more each time the runtime starts.
 pub fn delete(paths: &CredPaths) -> Result<()> {
     let lock = TrustStore::lock(&paths.trust)?;
-    let swap = &paths.device_keys_swap;
-    let mut files = vec![
-        paths.device_keys.clone(),
-        paths.device_keys_sealed.clone(),
-        paths.device_keys_next.clone(),
-        paths.device_keys_prev.clone(),
-        paths.unlock_auth_key.clone(),
-        swap.clone(),
-    ];
-    // Files an unlock's swap set aside (`device_keys.sealed.swap.kept-<ms>`).
-    if let (Some(dir), Some(name)) = (swap.parent(), swap.file_name().and_then(|n| n.to_str())) {
-        let kept = format!("{name}.kept-");
-        files.extend(
-            std::fs::read_dir(dir)?
-                .flatten()
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with(&kept))
-                .map(|entry| entry.path()),
-        );
-    }
-    for path in files {
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error).with_context(|| format!("{} can't be removed", path.display()));
-            }
-            _ => {}
+    for entry in std::fs::read_dir(&paths.dir)?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("device_keys") || name.starts_with("unlock_auth_key") {
+            wipe_file(&entry.path())?;
         }
     }
     crate::creds::names::forget(paths)?;
@@ -60,7 +42,9 @@ mod tests {
             "device_keys.sealed.prev",
             "device_keys.sealed.swap",
             "device_keys.sealed.swap.kept-17",
+            "device_keys.sealed.retired-1700000000",
             "unlock_auth_key",
+            "unlock_auth_key.retired-1700000000",
             "cred_names.json",
             "cred_defaults.json",
             "../pairing/host_channel_key",

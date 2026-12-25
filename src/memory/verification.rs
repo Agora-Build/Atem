@@ -846,7 +846,7 @@ fn sealed_kids_on_disk(paths: &CredPaths) -> std::collections::BTreeSet<String> 
 
 /// Overwrites `path` with zeros (its length, synced), then removes it and
 /// syncs its directory: a file holding keys in plain.
-fn wipe_file(path: &std::path::Path) -> Result<()> {
+pub(crate) fn wipe_file(path: &std::path::Path) -> Result<()> {
     use std::io::Write;
     let length = std::fs::symlink_metadata(path)?.len();
     {
