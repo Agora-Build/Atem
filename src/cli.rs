@@ -1334,6 +1334,9 @@ fn unpair_profile(
     if let Err(error) = crate::creds::names::forget(&src.paths.cred) {
         notices.push(format!("Couldn't remove what this host kept of credentials' names: {error:#}"));
     }
+    if let Err(error) = crate::memory::host_lock::forget(&src.paths.cred) {
+        notices.push(format!("Couldn't remove this host's lock: {error:#}"));
+    }
     match crate::memory::verification::set_aside_revoked_keys(&src.paths.cred, agent) {
         Ok(Some(notice)) => notices.push(notice),
         Ok(None) => {}
@@ -2620,6 +2623,7 @@ mod tests {
                 match request {
                     Request::Status => Ok(Reply::Status {
                         unlocked: true,
+                        open: None,
                         storage_kid: Some("0a1b2c3d".into()),
                         custodian_held: true,
                         build: crate::memory::cred_agent::build_id().to_string(),

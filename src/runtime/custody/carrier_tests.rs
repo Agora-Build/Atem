@@ -11,7 +11,7 @@ use crate::memory::device_keys::UnlockAuthKey;
 use crate::memory::fake_astation::{FakeCustodian, FakeKeyServer, custodian_list, sealed_device};
 use crate::memory::statements::SignedWire;
 use crate::paths::CredPaths;
-use crate::runtime::custody::unlock::{Event, Outcome, RunId, TTL_MS};
+use crate::runtime::custody::unlock::{Event, Outcome, RunId, TTL_MS, ask};
 use atem_client::custody::unlock::{DeniedCode, GrantWire};
 use atem_client::session::unlock::{Denied, UnlockGet};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -114,7 +114,7 @@ impl Rig {
 
     /// The agent's challenge, signed: one request of the unlock.
     fn request(&self, unlock_id: &str) -> (SignedWire, crate::runtime::custody::unlock::Request) {
-        let (challenge, _) = self.gate.custody_unlock_begin(None).unwrap();
+        let (challenge, _) = self.gate.custody_unlock_begin(None, None).unwrap();
         let unlock_auth = UnlockAuthKey::load_from(&self.paths.unlock_auth_key)
             .unwrap()
             .unwrap();
@@ -136,7 +136,10 @@ impl Rig {
     /// A run of one request: its signed wire.
     fn start(&mut self, unlock_id: &str) -> (RunId, SignedWire) {
         let (wire, request) = self.request(unlock_id);
-        let id = self.carrier.unlocks.start(self.gate.clone(), request);
+        let id = self
+            .carrier
+            .unlocks
+            .start(self.gate.clone(), ask(None), request);
         (id, wire)
     }
 
@@ -225,7 +228,7 @@ fn unlock_get_hands_out_the_open_request() {
         data(&rig.call(CUSTODIAN, get(U2)).unwrap())["code"],
         "stale_target"
     );
-    rig.carrier.unlocks.cancel(id);
+    rig.carrier.unlocks.leave(id);
     assert_eq!(
         data(&rig.call(CUSTODIAN, get(U1)).unwrap())["code"],
         "stale_target"
@@ -537,7 +540,7 @@ fn an_unlocks_first_hints_wait_for_the_link_within_120_s() {
     // An unlock resolved before its hints went: none.
     let mut rig = Rig::new();
     let (id, _) = rig.start(U1);
-    rig.carrier.unlocks.cancel(id);
+    rig.carrier.unlocks.leave(id);
     assert_eq!(
         rig.carrier.hint_actions(rig.at(), true, true),
         [HintAction::Close {

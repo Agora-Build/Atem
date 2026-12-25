@@ -135,6 +135,10 @@ pub struct CredPaths {
     /// `cred_defaults.json`: the defaults set with `atem cred default`
     /// (`creds::names`), under `state.lock`; removed by `atem unpair`.
     pub cred_defaults: PathBuf,
+    /// `host_lock.json`: the newest lock statement this host applied and a
+    /// lock by command (`memory::host_lock`), under `state.lock`; removed by
+    /// `atem unpair` and by a new pairing.
+    pub host_lock: PathBuf,
     /// The plain file (a fresh pairing's until its first custody rotation);
     /// the cred agent seals it into `device_keys_sealed` at each start, and
     /// it is deleted once a custodian holds the storage key.
@@ -187,6 +191,7 @@ impl CredPaths {
             cred_floors: dir.join("cred_floors.json"),
             cred_names: dir.join("cred_names.json"),
             cred_defaults: dir.join("cred_defaults.json"),
+            host_lock: dir.join("host_lock.json"),
             device_keys: dir.join("device_keys"),
             device_keys_sealed: dir.join("device_keys.sealed"),
             device_keys_next: dir.join("device_keys.sealed.next"),

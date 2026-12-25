@@ -5,7 +5,7 @@
 // host-work bridge's local tests (`include!`), beside the rig. The
 // custodians' ops end to end are `tests/custody_unlock_binary.rs`'s.
 
-use crate::runtime::custody::unlock::{Event, Unlocks};
+use crate::runtime::custody::unlock::{Event, Unlocks, ask};
 use crate::session_protocol::membership::r9log::MAC;
 use atem_client::push::{UnlockHint, UnlockHintState, Verifier};
 
@@ -77,7 +77,7 @@ fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
             "0a1b2c3d".into(),
             300_000,
         );
-        let off = unlocks.start(Arc::new(NoAgent), request);
+        let off = unlocks.start(Arc::new(NoAgent), ask(None), request);
         pass(&mut rig);
         assert!(matches!(
             &unlocks.take_events(off)[..],
@@ -99,7 +99,7 @@ fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
             300_000,
         );
         let unlock_id = request.unlock_id.clone();
-        let run = unlocks.start(Arc::new(NoAgent), request);
+        let run = unlocks.start(Arc::new(NoAgent), ask(None), request);
         pass(&mut rig);
         let hints = unlock_hints(&mut sent, &log.log);
         // The first run's resolution (cancelled by the new run, never
@@ -115,7 +115,7 @@ fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
         ));
 
         // Its end: the resolved hint.
-        unlocks.cancel(run);
+        unlocks.leave(run);
         pass(&mut rig);
         let hints = unlock_hints(&mut sent, &log.log);
         assert_eq!(hints.len(), 1, "{hints:?}");

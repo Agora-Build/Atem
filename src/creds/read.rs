@@ -750,7 +750,7 @@ impl Reader<'_> {
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         let answered = self
             .agent
-            .cred_hmacs(index, asked, names.clone())
+            .cred_hmacs(self.place.session.as_deref(), index, asked, names.clone())
             .map_err(Failure::agent)?;
         let bad = || Failure::unavailable("the cred agent answered cred_hmacs with another shape");
         if answered.len() != scopes.len() {
@@ -879,6 +879,7 @@ impl Reader<'_> {
         )
         .map_err(row_refusal)?;
         let asked = CredRow {
+            session: self.place.session.clone(),
             grant: grant.clone(),
             row: served.row.clone(),
             value: served.value.clone(),

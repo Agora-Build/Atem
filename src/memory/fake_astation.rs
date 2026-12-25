@@ -581,7 +581,7 @@ pub(crate) fn unlock_with(
     server: &FakeKeyServer,
     paths: &CredPaths,
 ) -> Result<String> {
-    let (challenge, _) = agent.custody_unlock_begin(None)?;
+    let (challenge, _) = agent.custody_unlock_begin(None, None)?;
     let unlock_auth = UnlockAuthKey::load_from(&paths.unlock_auth_key)?
         .ok_or_else(|| anyhow!("unlock_auth_key is missing"))?;
     let request = build_unlock_request(&challenge, "boot-1", 1_760_000_000, &unlock_auth);

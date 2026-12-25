@@ -510,11 +510,14 @@ pub enum AstationMessage {
     /// custody (#234; Astation's answer on #234 7777373284, item 1):
     /// `unlock_id` (a UUID v4) names the unlock, so Astation shows one
     /// prompt for it and answers with `atem-unlock-grant-v2` as a custodian.
+    /// `ask` says who asks, for whom and why (the shared core's `Ask`), as
+    /// `unlock_pending` does.
     #[serde(rename = "unlockRequest")]
     UnlockRequest {
         request: String,
         signature: String,
         unlock_id: String,
+        ask: serde_json::Value,
     },
 
     /// Astation → Atem: after Touch ID, the storage key sealed to the
@@ -5186,8 +5189,9 @@ mod tests {
             request: "r".into(),
             signature: "g".into(),
             unlock_id: "6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f".into(),
+            ask: serde_json::json!({"by": "person"}),
         };
-        let json = r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"}}"#;
+        let json = r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f","ask":{"by":"person"}}}"#;
         assert_eq!(serde_json::to_string(&request).unwrap(), json);
         let parsed: AstationMessage = serde_json::from_str(json).unwrap();
         assert!(matches!(parsed, AstationMessage::UnlockRequest { ref unlock_id, .. } if unlock_id == "6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"));
@@ -5229,8 +5233,8 @@ mod tests {
         let signed = SignedWire { statement: "s".into(), signature: "g".into() };
         let messages = vec![
             (
-                AstationMessage::UnlockRequest { request: "r".into(), signature: "g".into(), unlock_id: "u".into() },
-                r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"u"}}"#,
+                AstationMessage::UnlockRequest { request: "r".into(), signature: "g".into(), unlock_id: "u".into(), ask: serde_json::json!({"by": "session", "session_id": "s-1"}) },
+                r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"u","ask":{"by":"session","session_id":"s-1"}}}"#,
             ),
             (
                 AstationMessage::UnlockGrant { grant: signed, encapped_key: "e".into(), ciphertext: "c".into() },

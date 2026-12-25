@@ -1294,6 +1294,7 @@ pub(crate) mod tests {
             match request {
                 Request::Status => Ok(Reply::Status {
                     unlocked: self.unlocked,
+                    open: None,
                     storage_kid: Some("0a1b2c3d".into()),
                     custodian_held: self.custodian_held,
                     build: self.build.clone(),

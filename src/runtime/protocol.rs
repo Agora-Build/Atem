@@ -235,12 +235,11 @@ impl OpKind {
 /// An operation's options.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpOptions {
-    /// Run only for the owner at a terminal outside any agent session (the
-    /// check `atem task` gets: `owner_only`): `atem cred get`'s unlock
-    /// (e2e-encryption.md "Commands", #236 review M10). Same-user: a
-    /// correctness guard, not a security boundary.
+    /// The unlock is the one a credential read needs (`atem cred get`): in an
+    /// agent session, for that session only; from the owner's terminal, for
+    /// the whole host (designs/credentials.md "Unlock").
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub owner_only: bool,
+    pub for_credential: bool,
 }
 
 /// What a client answered: `yes`/`no` (yes_no), `text`, or why it couldn't
@@ -977,7 +976,9 @@ mod tests {
             ClientMsg::AstationOp {
                 request_id: "r".into(),
                 kind: OpKind::CredUnlock,
-                options: OpOptions { owner_only: true },
+                options: OpOptions {
+                    for_credential: true,
+                },
             },
             ClientMsg::Answer {
                 request_id: "r".into(),

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use super::cmd::Lookups;
+use super::cmd::{AskUnlock, Lookups};
 use super::place::Told;
 use super::read::{Failure, Found, Take};
 use crate::memory::cred_keys::OpenedContent;
@@ -86,7 +86,7 @@ impl Project {
             }
             (app_id, _) => {
                 let named = app_id.as_deref().unwrap_or(named);
-                let mut project = Self::connected(lookups, named, true).await;
+                let mut project = Self::connected(lookups, named, AskUnlock::Terminal).await;
                 if let Err(failure) = &mut project
                     && matches!(failure.exit, 2 | 3 | 5)
                 {
@@ -110,7 +110,7 @@ impl Project {
         certificate: Option<&str>,
     ) -> Result<Self, Failure> {
         let Some(certificate) = certificate else {
-            return Self::connected(lookups, app_id, false).await;
+            return Self::connected(lookups, app_id, AskUnlock::Never).await;
         };
         let values = Values::read(lookups, [app_id, certificate]).await?;
         Ok(Self::given(values.of(app_id), values.of(certificate)))
@@ -126,7 +126,11 @@ impl Project {
 
     /// The connection `named` names: the reference's, or the one with that
     /// App ID among those the caller can use.
-    async fn connected(lookups: &Arc<Lookups>, named: &str, ask: bool) -> Result<Self, Failure> {
+    async fn connected(
+        lookups: &Arc<Lookups>,
+        named: &str,
+        ask: AskUnlock,
+    ) -> Result<Self, Failure> {
         let asked = named.to_string();
         let found = lookups
             .read(
@@ -174,9 +178,13 @@ impl Project {
             Signer::Connection(reference, lookups) => (reference.clone(), lookups),
         };
         let found = lookups
-            .read(&Told::default(), false, move |reader, order, defaults| {
-                reader.find(order, &word, defaults, &Take::Token(spec))
-            })
+            .read(
+                &Told::default(),
+                AskUnlock::Never,
+                move |reader, order, defaults| {
+                    reader.find(order, &word, defaults, &Take::Token(spec))
+                },
+            )
             .await?;
         match found.content {
             OpenedContent::Token { token, app_id } => Ok(Signed { token, app_id }),
@@ -211,27 +219,31 @@ impl Values {
             return Ok(Self::default());
         }
         lookups
-            .read(&Told::default(), false, move |reader, order, defaults| {
-                words
-                    .into_iter()
-                    .map(
-                        |word| match reader.find(order, &word, defaults, &Take::Key) {
-                            Ok(Found {
-                                content: OpenedContent::Value(value),
-                                ..
-                            }) => Ok((reference_to(&word), value)),
-                            Ok(_) => Err(another_answer()),
-                            Err(mut failure) => {
-                                if !failure.detail.contains(&word) {
-                                    failure.detail = format!("{word}: {}", failure.detail);
+            .read(
+                &Told::default(),
+                AskUnlock::Never,
+                move |reader, order, defaults| {
+                    words
+                        .into_iter()
+                        .map(
+                            |word| match reader.find(order, &word, defaults, &Take::Key) {
+                                Ok(Found {
+                                    content: OpenedContent::Value(value),
+                                    ..
+                                }) => Ok((reference_to(&word), value)),
+                                Ok(_) => Err(another_answer()),
+                                Err(mut failure) => {
+                                    if !failure.detail.contains(&word) {
+                                        failure.detail = format!("{word}: {}", failure.detail);
+                                    }
+                                    Err(failure)
                                 }
-                                Err(failure)
-                            }
-                        },
-                    )
-                    .collect::<Result<_, _>>()
-                    .map(Self)
-            })
+                            },
+                        )
+                        .collect::<Result<_, _>>()
+                        .map(Self)
+                },
+            )
             .await
     }
 

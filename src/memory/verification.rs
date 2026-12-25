@@ -360,6 +360,8 @@ pub fn complete_verification(
             }
         }
         current.clear_retired_accounts();
+        // The owner just paired this host: no earlier lock holds it.
+        crate::memory::host_lock::forget(paths)?;
         current.save_to(&paths.trust)?;
         Ok(())
     };
@@ -2492,6 +2494,7 @@ mod ceremony_tests {
                     self.asked.lock().unwrap().push("status".into());
                     Ok(Reply::Status {
                         unlocked: true,
+                        open: None,
                         storage_kid: Some("0a1b2c3d".into()),
                         custodian_held: false,
                         build: "0.0.0+older".into(),

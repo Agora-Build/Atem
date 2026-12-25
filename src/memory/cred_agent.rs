@@ -8,7 +8,7 @@
 use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 use atem_client::account_key::{
@@ -181,8 +181,12 @@ pub enum Request {
     /// question 6): `scope_hmac` of each scope and, in each, `name_hmac` of
     /// each name, under the index grant `grant` (verified here for this
     /// device against the committed device list, opened with the device
-    /// key; cred_keys.rs). No reply carries a key.
+    /// key; cred_keys.rs). No reply carries a key. It and the row ops name
+    /// the session the caller runs in: while the keys are open for some
+    /// sessions only, any other caller is refused `cred_locked`.
     CredHmacs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
         grant: GrantWire,
         scopes: Vec<CredScope>,
         #[serde(default)]
@@ -243,6 +247,9 @@ pub enum Request {
     /// with `retry_kid`, the unlock's one retry for a kid a custodian named
     /// as held that a file carries.
     CustodyUnlockBegin {
+        /// The session the unlock is for; none for the whole host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry_kid: Option<String>,
     },
@@ -261,6 +268,14 @@ pub enum Request {
     CustodyUnlockEnd {
         requests: Vec<String>,
     },
+    /// Session `session` ended: the agent stops serving it. With no other
+    /// one left that it was open for, it wipes the keys.
+    SessionEnded {
+        session: String,
+    },
+    /// Drops every credential key it opened (this host left a project):
+    /// each opens again from the grant a read brings.
+    CredForget,
     /// Wipes the keys. With `stop` (`atem cred lock`), the agent then stops
     /// listening, lets requests in flight finish (briefly) and exits; an
     /// agent from before the field ignores it and only wipes.
@@ -274,7 +289,11 @@ pub enum Request {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
     Status {
+        /// The agent holds the keys.
         unlocked: bool,
+        /// For whom, while it does; absent from an agent older than it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        open: Option<Opening>,
         storage_kid: Option<String>,
         custodian_held: bool,
         /// The agent's `build_id`.
@@ -360,9 +379,46 @@ pub enum Reply {
     Done,
 }
 
+/// For whom the agent's keys are open, since when and by whose grant
+/// (designs/credentials.md "Lock states").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opening {
+    /// When they were opened, ms on the host's clock.
+    pub since: u64,
+    /// The custodian whose grant opened them; none for the keys a pairing
+    /// handed over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// The sessions served; none: every caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<BTreeSet<String>>,
+}
+
+impl Opening {
+    /// Open now for every caller, with no grant.
+    fn everyone() -> Opening {
+        Opening {
+            since: wall_ms(),
+            by: None,
+            sessions: None,
+        }
+    }
+
+    /// Whether a caller in `session` (`None`: outside any) is served.
+    pub fn serves(&self, session: Option<&str>) -> bool {
+        match &self.sessions {
+            None => true,
+            Some(served) => session.is_some_and(|id| served.contains(id)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStatus {
+    /// The agent holds the keys, for everyone or for some sessions (`open`).
     pub unlocked: bool,
+    /// For whom they are open; `None` while locked.
+    pub open: Option<Opening>,
     /// The storage key the keys are sealed under (the file's, while locked).
     pub storage_kid: Option<String>,
     /// Whether a custodian holds that storage key (the agent unlocked with
@@ -378,6 +434,13 @@ pub struct AgentStatus {
     pub creds: bool,
     /// It serves unlock custody's ops (`"custody": 1`).
     pub custody: bool,
+}
+
+impl AgentStatus {
+    /// Whether a credential op of a caller in `session` is served.
+    pub fn serves(&self, session: Option<&str>) -> bool {
+        self.open.as_ref().is_some_and(|open| open.serves(session))
+    }
 }
 
 /// What counts on this host (K rotation v2) on the agent's socket: its
@@ -491,6 +554,8 @@ struct Unlocked {
     /// may hold keys it lacks, so no rotation until an unlock opens the
     /// current file.
     via_prev: bool,
+    /// For whom the keys are open.
+    open: Opening,
 }
 
 /// What the runtime needs to build and sign an unlock request
@@ -534,12 +599,13 @@ pub struct CredAgent {
     /// Unlock custody's running rotation: its storage key lives only here
     /// (custody.rs), until it completes, is abandoned or a lock.
     custody: Option<custody::Live>,
-    /// Unlock custody's unlock in flight: each request's `E`
-    /// (custody_grant.rs), until a grant opens the file, the unlock ends
-    /// otherwise (`custody_unlock_end`), a new unlock or a lock.
+    /// Unlock custody's unlocks in flight: each request's `E`
+    /// (custody_grant.rs), until a grant opens the file, its unlock ends
+    /// otherwise (`custody_unlock_end`), a new one begins for the same
+    /// session or the whole host, or a lock.
     custody_unlock: custody_grant::Unlocking,
     /// Unlock custody: an unlock since the last complete rotation (set at
-    /// every unlock, cleared at a completion and a lock; in memory, as a
+    /// every grant that opened the keys, cleared at a completion and a lock; in memory, as a
     /// rotation can't outlive this process): the runtime's driver owes a
     /// rotation exactly while it is set (`custody_status.unlock_owed`).
     unlock_owed: bool,
@@ -799,6 +865,7 @@ impl CredAgent {
             &paths.cred_floors,
             &paths.cred_names,
             &paths.cred_defaults,
+            &paths.host_lock,
             &paths.device_keys,
             &paths.device_keys_sealed,
             &paths.device_keys_next,
@@ -876,6 +943,11 @@ impl CredAgent {
             eprintln!(
                 "cred agent: an unlock custody completion is unfinished; device_keys left as it is"
             );
+        } else if custody_grant::held_by_hand(&agent.paths) {
+            // Locked by hand before the first custody rotation: no custodian
+            // holds a key that opens the sealed file, so the plain one is all
+            // there is, and only a new pairing ends the lock.
+            eprintln!("cred agent: this host is locked by hand; device_keys left as it is");
         } else if let Err(error) = agent.migrate_plain_keys() {
             eprintln!("cred agent: {error:#}");
             agent.wipe();
@@ -1519,7 +1591,7 @@ impl CredAgent {
         let mut reply = self.handle_request(request);
         if self.unlocked.is_none() {
             self.unlock_owed = false;
-        } else if was_locked {
+        } else if was_locked || matches!(reply, Ok(Reply::CustodyUnlocked(_))) {
             self.unlock_owed = true;
             // Unlocked: the grants kept pending `locked` are judged again,
             // and the keys the device list retired dropped, now (any later
@@ -1580,26 +1652,27 @@ impl CredAgent {
             Request::ProjectRepos { project_id, text } => self.project_repos(&project_id, &text),
             Request::MigrationReport { kid, remaining } => self.migration_report(&kid, remaining),
             Request::CredHmacs {
+                session,
                 grant,
                 scopes,
                 names,
             } => {
-                let holder = self.cred_holder()?;
+                let holder = self.cred_holder(session.as_deref())?;
                 let scopes = self.creds.hmacs(&holder, &grant, &scopes, &names)?;
                 Ok(Reply::CredHmacs { scopes })
             }
             Request::CredOpen(row) => {
-                let holder = self.cred_holder()?;
+                let holder = self.cred_holder(row.session.as_deref())?;
                 self.creds.open(&holder, &row).map(Reply::from)
             }
             Request::CredToken { credential, token } => {
-                let holder = self.cred_holder()?;
+                let holder = self.cred_holder(credential.session.as_deref())?;
                 self.creds
                     .token(&holder, &credential, &token)
                     .map(Reply::from)
             }
             Request::CredKey(row) => {
-                let holder = self.cred_holder()?;
+                let holder = self.cred_holder(row.session.as_deref())?;
                 self.creds.key(&holder, &row).map(Reply::from)
             }
             Request::CustodyBegin {
@@ -1666,11 +1739,12 @@ impl CredAgent {
                 custody::status(&self.paths, keys, self.custody.as_ref())
                     .map(|status| Reply::CustodyStatus(Box::new(status)))
             }
-            Request::CustodyUnlockBegin { retry_kid } => {
+            Request::CustodyUnlockBegin { session, retry_kid } => {
                 let challenge = custody_grant::begin(
                     &self.paths,
                     &mut self.custody_unlock,
-                    self.unlocked.is_none(),
+                    serves(&self.unlocked),
+                    session.as_deref(),
                     retry_kid.as_deref(),
                 )?;
                 Ok(Reply::CustodyChallenge {
@@ -1686,25 +1760,61 @@ impl CredAgent {
                 let opened = custody_grant::finish(
                     &self.paths,
                     &mut self.custody_unlock,
-                    self.unlocked.is_none(),
+                    serves(&self.unlocked),
                     &request,
                     &grant,
                 )?;
-                self.unlocked = Some(Unlocked {
-                    keys: opened.keys,
-                    accounts: opened.accounts,
-                    device_id: opened.device_id,
-                    storage_kid: opened.unlocked.storage_kid.clone(),
-                    storage_key: opened.storage_key,
-                    // A custodian holds the key it was opened with (R42:
-                    // "held outside the host"; no escrow field is written).
-                    custodian_held: true,
-                    via_prev: opened.unlocked.via_prev,
-                });
+                let open = Opening {
+                    since: wall_ms(),
+                    by: Some(opened.unlocked.signer.clone()),
+                    sessions: opened.session.map(|session| BTreeSet::from([session])),
+                };
+                match &mut self.unlocked {
+                    // The keys are open for some sessions already: the
+                    // agent keeps them, and serves this one too, or
+                    // everyone.
+                    Some(held) => match (&mut held.open.sessions, open.sessions) {
+                        (Some(served), Some(more)) => served.extend(more),
+                        (_, sessions) => held.open = Opening { sessions, ..open },
+                    },
+                    None => {
+                        self.unlocked = Some(Unlocked {
+                            keys: opened.keys,
+                            accounts: opened.accounts,
+                            device_id: opened.device_id,
+                            storage_kid: opened.unlocked.storage_kid.clone(),
+                            storage_key: opened.storage_key,
+                            // A custodian holds the key it was opened with
+                            // (R42: "held outside the host"; no escrow field
+                            // is written).
+                            custodian_held: true,
+                            via_prev: opened.unlocked.via_prev,
+                            open,
+                        });
+                    }
+                }
                 Ok(Reply::CustodyUnlocked(opened.unlocked))
             }
             Request::CustodyUnlockEnd { requests } => {
                 custody_grant::end(&mut self.custody_unlock, &requests);
+                Ok(Reply::Done)
+            }
+            Request::SessionEnded { session } => {
+                self.custody_unlock.end_for(Some(&session));
+                let served = self
+                    .unlocked
+                    .as_mut()
+                    .and_then(|unlocked| unlocked.open.sessions.as_mut());
+                if let Some(served) = served
+                    && served.remove(&session)
+                    && served.is_empty()
+                {
+                    self.drop_keys();
+                }
+                Ok(Reply::Done)
+            }
+            Request::CredForget => {
+                self.creds = CredKeyring::default();
                 Ok(Reply::Done)
             }
             // Always allowed: until a custody rotation completes, the plain
@@ -1718,9 +1828,14 @@ impl CredAgent {
 
     /// Drops every secret; their types zeroize on drop.
     fn wipe(&mut self) {
+        self.drop_keys();
+        self.custody_unlock.clear();
+    }
+
+    /// Drops every key the agent holds; unlocks that ask go on.
+    fn drop_keys(&mut self) {
         self.unlocked = None;
         self.custody = None;
-        self.custody_unlock.clear();
         self.trust_cache = None;
         self.list_cache = None;
         self.floor_cache = None;
@@ -1728,12 +1843,17 @@ impl CredAgent {
         self.creds = CredKeyring::default();
     }
 
-    /// What a credential op runs with: this device and its key (locked:
-    /// `cred_locked`), and the host's committed device list, read now
-    /// (none that can judge a signer: `list_unavailable`; a frozen one is
-    /// named so, exit 5 either way).
-    fn cred_holder(&self) -> Result<Holder> {
-        let unlocked = self.unlocked.as_ref().ok_or_else(Coded::locked)?;
+    /// What a credential op of a caller in `session` runs with: this device
+    /// and its key (sealed, or not open for that caller: `cred_locked`),
+    /// and the host's committed device list, read now (none that can judge
+    /// a signer: `list_unavailable`; a frozen one is named so, exit 5 either
+    /// way).
+    fn cred_holder(&self, session: Option<&str>) -> Result<Holder> {
+        let unlocked = self
+            .unlocked
+            .as_ref()
+            .filter(|unlocked| unlocked.open.serves(session))
+            .ok_or_else(Coded::locked)?;
         let pairing = crate::paths::ProfilePaths::in_dir(self.paths.profile_dir()).pairing;
         let list = crate::session_protocol::membership::committed_list(&pairing)
             .map_err(|refused| Coded::error(LIST_UNAVAILABLE, refused.text))?;
@@ -1767,6 +1887,7 @@ impl CredAgent {
         match &self.unlocked {
             Some(unlocked) => Reply::Status {
                 unlocked: true,
+                open: Some(unlocked.open.clone()),
                 storage_kid: Some(unlocked.storage_kid.clone()),
                 custodian_held: unlocked.custodian_held,
                 build: build_id().to_string(),
@@ -1776,6 +1897,7 @@ impl CredAgent {
             },
             None => Reply::Status {
                 unlocked: false,
+                open: None,
                 // The current file is missing only between a promotion's renames.
                 storage_kid: [&self.paths.device_keys_sealed, &self.paths.device_keys_next]
                     .into_iter()
@@ -1821,15 +1943,19 @@ impl CredAgent {
             storage_key,
             custodian_held: false,
             via_prev: false,
+            open: Opening::everyone(),
         });
         Ok(Reply::Done)
     }
 
     /// `Crypt`: field operations under what counts at the committed head
     /// (`AccountKeys::crypt` with this agent's `KeyStatus`), for an Astation
-    /// this device is verified with in the device list's account.
+    /// this device is verified with in the device list's account. Locked
+    /// too while the keys are open for some sessions' credentials only.
     fn crypt(&mut self, astation_id: &str, ops: Vec<CryptOp>) -> Result<Reply> {
-        self.unlocked()?;
+        if !self.unlocked()?.open.serves(None) {
+            bail!(LOCKED);
+        }
         let now = self.key_now()?;
         let entry = now
             .trust
@@ -2014,8 +2140,18 @@ impl CredAgent {
             storage_key,
             custodian_held: false,
             via_prev: false,
+            open: Opening::everyone(),
         });
         Ok(())
+    }
+}
+
+/// Whom the agent's keys serve, as unlock custody asks it.
+fn serves(unlocked: &Option<Unlocked>) -> custody_grant::Serves<'_> {
+    match unlocked.as_ref().map(|unlocked| &unlocked.open.sessions) {
+        None => custody_grant::Serves::Nobody,
+        Some(None) => custody_grant::Serves::Everyone,
+        Some(Some(sessions)) => custody_grant::Serves::Sessions(sessions),
     }
 }
 
@@ -2188,6 +2324,7 @@ pub trait CredAgentApi: Send + Sync {
         match self.call(Request::Status)? {
             Reply::Status {
                 unlocked,
+                open,
                 storage_kid,
                 custodian_held,
                 build,
@@ -2196,6 +2333,7 @@ pub trait CredAgentApi: Send + Sync {
                 ..
             } => Ok(AgentStatus {
                 unlocked,
+                open,
                 storage_kid,
                 custodian_held,
                 older_build: build != build_id(),
@@ -2207,15 +2345,17 @@ pub trait CredAgentApi: Send + Sync {
         }
     }
 
-    /// Account Credentials: `cred_hmacs` (cred_keys.rs), each scope's
-    /// hmacs in the order asked.
+    /// Account Credentials: `cred_hmacs` (cred_keys.rs) for a caller in
+    /// `session`, each scope's hmacs in the order asked.
     fn cred_hmacs(
         &self,
+        session: Option<&str>,
         grant: &GrantWire,
         scopes: Vec<CredScope>,
         names: Vec<String>,
     ) -> Result<Vec<CredHmacs>> {
         match self.call(Request::CredHmacs {
+            session: session.map(str::to_owned),
             grant: grant.clone(),
             scopes,
             names,
@@ -2410,13 +2550,15 @@ pub trait CredAgentApi: Send + Sync {
     }
 
     /// Unlock custody: a request's challenge (custody_grant.rs), for a new
-    /// unlock, or with `retry_kid` its one retry; and the kids every sealed
-    /// file carries.
+    /// unlock of `session` or the whole host, or with `retry_kid` its one
+    /// retry; and the kids every sealed file carries.
     fn custody_unlock_begin(
         &self,
+        session: Option<&str>,
         retry_kid: Option<&str>,
     ) -> Result<(UnlockChallenge, Vec<String>)> {
         match self.call(Request::CustodyUnlockBegin {
+            session: session.map(str::to_owned),
             retry_kid: retry_kid.map(str::to_string),
         })? {
             Reply::CustodyChallenge {
@@ -2462,6 +2604,24 @@ pub trait CredAgentApi: Send + Sync {
         match self.call(Request::CustodyUnlockEnd {
             requests: requests.to_vec(),
         })? {
+            Reply::Done => Ok(()),
+            _ => unexpected(),
+        }
+    }
+
+    /// Session `session` ended: it is served no more (`SessionEnded`).
+    fn session_ended(&self, session: &str) -> Result<()> {
+        match self.call(Request::SessionEnded {
+            session: session.into(),
+        })? {
+            Reply::Done => Ok(()),
+            _ => unexpected(),
+        }
+    }
+
+    /// Drops the credential keys the agent opened (`CredForget`).
+    fn cred_forget(&self) -> Result<()> {
+        match self.call(Request::CredForget)? {
             Reply::Done => Ok(()),
             _ => unexpected(),
         }
@@ -3030,7 +3190,7 @@ mod tests {
     /// A custody unlock's request as the runtime builds it (the agent's
     /// challenge, signed by the unlock-auth key).
     fn ask(agent: &Mutex<CredAgent>, paths: &CredPaths) -> SignedWire {
-        let (challenge, _) = agent.custody_unlock_begin(None).unwrap();
+        let (challenge, _) = agent.custody_unlock_begin(None, None).unwrap();
         let unlock_auth = UnlockAuthKey::load_from(&paths.unlock_auth_key)
             .unwrap()
             .unwrap();
@@ -3121,7 +3281,7 @@ mod tests {
                 .downcast_ref::<Coded>()
                 .map(|c| (c.code.clone(), c.text.clone()))
         };
-        let refused = code(agent.custody_unlock_begin(None).unwrap_err()).unwrap();
+        let refused = code(agent.custody_unlock_begin(None, None).unwrap_err()).unwrap();
         assert_eq!(
             refused,
             (

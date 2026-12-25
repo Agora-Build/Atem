@@ -42,7 +42,7 @@
 use std::collections::VecDeque;
 use std::sync::mpsc;
 
-use atem_client::custody::unlock::{Ask, AskedBy, GrantCode, GrantRefusal, Step};
+use atem_client::custody::unlock::{GrantCode, GrantRefusal, Step};
 use atem_client::encoding::Hash32;
 use atem_client::push::{RELAY_SKEW_MS, UnlockReason};
 use atem_client::session::r9::{SessionError, code};
@@ -50,10 +50,10 @@ use atem_client::session::unlock::{
     AnswerBody, Final, UnlockAnswer, UnlockError, UnlockOutcome, UnlockPending, UnlockResult,
 };
 
-use super::unlock::{GrantEnd, GrantTicket, Judged, Order, Unlocks};
+use super::unlock::{Asked, GrantEnd, GrantTicket, Judged, Order, Unlocks};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::Coded;
-use crate::memory::custody_grant::{self, ALREADY_UNLOCKED, Unlocked};
+use crate::memory::custody_grant::{self, ALREADY_UNLOCKED, LOCKED_BY_MANAGER, Unlocked};
 use crate::memory::storage_key::UnlockGrantWire;
 use crate::session_protocol::r9::{UnlockCall, UnlockOp};
 
@@ -134,6 +134,20 @@ fn result_bytes(re: &str, unlock_id: &str, outcome: UnlockOutcome) -> Vec<u8> {
             .to_error(Some(re))
             .to_bytes(),
     }
+}
+
+/// `unlock_pending{re, …}`'s bytes for the open request `asked`: what
+/// `unlock_get` and `unlock_begin` answer.
+pub fn pending_bytes(re: &str, asked: Asked) -> Option<Vec<u8>> {
+    UnlockPending::new(
+        re,
+        &asked.unlock_id,
+        &asked.statement,
+        &asked.signature,
+        asked.ask,
+    )
+    .ok()
+    .map(|pending| pending.to_json().to_string().into_bytes())
 }
 
 /// `busy` for the answer `re`, recorded nowhere (its resend is judged
@@ -275,16 +289,9 @@ impl Carrier {
                 let pending = self
                     .unlocks
                     .pending(&get.unlock_id, now)
-                    .and_then(|(r, s)| {
-                        let ask = Ask {
-                            by: AskedBy::Person,
-                            why: None,
-                            machine: None,
-                        };
-                        UnlockPending::new(&get.id, &get.unlock_id, &r, &s, ask).ok()
-                    });
+                    .and_then(|asked| pending_bytes(&get.id, asked));
                 return match pending {
-                    Some(pending) => reply(pending.to_json().to_string().into_bytes()),
+                    Some(pending) => reply(pending),
                     None => reply(UnlockError::StaleTarget.to_error(Some(&get.id)).to_bytes()),
                 };
             }
@@ -511,7 +518,11 @@ impl Carrier {
                     job.custodian,
                     code.as_deref().unwrap_or("uncoded")
                 ));
-                self.unlocks.end_grant(&job.ticket, GrantEnd::NotTaken);
+                let end = match code.as_deref() {
+                    Some(LOCKED_BY_MANAGER) => GrantEnd::LockedByManager,
+                    _ => GrantEnd::NotTaken,
+                };
+                self.unlocks.end_grant(&job.ticket, end);
                 self.unlocks
                     .grant_refused(unlock_id, &job.custodian, code.as_deref(), &text, true);
                 UnlockOutcome::Refused

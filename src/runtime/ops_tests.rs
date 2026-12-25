@@ -2868,7 +2868,10 @@ fn routing_is_by_operation_and_link() {
     // No operation: operation replies are dropped, the rest goes on.
     assert!(app.route_to_op(verify_abort()).is_none());
     let (tx, mut rx) = mpsc::channel(4);
-    app.op_route = Some(crate::app::op_route::OpRoute { link_gen: 4, tx });
+    app.op_route = Some(crate::app::op_route::OpRoute {
+        link_gen: 4,
+        txs: vec![tx],
+    });
     assert!(app.route_to_op(verify_abort()).is_none());
     assert!(
         app.route_to_op(AstationMessage::Heartbeat {
@@ -3916,7 +3919,7 @@ fn op_on_link(app: &mut App) -> mpsc::Receiver<AstationMessage> {
     let (tx, rx) = mpsc::channel(4);
     app.op_route = Some(crate::app::op_route::OpRoute {
         link_gen: app.astation_link_gen,
-        tx,
+        txs: vec![tx],
     });
     rx
 }

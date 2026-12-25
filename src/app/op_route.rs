@@ -1,6 +1,7 @@
 //! `atem runtime`'s Astation operations on the App's link (see
-//! `runtime/ops.rs`): while one runs, the handshake replies it waits for go to
-//! it instead of the general handler; with none running they are dropped.
+//! `runtime/ops.rs`): while some run, the handshake replies they wait for go
+//! to them instead of the general handler (each to every one: an unlock knows
+//! its own answers); with none running they are dropped.
 //! See designs/agent-runtime.md "Astation operations through the runtime".
 
 use super::App;
@@ -23,11 +24,18 @@ pub struct VerifyHold {
     pub ended: bool,
 }
 
-/// Where the running operation's replies go.
+/// Where the running operations' replies go.
 pub struct OpRoute {
-    /// The link the operation runs on; another link's messages never reach it.
+    /// The link they run on; another link's messages never reach them.
     pub link_gen: u64,
-    pub tx: mpsc::Sender<AstationMessage>,
+    pub txs: Vec<mpsc::Sender<AstationMessage>>,
+}
+
+impl OpRoute {
+    /// Whether an operation still reads it.
+    pub fn is_open(&self) -> bool {
+        self.txs.iter().any(|tx| !tx.is_closed())
+    }
 }
 
 /// Replies only an operation waits for: never applied by the general handler.
@@ -51,7 +59,7 @@ fn kind(message: &AstationMessage) -> String {
 }
 
 impl App {
-    /// Routes `message` to the running operation when it is one of its
+    /// Routes `message` to the running operations when it is one of its
     /// replies (`None` back: taken or dropped); else gives it back for the
     /// general handler.
     pub(crate) fn route_to_op(&mut self, message: AstationMessage) -> Option<AstationMessage> {
@@ -61,14 +69,21 @@ impl App {
         let route = self
             .op_route
             .as_ref()
-            .filter(|route| route.link_gen == self.astation_link_gen && !route.tx.is_closed());
+            .filter(|route| route.link_gen == self.astation_link_gen && route.is_open());
         match route {
             Some(route) => {
                 let what = kind(&message);
                 let certificate = matches!(message, AstationMessage::DeviceVerified { .. });
-                if route.tx.try_send(message).is_err() {
-                    eprintln!("atem: dropped a {what}: the Astation operation isn't reading");
-                } else if certificate
+                let mut taken = false;
+                for tx in route.txs.iter().filter(|tx| !tx.is_closed()) {
+                    if tx.try_send(message.clone()).is_ok() {
+                        taken = true;
+                    } else {
+                        eprintln!("atem: dropped a {what}: an Astation operation isn't reading");
+                    }
+                }
+                if taken
+                    && certificate
                     && matches!(
                         self.astation_client.via(),
                         Some(crate::websocket_client::LinkVia::Relay { .. })
@@ -101,17 +116,32 @@ impl App {
             return None;
         }
         let (view, tx) = self.astation_client.op_view();
-        self.op_route = Some(OpRoute {
-            link_gen: self.astation_link_gen,
-            tx,
-        });
+        match self.op_route.as_mut() {
+            Some(route) if route.link_gen == self.astation_link_gen => route.txs.push(tx),
+            _ => {
+                self.op_route = Some(OpRoute {
+                    link_gen: self.astation_link_gen,
+                    txs: vec![tx],
+                })
+            }
+        }
         Some(view)
     }
 
-    /// The operation ended (or its link went away): its replies are dropped
-    /// from now on.
+    /// The link went away: no operation reads replies from it any more.
     pub(crate) fn close_op_route(&mut self) {
         self.op_route = None;
+    }
+
+    /// An operation ended: with none left on the link, replies are dropped
+    /// from now on.
+    pub(crate) fn op_left(&mut self) {
+        if let Some(route) = self.op_route.as_mut() {
+            route.txs.retain(|tx| !tx.is_closed());
+            if route.txs.is_empty() {
+                self.op_route = None;
+            }
+        }
     }
 
     /// The verification operation ended (`ok`: a pairing or verification
@@ -157,7 +187,7 @@ impl App {
         false
     }
 
-    /// The link the running operation uses, if its route is still open.
+    /// The link the running operations use, if one is on it.
     pub(crate) fn op_route_gen(&self) -> Option<u64> {
         self.op_route.as_ref().map(|route| route.link_gen)
     }

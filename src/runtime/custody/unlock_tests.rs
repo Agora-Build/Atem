@@ -57,7 +57,7 @@ impl Rig {
 
     fn start(&self) -> RunId {
         self.unlocks
-            .start(Arc::new(NoAgent), self.request(U1, "5c6d7e8f"))
+            .start(Arc::new(NoAgent), ask(None), self.request(U1, "5c6d7e8f"))
     }
 }
 
@@ -124,7 +124,12 @@ fn a_run_orders_its_hints_and_serves_its_request() {
     assert!(!rig.unlocks.knows(U2, rig.at()));
     assert_eq!(
         rig.unlocks.pending(U1, rig.at()),
-        Some((request.statement.clone(), [7; 64]))
+        Some(Asked {
+            unlock_id: U1.into(),
+            statement: request.statement.clone(),
+            signature: [7; 64],
+            ask: ask(None),
+        })
     );
     assert_eq!(rig.unlocks.pending(U2, rig.at()), None);
     assert!(rig.unlocks.is_open(id, U1));
@@ -358,8 +363,8 @@ fn a_cancelled_run_resolves_its_unlocks_and_a_new_run_starts_afresh() {
     let rig = Rig::new();
     let id = rig.start();
     rig.unlocks.take_orders();
-    rig.unlocks.cancel(id);
-    assert_eq!(rig.unlocks.outcome(id), Some(Outcome::Cancelled));
+    assert_eq!(rig.unlocks.leave(id), Some(Outcome::Cancelled));
+    assert_eq!(rig.unlocks.outcome(id), None, "forgotten");
     assert_eq!(
         rig.unlocks.take_orders(),
         [Order::Close {
@@ -377,16 +382,15 @@ fn a_cancelled_run_resolves_its_unlocks_and_a_new_run_starts_afresh() {
     );
     let next = rig
         .unlocks
-        .start(Arc::new(NoAgent), rig.request(U2, "5c6d7e8f"));
+        .start(Arc::new(NoAgent), ask(None), rig.request(U2, "5c6d7e8f"));
     assert_ne!(next, id);
-    assert_eq!(rig.unlocks.outcome(id), None, "the old run is gone");
     assert!(rig.unlocks.is_open(next, U2));
     assert!(rig.unlocks.knows(U1, rig.at()), "the memo outlives its run");
     // Starting over a run still open cancels it, resolving its unlocks.
     rig.unlocks.take_orders();
     let third = rig
         .unlocks
-        .start(Arc::new(NoAgent), rig.request(U3, "5c6d7e8f"));
+        .start(Arc::new(NoAgent), ask(None), rig.request(U3, "5c6d7e8f"));
     let orders = rig.unlocks.take_orders();
     assert_eq!(
         orders[0],
@@ -657,31 +661,37 @@ fn a_grant_accepted_after_its_requests_time_ends_the_whole_run() {
 }
 
 /// The operation gone while a grant is with the agent: the run waits; the
-/// grant the agent accepts ends it `Granted`; refused, the run ends
-/// `Cancelled`.
+/// grant the agent accepts ends it granted; refused, the run ends
+/// cancelled. It is forgotten either way, its unlock resolved.
 #[test]
 fn a_cancel_waits_for_the_grant_out() {
     for accepted in [true, false] {
         let rig = Rig::new();
         let id = rig.start();
         let ticket = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
-        rig.unlocks.cancel(id);
-        assert_eq!(rig.unlocks.outcome(id), None, "held");
+        rig.unlocks.take_orders();
+        assert_eq!(rig.unlocks.leave(id), None, "held");
+        assert_eq!(rig.unlocks.open_runs(), 1);
         let end = if accepted {
             unlocked("dev-mac", "5c6d7e8f")
         } else {
             GrantEnd::NotTaken
         };
         rig.unlocks.end_grant(&ticket, end);
+        assert_eq!(rig.unlocks.open_runs(), 0);
+        assert_eq!(rig.unlocks.outcome(id), None, "forgotten");
+        let reason = if accepted {
+            UnlockReason::Granted
+        } else {
+            UnlockReason::Expired
+        };
         assert_eq!(
-            rig.unlocks
-                .outcome(id)
-                .map(|o| matches!(o, Outcome::Granted { .. })),
-            Some(accepted)
+            rig.unlocks.take_orders(),
+            [Order::Close {
+                unlock_ids: vec![U1.into()],
+                reason,
+            }]
         );
-        if !accepted {
-            assert_eq!(rig.unlocks.outcome(id), Some(Outcome::Cancelled));
-        }
     }
 }
 
@@ -758,11 +768,10 @@ fn a_ticket_dropped_unjudged_releases_its_count() {
     let id = rig.start();
     rig.unlocks.take_orders();
     let ticket = rig.unlocks.begin_grant(U1, rig.at()).unwrap();
-    rig.unlocks.cancel(id);
-    assert_eq!(rig.unlocks.outcome(id), None, "held");
+    assert_eq!(rig.unlocks.leave(id), None, "held");
+    assert_eq!(rig.unlocks.out(id), 1);
     drop(ticket);
-    assert_eq!(rig.unlocks.out(id), 0);
-    assert_eq!(rig.unlocks.outcome(id), Some(Outcome::Cancelled));
+    assert_eq!(rig.unlocks.open_runs(), 0);
     assert_eq!(
         rig.unlocks.take_orders(),
         [Order::Close {
@@ -799,4 +808,98 @@ fn a_request_past_its_time_takes_no_new_grant_during_a_hold() {
     rig.unlocks.end_grant(&ticket, GrantEnd::NotTaken);
     assert!(rig.unlocks.expire_due(rig.at()));
     assert_eq!(rig.unlocks.outcome(id), Some(Outcome::Expired));
+}
+
+/// An unlock for the whole host and one for each session are open side by
+/// side, each with its own ask; one session's grant ends its own alone, and
+/// a grant for the whole host ends every session's as granted.
+#[test]
+fn a_whole_host_grant_ends_every_sessions_unlock() {
+    let rig = Rig::new();
+    let start = |unlock_id: &str, session: Option<&str>| {
+        rig.unlocks.start(
+            Arc::new(NoAgent),
+            ask(session),
+            rig.request(unlock_id, "5c6d7e8f"),
+        )
+    };
+    let one = start(U1, Some("ses-1"));
+    let two = start(U2, Some("ses-2"));
+    assert!(
+        rig.unlocks.open_for_host(rig.at()).is_none(),
+        "a session's unlock isn't the host's"
+    );
+    let host = start(U3, None);
+    assert_eq!(rig.unlocks.open_runs(), 3);
+    let asked = |unlock_id: &str| rig.unlocks.pending(unlock_id, rig.at()).unwrap().ask;
+    assert_eq!(asked(U2), ask(Some("ses-2")));
+    let open = rig.unlocks.open_for_host(rig.at()).unwrap();
+    assert_eq!((open.unlock_id.as_str(), open.ask), (U3, ask(None)));
+
+    rig.unlocks.take_orders();
+    let granted = unlocked("dev-mac", "5c6d7e8f");
+    assert_eq!(agent(&rig, U1, granted.clone()), Some(Step::Ended));
+    assert!(matches!(
+        rig.unlocks.leave(one),
+        Some(Outcome::Granted { .. })
+    ));
+    assert_eq!(rig.unlocks.open_runs(), 2);
+
+    // The second session's grant is with the agent when the whole host's
+    // is accepted: its unlock ends once that one is judged.
+    let ticket = rig.unlocks.begin_grant(U2, rig.at()).unwrap();
+    assert_eq!(agent(&rig, U3, granted), Some(Step::Ended));
+    assert!(matches!(
+        rig.unlocks.outcome(host),
+        Some(Outcome::Granted { .. })
+    ));
+    assert_eq!(rig.unlocks.outcome(two), None);
+    rig.unlocks.end_grant(&ticket, GrantEnd::AlreadyUnlocked);
+    assert_eq!(rig.unlocks.outcome(two), Some(Outcome::UnlockedMeanwhile));
+    let closed = |unlock_id: &str| Order::Close {
+        unlock_ids: vec![unlock_id.into()],
+        reason: UnlockReason::Granted,
+    };
+    assert_eq!(
+        rig.unlocks.take_orders(),
+        [closed(U1), closed(U3), closed(U2)]
+    );
+}
+
+/// The host ends its unlocks: a session's end that session's, a lock all of
+/// them. A grant refused for a manager's lock leaves its unlock open and
+/// asks for the statement that clears it, once.
+#[test]
+fn the_host_withdraws_its_unlocks() {
+    let rig = Rig::new();
+    let host = rig.start();
+    let one = rig.unlocks.start(
+        Arc::new(NoAgent),
+        ask(Some("ses-1")),
+        rig.request(U2, "5c6d7e8f"),
+    );
+    rig.unlocks.withdraw(Some("ses-2"), "the session ended");
+    assert_eq!(rig.unlocks.open_runs(), 2, "another session's");
+    rig.unlocks.withdraw(Some("ses-1"), "the session ended");
+    assert_eq!(
+        rig.unlocks.outcome(one),
+        Some(Outcome::Withdrawn("the session ended"))
+    );
+    assert!(rig.unlocks.is_open(host, U1));
+
+    assert!(!rig.unlocks.take_lock_due());
+    assert_eq!(
+        agent(&rig, U1, GrantEnd::LockedByManager),
+        Some(Step::Closed)
+    );
+    assert!(rig.unlocks.is_open(host, U1), "the unlock stays open");
+    assert!(rig.unlocks.take_lock_due());
+    assert!(!rig.unlocks.take_lock_due());
+
+    rig.unlocks.withdraw(None, "this host was locked");
+    assert_eq!(
+        rig.unlocks.outcome(host),
+        Some(Outcome::Withdrawn("this host was locked"))
+    );
+    assert_eq!(rig.unlocks.pending(U1, rig.at()), None);
 }

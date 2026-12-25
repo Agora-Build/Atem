@@ -11,13 +11,14 @@
 //! frozen or faulted fails closed): any of them missing is exit 5. Then
 //! where the command looks from (`place`: its session's place, else the
 //! current folder's), and the cred agent: running, of a build that serves
-//! the credential ops (an older one is exit 1), and unlocked. Locked or not
-//! running, `get` asks for an unlock only from a terminal outside any agent
-//! session (stdin and stdout terminals, and the runtime's check that no
-//! agent is in the caller's process ancestry, the one `atem task` gets);
-//! anywhere else it exits 4 at once, asking nothing. `list`, `default` and
-//! the launch mode never ask: the first two show the list of names as this
-//! host last read it.
+//! the credential ops (an older one is exit 1), and open for the session the
+//! command is in, or for everyone. Locked, or not running, `get` asks for an
+//! unlock and waits for it: in an agent session for that session alone, from
+//! a terminal outside any (stdin and stdout terminals) for the whole host
+//! (the runtime tells which, by the caller's process ancestry); anywhere
+//! else it exits 4 at once, asking nothing. The tokens' reads ask from a
+//! terminal only; `list`, `default` and the launch mode never: the first two
+//! show the list of names as this host last read it.
 //!
 //! The value goes to stdout only (a newline after it only when stdout is a
 //! terminal); every message to stderr. Nothing here logs a value or keeps
@@ -174,8 +175,11 @@ fn locked(detail: &str) -> Failure {
 
 /// The agent a read uses: running (else exit 4), answering (else exit 1),
 /// serving the credential ops (an older build: exit 1, with what to do) and
-/// unlocked (else exit 4).
-pub fn ready(agent: Option<Arc<dyn CredAgentApi>>) -> Result<Arc<dyn CredAgentApi>, Failure> {
+/// open for `session`, the one the command is in (else exit 4).
+pub fn ready(
+    agent: Option<Arc<dyn CredAgentApi>>,
+    session: Option<&str>,
+) -> Result<Arc<dyn CredAgentApi>, Failure> {
     let Some(agent) = agent else {
         return Err(locked(
             "the cred agent isn't running, so this device's keys are locked",
@@ -204,6 +208,11 @@ pub fn ready(agent: Option<Arc<dyn CredAgentApi>>) -> Result<Arc<dyn CredAgentAp
             "the running cred agent doesn't serve credentials. {}",
             crate::memory::cred_agent::OLDER_BUILD
         )));
+    }
+    if !status.serves(session) {
+        return Err(locked(
+            "this device's keys are open for other sessions only",
+        ));
     }
     Ok(agent)
 }
@@ -293,21 +302,41 @@ impl CredStation for Probed {
     }
 }
 
-/// Whether `get` may ask for an unlock here: stdin and stdout are
-/// terminals (the runtime then refuses it inside an agent session).
-fn may_ask_unlock() -> bool {
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+/// When a read on a locked host asks for an unlock, and waits for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskUnlock {
+    Never,
+    /// From a terminal.
+    Terminal,
+    /// In a session, for that session alone; outside one, from a terminal.
+    Session,
 }
 
-/// The unlock `get` asks from the owner's terminal: `atem cred unlock`'s
-/// offline checks, then the unlock in `atem runtime`, refused there inside
-/// an agent session; everything it prints goes to stderr.
-async fn unlock(src: &crate::profile::Sources) -> Result<(), Failure> {
-    let failed = |e: anyhow::Error| locked(&format!("the unlock didn't complete ({e:#})"));
+impl AskUnlock {
+    fn here(self, session: Option<&str>) -> bool {
+        let terminal = || std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        match self {
+            AskUnlock::Never => false,
+            AskUnlock::Session if session.is_some() => true,
+            AskUnlock::Terminal | AskUnlock::Session => terminal(),
+        }
+    }
+}
+
+/// The unlock a read asks for: `atem cred unlock`'s offline checks, then
+/// the unlock in `atem runtime`, which makes it `session`'s, the caller's,
+/// or the whole host's; everything it prints goes to stderr.
+async fn unlock(src: &crate::profile::Sources, session: Option<&str>) -> Result<(), Failure> {
+    let failed = |e: anyhow::Error| match session {
+        Some(_) => Failure::new(4, CRED_LOCKED, format!("this session got no unlock: {e:#}")),
+        None => locked(&format!("the unlock didn't complete ({e:#})")),
+    };
     crate::memory::unlock::unlock_home(src).map_err(failed)?;
     crate::runtime::op_client::run_on_stderr(
         crate::runtime::protocol::OpKind::CredUnlock,
-        crate::runtime::protocol::OpOptions { owner_only: true },
+        crate::runtime::protocol::OpOptions {
+            for_credential: true,
+        },
     )
     .await
     .map_err(failed)
@@ -412,14 +441,15 @@ impl Lookups {
     }
 
     /// One read by `step`, given the scopes to look in, in order, and this
-    /// host's defaults. `ask`: locked keys are asked for from a terminal.
+    /// host's defaults. `ask`: when locked keys are asked for.
     pub async fn read<T: Send + 'static>(
         &self,
         told: &Told,
-        ask: bool,
+        ask: AskUnlock,
         step: impl FnOnce(&Reader<'_>, &[Scope], &[HostDefault]) -> Result<T, Failure> + Send + 'static,
     ) -> Result<T, Failure> {
         let (src, local, caller) = self.started().await?;
+        let session = caller.place.as_ref().and_then(|p| p.session.clone());
         let lookup = match looked(&local, &caller, told).await {
             // Judged again once the keys are unlocked: a locked host may
             // not be able to read what tells it.
@@ -441,10 +471,14 @@ impl Lookups {
             })
             .await?
         };
-        let agent = match off_runtime(|| ready(running_agent())).await {
-            Err(failure) if failure.exit == 4 && ask && may_ask_unlock() => {
-                unlock(&src).await?;
-                off_runtime(|| ready(running_agent())).await?
+        let ready = || {
+            let session = session.clone();
+            off_runtime(move || ready(running_agent(), session.as_deref()))
+        };
+        let agent = match ready().await {
+            Err(failure) if failure.exit == 4 && ask.here(session.as_deref()) => {
+                unlock(&src, session.as_deref()).await?;
+                ready().await?
             }
             other => other?,
         };
@@ -483,7 +517,7 @@ async fn looked(local: &Arc<Local>, caller: &Caller, told: &Told) -> Result<Look
 /// contract's exit code with the reason on stderr.
 pub async fn get(word: String, told: Told) -> anyhow::Result<()> {
     let found = Lookups::default()
-        .read(&told, true, move |reader, order, defaults| {
+        .read(&told, AskUnlock::Session, move |reader, order, defaults| {
             reader.find(order, &word, defaults, &Take::Content)
         })
         .await
@@ -540,7 +574,7 @@ fn names_from(
     local: &Local,
     lookup: &Lookup,
 ) -> Result<(NamesList, Option<Vec<Scope>>), Failure> {
-    let fresh = ready(running_agent()).and_then(|agent| {
+    let fresh = ready(running_agent(), lookup.place.session.as_deref()).and_then(|agent| {
         let station = station(src, local)?;
         local
             .reader(station.as_ref(), agent.as_ref(), &lookup.place)
@@ -930,7 +964,7 @@ pub fn refresh_key_at(
     // The cred agent first: a locked or stopped one is `cred_locked` before
     // anything else is set up (a refresh that failed on the Station's
     // address first would only answer `cred_unavailable`).
-    let agent = ready(running_agent())?;
+    let agent = ready(running_agent(), place.session.as_deref())?;
     let read =
         |station: &dyn CredStation, kept: &mut KeptRows| -> Result<Resolved, LaunchRefusal> {
             local

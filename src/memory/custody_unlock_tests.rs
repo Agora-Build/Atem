@@ -5,6 +5,7 @@
 //! the shared run its r9 path moves (the bridge's carrier, played here
 //! through [`Unlocks`] as `runtime::custody::carrier` moves it).
 use anyhow::Result;
+use atem_client::custody::unlock::{Ask, AskedBy};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -26,6 +27,15 @@ use crate::runtime::custody::unlock::Unlocks;
 use crate::runtime::protocol::PrintLevel;
 use crate::websocket_client::AstationMessage;
 use std::sync::Mutex;
+
+/// A person at a terminal asks, for the whole host.
+fn person() -> Ask {
+    Ask {
+        by: AskedBy::Person,
+        why: None,
+        machine: None,
+    }
+}
 
 const KID: &str = "0a1b2c3d";
 const WAIT: Duration = Duration::from_secs(5);
@@ -98,6 +108,7 @@ impl AstationLink for CustodianLink {
             request,
             signature,
             unlock_id,
+            ask: _,
         } = message
         else {
             self.other.push(message);
@@ -269,6 +280,7 @@ impl Rig {
                 &self.unlocks,
                 &self.agent,
                 &self.paths,
+                &person(),
                 &mut path,
                 &say,
                 ttl,
@@ -1314,7 +1326,7 @@ async fn a_link_grant_being_judged_holds_an_r9_denial() {
 /// (`Cancelled`) and resolves its unlocks, never held forever.
 #[tokio::test]
 async fn a_command_gone_mid_judgement_releases_its_grant() {
-    use crate::runtime::custody::unlock::{Order, Outcome};
+    use crate::runtime::custody::unlock::Order;
     let rig = Rig::new();
     rig.hold.store(true, std::sync::atomic::Ordering::SeqCst);
     // The agent goes on whatever happens here, so a failure fails the test
@@ -1344,7 +1356,7 @@ async fn a_command_gone_mid_judgement_releases_its_grant() {
     }
     // The command's future is gone; the agent's judgement is still held.
     assert_eq!(rig.unlocks.out(1), 0, "the count released with it");
-    assert_eq!(rig.unlocks.outcome(1), Some(Outcome::Cancelled));
+    assert_eq!(rig.unlocks.open_runs(), 0, "cancelled");
     assert!(
         rig.unlocks
             .take_orders()

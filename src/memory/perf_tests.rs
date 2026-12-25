@@ -711,12 +711,9 @@ fn handle(
         }
         // Skills as the Station's skill file transport serves
         // them (`fake_station_skills`), the rows kept in their stored form.
-        ("GET", "/api/skills") => fake_station_skills::page(
-            data.skills
-                .range(since + 1..)
-                .take(limit)
-                .map(|(_, s)| s),
-        ),
+        ("GET", "/api/skills") => {
+            fake_station_skills::page(data.skills.range(since + 1..).take(limit).map(|(_, s)| s))
+        }
         ("GET", "/api/skills/version") => {
             let name = query(target, "name").unwrap_or_default();
             let version: i64 = query(target, "version")
@@ -1473,7 +1470,10 @@ async fn sync_run(
         &store,
         Some(&knowledge),
         &ctx,
-        &SyncOptions { harvest: false, directory: false },
+        &SyncOptions {
+            harvest: false,
+            directory: false,
+        },
     )
     .await
     .unwrap();
@@ -1685,8 +1685,9 @@ async fn perf_2d_the_project_name_directory() {
     for (latency, reps, sizes) in [(0u64, 9usize, &[10usize, 60][..]), (20, 5, &[60][..])] {
         relay.set_latency(Duration::from_millis(latency));
         for &names in sizes {
-            let recorded: Vec<String> =
-                (0..names).map(|i| format!("github.com/agora/perf-{i:03}")).collect();
+            let recorded: Vec<String> = (0..names)
+                .map(|i| format!("github.com/agora/perf-{i:03}"))
+                .collect();
             let context = profiles.context(Mode::Production);
             context.wire_projects(&recorded).unwrap();
             // Those, and the facts' own project: at most `MAX_ADD`, so one
@@ -1706,10 +1707,18 @@ async fn perf_2d_the_project_name_directory() {
                     atem_id: "atem-perf".into(),
                     allow_tracked: false,
                 };
-                let run = |base, directory| directory_sync(&relay, &knowledge, &counts, &store, &ctx, base, directory);
-                rows.entry("1 no directory").or_default().push(run(0, false).await);
-                rows.entry("2 first publication").or_default().push(run(10, true).await);
-                rows.entry("3 steady (marked)").or_default().push(run(20, true).await);
+                let run = |base, directory| {
+                    directory_sync(&relay, &knowledge, &counts, &store, &ctx, base, directory)
+                };
+                rows.entry("1 no directory")
+                    .or_default()
+                    .push(run(0, false).await);
+                rows.entry("2 first publication")
+                    .or_default()
+                    .push(run(10, true).await);
+                rows.entry("3 steady (marked)")
+                    .or_default()
+                    .push(run(20, true).await);
                 // A fact under a project hash this host can't name.
                 {
                     let mut unnamed = profiles
@@ -1720,7 +1729,9 @@ async fn perf_2d_the_project_name_directory() {
                     unnamed.project = format!("h1.{KID}.{:064x}", rep + 1);
                     relay.data.lock().unwrap().put_memory(unnamed);
                 }
-                rows.entry("4 pull met an unnamed hash").or_default().push(run(30, true).await);
+                rows.entry("4 pull met an unnamed hash")
+                    .or_default()
+                    .push(run(30, true).await);
             }
             let median = |runs: &[DirectoryRun]| {
                 let mut runs = runs.to_vec();
@@ -2008,7 +2019,8 @@ impl Seed {
                     "writer_id": "seed", "content": content, "created_at": "2026-11-08T00:00:00Z"})
             })
             .collect();
-        data.vaults.insert("v-1".into(), (self.summary.clone(), rows));
+        data.vaults
+            .insert("v-1".into(), (self.summary.clone(), rows));
     }
 }
 
@@ -2282,7 +2294,7 @@ fn perf_5_cold_start_unlock_and_memory() {
         device.set_key(EncryptionMode::On, KID, KEY);
         device.agent.lock_keys().unwrap();
         let t = Instant::now();
-        let (challenge, _) = device.agent.custody_unlock_begin(None).unwrap();
+        let (challenge, _) = device.agent.custody_unlock_begin(None, None).unwrap();
         phases
             .entry("agent custody_unlock_begin (ephemeral key, challenge)")
             .or_default()
@@ -2824,7 +2836,9 @@ async fn perf_7_skill_file_wire() {
                 let pulled = knowledge.pull_skills(0).await.unwrap();
                 pulls.push(start.elapsed());
                 assert_eq!(pulled.len(), 1);
-                let PendingOp::PushSkill { skill, .. } = &op else { unreachable!() };
+                let PendingOp::PushSkill { skill, .. } = &op else {
+                    unreachable!()
+                };
                 assert_eq!(pulled[0].files, skill.files);
                 let (_, _, received) = relay.traffic();
                 (up, down) = (sent, received);
@@ -2849,7 +2863,9 @@ async fn perf_7_skill_file_wire() {
     // (base64 of the e1 text), what the client sent and read before F8.
     let context =
         EncryptionContext::for_astation_with(ASTATION_ID, &on.paths, on.agent.clone()).unwrap();
-    println!("\n### 7b. The client's cost per sealed skill, e1-text against legacy base64 (median µs)");
+    println!(
+        "\n### 7b. The client's cost per sealed skill, e1-text against legacy base64 (median µs)"
+    );
     println!("| file B | build push body e1-text | legacy | parse pulled row e1-text | legacy |");
     println!("|---|---|---|---|---|");
     for size in [1usize << 10, 64 << 10, 1 << 20] {
@@ -2866,14 +2882,18 @@ async fn perf_7_skill_file_wire() {
         let push_e1 = bench(reps, || {
             let skill = crate::memory::skill_wire::sealed_skill(&sealed).unwrap();
             std::hint::black_box(
-                serde_json::to_vec(&json!({"ops": [{"op": "push", "skill": skill, "base_version": 0}]}))
-                    .unwrap(),
+                serde_json::to_vec(
+                    &json!({"ops": [{"op": "push", "skill": skill, "base_version": 0}]}),
+                )
+                .unwrap(),
             );
         });
         let push_legacy = bench(reps, || {
             std::hint::black_box(
-                serde_json::to_vec(&json!({"ops": [{"op": "push", "skill": &sealed, "base_version": 0}]}))
-                    .unwrap(),
+                serde_json::to_vec(
+                    &json!({"ops": [{"op": "push", "skill": &sealed, "base_version": 0}]}),
+                )
+                .unwrap(),
             );
         });
         let e1_page = serde_json::to_vec(&fake_station_skills::page([&sealed])).unwrap();
@@ -2939,8 +2959,14 @@ async fn perf_x_an_unknown_project_hash_no_longer_stops_the_pull() {
         .unwrap();
     let knowledge = relay.knowledge(&device.paths, device.agent.clone() as Arc<dyn CredAgentApi>);
     let pulled = knowledge.pull_memories(0).await.unwrap();
-    let unresolved = pulled.iter().filter(|m| crate::memory::model::is_unresolved_project(&m.project)).count();
-    println!("\npull of 10 facts with one from an unknown project: {} pulled, {unresolved} unresolved", pulled.len());
+    let unresolved = pulled
+        .iter()
+        .filter(|m| crate::memory::model::is_unresolved_project(&m.project))
+        .count();
+    println!(
+        "\npull of 10 facts with one from an unknown project: {} pulled, {unresolved} unresolved",
+        pulled.len()
+    );
     assert_eq!((pulled.len(), unresolved), (10, 1));
 }
 
@@ -3339,7 +3365,9 @@ fn perf_5b_a_request_while_another_connection_is_busy_or_stalled() {
         .write_all(encode_request(&Request::Status).unwrap().as_bytes())
         .unwrap();
     let mut agreed = String::new();
-    std::io::BufReader::new(&framed).read_line(&mut agreed).unwrap();
+    std::io::BufReader::new(&framed)
+        .read_line(&mut agreed)
+        .unwrap();
     assert!(agreed.contains("\"frames\":1"), "{agreed}");
     let frame = crate::memory::agent_frame::crypt_request(
         ASTATION_ID,
