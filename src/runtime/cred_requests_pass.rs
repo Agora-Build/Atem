@@ -54,6 +54,7 @@ impl HostBridge {
         reference: String,
         why: String,
     ) -> anyhow::Result<Option<String>> {
+        self.work_config();
         let ready = self.custody_list() && self.work_store_ready(&self.work_host());
         let Some(store) = self.cred_requests_store().filter(|_| ready) else {
             bail!("this host can't keep an access request now (see `atem status`)");
@@ -103,7 +104,9 @@ impl HostBridge {
     /// are looked up from, and what the owner denied it. While that can't be
     /// read, or the store isn't open, where isn't told either: nothing is
     /// looked up then.
-    pub fn caller_in(&self, sid: &str) -> Caller {
+    pub fn caller_in(&mut self, sid: &str) -> Caller {
+        // Asked before the first pass, the store opens now.
+        self.work_config();
         let store = self.work.store.as_ref();
         match store.map(|store| kept::denied(&store.db, sid)) {
             Some(Ok(denied)) => Caller {

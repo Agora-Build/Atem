@@ -352,8 +352,9 @@ fn requests_and_denials_go_with_the_pairing() {
     });
 }
 
-/// While what the owner denied can't be read, with the store failed or not
-/// open, no lookup is told where it is from.
+/// A command is told where it looks from only with what the owner denied its
+/// session: asked before the first pass, the store opens for it; while it
+/// can't be opened or read, nothing is told and nothing is looked up.
 #[test]
 fn a_lookup_waits_for_the_denials() {
     local_test(async |root| {
@@ -361,12 +362,23 @@ fn a_lookup_waits_for_the_denials() {
         lock_rig(&mut rig, root);
         let sid = rig.sid.clone();
         rig.joins(&sid).await;
-        assert_eq!(rig.bridge.caller_in(sid.as_str()).untold, None);
-        db(&rig).execute("DROP TABLE cred_denials", []).unwrap();
-        let unreadable = rig.bridge.caller_in(sid.as_str());
-        assert!(unreadable.untold.is_some());
+        kept::deny(db(&rig), sid.as_str(), FISH).unwrap();
         rig.bridge.work.store = None;
-        assert_eq!(rig.bridge.caller_in(sid.as_str()), unreadable);
+        let told = rig.bridge.caller_in(sid.as_str());
+        assert_eq!(
+            (told.denied.as_slice(), &told.untold),
+            (&[FISH.to_string()][..], &None)
+        );
+
+        rig.bridge.work.store = None;
+        let later = Instant::now() + Duration::from_secs(60);
+        rig.bridge.work.store_retry = Some(("it is locked".into(), later));
+        let untold = rig.bridge.caller_in(sid.as_str());
+        assert!(untold.untold.is_some() && untold.denied.is_empty());
+        rig.bridge.work.store_retry = None;
+        assert_eq!(rig.bridge.caller_in(sid.as_str()), told);
+        db(&rig).execute("DROP TABLE cred_denials", []).unwrap();
+        assert_eq!(rig.bridge.caller_in(sid.as_str()), untold);
     });
 }
 

@@ -1901,7 +1901,7 @@ impl Server {
                 };
                 let caller = caller.map(|sid| {
                     use crate::runtime::session_project::Caller;
-                    match &self.bridge {
+                    match &mut self.bridge {
                         Some(bridge) => bridge.caller_in(sid.as_str()),
                         None => Caller::in_session(sid.as_str(), Err(NO_SESSION_HOST.into())),
                     }

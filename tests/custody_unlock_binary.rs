@@ -39,7 +39,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use support::cred_station::scenario::{Account, Books, for_sessions, put_value};
+use std::time::Duration;
+use support::cred_station::scenario::{Account, Books, for_sessions, put_connection, put_value};
 use support::custodian::{Channel, Cli, Custodian, Link, locked_host, wall_ms};
 use support::custody::{ACCOUNT, HOST, OLD_KID, Rig};
 use support::r9::{Router, client_ms};
@@ -948,8 +949,10 @@ impl FakeClaude {
 /// one reads the request on its channel, writes the credential for the
 /// session and answers. The host reads it again, the agent gets one line,
 /// and the credential is there for it. A denial is told the same way, and
-/// ends that session's asking. The runtime's log says neither what was asked
-/// for nor why.
+/// ends that session's asking for the credential, whichever word means it: by
+/// its service or its App ID nobody is asked again, nor for an unlock when
+/// the host is locked. The runtime's log says neither what was asked for nor
+/// why.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -957,12 +960,15 @@ impl FakeClaude {
 )]
 fn a_custodian_answers_an_agents_request() {
     const WHY: &str = "Run the audio test";
+    const APP_ID: &str = "0123456789abcdef0123456789abcdef";
     let mut rig = locked_host(vec![KEEPER], false);
     let mut books = write_credentials(&rig);
     let there = Scope::host("dev-other").unwrap();
+    // A scope this host has the key of, and no session of it.
+    let their_repo = Scope::repo("github.com/agora-build/other").unwrap();
     books.commit(vec![
         put_value(&there, "FISH_KEY", "sk-elsewhere"),
-        put_value(&there, "PROD_KEY", "sk-prod"),
+        put_connection(&their_repo, "Agora:prod", &[("app_id", APP_ID)], &[]),
     ]);
     publish(&rig, &books);
     // The runtime reads that Station too.
@@ -1031,20 +1037,25 @@ fn a_custodian_answers_an_agents_request() {
     let (code, out, err) = agent.runs(&["cred", "get", "FISH_KEY"]);
     assert_eq!((code, out.as_str()), (0, "sk-fish"), "{err}");
 
-    let (code, out, err) = agent.runs(&["cred", "request", "PROD_KEY", "--why", WHY]);
+    let (code, out, err) = agent.runs(&["cred", "request", "Agora", "--why", WHY]);
     assert_eq!(code, 0, "{err}");
     let second = out.trim().to_string();
+    for word in ["Agora:prod", APP_ID] {
+        let again = agent.runs(&["cred", "request", word, "--why", WHY]);
+        assert_eq!(again, (0, out.clone(), String::new()), "{word}: the open one");
+    }
     let denied = keeper.cred_answer(&mut router, &second, CredAnswer::Denied);
     assert_eq!(denied, CredAnswerOutcome::Recorded);
-    agent.reads("PROD_KEY: denied");
-    for args in [
-        &["cred", "request", "PROD_KEY", "--why", WHY][..],
-        &["cred", "get", "PROD_KEY"],
-    ] {
+    agent.reads("Agora:prod: denied");
+    let mut refused = |args: &[&str]| {
         let (code, out, err) = agent.runs(args);
-        assert_eq!((code, out.as_str()), (3, ""), "{err}");
-        assert!(err.contains("Denied: "), "{err}");
+        assert_eq!((code, out.as_str()), (3, ""), "{args:?}: {err}");
+        assert!(err.contains("Denied: "), "{args:?}: {err}");
+    };
+    for word in ["Agora:prod", "Agora", APP_ID] {
+        refused(&["cred", "request", word, "--why", WHY]);
     }
+    refused(&["cred", "get", "Agora"]);
     assert!(keeper.cred_requests(&mut router).is_empty());
     for (request, reason) in [
         (&id, CredRequestReason::Approved),
@@ -1060,9 +1071,19 @@ fn a_custodian_answers_an_agents_request() {
         });
         assert_eq!(resolved, reason);
     }
+
+    let (_, err, locked) = rig.sandbox.atem(&["cred", "lock"]);
+    assert!(locked, "{err}");
+    keeper.cred_when(&mut router, is(LockState::Locked));
+    let unlocks = link.hints.len();
+    refused(&["cred", "get", "agora:prod"]);
+    refused(&["cred", "run", "Agora:prod", "--", "true"]);
+    link.pump(&mut router, &rig, Duration::from_millis(300));
+    assert_eq!(link.hints.len(), unlocks, "no unlock was asked for");
+
     let log = rig.runtime_log();
     assert!(log.contains(&format!("cred request {id}: answered (session)")));
-    for secret in ["FISH_KEY", "PROD_KEY", WHY] {
+    for secret in ["FISH_KEY", "Agora", APP_ID, WHY] {
         assert!(!log.contains(secret), "{secret}");
     }
 }
