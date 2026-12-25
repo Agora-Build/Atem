@@ -18,7 +18,7 @@ use atem_client::account_key::{
 use atem_client::membership::{Head, Membership};
 use atem_client::session::keys::ItemResult;
 
-use crate::memory::account_keys::{AccountKeys, CryptOp, CryptOut, MISSING_KEY};
+use crate::memory::account_keys::{AccountKeys, MISSING_KEY};
 use crate::memory::cred_keys::{
     CREDS_VERSION, Coded, CredHmacs, CredKeyring, CredRow, CredScope, Holder, LIST_UNAVAILABLE,
     Opened, OpenedContent,
@@ -27,6 +27,7 @@ use crate::memory::custody;
 use crate::memory::custody_grant;
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey, decode32};
 use crate::memory::grant::GrantWire;
+use crate::memory::row_ops::{CryptOp, CryptOut};
 use crate::memory::statements::{SignedWire, UnlockRequest};
 use crate::memory::storage_key::{
     SealedDeviceKeys, StorageKey, UnlockGrantWire, new_storage_key, new_storage_kid,
@@ -154,8 +155,10 @@ pub enum Request {
     /// (the runtime asks it when the head moved and after an unlock; any
     /// request does it when it finds the head moved). Served while locked.
     KeyReconcile,
-    /// Field operations with the account's `K` (account_keys.rs), in order,
-    /// under what counts at the committed head (`KeyStatus`).
+    /// Rows sealed and opened with the account's `K` (row_ops.rs), in order,
+    /// under what counts at the committed head (`KeyStatus`). It and its
+    /// reply travel as a frame, never as JSON.
+    #[serde(skip)]
     Crypt {
         astation_id: String,
         ops: Vec<CryptOp>,
@@ -170,7 +173,7 @@ pub enum Request {
     },
     /// This host's migration report under the counting `enabling` state of
     /// `kid` (it replaces `atem-migration-complete-v1`), saying the pass
-    /// left `remaining` rows (under projects the host can't name): its
+    /// left `remaining` rows (of repos the host can't name): its
     /// proof of `K`, kept in the key book and served in
     /// `key_info.migration`.
     MigrationReport {
@@ -323,6 +326,7 @@ pub enum Reply {
     KeyPut(Box<KeyPutWire>),
     /// `key_status` and `key_reconcile`.
     KeyStatus(Box<KeyReportWire>),
+    #[serde(skip)]
     Crypted {
         results: Vec<CryptOut>,
     },
@@ -488,7 +492,7 @@ pub struct KeyReport {
 }
 
 impl KeyReport {
-    fn to_wire(&self) -> KeyReportWire {
+    pub(crate) fn to_wire(&self) -> KeyReportWire {
         KeyReportWire {
             status: self.status.to_json(),
             migration: self.migration.as_ref().map(MigrationReport::to_json),
@@ -872,7 +876,7 @@ impl CredAgent {
             &paths.device_keys_prev,
             &paths.unlock_auth_key,
             &paths.agent_socket,
-            &paths.project_names,
+            &paths.repo_names,
             &paths.retired_kids,
         ] {
             crate::memory::crypto::sweep_stale_temps(path);
@@ -2854,7 +2858,10 @@ pub(crate) fn error_of<T>(result: Result<T>) -> String {
 #[cfg(test)]
 pub(crate) fn holds_k(agent: &dyn CredAgentApi, astation_id: &str) -> bool {
     agent
-        .crypt(astation_id, vec![CryptOp::seal("mem", "content", b"x")])
+        .crypt(
+            astation_id,
+            vec![crate::memory::test_rows::seal_op("v", "x")],
+        )
         .is_ok()
 }
 

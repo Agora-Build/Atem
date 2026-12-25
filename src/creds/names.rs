@@ -19,9 +19,9 @@ use atem_client::credentials::{CredResult, NamesList, Reference, Refusal, Refusa
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::place::Place;
 use crate::memory::trust::TrustStore;
 use crate::paths::CredPaths;
+use crate::runtime::session_project::Place;
 
 #[derive(Serialize, Deserialize)]
 struct KeptNames {

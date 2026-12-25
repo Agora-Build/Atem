@@ -1,7 +1,10 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
+use atem_client::rows::scope::RowScope;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use crate::memory::crypto::{EncryptionContext, Unreadable};
+use crate::memory::model::Scope;
+use crate::memory::row_ops::VaultField;
 
 /// A vault HTTP request, fully built but not yet sent. Pure + testable.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +40,8 @@ pub struct CreatedVault {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VaultListItem {
     pub vault_id: String,
+    #[serde(flatten)]
+    pub scope: RowScope,
     pub summary: String,
 }
 
@@ -55,11 +60,19 @@ fn base_trim(base: &str) -> &str {
     base.trim_end_matches('/')
 }
 
-pub fn create_vault_request(base: &str, client_id: &str, summary: &str) -> VaultRequest {
+/// A vault with no summary yet: a summary is sealed for the vault's id,
+/// which this answers.
+pub fn create_vault_request(base: &str, client_id: &str, scope: &RowScope) -> VaultRequest {
     VaultRequest {
         method: "POST",
         url: format!("{}/api/vault?id={}", base_trim(base), enc(client_id)),
-        body: Some(json!({ "summary": summary })),
+        body: Some(json!({
+            "summary": "",
+            "scope": scope.scope(),
+            "host": scope.host(),
+            "project": scope.project(),
+            "repo": scope.repo(),
+        })),
     }
 }
 
@@ -186,8 +199,19 @@ struct VaultStatus {
     text: String,
 }
 
+impl VaultStatus {
+    fn out_of_scope(&self) -> bool {
+        self.status == reqwest::StatusCode::FORBIDDEN
+            && serde_json::from_str::<Value>(&self.text)
+                .is_ok_and(|body| body["error"] == crate::memory::api::OUT_OF_SCOPE)
+    }
+}
+
 impl std::fmt::Display for VaultStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.out_of_scope() {
+            return f.write_str(crate::memory::api::OUT_OF_SCOPE);
+        }
         write!(f, "vault returned {}: {}", self.status, self.text)
     }
 }
@@ -222,7 +246,7 @@ impl VaultClient {
     }
 
     /// [`VaultClient::new`] over an HTTP client already built (a sync's,
-    /// for the project-name directory: building one costs tens of
+    /// for the directory of repo names: building one costs tens of
     /// milliseconds, its root certificates loaded).
     pub(crate) fn with_http(
         base: String,
@@ -289,26 +313,28 @@ impl VaultClient {
         Ok(resp)
     }
 
-    pub async fn create(&self, summary: &str) -> Result<CreatedVault> {
+    /// A new vault in `scope`.
+    pub async fn create(&self, scope: &Scope, summary: &str) -> Result<CreatedVault> {
         let encryption = self.encryption().await?;
-        let initial = if encryption.should_encrypt() { "" } else { summary };
-        let req = create_vault_request(&self.base, &self.client_id, initial);
+        let scope = vec![scope.clone()];
+        let scope = encryption.blocking(move |encryption| encryption.row_scopes(scope)).await?;
+        let [scope] = &scope[..] else { return Err(anyhow!("a vault has one scope")) };
+        let req = create_vault_request(&self.base, &self.client_id, scope);
         let created: CreatedVault = self.send(req).await?.json().await?;
-        if encryption.should_encrypt() && !summary.is_empty() {
+        if !summary.is_empty() {
             self.set_summary(&created.vault_id, summary).await?;
         }
         Ok(created)
     }
 
     /// The account's encryption state now, as this client's reads and
-    /// writes see it (the project-name directory opens its entries with it).
+    /// writes see it (the directory of repo names opens its entries with it).
     pub(crate) async fn context(&self) -> Result<EncryptionContext> {
         self.encryption().await
     }
 
     /// The current entries of `vault_id` as the relay keeps them, not
-    /// opened (the project-name directory opens them entry by entry when
-    /// one doesn't open).
+    /// opened (the directory of repo names skips one that doesn't open).
     pub(crate) async fn sealed_entries(&self, vault_id: &str) -> Result<Vec<VaultEntry>> {
         let req = read_vault_request(&self.base, &self.client_id, vault_id, None, false);
         Ok(self.send(req).await?.json().await?)
@@ -324,33 +350,50 @@ impl VaultClient {
         let Some(item) = items.into_iter().find(|item| item.vault_id == vault_id) else {
             return Ok(None);
         };
-        if encryption.unreadable_vault_field(&item.summary).is_some() {
+        if item.summary.is_empty() || encryption.unreadable_text(&item.summary).is_some() {
             return Ok(None);
         }
         encryption
-            .blocking(move |encryption| match open_summaries(encryption, vec![item]) {
-                Ok(mut opened) => Ok(opened.pop().map(|item| item.summary)),
-                Err(error) if crate::memory::crypto::is_content_failure(&error) => Ok(None),
-                Err(error) => Err(error),
+            .blocking(move |encryption| {
+                let summary = (item.vault_id.as_str(), VaultField::Summary, item.summary.as_str());
+                Ok(encryption.open_vault(&[summary])?.pop().flatten())
             })
             .await
     }
 
     /// Posts `text`, an `e1.` field already sealed for `vault_id`'s
-    /// `content` (the project-name directory seals its names in one batch).
+    /// `content` (the directory of repo names seals its names in one batch).
     pub(crate) async fn write_sealed(&self, vault_id: &str, text: &str) -> Result<WriteResult> {
         let req = write_vault_request(&self.base, &self.client_id, vault_id, text, None);
         Ok(self.send(req).await?.json().await?)
     }
 
-    /// Every vault the account can read, the project-name directory
-    /// included (`atem vault list` hides it unless `--all`).
+    /// Every vault this host is sent, the directory of repo names
+    /// included.
     pub async fn list(&self) -> Result<Vec<VaultListItem>> {
         let req = list_vaults_request(&self.base, &self.client_id);
         let encryption = self.encryption().await?;
         let items: Vec<VaultListItem> = self.send(req).await?.json().await?;
         encryption
             .blocking(move |encryption| open_summaries(encryption, items))
+            .await
+    }
+
+    /// The scope of each of `items`, a repo by its key when this host can
+    /// name it: one it knows, or `repo`, the checkout's.
+    pub async fn scopes(&self, items: &[VaultListItem], repo: Option<String>) -> Result<Vec<Scope>> {
+        let rows: Vec<RowScope> = items.iter().map(|item| item.scope.clone()).collect();
+        let encryption = self.encryption().await?;
+        encryption
+            .blocking(move |encryption| {
+                let hashes = rows.iter().map(RowScope::repo).filter(|hash| !hash.is_empty());
+                let names = encryption.learn_names(hashes, repo.as_slice())?;
+                let name = |row: &RowScope| names.name(&encryption.data_account, row.repo());
+                Ok(rows
+                    .iter()
+                    .map(|row| name(row).map_or_else(|| Scope::from(row), |key| Scope::Repo(key.into())))
+                    .collect())
+            })
             .await
     }
 
@@ -373,22 +416,24 @@ impl VaultClient {
             .map(|e| e.content).ok_or_else(|| anyhow::anyhow!("published vault version not readable"))
     }
 
+    async fn sealed(&self, vault_id: &str, field: VaultField, text: &str) -> Result<String> {
+        let (id, text) = (vault_id.to_string(), text.to_string());
+        let sealed = self
+            .encryption()
+            .await?
+            .blocking(move |encryption| encryption.seal_vault(&[(&id, field, &text)]))
+            .await?;
+        sealed.into_iter().next().ok_or_else(|| anyhow!("a vault text was not sealed"))
+    }
+
     pub async fn write(&self, vault_id: &str, text: &str, entry_id: Option<u32>) -> Result<WriteResult> {
-        let encryption = self.encryption().await?;
-        let text = if encryption.should_encrypt() {
-            let (id, plain) = (vault_id.to_string(), text.to_string());
-            encryption.blocking(move |encryption| encryption.seal(&id, "content", plain.as_bytes())).await?
-        } else { text.to_string() };
+        let text = self.sealed(vault_id, VaultField::Entry, text).await?;
         let req = write_vault_request(&self.base, &self.client_id, vault_id, &text, entry_id);
         Ok(self.send(req).await?.json().await?)
     }
 
     pub async fn set_summary(&self, vault_id: &str, text: &str) -> Result<()> {
-        let encryption = self.encryption().await?;
-        let text = if encryption.should_encrypt() {
-            let (id, plain) = (vault_id.to_string(), text.to_string());
-            encryption.blocking(move |encryption| encryption.seal(&id, "summary", plain.as_bytes())).await?
-        } else { text.to_string() };
+        let text = self.sealed(vault_id, VaultField::Summary, text).await?;
         let req = set_summary_request(&self.base, &self.client_id, vault_id, &text);
         self.send(req).await?;
         Ok(())
@@ -411,12 +456,12 @@ impl VaultClient {
             let kid = kid.clone();
             encryption.blocking(move |context| {
                 let mut item = item;
-                if context.skips_vault_field(&item.summary) {
+                if context.unreadable_text(&item.summary).is_some() {
                     item.summary = String::new();
                 }
                 let entries: Vec<VaultEntry> = entries
                     .into_iter()
-                    .filter(|entry| !context.skips_vault_field(&entry.content))
+                    .filter(|entry| context.unreadable_text(&entry.content).is_none())
                     .collect();
                 crate::memory::migration::verify_field(&item.summary, "e1", context.mode, &kid)?;
                 for entry in &entries {
@@ -478,12 +523,12 @@ impl VaultClient {
                     entries,
                     "vault entries",
                     |context, entry: &VaultEntry| {
-                        context.unreadable_vault_field(&entry.content)
+                        context.unreadable_text(&entry.content)
                     },
                 );
                 let entries: Vec<VaultEntry> =
                     entries.into_iter().filter(|entry| !under(&entry.content)).collect();
-                match encryption.unreadable_vault_field(&item.summary) {
+                match encryption.unreadable_text(&item.summary) {
                     // Plain: emptied, since the relay's rewrite always sets
                     // the summary, and plain text is never sealed.
                     Some(Unreadable::Plain) => item.summary = String::new(),
@@ -491,8 +536,8 @@ impl VaultClient {
                     // one, on a host whose list lags): the vault is left out
                     // of the rewrite, never blanked (review of the last
                     // round of PR B, I-1).
-                    // (A vault field carries no project: never `Project`.)
-                    Some(Unreadable::Kid | Unreadable::Project) => return None,
+                    // (A text has no repo: never `Repo`.)
+                    Some(Unreadable::Kid | Unreadable::Repo) => return None,
                     None if under(&item.summary) && entries.is_empty() => return None,
                     None => {}
                 }
@@ -647,31 +692,38 @@ fn open_summaries(
     use crate::memory::crypto::skipped;
     let (mut plain, mut kid) = (0, 0);
     for item in &mut items {
-        match encryption.unreadable_vault_field(&item.summary) {
+        match encryption.unreadable_text(&item.summary) {
             None => continue,
             Some(Unreadable::Plain) => plain += 1,
-            // A vault field carries no project: never `Project`.
-            Some(Unreadable::Kid | Unreadable::Project) => kid += 1,
+            // A text has no repo: never `Repo`.
+            Some(Unreadable::Kid | Unreadable::Repo) => kid += 1,
         }
         item.summary = String::new();
     }
     skipped("vault summaries", Unreadable::Plain, plain);
     skipped("vault summaries", Unreadable::Kid, kid);
-    let opened = {
-        let sealed: Vec<(&str, &str, &str)> = items.iter()
-            .filter(|item| item.summary.starts_with("e1."))
-            .map(|item| (item.vault_id.as_str(), "summary", item.summary.as_str()))
-            .collect();
-        encryption.open_many(&sealed)?
-    };
-    let mut opened = opened.into_iter();
-    for item in &mut items {
-        if item.summary.starts_with("e1.") {
-            let plain = opened.next().ok_or_else(|| anyhow!("a vault summary was not opened"))?;
-            item.summary = String::from_utf8(plain).context("vault summary is not UTF-8")?;
-        }
+    let texts = open_texts(encryption, items.iter()
+        .map(|item| (item.vault_id.as_str(), VaultField::Summary, item.summary.as_str())))?;
+    for (item, text) in items.iter_mut().zip(texts) {
+        item.summary = text;
     }
     Ok(items)
+}
+
+/// Opens vault texts in one cred-agent round trip, in order; an empty one
+/// (a vault with no summary) stays empty.
+fn open_texts<'a>(
+    encryption: &EncryptionContext,
+    texts: impl Iterator<Item = (&'a str, VaultField, &'a str)> + Clone,
+) -> Result<Vec<String>> {
+    let sealed: Vec<_> = texts.clone().filter(|(.., text)| !text.is_empty()).collect();
+    let mut opened = encryption.open_vault(&sealed)?.into_iter();
+    texts
+        .map(|(id, _, text)| match text {
+            "" => Ok(String::new()),
+            _ => opened.next().flatten().ok_or_else(|| anyhow!("a text of vault {id} doesn't open")),
+        })
+        .collect()
 }
 
 /// Opens every sealed entry of `vault_id` in one cred-agent round trip; an
@@ -679,21 +731,12 @@ fn open_summaries(
 /// kid, is never read: it is dropped.
 fn open_entries(encryption: &EncryptionContext, vault_id: &str, entries: Vec<VaultEntry>) -> Result<Vec<VaultEntry>> {
     let mut entries = encryption.without_unreadable(entries, "vault entries", |context, entry: &VaultEntry| {
-        context.unreadable_vault_field(&entry.content)
+        context.unreadable_text(&entry.content)
     });
-    let opened = {
-        let sealed: Vec<(&str, &str, &str)> = entries.iter()
-            .filter(|entry| entry.content.starts_with("e1."))
-            .map(|entry| (vault_id, "content", entry.content.as_str()))
-            .collect();
-        encryption.open_many(&sealed)?
-    };
-    let mut opened = opened.into_iter();
-    for entry in &mut entries {
-        if entry.content.starts_with("e1.") {
-            let plain = opened.next().ok_or_else(|| anyhow!("a vault entry was not opened"))?;
-            entry.content = String::from_utf8(plain).context("vault entry is not UTF-8")?;
-        }
+    let texts = open_texts(encryption, entries.iter()
+        .map(|entry| (vault_id, VaultField::Entry, entry.content.as_str())))?;
+    for (entry, text) in entries.iter_mut().zip(texts) {
+        entry.content = text;
     }
     Ok(entries)
 }
@@ -713,32 +756,11 @@ fn migrated_vault(
         "a migration seals only under `enabling`"
     );
     let id = item.vault_id.as_str();
-    let mut sealed: Vec<(&str, &str, &str)> = Vec::new();
-    if item.summary.starts_with("e1.") {
-        sealed.push((id, "summary", item.summary.as_str()));
-    }
-    sealed.extend(entries.iter()
-        .filter(|entry| entry.content.starts_with("e1."))
-        .map(|entry| (id, "content", entry.content.as_str())));
-    let mut opened = encryption.open_many(&sealed)?.into_iter();
-    let mut plain = |value: &str, what: &'static str| -> Result<String> {
-        if !value.starts_with("e1.") {
-            return Ok(value.to_string());
-        }
-        let bytes = opened.next().ok_or_else(|| anyhow!("a vault field was not opened"))?;
-        String::from_utf8(bytes).context(what)
-    };
-    let summary = plain(&item.summary, "vault summary is not UTF-8")?;
-    let contents = entries.iter()
-        .map(|entry| plain(&entry.content, "vault entry is not UTF-8"))
-        .collect::<Result<Vec<_>>>()?;
-    let mut fields: Vec<(&str, &str, &[u8])> = vec![(id, "summary", summary.as_bytes())];
-    fields.extend(
-        contents
-            .iter()
-            .map(|content| (id, "content", content.as_bytes())),
-    );
-    let mut resealed = encryption.seal_many(&fields)?.into_iter();
+    let texts = || std::iter::once((id, VaultField::Summary, item.summary.as_str()))
+        .chain(entries.iter().map(|entry| (id, VaultField::Entry, entry.content.as_str())));
+    let opened = open_texts(encryption, texts())?;
+    let plain: Vec<_> = texts().zip(&opened).map(|((id, field, _), text)| (id, field, text.as_str())).collect();
+    let mut resealed = encryption.seal_vault(&plain)?.into_iter();
     let summary = resealed.next().unwrap_or_default();
     let contents = resealed.collect::<Vec<_>>();
     anyhow::ensure!(contents.len() == entries.len(), "a migration batch lost entries");
@@ -791,10 +813,18 @@ mod tests {
 
     #[test]
     fn create_request_shape() {
-        let r = create_vault_request("https://relay.example/", "inst-1", "my summary");
+        let r = create_vault_request("https://relay.example/", "atem-1", &RowScope::for_host("atem-1").unwrap());
         assert_eq!(r.method, "POST");
-        assert_eq!(r.url, "https://relay.example/api/vault?id=inst-1");
-        assert_eq!(r.body, Some(json!({"summary": "my summary"})));
+        assert_eq!(r.url, "https://relay.example/api/vault?id=atem-1");
+        assert_eq!(r.body, Some(json!({"summary": "", "scope": "host", "host": "atem-1", "project": "", "repo": ""})));
+    }
+
+    #[test]
+    fn a_write_out_of_scope_says_just_that() {
+        let answer = |status, text: &str| VaultStatus { status, text: text.into() }.to_string();
+        let forbidden = reqwest::StatusCode::FORBIDDEN;
+        assert_eq!(answer(forbidden, r#"{"error":"out of scope"}"#), "out of scope");
+        assert_eq!(answer(forbidden, r#"{"error":"not current"}"#), r#"vault returned 403 Forbidden: {"error":"not current"}"#);
     }
 
     #[test]

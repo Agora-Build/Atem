@@ -14,32 +14,15 @@ use std::path::Path;
 
 use atem_client::credentials::Scope;
 use atem_client::membership::Membership;
-use atem_client::repo::repo_key_of_remote;
-use serde::{Deserialize, Serialize};
 
 use super::cmd::Local;
 use super::read::Failure;
 use crate::runtime::client::RuntimeClient;
-use crate::runtime::session_project::Projects;
+use crate::runtime::session_project::{Caller, Place, Projects};
 
 /// `Failure.code`: which session, repo or project a lookup is from can't be
 /// told yet (exit 1).
 pub const UNTOLD: &str = "place_untold";
-
-/// Where a lookup is made from.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Place {
-    /// The session it is for; none outside any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
-    /// The repo key, when this host is in a live project that holds the
-    /// repo.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
-    /// The project's id, when there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-}
 
 impl Place {
     /// The scopes of a lookup from here on host `host_id`, in order: the
@@ -47,35 +30,6 @@ impl Place {
     pub fn order(&self, host_id: &str) -> Result<Vec<Scope>, Failure> {
         Scope::read_order(self.repo.as_deref(), self.project.as_deref(), Some(host_id))
             .map_err(Failure::refusal)
-    }
-}
-
-/// Which session a command is in, as the runtime says.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Caller {
-    /// Its session's place; none in no session. With `untold`, the session
-    /// alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub place: Option<Place>,
-    /// Why the session's repo and project can't be told yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub untold: Option<String>,
-}
-
-impl Caller {
-    /// In session `sid`, whose place is `place`, or why that can't be told.
-    pub fn in_session(sid: &str, place: Result<Place, String>) -> Self {
-        let (place, untold) = match place {
-            Ok(place) => (place, None),
-            Err(why) => (Place::default(), Some(why)),
-        };
-        Self {
-            place: Some(Place {
-                session: Some(sid.into()),
-                ..place
-            }),
-            untold,
-        }
     }
 }
 
@@ -153,29 +107,12 @@ pub fn of_command(
     }
     let host_id = &local.device.device_id;
     let repo = match &told.repo {
-        Some(raw) => repo_key(raw)
+        Some(raw) => crate::memory::repo::repo_key_of(raw)
             .ok_or_else(|| usage(format!("--repo {raw:?} isn't a remote or a repo key")))?,
         None => cwd
-            .and_then(crate::memory::project::detect_repo)
+            .and_then(crate::memory::repo::detect_repo)
             .map(|repo| repo.key)
             .unwrap_or_default(),
-    };
-    let named = match &told.project {
-        Some(address) => Some(
-            local
-                .list
-                .project_by_address(address)
-                .filter(|p| p.hosts.iter().any(|h| h == host_id))
-                .map(|p| p.id.clone())
-                .ok_or_else(|| {
-                    Failure::new(
-                        3,
-                        "no_project",
-                        format!("this host is in no project {address}"),
-                    )
-                })?,
-        ),
-        None => None,
     };
     let documents = crate::runtime::project_documents::kept_documents(state, &local.list, host_id);
     let projects = Projects {
@@ -183,16 +120,24 @@ pub fn of_command(
         repos: &documents,
         host_id,
     };
+    let named =
+        match &told.project {
+            Some(address) => Some(projects.named(address).map(|p| p.id.clone()).ok_or_else(
+                || {
+                    Failure::new(
+                        3,
+                        "no_project",
+                        format!("this host is in no project {address}"),
+                    )
+                },
+            )?),
+            None => None,
+        };
     let mut place = projects.place(&repo, None).map_err(untold)?;
     if named.is_some() {
         place.project = named;
     }
     Lookup::from(place, local)
-}
-
-/// The repo key a remote or a repo key names.
-fn repo_key(raw: &str) -> Option<String> {
-    repo_key_of_remote(raw).or_else(|| repo_key_of_remote(&format!("https://{raw}")))
 }
 
 /// How the scopes of a lookup are written for its reader.

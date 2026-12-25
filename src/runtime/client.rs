@@ -836,7 +836,7 @@ pub enum Look {
         /// `None`: a runtime from before `status`.
         status: Option<RuntimeStatus>,
         /// Which session this process is in; `None`: it didn't say in time.
-        caller: Option<crate::creds::place::Caller>,
+        caller: Option<crate::runtime::session_project::Caller>,
     },
 }
 

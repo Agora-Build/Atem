@@ -1,6 +1,6 @@
 //! The cred agent's Unix socket: newline-delimited JSON, `"v": 2` on every
-//! request, same-user peers only, and binary frames for `Crypt` on a
-//! connection that agreed to them in its build check (agent_frame.rs).
+//! request, same-user peers only, and binary frames for `Crypt`
+//! (agent_frame.rs).
 //! `atem cred-agent` serves it; commands that need keys connect, starting
 //! the agent when none is running. A process shares one client per agent
 //! (`shared`), which keeps one connection between requests
@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 use crate::daemon::{
     self, check_parent_dir, lock_is_held, peer_uid, prepare_socket_dir, recorded_socket,
 };
-use crate::memory::account_keys::{CryptOp, CryptOut};
+use crate::memory::row_ops::CryptOut;
 use crate::memory::agent_frame::{self, Head};
 use crate::memory::cred_agent::{
     CredAgent, CredAgentApi, PROTOCOL_VERSION, Reply, Request, build_id,
@@ -40,9 +40,7 @@ use crate::memory::cred_agent::{
 use crate::memory::encoding::{SecretBytes, WipingBuf, wipe, wipe_uninit};
 use crate::paths::CredPaths;
 
-/// Bounds a misbehaving peer. A `Crypt` batch is kept under 2 MiB of input by
-/// `EncryptionContext`, and one skill (at most 1 MiB, base64 on the wire)
-/// always fits.
+/// Bounds a misbehaving peer's line (a `Crypt` has its frame's bounds).
 const MAX_LINE: usize = 8 << 20;
 /// The read buffer an agent keeps for a connection between requests (what
 /// `WipingBuf::new` allocates): a bigger one goes once its request is answered.
@@ -144,14 +142,6 @@ struct LoadUnlockedWire {
     storage_key: Zeroizing<String>,
 }
 
-/// `crypt` carries plain text to seal or hash: parsed straight from the
-/// line into `Zeroizing` fields (`CryptOp` is externally tagged).
-#[derive(Deserialize)]
-struct CryptWire {
-    astation_id: String,
-    ops: Vec<CryptOp>,
-}
-
 pub(crate) fn decode_request(line: &str) -> Result<Request> {
     let head: RequestHead = serde_json::from_str(line).context("cred agent request is not JSON")?;
     match head.v {
@@ -171,14 +161,6 @@ pub(crate) fn decode_request(line: &str) -> Result<Request> {
             unlock_auth: wire.unlock_auth,
             storage_kid: wire.storage_kid,
             storage_key: wire.storage_key,
-        });
-    }
-    if head.op.as_deref() == Some("crypt") {
-        let wire: CryptWire =
-            serde_json::from_str(line).context("cred agent request is malformed")?;
-        return Ok(Request::Crypt {
-            astation_id: wire.astation_id,
-            ops: wire.ops,
         });
     }
     serde_json::from_str(line).context("cred agent request is malformed")
@@ -277,17 +259,6 @@ fn decode_status(line: &str) -> Result<Reply> {
     }
 }
 
-/// The `crypt` reply carries opened plain text: parsed straight from the line.
-#[derive(Deserialize)]
-struct CryptedResponse {
-    reply: CryptedReply,
-}
-
-#[derive(Deserialize)]
-struct CryptedReply {
-    results: Vec<CryptOut>,
-}
-
 /// The `cred_value` reply carries a credential's value, base64 (no JSON
 /// escapes, so no unwiped scratch copy): parsed straight from the line
 /// into a wiped buffer.
@@ -340,13 +311,6 @@ pub(crate) fn decode_response(line: &str) -> Result<Reply> {
             sessions: opened.reply.sessions,
         });
     }
-    if reply.kind.as_deref() == Some("crypted") {
-        let crypted: CryptedResponse =
-            serde_json::from_str(line).context("the cred agent sent an unreadable reply")?;
-        return Ok(Reply::Crypted {
-            results: crypted.reply.results,
-        });
-    }
     let response: Response =
         serde_json::from_str(line).context("the cred agent sent an unreadable reply")?;
     response
@@ -373,9 +337,9 @@ const UNENCODABLE: &[u8] =
 const NOT_CRYPTED: &[u8] = b"{\"v\":2,\"ok\":false,\"error\":\"the cred agent answered a Crypt request with another kind of reply\"}";
 
 /// The reply to the line `line`; whether it was a lock that stops the agent;
-/// and whether it was a `status` that told the client this connection reads
-/// frames (only when this agent reads them: `frames`).
-fn respond(agent: &Mutex<CredAgent>, line: &str, frames: bool) -> (SecretBytes, bool, bool) {
+/// and whether it was a `status`, which tells the client that this
+/// connection reads frames.
+fn respond(agent: &Mutex<CredAgent>, line: &str) -> (SecretBytes, bool, bool) {
     let mut stop = false;
     let mut agreed = false;
     let response = match decode_request(line).and_then(|request| {
@@ -386,7 +350,6 @@ fn respond(agent: &Mutex<CredAgent>, line: &str, frames: bool) -> (SecretBytes, 
             if let Reply::Status {
                 frames: offered, ..
             } = &mut reply
-                && frames
             {
                 *offered = Some(agent_frame::VERSION);
                 agreed = true;
@@ -723,19 +686,7 @@ pub async fn serve(
     agent: Arc<Mutex<CredAgent>>,
     allowed_uid: u32,
 ) -> Result<()> {
-    serve_with(listener, agent, allowed_uid, None, true).await
-}
-
-/// `serve` as a released agent (v0.6.11 to v0.8.3) would: its `status`
-/// offers no frames and it reads only JSON lines (a frame's first byte is
-/// the start of a line that isn't JSON).
-#[cfg(test)]
-pub(crate) async fn serve_without_frames(
-    listener: tokio::net::UnixListener,
-    agent: Arc<Mutex<CredAgent>>,
-    allowed_uid: u32,
-) -> Result<()> {
-    serve_with(listener, agent, allowed_uid, None, false).await
+    serve_watched(listener, agent, allowed_uid, None).await
 }
 
 /// `serve`, and with a `watch`, checks every `watch.every` that clients can
@@ -748,18 +699,6 @@ pub(crate) async fn serve_watched(
     agent: Arc<Mutex<CredAgent>>,
     allowed_uid: u32,
     watch: Option<Watch>,
-) -> Result<()> {
-    serve_with(listener, agent, allowed_uid, watch, true).await
-}
-
-/// `serve_watched`, reading frames on connections that agree to them only
-/// with `frames`.
-async fn serve_with(
-    listener: tokio::net::UnixListener,
-    agent: Arc<Mutex<CredAgent>>,
-    allowed_uid: u32,
-    watch: Option<Watch>,
-    frames: bool,
 ) -> Result<()> {
     // The socket this listener is bound to, to remove it when stopping (only
     // while it is still the file bound here).
@@ -837,7 +776,7 @@ async fn serve_with(
         let (agent, stopping, trim_due) = (agent.clone(), stopping.clone(), trim_due.clone());
         connections.spawn(async move {
             if let Err(error) =
-                serve_connection(stream, &agent, allowed_uid, &stopping, &trim_due, frames).await
+                serve_connection(stream, &agent, allowed_uid, &stopping, &trim_due).await
             {
                 eprintln!("cred agent: {error:#}");
             }
@@ -877,8 +816,8 @@ async fn serve_with(
 }
 
 /// One connection: JSON lines, and frames once a `status` answered here
-/// offered them (only when this agent reads them: `frames`). A malformed
-/// frame closes it with an error. A request or reply of `TRIM_BYTES` or
+/// offered them. A malformed frame closes it with an error. A request or
+/// reply of `TRIM_BYTES` or
 /// more pushes `trim_due` back before its reply is written, and again once
 /// its buffers are freed.
 async fn serve_connection(
@@ -887,7 +826,6 @@ async fn serve_connection(
     allowed_uid: u32,
     stopping: &tokio::sync::watch::Sender<bool>,
     trim_due: &TrimDue,
-    frames: bool,
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let peer = match stream.peer_cred() {
@@ -913,8 +851,8 @@ async fn serve_connection(
                 Message::Line(line) => {
                     let end = line.len() - 1;
                     let (reply, stop, agreed) = match std::str::from_utf8(&line[..end]) {
-                        Ok(text) => respond(agent, text, frames),
-                        Err(_) => respond(agent, "", frames),
+                        Ok(text) => respond(agent, text),
+                        Err(_) => respond(agent, ""),
                     };
                     let size = line.len();
                     drop(line);
@@ -1031,9 +969,9 @@ fn proves_absent(error: &std::io::Error) -> bool {
 struct Lines {
     pending: WipingBuf,
     chunk: Zeroizing<[u8; 4096]>,
-    /// Bytes of `pending` already known to hold no newline: a multi-MiB
-    /// `Crypt` line arrives in 4 KiB reads, and rescanning it all each time
-    /// would be quadratic.
+    /// Bytes of `pending` already known to hold no newline: a long line
+    /// arrives in 4 KiB reads, and rescanning it all each time would be
+    /// quadratic.
     scanned: usize,
     /// Frames are read on this connection: a `status` answered here said so.
     frames: bool,
@@ -1538,8 +1476,8 @@ struct Conn {
     /// Replies read on it: a request dropped unanswered goes once more only
     /// when its connection had answered before (a kept or checked one).
     replies: u32,
-    /// The build check's `status` said the agent reads frames here
-    /// (agent_frame.rs).
+    /// The build check's `status` said the agent reads this build's frames
+    /// here (agent_frame.rs).
     frames: bool,
 }
 
@@ -1741,15 +1679,12 @@ fn read_full(mut stream: &UnixStream, buf: &mut [u8], mut replying: bool) -> Res
     Ok(())
 }
 
-/// `request` as `conn` takes it: a `Crypt` as a frame where `conn` agreed to
-/// frames and it fits their bounds, anything else as a JSON line.
-fn outgoing(conn: &Conn, request: &Request) -> Result<Outgoing> {
-    if conn.frames
-        && let Request::Crypt { astation_id, ops } = request
-        && let Some(bytes) = agent_frame::crypt_request(astation_id, ops)
-    {
+/// `request` as it goes out: a `Crypt` as a frame, anything else as a JSON
+/// line.
+fn outgoing(request: &Request) -> Result<Outgoing> {
+    if let Request::Crypt { astation_id, ops } = request {
         return Ok(Outgoing::Frame {
-            bytes,
+            bytes: agent_frame::crypt_request(astation_id, ops)?,
             count: ops.len(),
         });
     }
@@ -2403,7 +2338,7 @@ impl CredAgentClient {
     /// The request on the kept connection (opened, and checked, when none
     /// is kept, or when the kept one can't carry it: `drop_unusable`):
     /// `line`, or without one, `again` encoded for the connection
-    /// (`outgoing`: a `Crypt` as a frame where it agreed to them).
+    /// (`outgoing`).
     ///
     /// When the connection drops after the request was written but before
     /// any byte of the reply, the request in `again` (a `resendable` one)
@@ -2427,8 +2362,11 @@ impl CredAgentClient {
             };
             let out = match line.take() {
                 Some(line) => Outgoing::Line(line),
-                None => outgoing(conn, again.ok_or_else(unencoded)?)?,
+                None => outgoing(again.ok_or_else(unencoded)?)?,
             };
+            if matches!(out, Outgoing::Frame { .. }) && !conn.frames {
+                bail!("{}", self.older_build_text());
+            }
             let replies = conn.replies;
             let failed = match self.send(conn, out) {
                 Ok(answer) => return Ok(keep(kept, answer)),
@@ -2509,9 +2447,8 @@ impl CredAgentApi for CredAgentClient {
         } else {
             decode_response
         };
-        // A `Crypt` (resendable) is encoded once its connection is known, as
-        // a frame where that connection agreed to them; any other request is
-        // encoded now.
+        // A `Crypt` (resendable) is encoded once its connection is known; any
+        // other request is encoded now.
         let line = match &request {
             Request::Crypt { .. } => None,
             _ => Some(encode_request(&request)?),
@@ -3152,14 +3089,6 @@ mod tests {
                     ciphertext: "AA==".into(),
                 },
             },
-            Request::Crypt {
-                astation_id: "a".into(),
-                ops: vec![
-                    crate::memory::account_keys::CryptOp::seal("r", "f", b"hi"),
-                    crate::memory::account_keys::CryptOp::open("r", "f", "e1.x.AA=="),
-                    crate::memory::account_keys::CryptOp::keyed_hash(b"p"),
-                ],
-            },
             Request::KeyStatus,
             Request::MigrationReport {
                 kid: "ab12cd34".into(),
@@ -3197,25 +3126,6 @@ mod tests {
             }
         });
         socket
-    }
-
-    #[test]
-    fn a_big_first_request_to_an_old_agent_says_to_stop_it() {
-        use crate::memory::account_keys::CryptOp;
-        let dir = short_dir();
-        let client = CredAgentClient::at(start_v1_agent(dir.path()));
-        // Over the step-2a agent's 1 MiB line limit: it hangs up unanswered.
-        let big = vec![7u8; 3 << 19];
-        let error = format!(
-            "{:#}",
-            client
-                .crypt("astation-1", vec![CryptOp::seal("r", "f", &big)])
-                .err()
-                .unwrap()
-        );
-        assert!(error.contains("speaks protocol v1"), "{error}");
-        assert!(error.contains("pkill"), "{error}");
-        assert!(!error.contains("another user"), "{error}");
     }
 
     #[test]
@@ -3264,57 +3174,6 @@ mod tests {
         );
         assert!(credentials.contains("pkill"), "{credentials}");
         assert!(credentials.contains("retry"), "{credentials}");
-    }
-
-    #[test]
-    fn crypt_requests_and_replies_parse_without_the_tagged_enum() {
-        use crate::memory::account_keys::CryptOp;
-        let request = Request::Crypt {
-            astation_id: "a".into(),
-            ops: vec![
-                CryptOp::seal("r", "f", b"hi"),
-                CryptOp::open("r", "f", "e1.x"),
-                CryptOp::keyed_hash(b"p"),
-            ],
-        };
-        let line = encode_request(&request).unwrap();
-        assert!(line.contains(r#""op":"crypt""#), "{}", *line);
-        assert!(
-            line.contains(r#"{"seal":{"record":"r","field":"f","plain":"aGk="}}"#),
-            "{}",
-            *line
-        );
-        match decode_request(line.trim()).unwrap() {
-            Request::Crypt { astation_id, ops } => {
-                assert_eq!(astation_id, "a");
-                assert_eq!(ops.len(), 3);
-            }
-            _ => panic!("expected a crypt request"),
-        }
-        let reply = decode_response(
-            r#"{"v":2,"ok":true,"reply":{"kind":"crypted","results":[{"sealed":"e1.x"},{"opened":"aGk="},{"hashed":"h1.y"}]}}"#,
-        )
-        .unwrap();
-        let Reply::Crypted { results } = reply else {
-            panic!("expected crypted");
-        };
-        let mut results = results.into_iter();
-        assert_eq!(results.next().unwrap().into_text().unwrap(), "e1.x");
-        assert_eq!(&*results.next().unwrap().into_plain().unwrap(), b"hi");
-        assert_eq!(results.next().unwrap().into_text().unwrap(), "h1.y");
-    }
-
-    #[test]
-    fn a_crypt_batch_bigger_than_a_mebibyte_reaches_the_agent() {
-        use crate::memory::account_keys::CryptOp;
-        use crate::memory::cred_agent::error_of;
-        let dir = short_dir();
-        let socket = start_agent(dir.path(), own_uid());
-        let client = CredAgentClient::at(socket);
-        let big = vec![b'x'; 3 << 20];
-        let error = error_of(client.crypt("a", vec![CryptOp::seal("r", "f", &big)]));
-        // The locked agent's answer, not a refused line.
-        assert!(error.contains("locked"), "{error}");
     }
 
     #[test]
@@ -3487,9 +3346,9 @@ mod tests {
             .unwrap();
         let mut agreed = String::new();
         BufReader::new(&framed).read_line(&mut agreed).unwrap();
-        assert!(agreed.contains("\"frames\":1"), "{agreed}");
+        assert!(agreed.contains("\"frames\":2"), "{agreed}");
         let frame =
-            agent_frame::crypt_request("astation", &[CryptOp::seal("r", "f", &vec![1; 1 << 20])])
+            agent_frame::crypt_request("astation", &[crate::memory::test_rows::seal_op("r", &"x".repeat(1 << 20))])
                 .unwrap();
         framed.write_all(&frame[..frame.len() / 2]).unwrap();
         // A line half sent.

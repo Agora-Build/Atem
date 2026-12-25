@@ -7,19 +7,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::future::Future;
-use crate::memory::model::{Memory, PulledSkill, Scope, Skill};
-use crate::memory::skill_wire::{self, WireSkill};
+use atem_client::rows::scope::RowScope;
+
+use crate::memory::model::{Memory, PulledSkill, Scope, Skill, WireMemory};
+use crate::memory::skill_wire::WireSkill;
 use crate::memory::store::PendingOp;
 use crate::memory::crypto::{
-    memory_open_cost, memory_seal_cost, plan_groups, project_hash_cost, skill_open_cost, skill_seal_cost, Cost,
-    EncryptionContext, EncryptionMode, ProjectNaming, Steps,
+    memory_rewrite_cost, memory_seal_cost, plan_groups, scope_cost, skill_rewrite_cost, skill_seal_cost, Cost,
+    EncryptionContext, EncryptionMode, RepoNaming, Steps, WireRow,
 };
 
 pub const PULL_LIMIT: u32 = 200;
 
 /// What a migration's rewrite did (`KnowledgeClient::migrate_encryption`):
-/// the rows it left under projects this host can't name, and the digest of
-/// the project names it named rows with (`EncryptionContext::names_digest`).
+/// the rows it left under repos this host can't name, and the digest of
+/// the repo names it named rows with (`EncryptionContext::names_digest`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rewritten {
     pub left: u64,
@@ -109,19 +111,6 @@ fn enc(s: &str) -> String {
     urlencoding::encode(s).into_owned()
 }
 
-pub fn op_to_wire(op: &PendingOp) -> Value {
-    match op {
-        PendingOp::AddMemory { memory } => json!({"op": "add", "memory": memory}),
-        PendingOp::DeleteMemory { id } => json!({"op": "delete", "id": id}),
-        PendingOp::InvalidateMemory { id, invalid_at, superseded_by } => json!({"op": "invalidate", "id": id, "invalid_at": invalid_at, "superseded_by": superseded_by}),
-        // Plain: the tests' plain baseline only (no production context is
-        // `off`; `encrypted_ops` seals every push).
-        PendingOp::PushSkill { skill, base_version } => json!({"op": "push", "skill": skill_wire::plain_skill(skill), "base_version": base_version}),
-        PendingOp::DeleteSkill { scope, project, name } => json!({"op": "delete", "scope": scope, "project": project, "name": name}),
-        PendingOp::PurgeSkill { scope, project, name, versions } => json!({"op": "purge", "scope": scope, "project": project, "name": name, "versions": versions}),
-    }
-}
-
 fn pull(base: &str, client_id: &str, route: &str, since: i64, limit: u32) -> ApiRequest {
     ApiRequest {
         method: "GET",
@@ -137,22 +126,26 @@ pub fn skills_pull_request(base: &str, client_id: &str, since: i64, limit: u32) 
     pull(base, client_id, "skills", since, limit)
 }
 
-fn skill_key_query(scope: Scope, project: &str, name: &str) -> String {
-    format!("scope={}&project={}&name={}", scope.as_str(), enc(project), enc(name))
+/// A skill named by its scope fields and name, as a query.
+fn skill_key_query(scope: &RowScope, name: &str) -> String {
+    format!(
+        "scope={}&host={}&project={}&repo={}&name={}",
+        scope.scope(), enc(scope.host()), enc(scope.project()), enc(scope.repo()), enc(name),
+    )
 }
 
-pub fn skill_versions_request(base: &str, client_id: &str, scope: Scope, project: &str, name: &str) -> ApiRequest {
+pub fn skill_versions_request(base: &str, client_id: &str, scope: &RowScope, name: &str) -> ApiRequest {
     ApiRequest {
         method: "GET",
-        url: format!("{}/api/skills/versions?id={}&{}", base_trim(base), enc(client_id), skill_key_query(scope, project, name)),
+        url: format!("{}/api/skills/versions?id={}&{}", base_trim(base), enc(client_id), skill_key_query(scope, name)),
         body: None,
     }
 }
 
-pub fn skill_version_request(base: &str, client_id: &str, scope: Scope, project: &str, name: &str, version: i64) -> ApiRequest {
+pub fn skill_version_request(base: &str, client_id: &str, scope: &RowScope, name: &str, version: i64) -> ApiRequest {
     ApiRequest {
         method: "GET",
-        url: format!("{}/api/skills/version?id={}&{}&version={}", base_trim(base), enc(client_id), skill_key_query(scope, project, name), version),
+        url: format!("{}/api/skills/version?id={}&{}&version={}", base_trim(base), enc(client_id), skill_key_query(scope, name), version),
         body: None,
     }
 }
@@ -189,6 +182,11 @@ struct VersionPage {
 /// all (compare-and-set; Astation PR #76 at 89a2d50, Atem #130).
 pub const VERSION_CONFLICT: &str = "version_conflict";
 
+/// The Station's final answer to a write in a scope this host isn't sent,
+/// or whose host or project isn't live (memory-and-vault-scopes.md "What
+/// Station sends"): of an `add` or a `push` per op, of a vault call as 403.
+pub const OUT_OF_SCOPE: &str = "out of scope";
+
 /// The per-op refusals Atem treats as temporary (an owner decision, not the
 /// Station's: its route header at 9eb5320 calls every per-op refusal
 /// permanent, and `designs/protocol/skill-file-wire.md` at 89a2d50 says only
@@ -222,8 +220,6 @@ pub struct OpResult {
     #[serde(default)]
     pub version: Option<i64>,
     #[serde(default)]
-    pub superseded_concurrent: bool,
-    #[serde(default)]
     pub error: Option<String>,
     /// With a `version_conflict`: the skill's latest version on the Station.
     #[serde(default)]
@@ -249,7 +245,7 @@ pub enum ModeRefusal {
     /// Sealed: the account's mode or key on the Station isn't the one Atem
     /// sealed under (a rotation, a migration racing the push). For now.
     Changing,
-    /// The op's own value can never pass while the state lasts (a project
+    /// The op's own value can never pass while the state lasts (a repo
     /// kept under an earlier key's hash): refused for good, why given.
     Own(String),
 }
@@ -300,26 +296,11 @@ struct BatchResponse {
 }
 #[derive(Deserialize)]
 struct MemoryPage {
-    memories: Vec<Memory>,
+    memories: Vec<WireMemory>,
 }
 #[derive(Deserialize)]
 struct SkillPage {
     skills: Vec<WireSkill>,
-}
-
-/// A skill row as a `Skill`, or the page's refusal.
-fn skill_of(row: WireSkill) -> Result<Skill, ApiError> {
-    row.into_skill().map_err(|e| ApiError::Decode(format!("{e:#}")))
-}
-
-/// One stored skill version (`KnowledgeClient::stored_skill`).
-#[derive(Debug)]
-pub enum StoredVersion {
-    Row(Skill),
-    /// 410 `skill version purged`: its content is gone.
-    Purged,
-    /// 404 `no such skill version`: it never existed.
-    Missing,
 }
 
 /// Whether a 404 body is the Station's answer for a skill version it never
@@ -374,111 +355,76 @@ pub struct KnowledgeClient {
     astation_id: String,
     http: reqwest::Client,
     encryption_with: Option<(crate::paths::CredPaths, std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi>)>,
-    /// Set for one sync (`for_sync`), shared by its clones.
-    sync_floor: Option<std::sync::Arc<std::sync::Mutex<SyncFloor>>>,
-    /// The tests' plain baseline (`plain_for_test`).
-    #[cfg(test)]
-    plain_for_test: Option<crate::paths::CredPaths>,
+    /// The data account one sync seals for (`for_sync`), once it read the
+    /// account's state; shared by its clones.
+    sync_account: Option<std::sync::Arc<std::sync::OnceLock<String>>>,
 }
 
-/// Why a sync that started encrypted stops when the account's state would
-/// have it send or accept plain text.
-pub const NO_PLAIN_AFTER_SEALED: &str = "this sync started end-to-end encrypted, and the account's encryption state changed during it (encryption turned off, this device's verification removed, or another data account), so nothing more is sent or accepted in plain text this sync; the rest stays queued. Check `atem status`, then sync again.";
+/// Why a sync stops when this device's verification names another data
+/// account than the one it started with.
+pub const ACCOUNT_CHANGED: &str = "this device was verified with another account during this sync, so nothing more is sent or accepted this sync; the rest stays queued. Check `atem status`, then sync again.";
 
-/// What one sync has seen of the account's encryption (`for_sync`): the
-/// data account it encrypted for, once it read an encrypting state (at its
-/// start, or at any seal or open since).
-#[derive(Debug, Default)]
-struct SyncFloor {
-    encrypted_for: Option<String>,
-}
-
-impl SyncFloor {
-    /// Admits a state just read (whether it encrypts, and its data account),
-    /// or refuses one that would switch the sync to plain text: not
-    /// encrypting (only the tests' plain baseline: an unverified device gets
-    /// no context at all), or another data account. A state with no signed account state never gets here (it is
-    /// an error already).
-    fn admit(&mut self, encrypts: bool, data_account: &str) -> Result<(), ApiError> {
-        match &self.encrypted_for {
-            Some(account) if !encrypts || account != data_account => {
-                Err(ApiError::Encryption(NO_PLAIN_AFTER_SEALED.into()))
-            }
-            Some(_) => Ok(()),
-            None => {
-                if encrypts {
-                    self.encrypted_for = Some(data_account.to_string());
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-/// `ops` with every project pulled as a hash this Atem has named since put
-/// back under its name (`EncryptionContext::name_hashes`): a replacement
-/// queued while its fact was unresolved goes out like any other once the
+/// `ops` with every repo pulled as a hash this Atem has named since put
+/// back under its name (`EncryptionContext::name_scopes`): a replacement
+/// queued while its fact was unnamed goes out like any other once the
 /// name is known, never with a stale hash. What `seal_ops` seals, and what
 /// an op sealed ahead is compared with before its POST (`seal_state`).
 fn named_ops(encryption: &EncryptionContext, mut ops: Vec<PendingOp>) -> anyhow::Result<Vec<PendingOp>> {
-    encryption.name_hashes(ops.iter_mut().filter_map(|op| match op {
-        PendingOp::AddMemory { memory } => Some(&mut memory.project),
-        PendingOp::PushSkill { skill, .. } => Some(&mut skill.project),
-        PendingOp::DeleteSkill { project, .. } | PendingOp::PurgeSkill { project, .. } => Some(project),
+    encryption.name_scopes(ops.iter_mut().filter_map(|op| match op {
+        PendingOp::AddMemory { memory } => Some(&mut memory.scope),
+        PendingOp::PushSkill { skill, .. } => Some(&mut skill.scope),
+        PendingOp::DeleteSkill { scope, .. } | PendingOp::PurgeSkill { scope, .. } => Some(scope),
         PendingOp::DeleteMemory { .. } | PendingOp::InvalidateMemory { .. } => None,
     }))?;
     Ok(ops)
 }
 
-/// The wire form of `ops` (as `named_ops` made them), encrypted when the
-/// account is: every memory, skill and project hash of the batch in a few
-/// cred-agent round trips.
-fn encrypted_ops(encryption: &EncryptionContext, ops: &[PendingOp]) -> anyhow::Result<Vec<Value>> {
-    if !encryption.should_encrypt() {
-        return Ok(ops.iter().map(op_to_wire).collect());
-    }
-    let memories = encryption.encrypt_memories(ops.iter().filter_map(|op| match op {
+/// The wire form of `ops` (as `named_ops` made them), sealed: one batch of
+/// cred-agent requests for the memories, one for the skills, one for the
+/// scopes of deleted and purged skills.
+fn sealed_ops(encryption: &EncryptionContext, ops: &[PendingOp]) -> anyhow::Result<Vec<Value>> {
+    let mut memories = encryption.seal_memories(ops.iter().filter_map(|op| match op {
         PendingOp::AddMemory { memory } => Some(memory.clone()),
         _ => None,
-    }).collect())?;
-    // Deleted and purged skills' project hashes ride in the pushed skills'
-    // first request.
-    let (skills, projects) = encryption.encrypt_skills_with_projects(ops.iter().filter_map(|op| match op {
+    }).collect())?.into_iter();
+    let mut skills = encryption.seal_skills(ops.iter().filter_map(|op| match op {
         PendingOp::PushSkill { skill, .. } => Some(skill.clone()),
         _ => None,
-    }).collect(), &ops.iter().filter_map(|op| match op {
-        PendingOp::DeleteSkill { project, .. } | PendingOp::PurgeSkill { project, .. } => Some(project.clone()),
+    }).collect())?.into_iter();
+    let mut scopes = encryption.row_scopes(ops.iter().filter_map(|op| match op {
+        PendingOp::DeleteSkill { scope, .. } | PendingOp::PurgeSkill { scope, .. } => Some(scope.clone()),
         _ => None,
-    }).collect::<Vec<_>>())?;
-    let (mut memories, mut skills, mut projects) = (memories.into_iter(), skills.into_iter(), projects.into_iter());
-    let missing = || anyhow::anyhow!("an encrypted field of the batch is missing");
+    }).collect())?.into_iter();
+    let missing = || anyhow::anyhow!("a sealed row of the batch is missing");
     ops.iter().map(|op| Ok(match op {
         PendingOp::AddMemory { .. } => json!({"op": "add", "memory": memories.next().ok_or_else(missing)?}),
-        PendingOp::PushSkill { base_version, .. } => json!({"op": "push", "skill": skill_wire::sealed_skill(&skills.next().ok_or_else(missing)?)?, "base_version": base_version}),
-        PendingOp::DeleteSkill { scope, name, .. } => json!({"op": "delete", "scope": scope, "project": projects.next().ok_or_else(missing)?, "name": name}),
-        PendingOp::PurgeSkill { scope, name, versions, .. } => json!({"op": "purge", "scope": scope, "project": projects.next().ok_or_else(missing)?, "name": name, "versions": versions}),
-        // Listed, not a catch-all: a new op with a secret field must be
-        // encrypted above, never sent as it is by default.
-        PendingOp::DeleteMemory { .. } | PendingOp::InvalidateMemory { .. } => op_to_wire(op),
+        PendingOp::DeleteMemory { id } => json!({"op": "delete", "id": id}),
+        PendingOp::InvalidateMemory { id, invalid_at, superseded_by } => json!({"op": "invalidate", "id": id, "invalid_at": invalid_at, "superseded_by": superseded_by}),
+        PendingOp::PushSkill { base_version, .. } => json!({"op": "push", "skill": skills.next().ok_or_else(missing)?, "base_version": base_version}),
+        PendingOp::DeleteSkill { name, .. } => on_skill("delete", &scopes.next().ok_or_else(missing)?, json!({"name": name})),
+        PendingOp::PurgeSkill { name, versions, .. } => on_skill("purge", &scopes.next().ok_or_else(missing)?, json!({"name": name, "versions": versions})),
     })).collect()
 }
 
-/// What `encrypted_ops` asks the cred agent for `op`, per dependent step
-/// (memory: one; skills: paths and hashes, then files), for `Planner`. A
-/// project this Atem can't name costs nothing (it goes out as it came);
-/// `Planner` prices ops as queued, so one named since (`named_ops`) costs a
-/// keyed hash more when sealed: an estimate, never a result (`Cost`).
+/// The op `op` on the skill `rest` names in `scope`.
+fn on_skill(op: &str, scope: &RowScope, mut rest: Value) -> Value {
+    rest["op"] = op.into();
+    for (field, value) in [("scope", scope.scope()), ("host", scope.host()), ("project", scope.project()), ("repo", scope.repo())] {
+        rest[field] = value.into();
+    }
+    rest
+}
+
+/// What `sealed_ops` asks the cred agent for `op`, for `Planner`: an
+/// estimate, never a result (`Cost`).
 pub(crate) fn seal_cost(op: &PendingOp) -> Steps {
     let none = Cost::default();
-    match op {
-        PendingOp::AddMemory { memory } => [memory_seal_cost(memory), none, none],
-        PendingOp::PushSkill { skill, .. } => {
-            let [paths, files] = skill_seal_cost(skill);
-            [paths, files, none]
-        }
-        PendingOp::DeleteSkill { project, .. } | PendingOp::PurgeSkill { project, .. } => [project_hash_cost(project), none, none],
-        PendingOp::DeleteMemory { .. } | PendingOp::InvalidateMemory { .. } => [none; 3],
-    }
+    [none, match op {
+        PendingOp::AddMemory { memory } => memory_seal_cost(memory),
+        PendingOp::PushSkill { skill, .. } => skill_seal_cost(skill),
+        PendingOp::DeleteSkill { scope, .. } | PendingOp::PurgeSkill { scope, .. } => scope_cost(scope),
+        PendingOp::DeleteMemory { .. } | PendingOp::InvalidateMemory { .. } => none,
+    }]
 }
 
 /// The account state a batch was sealed under (mode, key, data account).
@@ -490,7 +436,6 @@ pub struct SealState {
     mode: EncryptionMode,
     kid: Option<String>,
     data_account: String,
-    verified: bool,
 }
 
 impl SealState {
@@ -499,32 +444,24 @@ impl SealState {
             mode: encryption.mode,
             kid: encryption.kid.clone(),
             data_account: encryption.data_account.clone(),
-            verified: encryption.verified(),
         }
     }
 
-    /// Whether ops are sealed under this state (the account encrypts): only
-    /// then does sealing an op with a protected field ask the cred agent.
-    pub fn encrypts(&self) -> bool {
-        matches!(self.mode, EncryptionMode::Enabling | EncryptionMode::On)
-    }
-
-    /// The state as one string (mode, key, data account, verification), to
+    /// The state as one string (mode, key, data account), to
     /// tell whether two refusals for now came under the same state
     /// (`sync::apply_batch`).
     pub fn fingerprint(&self) -> String {
         format!(
-            "{:?}:{}:{}:{}",
+            "{:?}:{}:{}",
             self.mode,
             self.kid.as_deref().unwrap_or_default(),
             self.data_account,
-            if self.verified { "verified" } else { "unverified" }
         )
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(mode: EncryptionMode, kid: Option<&str>, verified: bool) -> Self {
-        Self { mode, kid: kid.map(str::to_string), data_account: "acct-1".into(), verified }
+    pub(crate) fn for_test(mode: EncryptionMode, kid: Option<&str>) -> Self {
+        Self { mode, kid: kid.map(str::to_string), data_account: "acct-1".into() }
     }
 }
 
@@ -546,52 +483,35 @@ impl KnowledgeClient {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             encryption_with: None,
-            sync_floor: None,
-            #[cfg(test)]
-            plain_for_test: None,
+            sync_account: None,
         }
-    }
-
-    /// The tests' plain baseline: every context `off`
-    /// (`EncryptionContext::plain_for_test`); an unverified device gets none.
-    #[cfg(test)]
-    pub(crate) fn plain_for_test(mut self, paths: crate::paths::CredPaths) -> Self {
-        self.plain_for_test = Some(paths);
-        self
     }
 
     /// The one gate for relay data (`crypto::require_verified`) for this
     /// client's profile: an unverified device syncs nothing.
     pub fn require_verified(&self) -> anyhow::Result<()> {
-        #[cfg(test)]
-        if self.plain_for_test.is_some() {
-            return Ok(());
-        }
         let paths = match &self.encryption_with {
             Some((paths, _)) => paths.clone(),
             None => crate::paths::CredPaths::default_paths(),
         };
-        crate::memory::crypto::require_verified(&paths, &self.astation_id)
+        crate::memory::crypto::require_verified(&paths, &self.astation_id).map(|_| ())
     }
 
-    /// This client for one sync, which never switches from sealed to plain
-    /// text: once the sync has read the account's state as encrypting (`on`
-    /// or `enabling`: at its start, here, or at any seal or open since),
-    /// every later read of a state that would send or accept plain text (the
-    /// tests' plain baseline, or another data account) fails with
-    /// `NO_PLAIN_AFTER_SEALED`, so nothing more is sealed, sent, opened or
-    /// acked; this device's verification removed fails every read with
-    /// `NOT_VERIFIED`. The state is read again at each chunk and page as
-    /// before (a new key is followed).
+    /// This client for one sync, which seals for one data account: once it
+    /// read the account's state (at its start, here, or at any seal or open
+    /// since), a later read that names another data account fails with
+    /// `ACCOUNT_CHANGED`, so nothing more is sealed, sent, opened or acked;
+    /// this device's verification removed fails every read with
+    /// `NOT_VERIFIED`. The state is read again at each chunk and page (a new
+    /// key is followed).
     pub async fn for_sync(&self) -> Self {
-        let client = Self { sync_floor: Some(Default::default()), ..self.clone() };
+        let client = Self { sync_account: Some(Default::default()), ..self.clone() };
         // The state it starts under; one that can't be read latches nothing
         // (every later read fails the same way).
         let _ = client.encryption().await;
         client
     }
 
-    
     pub(crate) fn with_encryption(mut self, paths: crate::paths::CredPaths, agent: std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi>) -> Self {
         self.encryption_with = Some((paths, agent));
         self
@@ -627,8 +547,8 @@ impl KnowledgeClient {
 
     /// The account's encryption state now (read at every seal and open,
     /// through the per-process memo of what counts), built off the async
-    /// thread (the agent's socket); during a sync, admitted by its
-    /// `SyncFloor` first.
+    /// thread (the agent's socket); during a sync, only while it names the
+    /// data account the sync started with.
     async fn encryption(&self) -> Result<EncryptionContext, ApiError> {
         self.encryption_as(false).await
     }
@@ -639,13 +559,7 @@ impl KnowledgeClient {
     async fn encryption_as(&self, live: bool) -> Result<EncryptionContext, ApiError> {
         let astation_id = self.astation_id.clone();
         let with = self.encryption_with.clone();
-        #[cfg(test)]
-        let plain = self.plain_for_test.clone();
         let encryption = crate::memory::cred_agent::blocking(move || {
-            #[cfg(test)]
-            if let Some(paths) = plain {
-                return Ok(EncryptionContext::plain_for_test(&astation_id, &paths));
-            }
             let (paths, agent) = match with {
                 Some(with) => with,
                 None => (
@@ -661,16 +575,17 @@ impl KnowledgeClient {
         })
         .await
         .map_err(ApiError::from)?;
-        if let Some(floor) = &self.sync_floor {
-            floor.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .admit(encryption.should_encrypt(), &encryption.data_account)?;
+        if let Some(account) = &self.sync_account
+            && *account.get_or_init(|| encryption.data_account.clone()) != encryption.data_account
+        {
+            return Err(ApiError::Encryption(ACCOUNT_CHANGED.into()));
         }
         Ok(encryption)
     }
 
     /// The state ops sealed now would be sealed under, and `ops` as they
-    /// would be sealed now (`named_ops`; project_names.json is read only
-    /// when some op has a project pulled as a hash). An op sealed earlier
+    /// would be sealed now (`named_ops`; repo_names.json is read only
+    /// when some op has a repo pulled as a hash). An op sealed earlier
     /// goes out as sealed only while both are unchanged (`sync::reusable`).
     pub async fn seal_state(
         &self,
@@ -696,11 +611,10 @@ impl KnowledgeClient {
         Ok((SealState::of(encryption), named))
     }
 
-    /// `ops` in their wire form, sealed while the account is encrypted, and
-    /// the state they were sealed under; each wire beside the op it was
-    /// sealed from (`named_ops`: a project hash named since under its name).
-    /// Ops planned with `seal_cost` to fit one batch are one `Crypt` request
-    /// per step.
+    /// `ops` in their wire form, sealed, and the state they were sealed
+    /// under; each wire beside the op it was sealed from (`named_ops`: a
+    /// repo hash named since under its name). Ops planned with `seal_cost`
+    /// to fit one batch are one `Crypt` request a kind.
     pub async fn seal_ops(&self, ops: Vec<PendingOp>) -> Result<(SealState, Vec<(PendingOp, Value)>), ApiError> {
         let encryption = self.encryption().await?;
         self.seal_ops_in(&encryption, ops).await
@@ -715,7 +629,7 @@ impl KnowledgeClient {
         let state = SealState::of(encryption);
         let sealed = encryption.blocking(move |encryption| {
             let ops = named_ops(encryption, ops)?;
-            let wire = encrypted_ops(encryption, &ops)?;
+            let wire = sealed_ops(encryption, &ops)?;
             Ok(ops.into_iter().zip(wire).collect::<Vec<_>>())
         }).await?;
         Ok((state, sealed))
@@ -727,13 +641,9 @@ impl KnowledgeClient {
     /// each chunk was sealed just before its POST; and the state they were
     /// sealed under (`sealed_under`'s mode and kid) still counts (K rotation
     /// v2): `false` when the current kid or its state moved since, and they
-    /// are sealed again, never sent under an older kid. Nothing to confirm
-    /// while the account isn't encrypting.
+    /// are sealed again, never sent under an older kid.
     pub async fn confirm_sealed(&self, sealed_under: &SealState) -> Result<bool, ApiError> {
         let encryption = self.encryption_as(true).await?;
-        if !encryption.should_encrypt() {
-            return Ok(true);
-        }
         encryption
             .confirm_sealed_under(sealed_under.mode, sealed_under.kid.as_deref())
             .map_err(ApiError::from)
@@ -763,18 +673,17 @@ impl KnowledgeClient {
     }
 
     /// The page of memory rows after `since`, as the relay sent it.
-    pub async fn fetch_memories(&self, since: i64) -> Result<Vec<Memory>, ApiError> {
+    pub async fn fetch_memories(&self, since: i64) -> Result<Vec<WireMemory>, ApiError> {
         let req = memory_pull_request(&self.base, &self.client_id, since, PULL_LIMIT);
         let page: MemoryPage = self.send(req).await?.json().await.map_err(|e| ApiError::Decode(e.to_string()))?;
         Ok(page.memories)
     }
 
-    /// A pulled page's memory rows opened (`decrypt_pulled_memories`):
-    /// plain text is refused while encryption is on, and a well-formed
-    /// project hash this Atem can't name stays as it is (unresolved).
-    pub async fn open_memories(&self, rows: Vec<Memory>) -> Result<Vec<Memory>, ApiError> {
+    /// A pulled page's memory rows opened (`EncryptionContext::open_memories`):
+    /// a repo hash this Atem can't name stays as it is.
+    pub async fn open_memories(&self, rows: Vec<WireMemory>) -> Result<Vec<Memory>, ApiError> {
         let encryption = self.encryption().await?;
-        encryption.blocking(move |encryption| encryption.decrypt_pulled_memories(rows)).await.map_err(ApiError::from)
+        encryption.blocking(move |encryption| encryption.open_memories(rows, true)).await.map_err(ApiError::from)
     }
 
     #[cfg(test)]
@@ -784,26 +693,26 @@ impl KnowledgeClient {
     }
 
     /// The page of skill rows after `since`, as the relay sent it (a row
-    /// that breaks the skill file transport's rules refuses the page).
-    pub async fn fetch_skills(&self, since: i64) -> Result<Vec<Skill>, ApiError> {
+    /// that breaks the wire's rules refuses the page).
+    pub async fn fetch_skills(&self, since: i64) -> Result<Vec<WireSkill>, ApiError> {
         let req = skills_pull_request(&self.base, &self.client_id, since, PULL_LIMIT);
         let page: SkillPage = self.send(req).await?.json().await.map_err(|e| ApiError::Decode(e.to_string()))?;
-        page.skills.into_iter().map(skill_of).collect()
+        Ok(page.skills)
     }
 
-    /// A pulled page's skill rows opened (`open_pulled_skills`): as
-    /// `open_memories`, and a row whose files don't open here is held, not
-    /// the page. `names`: project_names.json, read once for the pull.
-    pub async fn open_skills(&self, rows: Vec<Skill>, names: std::sync::Arc<std::sync::OnceLock<crate::memory::project_names::ProjectNames>>) -> Result<Vec<PulledSkill>, ApiError> {
+    /// A pulled page's skill rows opened (`EncryptionContext::open_skills`):
+    /// as `open_memories`, and a row whose files don't open is held, not the
+    /// page.
+    pub async fn open_skills(&self, rows: Vec<WireSkill>) -> Result<Vec<PulledSkill>, ApiError> {
         let encryption = self.encryption().await?;
-        encryption.blocking(move |encryption| encryption.open_pulled_skills(rows, &names)).await.map_err(ApiError::from)
+        encryption.blocking(move |encryption| encryption.open_skills(rows, true)).await.map_err(ApiError::from)
     }
 
     /// A page's rows opened; one that would be held is an error here.
     #[cfg(test)]
     pub async fn pull_skills(&self, since: i64) -> Result<Vec<Skill>, ApiError> {
         let rows = self.fetch_skills(since).await?;
-        self.open_skills(rows, Default::default()).await?.into_iter()
+        self.open_skills(rows).await?.into_iter()
             .map(|row| match row {
                 PulledSkill::Row(skill) => Ok(skill),
                 PulledSkill::Held(held) => Err(ApiError::Encryption(format!("{} v{} held: {}", held.name, held.version, held.reason))),
@@ -812,35 +721,31 @@ impl KnowledgeClient {
     }
 
     /// One stored version as the Station serves it, not opened: what a
-    /// `version_conflict` is checked against (`project` as sent).
-    pub async fn stored_skill(&self, scope: Scope, project: &str, name: &str, version: i64) -> Result<StoredVersion, ApiError> {
-        let req = skill_version_request(&self.base, &self.client_id, scope, project, name, version);
+    /// `version_conflict` is checked against (`scope` as sent). None: its
+    /// content was purged, or it never existed.
+    pub async fn stored_skill(&self, scope: &RowScope, name: &str, version: i64) -> Result<Option<WireSkill>, ApiError> {
+        let req = skill_version_request(&self.base, &self.client_id, scope, name, version);
         let sent = match self.send(req).await {
-            Err(ApiError::Http(410, _)) => return Ok(StoredVersion::Purged),
-            Err(ApiError::Http(404, body)) if is_missing_version(&body) => return Ok(StoredVersion::Missing),
+            Err(ApiError::Http(410, _)) => return Ok(None),
+            Err(ApiError::Http(404, body)) if is_missing_version(&body) => return Ok(None),
             sent => sent?,
         };
         let page: VersionPage = sent.json().await.map_err(|e| ApiError::Decode(e.to_string()))?;
-        skill_of(page.skill).map(StoredVersion::Row)
+        Ok(Some(page.skill))
     }
 
-    /// Names what it can of the pulled project hashes `hashes`, hashing and
-    /// recording `current` (the checkout a sync runs in), the projects it
-    /// knows and those of the project-name directory (`known`) first. See
-    /// `EncryptionContext::learn_project_names`.
-    pub async fn learn_project_names(&self, hashes: Vec<String>, current: Option<String>, known: Vec<String>) -> Result<ProjectNaming, ApiError> {
+    /// Names what it can of the pulled repo hashes `hashes`, hashing and
+    /// recording `current` (the checkout a sync runs in), the repos it
+    /// knows and those of the directory of repo names (`known`) first. See
+    /// `EncryptionContext::learn_repos`.
+    pub async fn learn_repos(&self, hashes: Vec<String>, current: Option<String>, known: Vec<String>) -> Result<RepoNaming, ApiError> {
         let encryption = self.encryption().await?;
-        encryption.blocking(move |encryption| encryption.learn_project_names(&hashes, current.as_deref(), &known)).await.map_err(ApiError::from)
+        encryption.blocking(move |encryption| encryption.learn_repos(&hashes, current.as_deref(), &known)).await.map_err(ApiError::from)
     }
 
     /// The vault client of this client's account and profile, for the
-    /// project-name directory (`project_directory`); none for the tests'
-    /// plain baseline.
-    pub(crate) fn vault(&self) -> Option<crate::vault_client::VaultClient> {
-        #[cfg(test)]
-        if self.plain_for_test.is_some() {
-            return None;
-        }
+    /// directory of repo names (`repo_directory`).
+    pub(crate) fn vault(&self) -> crate::vault_client::VaultClient {
         let vault = crate::vault_client::VaultClient::with_http(
             self.base.clone(),
             self.client_id.clone(),
@@ -848,86 +753,63 @@ impl KnowledgeClient {
             self.astation_id.clone(),
             self.http.clone(),
         );
-        Some(match &self.encryption_with {
+        match &self.encryption_with {
             Some((paths, agent)) => vault.with_encryption(paths.clone(), agent.clone()),
             None => vault,
-        })
+        }
+    }
+
+    /// `scope` as a row carries it.
+    async fn row_scope(&self, encryption: &EncryptionContext, scope: &Scope) -> Result<RowScope, ApiError> {
+        let scope = scope.clone();
+        let row = encryption.blocking(move |encryption| encryption.row_scopes(vec![scope])).await?;
+        row.into_iter().next().ok_or_else(|| ApiError::Encryption("a scope is missing".into()))
     }
 
     /// A skill's history, newest first (no files).
-    pub async fn skill_versions(&self, scope: Scope, project: &str, name: &str) -> Result<Vec<SkillVersionInfo>, ApiError> {
+    pub async fn skill_versions(&self, scope: &Scope, name: &str) -> Result<Vec<SkillVersionInfo>, ApiError> {
         let encryption = self.encryption().await?;
-        let project = project.to_string();
-        let project = encryption.blocking(move |encryption| encryption.wire_project(&project)).await.map_err(ApiError::from)?;
-        let req = skill_versions_request(&self.base, &self.client_id, scope, &project, name);
+        let scope = self.row_scope(&encryption, scope).await?;
+        let req = skill_versions_request(&self.base, &self.client_id, &scope, name);
         let page: VersionsPage = self.send(req).await?.json().await.map_err(|e| ApiError::Decode(e.to_string()))?;
         Ok(page.versions)
     }
 
     /// One version with its files. 404 unknown (the Station's "no such skill
     /// version"), 410 purged (as `ApiError::Http`).
-    pub async fn skill_version(&self, scope: Scope, project: &str, name: &str, version: i64) -> Result<Skill, ApiError> {
+    pub async fn skill_version(&self, scope: &Scope, name: &str, version: i64) -> Result<Skill, ApiError> {
         let encryption = self.encryption().await?;
-        let project = project.to_string();
-        let project = encryption.blocking(move |encryption| encryption.wire_project(&project)).await.map_err(ApiError::from)?;
-        let req = skill_version_request(&self.base, &self.client_id, scope, &project, name, version);
+        let scope = self.row_scope(&encryption, scope).await?;
+        let req = skill_version_request(&self.base, &self.client_id, &scope, name, version);
         let page: VersionPage = self.send(req).await?.json().await.map_err(|e| ApiError::Decode(e.to_string()))?;
-        let skill = skill_of(page.skill)?;
-        encryption.blocking(move |encryption| encryption.decrypt_skill(skill)).await.map_err(ApiError::from)
+        encryption.blocking(move |encryption| encryption.open_skill(page.skill)).await.map_err(ApiError::from)
     }
 
     /// Read every returned historical row back and authenticate its migrated
     /// fields, page by page, each page checked while the next one is fetched.
-    /// The rows a pass leaves (not under the kid, under a project this host
+    /// The rows a pass leaves (not under the kid, under a repo this host
     /// can't name: `left`) are counted, not checked: the count is the
-    /// report's `remaining`. A row under the kid whose project this host
-    /// can't name is checked like any other (its content opened, its project
+    /// report's `remaining`. A row under the kid whose repo this host
+    /// can't name is checked like any other (its content opened, its repo
     /// kept as the hash). A row the pass skipped is skipped here by the same
-    /// judgement (`EncryptionContext::skips_memory`), never counted.
+    /// judgement (`EncryptionContext::unreadable`), never counted.
     pub async fn verify_encryption_migration(&self) -> Result<u64, ApiError> {
         let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| ApiError::Encryption("migration key is missing".into()))?;
-        let encryption = &encryption;
-        let memories = self.read_back(|since| self.fetch_memories(since), |row: &Memory| row.seq, |page: Vec<Memory>| {
+        let memories = self.read_back(|since| self.fetch_memories(since), |page| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
-                // A row the relay served in plain text, or under a retired
-                // or unlisted kid (its content, or a project hash this host
-                // can't name), is never read (the migration skipped it) nor
-                // counted. The same names judge it, then what is left.
-                let names = context.project_names()?;
-                let page: Vec<Memory> = page.into_iter().filter(|row| !context.skips_memory(&names, row)).collect();
-                let (left, page): (Vec<Memory>, Vec<Memory>) = page.into_iter().partition(|row| {
-                    !crate::memory::crypto::memory_under_kid(row, &kid) && context.leaves(&names, &row.project)
-                });
-                for row in &page {
-                    for (value, prefix) in [(&row.content, "e1"), (&row.project, "h1"), (&row.content_hash, "h1")] {
-                        crate::memory::migration::verify_field(value, prefix, context.mode, &kid)?;
-                    }
-                }
-                context.decrypt_pulled_memories(page)?;
-                Ok(left.len() as u64)
+                let (left, page) = moved(context, page, &kid)?;
+                context.open_memories(page, true)?;
+                Ok(left)
             })
         }).await?;
-        let skills = self.read_back(|since| self.fetch_skills(since), |row: &Skill| row.seq, |page: Vec<Skill>| {
+        let skills = self.read_back(|since| self.fetch_skills(since), |page| {
             let kid = kid.clone();
             encryption.blocking(move |context| {
-                let names = context.project_names()?;
-                let page: Vec<Skill> = page.into_iter().filter(|row| !context.skips_skill(&names, row)).collect();
-                let (left, page): (Vec<Skill>, Vec<Skill>) = page.into_iter().partition(|row| {
-                    !crate::memory::crypto::skill_under_kid(row, &kid) && context.leaves(&names, &row.project)
-                });
-                for row in &page {
-                    for value in [&row.project, &row.content_hash] {
-                        crate::memory::migration::verify_field(value, "h1", context.mode, &kid)?;
-                    }
-                    for (path, content) in &row.files {
-                        crate::memory::migration::verify_field(path, "e1", context.mode, &kid)?;
-                        crate::memory::migration::verify_field(std::str::from_utf8(content)?, "e1", context.mode, &kid)?;
-                    }
-                }
-                context.decrypt_pulled_skills(page)?;
-                Ok(left.len() as u64)
+                let (left, page) = moved(context, page, &kid)?;
+                context.open_every_skill(page, true)?;
+                Ok(left)
             })
         }).await?;
         Ok(memories + skills)
@@ -937,8 +819,9 @@ impl KnowledgeClient {
     /// while the next one is fetched (F2); a failed check or request stops
     /// it, and a page that doesn't move the cursor is an error. The sum of
     /// what the checks counted.
-    async fn read_back<R, F, FF, C, CF>(&self, fetch: F, seq: fn(&R) -> i64, check: C) -> Result<u64, ApiError>
+    async fn read_back<R, F, FF, C, CF>(&self, fetch: F, check: C) -> Result<u64, ApiError>
     where
+        R: WireRow,
         F: Fn(i64) -> FF,
         FF: Future<Output = Result<Vec<R>, ApiError>>,
         C: Fn(Vec<R>) -> CF,
@@ -949,7 +832,7 @@ impl KnowledgeClient {
         let mut page = fetch(since).await?;
         loop {
             let count = page.len();
-            let next = page.iter().map(seq).max().unwrap_or(since);
+            let next = page.iter().map(R::seq).max().unwrap_or(since);
             if count < PULL_LIMIT as usize {
                 return Ok(counted + check(page).await?);
             }
@@ -964,106 +847,58 @@ impl KnowledgeClient {
         }
     }
 
-    /// Snapshot every historical row before rewriting any of them. Rewrites
-    /// allocate fresh sequence values, so interleaving pull and rewrite could
-    /// otherwise keep rediscovering our own migration writes. A row under a
-    /// project this host can't name, even after learning (`learn_names`:
-    /// the project keys it knows hashed under the row's kid), is left as it
-    /// is, never rewritten or dropped: the rows left, counted (the
-    /// read-back counts them again for the report). `known`: the
-    /// project-name directory's names, hashed under the rows' kids too. A
-    /// row under a listed kid this host doesn't hold isn't left: it fails the
-    /// pass (`EncryptionContext::leaves`). Nor is one whose project hash it
-    /// can't name under a retired or unlisted kid: it is skipped, never
-    /// counted (`EncryptionContext::drops_project`).
-    pub async fn migrate_encryption(&self, known: &[String]) -> Result<Rewritten, ApiError> {
-        let encryption = self.encryption().await?;
-        if encryption.mode != EncryptionMode::Enabling {
-            let names = encryption.names_digest(&encryption.project_names()?);
-            return Ok(Rewritten { left: 0, names });
-        }
-
-        let mut memories = Vec::new();
+    /// Every row of one kind, page by page (`fetch`).
+    async fn every_row<R: WireRow, FF: Future<Output = Result<Vec<R>, ApiError>>>(
+        &self,
+        fetch: impl Fn(i64) -> FF,
+    ) -> Result<Vec<R>, ApiError> {
+        let mut rows = Vec::new();
         let mut since = 0;
         loop {
-            let page = self.fetch_memories(since).await?;
-            if page.is_empty() { break; }
-            since = page.iter().map(|row| row.seq).max().unwrap_or(since);
+            let page = fetch(since).await?;
+            since = page.iter().map(R::seq).max().unwrap_or(since);
             let count = page.len();
-            memories.extend(page);
-            if count < PULL_LIMIT as usize { break; }
+            rows.extend(page);
+            if count < PULL_LIMIT as usize { return Ok(rows); }
         }
+    }
 
-        let mut skills = Vec::new();
-        since = 0;
-        loop {
-            let page = self.fetch_skills(since).await?;
-            if page.is_empty() { break; }
-            since = page.iter().map(|row| row.seq).max().unwrap_or(since);
-            let count = page.len();
-            skills.extend(page);
-            if count < PULL_LIMIT as usize { break; }
-        }
-        // Only rows sealed under an older listed kid that isn't retired are
-        // sealed again: a row the relay served in plain text, or under a
-        // retired or unlisted kid, is skipped, never read or sealed
-        // (encryption is the only mode), and one already under the counting
-        // kid is left as it is (re-review 2 of PR B, I-1 (a): a rewrite gets
-        // a fresh `seq` every host pulls again). The read-back checks the
-        // sealed ones.
-        let mut memories = encryption.without_unreadable(
-            memories,
-            "memory rows",
-            EncryptionContext::unreadable_memory,
-        );
-        let mut skills = encryption.without_unreadable(
-            skills,
-            "skill versions",
-            EncryptionContext::unreadable_skill,
-        );
-        if let Some(kid) = encryption.kid.as_deref() {
-            memories.retain(|row| !crate::memory::crypto::memory_under_kid(row, kid));
-            skills.retain(|row| !crate::memory::crypto::skill_under_kid(row, kid));
-        }
-        // The rows under a project this host can't name stay as they are,
-        // but for those whose hash is under a retired or unlisted kid: this
-        // host can never learn that name (names are a lookup in
-        // project_names.json, which keeps every kid's hashes, so a host that
-        // recorded the name moves them), and they are skipped, never
-        // counted (`drops_project`), as the read-back and a pull skip them.
+    /// Snapshot every historical row before rewriting any of them. Rewrites
+    /// allocate fresh sequence values, so interleaving pull and rewrite could
+    /// otherwise keep rediscovering our own migration writes.
+    ///
+    /// Only rows sealed under an older listed kid that isn't retired are
+    /// sealed again: one the relay served in plain text, or under a retired
+    /// or unlisted kid, is skipped, never read or sealed (`unreadable`), and
+    /// one already under the counting kid is left as it is (re-review 2 of
+    /// PR B, I-1 (a): a rewrite gets a fresh `seq` every host pulls again). A
+    /// row under a repo this host can't name, even after learning
+    /// (`learn_names`: the repo keys it knows and the directory's, `known`,
+    /// hashed under the rows' kids), is left too, and counted (the read-back
+    /// counts them again for the report); one under a listed kid this host
+    /// doesn't hold isn't left: it fails the pass (`EncryptionContext::leaves`).
+    pub async fn migrate_encryption(&self, known: &[String]) -> Result<Rewritten, ApiError> {
+        let encryption = self.encryption().await?;
+        let kid = match &encryption.kid {
+            Some(kid) if encryption.mode == EncryptionMode::Enabling => kid.clone(),
+            _ => return Ok(Rewritten { left: 0, names: encryption.recorded_digest()? }),
+        };
+        let memories = self.every_row(|since| self.fetch_memories(since)).await?;
+        let skills = self.every_row(|since| self.fetch_skills(since)).await?;
         let known = known.to_vec();
         let (memories, skills, left, digest) = encryption.blocking(move |context| {
-            let projects = memories.iter().map(|row| row.project.as_str())
-                .chain(skills.iter().map(|row| row.project.as_str()));
-            let names = context.learn_names(projects, &known)?;
-            let memories = context.without_unreadable(memories, "memory rows", |context, row| {
-                context.unreadable_memory_named(&names, row)
-            });
-            let skills = context.without_unreadable(skills, "skill versions", |context, row| {
-                context.unreadable_skill_named(&names, row)
-            });
-            let (left_memories, memories): (Vec<Memory>, Vec<Memory>) =
-                memories.into_iter().partition(|row| context.leaves(&names, &row.project));
-            let (left_skills, skills): (Vec<Skill>, Vec<Skill>) =
-                skills.into_iter().partition(|row| context.leaves(&names, &row.project));
+            let repos = memories.iter().filter(|row| !row.is_under(&kid)).map(|row| row.scope().repo())
+                .chain(skills.iter().filter(|row| !row.is_under(&kid)).map(|row| row.scope().repo()));
+            let names = context.learn_names(repos, &known)?;
+            let (left_memories, memories) = to_move(context, &names, memories, &kid);
+            let (left_skills, skills) = to_move(context, &names, skills, &kid);
             // The names as this pass named rows with them: a name recorded
             // after this (a sync's, during the pass) makes the next check run.
             let digest = context.names_digest(&names);
-            Ok((memories, skills, (left_memories.len() + left_skills.len()) as u64, digest))
+            Ok((memories, skills, left_memories + left_skills, digest))
         }).await?;
-
-        let none = Cost::default();
-        self.rewrite_all(&encryption, memories, Rewrite::Memory,
-            |row| [memory_open_cost(row), memory_seal_cost(row), none],
-            rewritten_memories).await?;
-        self.rewrite_all(&encryption, skills, Rewrite::Skills,
-            |row| {
-                let [paths, files] = skill_seal_cost(row);
-                [skill_open_cost(row), paths, files]
-            },
-            rewritten_skills,
-        )
-        .await?;
+        self.rewrite_all(&encryption, memories, Rewrite::Memory, memory_rewrite_cost, rewritten_memories).await?;
+        self.rewrite_all(&encryption, skills, Rewrite::Skills, skill_rewrite_cost, rewritten_skills).await?;
         Ok(Rewritten { left, names: digest })
     }
 
@@ -1179,58 +1014,77 @@ fn fitting<'a>(ops: impl Iterator<Item = &'a Value>, budget: usize) -> usize {
     count
 }
 
+/// The rows of a snapshot a migration to `kid` moves, and how many it
+/// leaves under a repo this host can't name (`migrate_encryption`).
+fn to_move<R: WireRow>(
+    context: &EncryptionContext,
+    names: &crate::memory::repo_names::RepoNames,
+    rows: Vec<R>,
+    kid: &str,
+) -> (u64, Vec<R>) {
+    let mut rows = context.without_unreadable(rows, R::WHAT, |context, row| context.unreadable(names, row));
+    rows.retain(|row| !row.is_under(kid));
+    let count = rows.len();
+    rows.retain(|row| !context.leaves(names, row.scope()));
+    ((count - rows.len()) as u64, rows)
+}
+
+/// A read-back page's rows without those the migration to `kid` skipped or
+/// left (how many it left), each checked to be under `kid`.
+fn moved<R: WireRow>(context: &EncryptionContext, page: Vec<R>, kid: &str) -> anyhow::Result<(u64, Vec<R>)> {
+    let names = context.repo_names()?;
+    let mut page: Vec<R> = page.into_iter().filter(|row| context.unreadable(&names, row).is_none()).collect();
+    let count = page.len();
+    page.retain(|row| row.is_under(kid) || !context.leaves(&names, row.scope()));
+    for row in &page {
+        for (value, prefix) in row.fields() {
+            crate::memory::migration::verify_field(value, prefix, context.mode, kid)?;
+        }
+    }
+    Ok(((count - page.len()) as u64, page))
+}
+
 /// The migration's rewrite ops for memory rows: opened, then sealed again
 /// under the counting `enabling` state's kid. `raw` and what opens pair by
 /// position, so they must be as many (the caller dropped what doesn't
 /// open): a mismatch would write one row's content under another's id.
-fn rewritten_memories(encryption: &EncryptionContext, raw: Vec<Memory>) -> anyhow::Result<Vec<Value>> {
+fn rewritten_memories(encryption: &EncryptionContext, raw: Vec<WireMemory>) -> anyhow::Result<Vec<Value>> {
     anyhow::ensure!(encryption.mode == EncryptionMode::Enabling, "a migration seals only under `enabling`");
-    let plain = encryption.decrypt_memories(raw.clone())?;
+    let plain = encryption.open_memories(raw.clone(), false)?;
     anyhow::ensure!(plain.len() == raw.len(), "a migration batch lost rows");
-    let desired = encryption.encrypt_memories(plain)?;
-    anyhow::ensure!(desired.len() == raw.len(), "a migration batch lost rows");
-    Ok(raw.iter().zip(desired).map(|(old, desired)| json!({
+    Ok(encryption.seal_memories(plain)?.into_iter().map(|row| json!({
         "op": "rewrite",
-        "id": old.id,
-        "project": desired.project,
-        "content": desired.content,
-        "content_hash": desired.content_hash,
+        "id": row.id,
+        "repo": row.scope.repo(),
+        "content": row.content,
+        "content_hash": row.content_hash,
     })).collect())
 }
 
 /// The migration's rewrite ops for skill rows: opened, then sealed again
-/// under the counting `enabling` state's kid (`e1-text`). `raw` and what
-/// opens pair by position (see `rewritten_memories`).
-fn rewritten_skills(encryption: &EncryptionContext, raw: Vec<Skill>) -> anyhow::Result<Vec<Value>> {
-    anyhow::ensure!(
-        encryption.mode == EncryptionMode::Enabling,
-        "a migration seals only under `enabling`"
-    );
-    let plain = encryption.decrypt_skills(raw.clone())?;
+/// under the counting `enabling` state's kid. `raw` and what opens pair by
+/// position (see `rewritten_memories`).
+fn rewritten_skills(encryption: &EncryptionContext, raw: Vec<WireSkill>) -> anyhow::Result<Vec<Value>> {
+    anyhow::ensure!(encryption.mode == EncryptionMode::Enabling, "a migration seals only under `enabling`");
+    let plain = encryption.open_every_skill(raw.clone(), false)?;
     anyhow::ensure!(plain.len() == raw.len(), "a migration batch lost rows");
-    let desired = encryption.encrypt_skills(plain)?;
-    anyhow::ensure!(desired.len() == raw.len(), "a migration batch lost rows");
-    raw.iter().zip(desired).map(|(old, desired)| {
-        let (encoding, files) =
-            (skill_wire::FilesEncoding::E1Text, skill_wire::sealed_files(&desired.files)?);
-        Ok(json!({
-            "op": "rewrite",
-            "scope": desired.scope,
-            "old_project": old.project,
-            "name": desired.name,
-            "version": desired.version,
-            "project": desired.project,
-            "files_encoding": encoding.as_str(),
-            "files": files,
-            "content_hash": desired.content_hash,
-        }))
-    }).collect()
+    let sealed = encryption.seal_skills(plain)?;
+    Ok(raw.iter().zip(sealed).map(|(old, row)| on_skill("rewrite", &row.scope, json!({
+        "old_repo": old.scope.repo(),
+        "name": row.name,
+        "version": row.version,
+        "files_encoding": row.files_encoding,
+        "files": row.files,
+        "content_hash": row.content_hash,
+    }))).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::fake_astation::{ASTATION_ID, UnlockedDevice};
     use crate::memory::model::{content_hash, skill_hash, Scope};
+    use crate::memory::test_rows;
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -1264,24 +1118,87 @@ mod tests {
         );
     }
 
-    #[test]
-    fn invalidate_wire() {
-        let op = PendingOp::InvalidateMemory { id: "mem_old".into(), invalid_at: 1790000000, superseded_by: Some("mem_new".into()) };
-        assert_eq!(op_to_wire(&op), json!({"op": "invalidate", "id": "mem_old", "invalid_at": 1790000000, "superseded_by": "mem_new"}));
-        let bare = PendingOp::InvalidateMemory { id: "mem_old".into(), invalid_at: 5, superseded_by: None };
-        assert_eq!(op_to_wire(&bare)["superseded_by"], serde_json::Value::Null);
-        // A replace's add carries valid_at to the relay.
-        let mut m = sample();
-        m.valid_at = Some(1690000000);
-        assert_eq!(op_to_wire(&PendingOp::AddMemory { memory: m })["memory"]["valid_at"], 1690000000);
+    /// `ops` as they go out, sealed under `test_rows`' key.
+    fn wire(ops: &[PendingOp]) -> Vec<Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut device = UnlockedDevice::new(dir.path());
+        device.set_key(EncryptionMode::On, test_rows::KID, test_rows::KEY);
+        let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone()).unwrap();
+        sealed_ops(&context, ops).unwrap()
     }
 
-    fn sample() -> Memory {
-        Memory {
-            id: "mem_1".into(), scope: Scope::Project, project: "github.com/acme/dialf".into(), machine: String::new(),
-            content: "DialF uses TCP 8765".into(), content_hash: content_hash("DialF uses TCP 8765"),
+    const REPO: &str = "github.com/acme/dialf";
+    const PROJECT: &str = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
+
+    /// Each scope with the fields its rows and ops carry.
+    fn scopes() -> [(Scope, Value); 4] {
+        let hash = test_rows::repo_hash(REPO);
+        [
+            (Scope::Global, json!({"scope": "global", "host": "", "project": "", "repo": ""})),
+            (Scope::Host("m1".into()), json!({"scope": "host", "host": "m1", "project": "", "repo": ""})),
+            (Scope::Project(PROJECT.into()), json!({"scope": "project", "host": "", "project": PROJECT, "repo": ""})),
+            (Scope::Repo(REPO.into()), json!({"scope": "repo", "host": "", "project": "", "repo": hash})),
+        ]
+    }
+
+    /// The scope fields of `row`.
+    fn fields(row: &Value) -> Value {
+        json!({"scope": row["scope"], "host": row["host"], "project": row["project"], "repo": row["repo"]})
+    }
+
+    #[test]
+    fn memory_ops_carry_the_scope_fields_and_sealed_text() {
+        let fact = |scope: Scope| Memory {
+            id: "mem_1".into(), scope, content: "DialF uses TCP 8765".into(), content_hash: content_hash("DialF uses TCP 8765"),
             confidence: "high".into(), source_agent: "claude".into(), source_machine: "nixps-0001".into(),
-            created_at: 1700000000, seq: 0, ..Default::default()
+            created_at: 1700000000, valid_at: Some(1690000000), ..Default::default()
+        };
+        for (scope, carried) in scopes() {
+            let add = wire(&[PendingOp::AddMemory { memory: fact(scope) }]).remove(0);
+            let row = &add["memory"];
+            assert_eq!((&add["op"], fields(row)), (&json!("add"), carried));
+            assert_eq!((&row["id"], &row["valid_at"], &row["source_machine"]), (&json!("mem_1"), &json!(1690000000), &json!("nixps-0001")));
+            assert!(row["content"].as_str().unwrap().starts_with("e1.0123abcd."));
+            assert!(row["content_hash"].as_str().unwrap().starts_with("h1.0123abcd."));
+        }
+        let invalidate = PendingOp::InvalidateMemory { id: "mem_old".into(), invalid_at: 1790000000, superseded_by: Some("mem_new".into()) };
+        let bare = PendingOp::InvalidateMemory { id: "mem_old".into(), invalid_at: 5, superseded_by: None };
+        assert_eq!(wire(&[invalidate, bare, PendingOp::DeleteMemory { id: "mem_x".into() }]), [
+            json!({"op": "invalidate", "id": "mem_old", "invalid_at": 1790000000, "superseded_by": "mem_new"}),
+            json!({"op": "invalidate", "id": "mem_old", "invalid_at": 5, "superseded_by": null}),
+            json!({"op": "delete", "id": "mem_x"}),
+        ]);
+    }
+
+    #[test]
+    fn skill_ops_carry_the_scope_fields_and_sealed_files() {
+        let files = BTreeMap::from([("SKILL.md".to_string(), b"hello".to_vec())]);
+        for (scope, carried) in scopes() {
+            let skill = Skill {
+                scope: scope.clone(), name: "demo".into(), version: 2,
+                content_hash: skill_hash(&files), files: files.clone(),
+                source_agent: "cli".into(), source_machine: "m".into(), created_at: 1, deleted: false, seq: 0,
+            };
+            let ops = wire(&[
+                PendingOp::PushSkill { skill, base_version: 1 },
+                PendingOp::DeleteSkill { scope: scope.clone(), name: "demo".into() },
+                PendingOp::PurgeSkill { scope: scope.clone(), name: "demo".into(), versions: None },
+                PendingOp::PurgeSkill { scope, name: "demo".into(), versions: Some(vec![2]) },
+            ]);
+            let row = &ops[0]["skill"];
+            assert_eq!((&ops[0]["op"], &ops[0]["base_version"], fields(row)), (&json!("push"), &json!(1), carried.clone()));
+            assert_eq!(row["files_encoding"], "e1-text");
+            assert!(row["files"].as_object().unwrap().iter().all(|(path, file)| {
+                path.starts_with("e1.0123abcd.") && file.as_str().unwrap().starts_with("e1.0123abcd.")
+            }));
+            let with = |rest: Value| {
+                let mut op = carried.clone();
+                op.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+                op
+            };
+            assert_eq!(ops[1], with(json!({"op": "delete", "name": "demo"})));
+            assert_eq!(ops[2], with(json!({"op": "purge", "name": "demo", "versions": null})));
+            assert_eq!(ops[3], with(json!({"op": "purge", "name": "demo", "versions": [2]})));
         }
     }
 
@@ -1295,65 +1212,9 @@ mod tests {
     }
 
     #[test]
-    fn memory_ops_wire() {
-        let add = op_to_wire(&PendingOp::AddMemory { memory: sample() });
-        assert_eq!(add["op"], "add");
-        assert_eq!(add["memory"]["id"], "mem_1");
-        assert_eq!(add["memory"]["scope"], "project");
-        let del = op_to_wire(&PendingOp::DeleteMemory { id: "mem_x".into() });
-        assert_eq!(del, json!({"op": "delete", "id": "mem_x"}));
-    }
-
-    #[test]
-    fn skill_ops_wire() {
-        let mut files = BTreeMap::new();
-        files.insert("SKILL.md".to_string(), b"hello".to_vec());
-        let skill = Skill {
-            scope: Scope::Global, project: String::new(), name: "demo".into(), version: 2,
-            content_hash: skill_hash(&files), files,
-            source_agent: "cli".into(), source_machine: "m".into(), created_at: 1, deleted: false, seq: 0,
-        };
-        let push = op_to_wire(&PendingOp::PushSkill { skill, base_version: 1 });
-        assert_eq!(push["op"], "push");
-        assert_eq!(push["base_version"], 1);
-        // Plain (the account's mode permits it): base64, said so.
-        assert_eq!(push["skill"]["files_encoding"], "base64");
-        assert_eq!(push["skill"]["files"]["SKILL.md"], "aGVsbG8=");
-        let del = op_to_wire(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "demo".into() });
-        assert_eq!(del, json!({"op": "delete", "scope": "global", "project": "", "name": "demo"}));
-        let purge_all = op_to_wire(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "demo".into(), versions: None });
-        assert_eq!(purge_all["versions"], serde_json::Value::Null);
-        let purge_one = op_to_wire(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "demo".into(), versions: Some(vec![2]) });
-        assert_eq!(purge_one["versions"], json!([2]));
-    }
-
-    /// Once a sync read an encrypting state, a state that isn't (the tests'
-    /// plain baseline) or names another data account is refused; a
-    /// new key under the same account is not a switch. Before that, a sync
-    /// that started off goes on as it did.
-    #[test]
-    fn a_sync_never_switches_from_sealed_to_plain_text() {
-        let refused = |floor: &mut SyncFloor, encrypts, account| match floor.admit(encrypts, account) {
-            Err(ApiError::Encryption(note)) => note == NO_PLAIN_AFTER_SEALED,
-            _ => false,
-        };
-        let mut floor = SyncFloor::default();
-        assert!(floor.admit(false, "acct-1").is_ok());
-        assert!(floor.admit(false, "acct-1").is_ok());
-        assert!(floor.admit(true, "acct-1").is_ok());
-        assert!(floor.admit(true, "acct-1").is_ok());
-        assert!(refused(&mut floor, false, "acct-1"));
-        assert!(refused(&mut floor, true, "acct-2"));
-        assert!(refused(&mut floor, false, "astation-id-when-unverified"));
-        // Still refused later: the floor never lowers.
-        assert!(refused(&mut floor, false, "acct-1"));
-        assert!(floor.admit(true, "acct-1").is_ok());
-    }
-
-    #[test]
     fn op_result_defaults() {
         let r: OpResult = serde_json::from_value(json!({"ok": true})).unwrap();
-        assert!(r.ok && r.canonical_id.is_none() && !r.superseded_concurrent);
+        assert!(r.ok && r.canonical_id.is_none());
     }
 
     #[test]
@@ -1369,13 +1230,15 @@ mod tests {
 
     #[test]
     fn skill_history_request_urls() {
-        let r = skill_versions_request("https://relay.example/", "inst 1", Scope::Project, "github.com/a/b", "deploy check");
+        let r = skill_versions_request("https://relay.example/", "inst 1", &RowScope::for_host("m1").unwrap(), "deploy check");
         assert_eq!(r.method, "GET");
-        assert_eq!(r.url, "https://relay.example/api/skills/versions?id=inst%201&scope=project&project=github.com%2Fa%2Fb&name=deploy%20check");
+        assert_eq!(r.url, "https://relay.example/api/skills/versions?id=inst%201&scope=host&host=m1&project=&repo=&name=deploy%20check");
         assert!(r.body.is_none());
+        let repo = test_rows::repo_hash(REPO);
+        let scope = test_rows::row_scope(&Scope::Repo(REPO.into()));
         assert_eq!(
-            skill_version_request("https://relay.example", "i", Scope::Global, "", "demo", 4).url,
-            "https://relay.example/api/skills/version?id=i&scope=global&project=&name=demo&version=4"
+            skill_version_request("https://relay.example", "i", &scope, "demo", 4).url,
+            format!("https://relay.example/api/skills/version?id=i&scope=repo&host=&project=&repo={repo}&name=demo&version=4")
         );
         let info: SkillVersionInfo = serde_json::from_value(json!({"version": 2, "created_at": 5})).unwrap();
         assert_eq!((info.file_count, info.deleted, info.purged, info.source_agent.as_str()), (0, false, false, ""));

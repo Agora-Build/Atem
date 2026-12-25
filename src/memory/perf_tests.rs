@@ -10,10 +10,10 @@
 //!
 //!   CARGO_TARGET_DIR=<dir> cargo build --release
 //!   CARGO_TARGET_DIR=<dir> cargo test --release --bin atem perf_ -- --ignored --nocapture --test-threads=1
-use crate::memory::account_keys::{AccountKey, AccountKeys, CryptOp, sealed_len};
+use crate::memory::account_keys::{AccountKeys, on_status};
 use crate::memory::adapters::Ctx;
 use crate::memory::agent_socket::{CredAgentClient, encode_request};
-use crate::memory::api::{KnowledgeClient, op_to_wire};
+use crate::memory::api::KnowledgeClient;
 use crate::memory::cred_agent::{CredAgentApi, Reply, Request, build_unlock_request};
 use crate::memory::crypto::{CRYPT_OP_MAX_BYTES, EncryptionContext, EncryptionMode};
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey};
@@ -22,12 +22,17 @@ use crate::memory::fake_astation::{
     signed_state,
 };
 use crate::memory::fake_station_skills;
-use crate::memory::model::{Memory, Scope, Skill, content_hash, skill_hash};
+use crate::memory::model::{Memory, Scope, Skill, WireMemory, content_hash, skill_hash};
+use crate::memory::row_ops::{CryptOp, CryptOut, VaultField, open_len, seal_len};
+use crate::memory::skill_wire::WireSkill;
 use crate::memory::statements::FakeAstation;
 use crate::memory::store::{PendingOp, SearchQuery, Store};
 use crate::memory::sync::{SyncOptions, apply_all, run_sync};
+use crate::memory::test_rows::{self, KEY, KID, open_op, repo_op, seal_memory, seal_op, text_of};
 use crate::paths::CredPaths;
 use crate::vault_client::VaultClient;
+use atem_client::rows::scope::RowScope;
+use atem_client::rows::skill::SealedFiles;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -36,9 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-const KID: &str = "0123abcd";
 const NEW_KID: &str = "89abcdef";
-const KEY: [u8; 32] = [7; 32];
 const NEW_KEY: [u8; 32] = [8; 32];
 
 // ───────────────────────── timing helpers ─────────────────────────
@@ -90,23 +93,20 @@ fn text(len: usize, seed: usize) -> String {
     out
 }
 
+/// The repo half of the facts belong to.
+const REPO: &str = "github.com/agora/atem";
+
 /// A fact of 100–700 bytes (mean ~400, like the facts Atem harvests); half
-/// project-scoped, half global.
+/// of them of a repo, half global.
 fn fact(i: usize) -> Memory {
     let content = text(100 + (i * 37) % 600, i);
-    let project = if i.is_multiple_of(2) {
-        "github.com/agora/atem".to_string()
-    } else {
-        String::new()
-    };
     Memory {
         id: format!("mem-{i:06}"),
-        scope: if project.is_empty() {
-            Scope::Global
+        scope: if i.is_multiple_of(2) {
+            Scope::Repo(REPO.into())
         } else {
-            Scope::Project
+            Scope::Global
         },
-        project,
         content_hash: content_hash(&content),
         content,
         confidence: "high".into(),
@@ -130,7 +130,6 @@ fn skill(i: usize, files: usize, file_bytes: usize) -> Skill {
         .collect();
     Skill {
         scope: Scope::Global,
-        project: String::new(),
         name: format!("perf-skill-{i:03}"),
         version: 1,
         content_hash: skill_hash(&files),
@@ -149,7 +148,7 @@ fn skill(i: usize, files: usize, file_bytes: usize) -> Skill {
 struct Counts {
     calls: AtomicUsize,
     crypts: AtomicUsize,
-    /// `Crypt` requests that open (pull, read-back); the others seal or hash.
+    /// `Crypt` requests that open (pull, read-back); the others seal.
     open_crypts: AtomicUsize,
     ops: AtomicUsize,
     nanos: AtomicU64,
@@ -179,7 +178,11 @@ impl CredAgentApi for Meter {
         self.counts.calls.fetch_add(1, Ordering::SeqCst);
         if let Request::Crypt { ops, .. } = &request {
             self.counts.crypts.fetch_add(1, Ordering::SeqCst);
-            if ops.iter().any(|op| matches!(op, CryptOp::Open { .. })) {
+            let opens = |op: &CryptOp| {
+                use CryptOp::*;
+                matches!(op, OpenFact { .. } | OpenSkill { .. } | OpenVault { .. })
+            };
+            if ops.iter().any(opens) {
                 self.counts.open_crypts.fetch_add(1, Ordering::SeqCst);
             }
             self.counts.ops.fetch_add(ops.len(), Ordering::SeqCst);
@@ -323,19 +326,18 @@ fn largest_fitting(fits: impl Fn(usize) -> bool) -> usize {
     fits_up_to
 }
 
-/// The largest plain text a client seals and then opens again as one op
-/// of `record`'s `field`: both within `CRYPT_OP_MAX_BYTES` (`wire_len`).
-fn largest_sealed_field(record: &str, field: &str) -> usize {
+/// The largest text a client seals and then opens again as one op: both
+/// within `CRYPT_OP_MAX_BYTES` (`wire_len`).
+fn largest_sealed_text() -> usize {
     largest_fitting(|plain| {
-        CryptOp::seal_wire_len(record.len(), field.len(), plain) <= CRYPT_OP_MAX_BYTES
-            && CryptOp::open_wire_len(record.len(), field.len(), sealed_len(plain))
-                <= CRYPT_OP_MAX_BYTES
+        let sealed = "e1.01234567.".len() + (24 + plain + 16).div_ceil(3) * 4;
+        seal_len([plain]) <= CRYPT_OP_MAX_BYTES && open_len([sealed]) <= CRYPT_OP_MAX_BYTES
     })
 }
 
-/// The largest value a client hashes as one op.
-fn largest_keyed_hash() -> usize {
-    largest_fitting(|value| CryptOp::keyed_hash_wire_len(value) <= CRYPT_OP_MAX_BYTES)
+/// One seal of `text` as an entry of vault `id` through `agent`.
+fn seal_text(agent: &dyn CredAgentApi, id: &str, text: &str) -> String {
+    text_of(agent.crypt(ASTATION_ID, vec![seal_op(id, text)]).unwrap())
 }
 
 /// A verified device whose real agent process started unlocked (from a
@@ -456,9 +458,9 @@ impl RealAgent {
 
 #[derive(Default)]
 struct RelayData {
-    memories: BTreeMap<i64, Memory>,
+    memories: BTreeMap<i64, WireMemory>,
     memory_seq: HashMap<String, i64>,
-    skills: BTreeMap<i64, Skill>,
+    skills: BTreeMap<i64, WireSkill>,
     skill_seq: HashMap<(String, i64), i64>,
     vaults: BTreeMap<String, (String, Vec<Value>)>,
     next_seq: i64,
@@ -475,7 +477,7 @@ impl RelayData {
         self.next_seq
     }
 
-    fn put_memory(&mut self, mut memory: Memory) -> i64 {
+    fn put_memory(&mut self, mut memory: WireMemory) -> i64 {
         let seq = self.seq();
         if let Some(old) = self.memory_seq.insert(memory.id.clone(), seq) {
             self.memories.remove(&old);
@@ -485,7 +487,7 @@ impl RelayData {
         seq
     }
 
-    fn put_skill(&mut self, mut skill: Skill) -> i64 {
+    fn put_skill(&mut self, mut skill: WireSkill) -> i64 {
         let seq = self.seq();
         if let Some(old) = self
             .skill_seq
@@ -709,10 +711,9 @@ fn handle(
         ("GET", "/api/memory") => {
             json!({"memories": data.memories.range(since + 1..).take(limit).map(|(_, m)| m).collect::<Vec<_>>()})
         }
-        // Skills as the Station's skill file transport serves
-        // them (`fake_station_skills`), the rows kept in their stored form.
         ("GET", "/api/skills") => {
-            fake_station_skills::page(data.skills.range(since + 1..).take(limit).map(|(_, s)| s))
+            let rows = data.skills.range(since + 1..).take(limit);
+            fake_station_skills::page(rows.map(|(_, s)| s))
         }
         ("GET", "/api/skills/version") => {
             let name = query(target, "name").unwrap_or_default();
@@ -734,7 +735,8 @@ fn handle(
             for op in body["ops"].as_array().unwrap() {
                 match op["op"].as_str().unwrap() {
                     "add" => {
-                        let memory: Memory = serde_json::from_value(op["memory"].clone()).unwrap();
+                        let memory: WireMemory =
+                            serde_json::from_value(op["memory"].clone()).unwrap();
                         let id = memory.id.clone();
                         let seq = data.put_memory(memory);
                         results.push(json!({"ok": true, "id": id, "seq": seq}));
@@ -743,7 +745,10 @@ fn handle(
                         let id = op["id"].as_str().unwrap().to_string();
                         let old = data.memory_seq[&id];
                         let mut memory = data.memories.remove(&old).unwrap();
-                        memory.project = op["project"].as_str().unwrap().into();
+                        if !memory.scope.repo().is_empty() {
+                            let repo = op["repo"].as_str().unwrap();
+                            memory.scope = RowScope::read("repo", "", "", repo).unwrap();
+                        }
                         memory.content = op["content"].as_str().unwrap().into();
                         memory.content_hash = op["content_hash"].as_str().unwrap().into();
                         let seq = data.put_memory(memory);
@@ -766,11 +771,11 @@ fn handle(
             let data = &mut *data;
             fake_station_skills::batch_ok(body, |op| match op["op"].as_str().unwrap() {
                 "push" => {
-                    let skill: Skill = serde_json::from_value(op["skill"].clone()).unwrap();
+                    let skill: WireSkill = serde_json::from_value(op["skill"].clone()).unwrap();
                     // At the version it was sealed under (compare-and-set).
                     let existing = data.skills.values().filter(|s| s.name == skill.name);
-                    let existing = existing.map(|s| (s.version, s.deleted)).collect::<Vec<_>>();
-                    match fake_station_skills::push_version(Default::default(), op, existing) {
+                    let existing = existing.map(|s| s.version).collect::<Vec<_>>();
+                    match fake_station_skills::push_version(op, existing) {
                         Ok(_) => {
                             let version = skill.version;
                             let seq = data.put_skill(skill);
@@ -786,8 +791,10 @@ fn handle(
                     );
                     let old = data.skill_seq[&key];
                     let mut skill = data.skills.remove(&old).unwrap();
-                    skill.project = op["project"].as_str().unwrap().into();
-                    skill.files = crate::memory::model::b64map::deserialize(&op["files"]).unwrap();
+                    skill.scope = serde_json::from_value(op.clone()).unwrap();
+                    skill.files =
+                        SealedFiles::read(serde_json::from_value(op["files"].clone()).unwrap())
+                            .unwrap();
                     skill.content_hash = op["content_hash"].as_str().unwrap().into();
                     let version = skill.version;
                     let seq = data.put_skill(skill);
@@ -807,7 +814,10 @@ fn handle(
         ("GET", "/api/vault") => Value::Array(
             data.vaults
                 .iter()
-                .map(|(id, (summary, _))| json!({"vault_id": id, "summary": summary}))
+                .map(|(id, (summary, _))| {
+                    json!({"vault_id": id, "summary": summary,
+                        "scope": "global", "host": "", "project": "", "repo": ""})
+                })
                 .collect(),
         ),
         _ if path.starts_with("/api/vault/") => {
@@ -875,47 +885,35 @@ fn handle(
 
 // ───────────────────────── profiles per mode ─────────────────────────
 
+/// Where the agent runs. A host's rows are always sealed, so there is no
+/// sync without one to compare with: what sealing costs is the agent's time.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
-    /// Verified device, signed mode `off`: no agent call.
-    Off,
-    /// `on`, the agent in this process (crypto + agent logic, no socket).
+    /// In this process (crypto + agent logic, no socket).
     InProcess,
-    /// `on`, a real agent process, one client reused (one connection, no
-    /// build check, so JSON lines).
-    SocketReuse,
-    /// `on`, a real agent process, a process's client as production makes
-    /// it (one connection, the build check on it, which agrees to frames).
+    /// A real agent process, a process's client as production makes it (one
+    /// connection, the build check on it, which agrees to frames).
     Production,
 }
 
-const ALL_MODES: [Mode; 4] = [
-    Mode::Off,
-    Mode::InProcess,
-    Mode::SocketReuse,
-    Mode::Production,
-];
+const ALL_MODES: [Mode; 2] = [Mode::InProcess, Mode::Production];
 
 struct Profiles {
-    _dirs: Vec<tempfile::TempDir>,
-    off: UnlockedDevice,
-    on: UnlockedDevice,
+    _dir: tempfile::TempDir,
+    here: UnlockedDevice,
     real: RealAgent,
 }
 
 impl Profiles {
-    fn new(target: EncryptionMode) -> Self {
-        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let mut off = UnlockedDevice::new(a.path());
-        off.plain();
-        let mut on = UnlockedDevice::new(b.path());
-        on.set_key(target, KID, KEY);
-        let real = RealAgent::start(target, None);
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut here = UnlockedDevice::new(dir.path());
+        here.set_key(EncryptionMode::On, KID, KEY);
+        let real = RealAgent::start(EncryptionMode::On, None);
         settle();
         Self {
-            _dirs: vec![a, b],
-            off,
-            on,
+            _dir: dir,
+            here,
             real,
         }
     }
@@ -929,35 +927,18 @@ impl Profiles {
         Arc<dyn CredAgentApi>,
         Option<Arc<CredAgentClient>>,
     ) {
-        let socket = |client: Arc<CredAgentClient>| {
-            (
-                self.real.paths.clone(),
-                client.clone() as Arc<dyn CredAgentApi>,
-                Some(client),
-            )
-        };
         match mode {
-            Mode::Off => (
-                self.off.paths.clone(),
-                self.off.agent.clone() as Arc<dyn CredAgentApi>,
-                None,
-            ),
-            Mode::InProcess => (
-                self.on.paths.clone(),
-                self.on.agent.clone() as Arc<dyn CredAgentApi>,
-                None,
-            ),
-            Mode::SocketReuse => socket(self.real.reuse()),
-            Mode::Production => socket(self.real.production()),
+            Mode::InProcess => (self.here.paths.clone(), self.here.agent.clone(), None),
+            Mode::Production => {
+                let client = self.real.production();
+                (self.real.paths.clone(), client.clone(), Some(client))
+            }
         }
     }
 
     /// The same mode for `paths` (to seal seed rows, unmetered).
     fn context(&self, mode: Mode) -> EncryptionContext {
-        let (paths, agent, _) = self.agent(match mode {
-            Mode::Production => Mode::SocketReuse,
-            other => other,
-        });
+        let (paths, agent, _) = self.agent(mode);
         EncryptionContext::for_astation_with(ASTATION_ID, &paths, agent).unwrap()
     }
 }
@@ -995,104 +976,47 @@ fn traffic(client: Option<&Arc<CredAgentClient>>) -> (usize, usize) {
 fn perf_1a_field_ops_inside_the_agent() {
     let mut keys = AccountKeys::default();
     keys.install(ACCOUNT, KID, Zeroizing::new(KEY));
-    let key = AccountKey {
-        kid: KID.into(),
-        key: Zeroizing::new(KEY),
+    let status = on_status(KID);
+    let n_of = |size: usize| match size {
+        s if s >= 1 << 20 => 8,
+        s if s >= 64 << 10 => 64,
+        _ => 1024,
     };
-    println!(
-        "\n## 1a. Field operations inside the agent (AccountKeys::crypt: base64 in, AEAD/HMAC, base64 out), per op"
-    );
-    println!(
-        "| field | seal µs | open µs | keyed_hash µs | seal MiB/s | open MiB/s | raw seal_field µs | client CryptOp::seal build µs |"
-    );
-    println!("|---|---|---|---|---|---|---|---|");
+    // Median time per op of `n` ops, `ops` built outside the timed region.
+    let per_op = |n: usize, ops: &dyn Fn() -> Vec<CryptOp>| {
+        median(
+            (0..7)
+                .map(|_| {
+                    let ops = ops();
+                    let t = Instant::now();
+                    std::hint::black_box(keys.crypt(ACCOUNT, &status, ops).unwrap());
+                    t.elapsed()
+                })
+                .collect(),
+        ) / n as u32
+    };
+    println!("\n## 1a. Texts sealed and opened inside the agent (AccountKeys::crypt), per op");
+    println!("| text | seal µs | open µs | seal MiB/s | open MiB/s |");
+    println!("|---|---|---|---|---|");
     for size in [100usize, 1 << 10, 64 << 10, 1 << 20] {
-        let plain = text(size, 1).into_bytes();
-        let n = match size {
-            s if s >= 1 << 20 => 8,
-            s if s >= 64 << 10 => 64,
-            _ => 1024,
-        };
-        let build = || {
-            (0..n)
-                .map(|_| CryptOp::seal("mem-000001", "content", &plain))
-                .collect::<Vec<_>>()
-        };
-        let build_t = bench(5, || {
-            std::hint::black_box(build());
-        }) / n as u32;
-        let seal_t = median(
-            (0..7)
-                .map(|_| {
-                    let ops = build();
-                    let t = Instant::now();
-                    std::hint::black_box(
-                        keys.crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID), ops)
-                            .unwrap(),
-                    );
-                    t.elapsed()
-                })
-                .collect(),
-        ) / n as u32;
-        let sealed: Vec<String> = keys
-            .crypt(
-                ACCOUNT,
-                &crate::memory::account_keys::on_status(KID),
-                build(),
-            )
-            .unwrap()
-            .into_iter()
-            .map(|out| out.into_text().unwrap())
-            .collect();
-        let open_t = median(
-            (0..7)
-                .map(|_| {
-                    let ops: Vec<CryptOp> = sealed
-                        .iter()
-                        .map(|v| CryptOp::open("mem-000001", "content", v))
-                        .collect();
-                    let t = Instant::now();
-                    std::hint::black_box(
-                        keys.crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID), ops)
-                            .unwrap(),
-                    );
-                    t.elapsed()
-                })
-                .collect(),
-        ) / n as u32;
-        let hash_t = median(
-            (0..7)
-                .map(|_| {
-                    let ops: Vec<CryptOp> = (0..n).map(|_| CryptOp::keyed_hash(&plain)).collect();
-                    let t = Instant::now();
-                    std::hint::black_box(
-                        keys.crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID), ops)
-                            .unwrap(),
-                    );
-                    t.elapsed()
-                })
-                .collect(),
-        ) / n as u32;
-        let raw_t = bench(5, || {
-            for _ in 0..n {
-                std::hint::black_box(
-                    crate::memory::account_keys::seal_field(&key, "mem-000001", "content", &plain)
-                        .unwrap(),
-                );
-            }
-        }) / n as u32;
+        let plain = text(size, 1);
+        let n = n_of(size);
+        let seal_t = per_op(n, &|| (0..n).map(|_| seal_op("v-1", &plain)).collect());
+        let sealed = text_of(
+            keys.crypt(ACCOUNT, &status, vec![seal_op("v-1", &plain)])
+                .unwrap(),
+        );
+        let open_t = per_op(n, &|| (0..n).map(|_| open_op("v-1", &sealed)).collect());
         println!(
-            "| {} B | {:.2} | {:.2} | {:.2} | {:.0} | {:.0} | {:.2} | {:.2} |",
-            size,
+            "| {size} B | {:.2} | {:.2} | {:.0} | {:.0} |",
             us(seal_t),
             us(open_t),
-            us(hash_t),
             mib_s(size, seal_t),
             mib_s(size, open_t),
-            us(raw_t),
-            us(build_t)
         );
     }
+    let hash_t = per_op(1024, &|| (0..1024).map(|_| repo_op(REPO, None)).collect());
+    println!("- a repo's hash: {:.2} µs", us(hash_t));
 
     // Pieces of the per-op cost.
     println!("\n### 1a'. Pieces");
@@ -1119,29 +1043,23 @@ fn perf_1a_field_ops_inside_the_agent() {
             us(wipe),
             us(plain_vec)
         );
-        let b64 =
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![1u8; size]);
         let encode = bench(9, || {
             std::hint::black_box(base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                &b64.as_bytes()[..size],
+                vec![1u8; size],
             ));
         });
+        let b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![1u8; size]);
         let decode = bench(9, || {
             std::hint::black_box(
                 base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64).unwrap(),
             );
         });
-        let line = serde_json::to_string(&json!({"v": 2, "op": "crypt", "ops": [{"seal": {"record": "r", "field": "f", "plain": b64}}]})).unwrap();
-        let parse = bench(9, || {
-            std::hint::black_box(serde_json::from_str::<Value>(&line).unwrap());
-        });
         println!(
-            "- base64 encode {size} B: {:.1} µs, decode: {:.1} µs; serde_json parse of a {}-byte line: {:.1} µs",
+            "- base64 encode {size} B: {:.1} µs, decode: {:.1} µs",
             us(encode),
             us(decode),
-            line.len(),
-            us(parse)
         );
     }
 }
@@ -1155,46 +1073,29 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
     let real = RealAgent::start(EncryptionMode::On, None);
     let real_nolock = RealAgent::start(EncryptionMode::On, Some(8 << 20));
     settle();
-    let plain = text(100, 3).into_bytes();
-    let sealed_one = device
-        .agent
-        .crypt(
-            ASTATION_ID,
-            vec![CryptOp::seal("mem-000001", "content", &plain)],
-        )
-        .unwrap()
-        .remove(0)
-        .into_text()
-        .unwrap();
+    let plain = text(100, 3);
+    let sealed_one = seal_text(&*device.agent, "v-1", &plain);
     let transports: Vec<(&str, Arc<dyn CredAgentApi>)> = vec![
         (
             "in-process agent (no socket)",
             device.agent.clone() as Arc<dyn CredAgentApi>,
         ),
         (
-            "socket, client reused, no build check: JSON lines (mlockall on)",
-            real.reuse(),
-        ),
-        (
             "socket, production: one client per process, frames (mlockall on)",
             real.production(),
         ),
         (
-            "socket, client reused, JSON lines (RLIMIT_MEMLOCK 8 MiB: no mlockall)",
-            real_nolock.reuse(),
-        ),
-        (
-            "socket, production, frames (no mlockall)",
+            "socket, production, frames (RLIMIT_MEMLOCK 8 MiB: no mlockall)",
             real_nolock.production(),
         ),
     ];
-    println!("\n## 1b. One Crypt request, by batch size (100-byte fields), median");
+    println!("\n## 1b. One Crypt request, by batch size (100-byte texts), median");
     println!(
         "| transport | op | batch 1 µs | batch 16 µs | batch 128 µs | batch 1024 µs | per op at 1024 µs |"
     );
     println!("|---|---|---|---|---|---|---|");
     for (name, agent) in &transports {
-        for kind in ["seal", "open", "keyed_hash"] {
+        for kind in ["seal", "open", "repo hash"] {
             let mut row = format!("| {name} | {kind} |");
             let mut last = Duration::ZERO;
             for batch in [1usize, 16, 128, 1024] {
@@ -1207,9 +1108,9 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
                 let ops = || -> Vec<CryptOp> {
                     (0..batch)
                         .map(|_| match kind {
-                            "seal" => CryptOp::seal("mem-000001", "content", &plain),
-                            "open" => CryptOp::open("mem-000001", "content", &sealed_one),
-                            _ => CryptOp::keyed_hash(&plain),
+                            "seal" => seal_op("v-1", &plain),
+                            "open" => open_op("v-1", &sealed_one),
+                            _ => repo_op(REPO, None),
                         })
                         .collect()
                 };
@@ -1231,7 +1132,7 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
         }
     }
 
-    println!("\n## 1b'. One large field per request (seal, then open), median");
+    println!("\n## 1b'. One large text per request (seal, then open), median");
     println!(
         "| transport | 64 KiB seal ms | 64 KiB open ms | 1 MiB seal ms | 1 MiB open ms | 2 MiB seal ms |"
     );
@@ -1239,27 +1140,22 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
     for (name, agent) in &transports {
         let mut row = format!("| {name} |");
         for size in [64usize << 10, 1 << 20, 2 << 20] {
-            let plain = text(size, 9).into_bytes();
+            let plain = text(size, 9);
             let reps = if size > 64 << 10 { 15 } else { 50 };
             let seal = bench(reps, || {
                 std::hint::black_box(
                     agent
-                        .crypt(ASTATION_ID, vec![CryptOp::seal("v-1", "content", &plain)])
+                        .crypt(ASTATION_ID, vec![seal_op("v-1", &plain)])
                         .unwrap(),
                 );
             });
             row.push_str(&format!(" {:.2} |", ms(seal)));
             if size <= 1 << 20 {
-                let sealed = agent
-                    .crypt(ASTATION_ID, vec![CryptOp::seal("v-1", "content", &plain)])
-                    .unwrap()
-                    .remove(0)
-                    .into_text()
-                    .unwrap();
+                let sealed = seal_text(&**agent, "v-1", &plain);
                 let open = bench(reps, || {
                     std::hint::black_box(
                         agent
-                            .crypt(ASTATION_ID, vec![CryptOp::open("v-1", "content", &sealed)])
+                            .crypt(ASTATION_ID, vec![open_op("v-1", &sealed)])
                             .unwrap(),
                     );
                 });
@@ -1329,7 +1225,7 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
         std::hint::black_box(
             device
                 .agent
-                .crypt(ASTATION_ID, vec![CryptOp::keyed_hash(b"x")])
+                .crypt(ASTATION_ID, vec![repo_op(REPO, None)])
                 .unwrap(),
         );
     });
@@ -1340,7 +1236,7 @@ fn perf_1b_crypt_requests_in_process_and_over_the_socket() {
         us(status_same)
     );
     println!(
-        "- In-process Crypt with one 1-byte keyed_hash (agent's fixed per-request work: the cached trust, list and book, what counts): {:.1} µs",
+        "- In-process Crypt with one repo hash (agent's fixed per-request work: the cached trust, list and book, what counts): {:.1} µs",
         us(tiny)
     );
     println!(
@@ -1426,6 +1322,8 @@ async fn sync_run(
         repo: None,
         atem_id: "atem-perf".into(),
         allow_tracked: false,
+        projects: BTreeMap::new(),
+        applied: vec![Scope::Global],
     };
     match scenario {
         Scenario::PushPull => {
@@ -1441,7 +1339,7 @@ async fn sync_run(
         }
         Scenario::Pull => {
             let memories: Vec<Memory> = (0..n).map(fact).collect();
-            let wire = profiles.context(mode).encrypt_memories(memories).unwrap();
+            let wire = profiles.context(mode).seal_memories(memories).unwrap();
             let mut data = relay.data.lock().unwrap();
             for memory in wire {
                 data.put_memory(memory);
@@ -1471,7 +1369,7 @@ async fn sync_run(
         Some(&knowledge),
         &ctx,
         &SyncOptions {
-            harvest: false,
+            harvest: None,
             directory: false,
         },
     )
@@ -1503,6 +1401,11 @@ async fn sync_run(
     }
 }
 
+/// `part` in percent of `whole`.
+fn share(part: Duration, whole: Duration) -> f64 {
+    part.as_secs_f64() / whole.as_secs_f64() * 100.0
+}
+
 fn median_run(mut runs: Vec<SyncRun>) -> SyncRun {
     runs.sort_by_key(|run| run.total);
     runs.remove(runs.len() / 2)
@@ -1511,7 +1414,7 @@ fn median_run(mut runs: Vec<SyncRun>) -> SyncRun {
 async fn sync_table(file_store: bool, sizes: &[usize], reps_for: impl Fn(usize) -> usize) {
     let (_profile, _scope) = crate::test_profile::temp();
     let relay = Relay::start();
-    let profiles = Profiles::new(EncryptionMode::On);
+    let profiles = Profiles::new();
     let scratch = tempfile::tempdir().unwrap();
     let mut scenarios: Vec<(Scenario, usize)> = Vec::new();
     for &n in sizes {
@@ -1544,12 +1447,11 @@ async fn sync_table(file_store: bool, sizes: &[usize], reps_for: impl Fn(usize) 
         }
     );
     println!(
-        "| scenario | N | mode | total ms | added vs off ms | added % | agent ms | apply ms | Crypt reqs (seal / open) | agent socket round trips | agent connections | ops | HTTP reqs | up KiB | down KiB |"
+        "| scenario | N | mode | total ms | agent ms | agent % | apply ms | Crypt reqs (seal / open) | agent socket round trips | agent connections | ops | HTTP reqs | up KiB | down KiB |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for (scenario, n) in scenarios {
         let reps = reps_for(n);
-        let mut off_total = Duration::ZERO;
         for mode in ALL_MODES {
             let mut runs = Vec::new();
             for rep in 0..reps {
@@ -1557,10 +1459,6 @@ async fn sync_table(file_store: bool, sizes: &[usize], reps_for: impl Fn(usize) 
                 runs.push(sync_run(&relay, &profiles, mode, n, scenario, &work, file_store).await);
             }
             let run = median_run(runs);
-            if mode == Mode::Off {
-                off_total = run.total;
-            }
-            let added = run.total.as_secs_f64() - off_total.as_secs_f64();
             let label = match scenario {
                 Scenario::PushPull => "push+pull+apply".to_string(),
                 Scenario::Pull => "pull+apply (other device's facts)".to_string(),
@@ -1569,11 +1467,10 @@ async fn sync_table(file_store: bool, sizes: &[usize], reps_for: impl Fn(usize) 
                 }
             };
             println!(
-                "| {label} | {n} | {mode:?} | {:.1} | {:.1} | {:.1}% | {:.1} | {:.1} | {} ({} / {}) | {} | {} | {} | {} | {:.0} | {:.0} |",
+                "| {label} | {n} | {mode:?} | {:.1} | {:.1} | {:.1}% | {:.1} | {} ({} / {}) | {} | {} | {} | {} | {:.0} | {:.0} |",
                 ms(run.total),
-                added * 1e3,
-                added / off_total.as_secs_f64() * 100.0,
                 ms(run.agent),
+                share(run.agent, run.total),
                 ms(run.apply),
                 run.crypts,
                 run.crypts - run.open_crypts,
@@ -1619,7 +1516,7 @@ async fn perf_2b_sync_cycle_in_memory_store() {
 /// down (`directory_sync`).
 type DirectoryRun = (Duration, usize, usize, usize, usize);
 
-/// One sync of `store` through `knowledge` with the project-name directory
+/// One sync of `store` through `knowledge` with the directory of repo names
 /// on or off, 10 facts queued first: its wall time, the relay's requests
 /// and bytes, and the `Crypt` requests.
 async fn directory_sync(
@@ -1648,7 +1545,7 @@ async fn directory_sync(
         Some(knowledge),
         ctx,
         &SyncOptions {
-            harvest: false,
+            harvest: None,
             directory,
         },
     )
@@ -1660,7 +1557,7 @@ async fn directory_sync(
     (total, http, counts.crypts.load(Ordering::SeqCst), up, down)
 }
 
-/// The project-name directory's part of a sync (review of #312, I3), the
+/// The part of a sync the directory of repo names takes, the
 /// agent as shipped (`Production`), in-memory store, each sync pushing 10
 /// facts: no directory; the first publication of the P names this host
 /// records (one
@@ -1670,13 +1567,13 @@ async fn directory_sync(
 /// relay answering after 20 ms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
-async fn perf_2d_the_project_name_directory() {
+async fn perf_2d_the_directory_of_repo_names() {
     let (_profile, _scope) = crate::test_profile::temp();
     let relay = Relay::start();
-    let profiles = Profiles::new(EncryptionMode::On);
+    let profiles = Profiles::new();
     let scratch = tempfile::tempdir().unwrap();
     println!(
-        "\n## 2d. The project-name directory in a sync (Production agent, in-memory store, 10 facts pushed per sync), medians"
+        "\n## 2d. The directory of repo names in a sync (Production agent, in-memory store, 10 facts pushed per sync), medians"
     );
     println!(
         "| latency ms | names P | case | total ms | added vs no directory ms | HTTP reqs | Crypt reqs | up KiB | down KiB |"
@@ -1689,11 +1586,13 @@ async fn perf_2d_the_project_name_directory() {
                 .map(|i| format!("github.com/agora/perf-{i:03}"))
                 .collect();
             let context = profiles.context(Mode::Production);
-            context.wire_projects(&recorded).unwrap();
-            // Those, and the facts' own project: at most `MAX_ADD`, so one
+            context
+                .row_scopes(recorded.into_iter().map(Scope::Repo).collect())
+                .unwrap();
+            // Those, and the facts' own repo: at most `MAX_ADD`, so one
             // sync publishes them all.
-            let names = context.recorded_projects().unwrap().len();
-            assert!(names <= crate::memory::project_directory::MAX_ADD);
+            let names = context.recorded_repos().unwrap().len();
+            assert!(names <= crate::memory::repo_directory::MAX_ADD);
             let mut rows: BTreeMap<&str, Vec<DirectoryRun>> = BTreeMap::new();
             for rep in 0..reps {
                 relay.reset();
@@ -1706,6 +1605,8 @@ async fn perf_2d_the_project_name_directory() {
                     repo: None,
                     atem_id: "atem-perf".into(),
                     allow_tracked: false,
+                    projects: BTreeMap::new(),
+                    applied: vec![Scope::Global],
                 };
                 let run = |base, directory| {
                     directory_sync(&relay, &knowledge, &counts, &store, &ctx, base, directory)
@@ -1719,14 +1620,15 @@ async fn perf_2d_the_project_name_directory() {
                 rows.entry("3 steady (marked)")
                     .or_default()
                     .push(run(20, true).await);
-                // A fact under a project hash this host can't name.
+                // A fact under a repo's hash this host can't name.
                 {
                     let mut unnamed = profiles
                         .context(Mode::Production)
-                        .encrypt_memories(vec![fact(1_000_000 + rep)])
+                        .seal_memories(vec![fact(1_000_000 + rep)])
                         .unwrap()
                         .remove(0);
-                    unnamed.project = format!("h1.{KID}.{:064x}", rep + 1);
+                    let hash = format!("h1.{KID}.{:064x}", rep + 1);
+                    unnamed.scope = RowScope::read("repo", "", "", &hash).unwrap();
                     relay.data.lock().unwrap().put_memory(unnamed);
                 }
                 rows.entry("4 pull met an unnamed hash")
@@ -1755,7 +1657,7 @@ async fn perf_2d_the_project_name_directory() {
     relay.set_latency(Duration::ZERO);
 }
 
-/// The 1-minute load average (Linux; `None` elsewhere)./// The 1-minute load average (Linux; `None` elsewhere).
+/// The 1-minute load average (Linux; `None` elsewhere).
 fn load_1min() -> Option<f64> {
     std::fs::read_to_string("/proc/loadavg")
         .ok()?
@@ -1793,26 +1695,23 @@ fn quantile(values: &[f64], at: f64) -> f64 {
     values[((values.len() - 1) as f64 * at).round() as usize]
 }
 
-/// The sync against a relay with a fixed round trip: what encryption adds
-/// to the wall time once the network, not the loopback, sets the pace.
-/// Each pair (off and on, back to back, the order alternating) starts on a
-/// quiet host (`quiet_host`); every pair is printed with its load.
+/// The sync against a relay with a fixed round trip: the agent's time beside
+/// the wall time once the network, not the loopback, sets the pace. Each run
+/// starts on a quiet host (`quiet_host`) and is printed with its load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn perf_2c_sync_against_a_relay_with_latency() {
     let (_profile, _scope) = crate::test_profile::temp();
     let relay = Relay::start();
-    let profiles = Profiles::new(EncryptionMode::On);
+    let profiles = Profiles::new();
     let scratch = tempfile::tempdir().unwrap();
     const REPS: usize = 15;
     let mut summary = Vec::new();
     println!(
-        "\n## 2c. Sync cycle against a relay that answers each request after a fixed latency, file store; {REPS} pairs, off and on back to back (order alternating), each pair started with the 1-minute load under {QUIET_LOAD}"
+        "\n## 2c. Sync cycle against a relay that answers each request after a fixed latency, file store, production agent; {REPS} runs, each started with the 1-minute load under {QUIET_LOAD}"
     );
-    println!(
-        "| latency ms | scenario | N | pair | load 1 min | quiet | order | off ms | on ms | on − off ms |"
-    );
-    println!("|---|---|---|---|---|---|---|---|---|---|");
+    println!("| latency ms | scenario | N | run | load 1 min | quiet | total ms | agent ms |");
+    println!("|---|---|---|---|---|---|---|---|");
     for latency in [5u64, 20] {
         relay.set_latency(Duration::from_millis(latency));
         for (scenario, n) in [
@@ -1825,63 +1724,43 @@ async fn perf_2c_sync_against_a_relay_with_latency() {
                 Scenario::PushPull => "push+pull+apply",
                 _ => "pull+apply (other device's facts)",
             };
-            let (mut offs, mut ons, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
+            let mut runs = Vec::new();
             for rep in 0..REPS {
                 let (load, quiet) = quiet_host().await;
                 let work = scratch.path().join(format!("{rep}"));
-                let off_first = rep % 2 == 0;
-                let mut runs = Vec::new();
-                for mode in if off_first {
-                    [Mode::Off, Mode::Production]
-                } else {
-                    [Mode::Production, Mode::Off]
-                } {
-                    runs.push(sync_run(&relay, &profiles, mode, n, scenario, &work, true).await);
-                }
-                let (off, on) = if off_first {
-                    (runs.remove(0), runs.remove(0))
-                } else {
-                    let on = runs.remove(0);
-                    (runs.remove(0), on)
-                };
-                let added = on.total.as_secs_f64() - off.total.as_secs_f64();
+                let mode = Mode::Production;
+                let run = sync_run(&relay, &profiles, mode, n, scenario, &work, true).await;
                 println!(
-                    "| {latency} | {label} | {n} | {rep} | {} | {} | {} | {:.1} | {:.1} | {:+.1} |",
+                    "| {latency} | {label} | {n} | {rep} | {} | {} | {:.1} | {:.1} |",
                     load.map_or("n/a".into(), |load| format!("{load:.2}")),
                     if quiet { "yes" } else { "no" },
-                    if off_first { "off, on" } else { "on, off" },
-                    ms(off.total),
-                    ms(on.total),
-                    added * 1e3
+                    ms(run.total),
+                    ms(run.agent),
                 );
-                pairs.push(added);
-                offs.push(off);
-                ons.push(on);
+                runs.push(run);
             }
-            pairs.sort_by(f64::total_cmp);
-            let (off, on) = (median_run(offs), median_run(ons));
+            let mut totals: Vec<f64> = runs.iter().map(|run| ms(run.total)).collect();
+            totals.sort_by(f64::total_cmp);
+            let run = median_run(runs);
             summary.push(format!(
-                "| {latency} | {label} | {n} | {:.1} | {:.1} | {:+.1} | {:+.1}% | {:+.1} / {:+.1} | {} of {REPS} | {:.1} | {} ({} / {}) | {} |",
-                ms(off.total),
-                ms(on.total),
-                quantile(&pairs, 0.5) * 1e3,
-                quantile(&pairs, 0.5) / off.total.as_secs_f64() * 100.0,
-                quantile(&pairs, 0.25) * 1e3,
-                quantile(&pairs, 0.75) * 1e3,
-                pairs.iter().filter(|&&added| added > 0.05 * off.total.as_secs_f64()).count(),
-                ms(on.agent),
-                on.crypts,
-                on.crypts - on.open_crypts,
-                on.open_crypts,
-                on.http
+                "| {latency} | {label} | {n} | {:.1} | {:.1} / {:.1} | {:.1} | {:.1}% | {} ({} / {}) | {} |",
+                ms(run.total),
+                quantile(&totals, 0.25),
+                quantile(&totals, 0.75),
+                ms(run.agent),
+                share(run.agent, run.total),
+                run.crypts,
+                run.crypts - run.open_crypts,
+                run.open_crypts,
+                run.http
             ));
         }
     }
     relay.set_latency(Duration::ZERO);
     println!(
-        "\n| latency ms | scenario | N | off ms (median) | on (production) ms (median) | added ms (median of pairs) | added % | pairs' quartiles ms | pairs over 5% | agent ms | Crypt reqs (seal / open) | HTTP reqs |"
+        "\n| latency ms | scenario | N | total ms (median) | quartiles ms | agent ms | agent % | Crypt reqs (seal / open) | HTTP reqs |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|");
     for row in summary {
         println!("{row}");
     }
@@ -1893,24 +1772,27 @@ async fn perf_2c_sync_against_a_relay_with_latency() {
 #[ignore]
 async fn perf_3_vault_write_and_read_back() {
     let relay = Relay::start();
-    let profiles = Profiles::new(EncryptionMode::On);
+    let profiles = Profiles::new();
     println!(
         "\n## 3. Vault: write one entry, then read the vault back (current view, one entry); median"
     );
     println!(
-        "| entry | mode | write ms | read ms | write+read-back ms | added vs off ms | agent calls per write+read | agent connections over the runs |"
+        "| entry | mode | write ms | read ms | write+read-back ms | agent ms per write+read | agent calls per write+read | agent connections over the runs |"
     );
     println!("|---|---|---|---|---|---|---|---|");
     for size in [1usize << 10, 64 << 10, 1 << 20] {
         let payload = text(size, 42);
         let reps = if size >= 1 << 20 { 15 } else { 40 };
-        let mut off_both = Duration::ZERO;
         for mode in ALL_MODES {
             relay.reset();
             let (paths, agent, client) = profiles.agent(mode);
             let (agent, counts) = metered(agent);
             let vault = relay.vault(&paths, agent);
-            let id = vault.create("perf vault").await.unwrap().vault_id;
+            let id = vault
+                .create(&Scope::Global, "perf vault")
+                .await
+                .unwrap()
+                .vault_id;
             vault.write(&id, &payload, None).await.unwrap();
             let mut writes = Vec::new();
             let mut reads = Vec::new();
@@ -1932,17 +1814,13 @@ async fn perf_3_vault_write_and_read_back() {
             }
             let calls = counts.calls.load(Ordering::SeqCst) / reps;
             let traffic_after = traffic(client.as_ref());
-            let both = median(both);
-            if mode == Mode::Off {
-                off_both = both;
-            }
             println!(
                 "| {} KiB | {mode:?} | {:.2} | {:.2} | {:.2} | {:.2} | {} ({} socket round trips) | {} |",
                 size >> 10,
                 ms(median(writes)),
                 ms(median(reads)),
-                ms(both),
-                ms(both) - ms(off_both),
+                ms(median(both)),
+                ms(counts.agent_time()) / reps as f64,
                 calls,
                 (traffic_after.0 - traffic_before.0) / reps,
                 traffic_after.1 - traffic_before.1
@@ -1965,34 +1843,31 @@ struct MigrationRun {
 }
 
 /// What the relay holds before a migration: `n` facts, `skills` skills of
-/// 10 × 4 KiB files and one vault of `entries` 1 KiB entries, every field
-/// sealed under the older kid. K rotation v2: a host never reads plain text,
-/// so a migration is a rotation, re-sealing what is under an older kid into
-/// the current one.
+/// 10 × 4 KiB files and one vault of `entries` 1 KiB entries, everything
+/// sealed under the older kid: a migration is a rotation, re-sealing what is
+/// under an older kid into the current one.
 struct Seed {
-    memories: Vec<Memory>,
-    skills: Vec<Skill>,
+    memories: Vec<WireMemory>,
+    skills: Vec<WireSkill>,
     entries: Vec<String>,
     summary: String,
 }
 
 impl Seed {
     fn sealed_under(context: &EncryptionContext, n: usize, skills: usize, entries: usize) -> Self {
+        let entries: Vec<String> = (0..entries).map(|e| text(1 << 10, e)).collect();
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|text| ("v-1", VaultField::Entry, text.as_str()))
+            .collect();
+        let summary = [("v-1", VaultField::Summary, "perf vault")];
         Self {
-            memories: context
-                .encrypt_memories((0..n).map(fact).collect())
-                .unwrap(),
+            memories: context.seal_memories((0..n).map(fact).collect()).unwrap(),
             skills: context
-                .encrypt_skills((0..skills).map(|i| skill(i, 10, 4 << 10)).collect())
+                .seal_skills((0..skills).map(|i| skill(i, 10, 4 << 10)).collect())
                 .unwrap(),
-            entries: (0..entries)
-                .map(|e| {
-                    context
-                        .seal("v-1", "content", text(1 << 10, e).as_bytes())
-                        .unwrap()
-                })
-                .collect(),
-            summary: context.seal("v-1", "summary", b"perf vault").unwrap(),
+            entries: context.seal_vault(&entries).unwrap(),
+            summary: context.seal_vault(&summary).unwrap().remove(0),
         }
     }
 
@@ -2068,8 +1943,7 @@ async fn migrate_run(
 #[ignore]
 async fn perf_4_migration() {
     let relay = Relay::start();
-    // K rotation v2: a host never reads plain text, so the migration is a
-    // rotation: every row sealed under `KID`, re-sealed under `NEW_KID`.
+    // Every row sealed under `KID`, re-sealed under `NEW_KID`.
     // The seed is sealed once, before the rotation, by the in-process
     // agent; the socket agent holds the same `K` of both kids.
     let on_dir = tempfile::tempdir().unwrap();
@@ -2092,9 +1966,9 @@ async fn perf_4_migration() {
     device.set_key(EncryptionMode::Enabling, NEW_KID, NEW_KEY);
     let real = RealAgent::start(EncryptionMode::Enabling, None);
     real.rotate();
-    // The seed's project names, as the device that sealed them first knows
-    // them (a rotation's read-back opens each project's hash by its name).
-    std::fs::copy(&device.paths.project_names, &real.paths.project_names).unwrap();
+    // The seed's repo names, as the device that sealed them first knows
+    // them (a rotation hashes each repo again by its name).
+    std::fs::copy(&device.paths.repo_names, &real.paths.repo_names).unwrap();
     println!(
         "\n## 4. Migration (a rotation, enabling a new kid over rows sealed under the old one): rewrite every row, then the read-back pass; median of 3"
     );
@@ -2108,11 +1982,6 @@ async fn perf_4_migration() {
                 "in-process agent",
                 device.paths.clone(),
                 device.agent.clone() as Arc<dyn CredAgentApi>,
-            ),
-            (
-                "socket, client reused",
-                real.paths.clone(),
-                real.reuse() as Arc<dyn CredAgentApi>,
             ),
             (
                 "socket, production (one client per process)",
@@ -2163,9 +2032,6 @@ async fn perf_4_migration() {
     for (&(n, skills, entries), seed) in sizes.iter().zip(&seeds).skip(2) {
         let mut base_total = 0.0;
         for (name, paths, agent) in modes() {
-            if name == "socket, client reused" {
-                continue;
-            }
             let mut runs = Vec::new();
             for _ in 0..3 {
                 runs.push(migrate_run(&relay, &paths, agent.clone(), seed).await);
@@ -2239,7 +2105,8 @@ fn perf_5_cold_start_unlock_and_memory() {
         ms(median(unlocked))
     );
 
-    // (c) The client's autostart path (what the first encrypted command after boot does).
+    let build = RealAgent::start(EncryptionMode::On, None).build.clone();
+    // (c) The client's autostart path (what the first command that seals does after boot).
     let mut first = Vec::new();
     let mut to_locked_error = Vec::new();
     for _ in 0..5 {
@@ -2268,7 +2135,8 @@ fn perf_5_cold_start_unlock_and_memory() {
         first.push(start.elapsed());
         let start = Instant::now();
         let failed = CredAgentClient::for_paths(&paths, Some(run.clone().into_os_string()), None)
-            .crypt(ASTATION_ID, vec![CryptOp::seal("m", "content", b"x")]);
+            .checking_build(&build)
+            .crypt(ASTATION_ID, vec![seal_op("v", "x")]);
         assert!(failed.is_err());
         to_locked_error.push(start.elapsed());
         for mut child in children.lock().unwrap().drain(..) {
@@ -2324,10 +2192,7 @@ fn perf_5_cold_start_unlock_and_memory() {
             .or_default()
             .push(t.elapsed());
         let t = Instant::now();
-        device
-            .agent
-            .crypt(ASTATION_ID, vec![CryptOp::seal("m", "content", b"x")])
-            .unwrap();
+        seal_text(&*device.agent, "v", "x");
         phases
             .entry("first Crypt after unlock")
             .or_default()
@@ -2337,14 +2202,12 @@ fn perf_5_cold_start_unlock_and_memory() {
         println!("- {phase}: {:.2} ms", ms(median(samples)));
     }
 
-    // (e) Memory of the agent process, through JSON lines (a client that
-    // checks no build) and through production's frames. Each RSS is read
-    // after a short pause once the reply is in: the agent frees a request's
-    // buffers after writing its reply, so a look the instant the reply
-    // arrives can still see them (VmHWM keeps the peak either way).
+    // (e) Memory of the agent process. Each RSS is read after a short pause
+    // once the reply is in: the agent frees a request's buffers after
+    // writing its reply, so a look the instant the reply arrives can still
+    // see them (VmHWM keeps the peak either way).
     println!("\n### 5''. Agent process memory (VmRSS / VmHWM, KiB)");
-    let largest = largest_sealed_field("v", "content");
-    let largest_hash = largest_keyed_hash();
+    let largest = largest_sealed_text();
     for (label, memlock) in [
         (
             "mlockall on (this machine's RLIMIT_MEMLOCK ≥ 512 MiB)",
@@ -2371,81 +2234,47 @@ fn perf_5_cold_start_unlock_and_memory() {
         let _ = child.kill();
         let _ = child.wait();
         println!("- {label}: idle locked {idle_locked:?}");
-        for (transport, framed) in [("JSON lines", false), ("production, frames", true)] {
-            let real = RealAgent::start(EncryptionMode::On, memlock);
-            std::thread::sleep(Duration::from_millis(50));
-            let with_k = rss_kib(real.pid());
-            let client = if framed {
-                real.production()
-            } else {
-                real.reuse()
-            };
-            let at_rest = || {
-                std::thread::sleep(Duration::from_millis(20));
-                rss_kib(real.pid())
-            };
-            let plain = text(100, 1).into_bytes();
+        let real = RealAgent::start(EncryptionMode::On, memlock);
+        std::thread::sleep(Duration::from_millis(50));
+        let with_k = rss_kib(real.pid());
+        let client = real.production();
+        let at_rest = || {
+            std::thread::sleep(Duration::from_millis(20));
+            rss_kib(real.pid())
+        };
+        let plain = text(100, 1);
+        let batch = (0..1024).map(|_| seal_op("v", &plain)).collect();
+        client.crypt(ASTATION_ID, batch).unwrap();
+        let after_batch = at_rest();
+        let seal_and_open = |text: &str| {
+            let sealed = seal_text(&*client, "v", text);
             client
-                .crypt(
-                    ASTATION_ID,
-                    (0..1024)
-                        .map(|_| CryptOp::seal("m", "content", &plain))
-                        .collect(),
-                )
+                .crypt(ASTATION_ID, vec![open_op("v", &sealed)])
                 .unwrap();
-            let after_batch = at_rest();
-            let big = text(1 << 20, 2).into_bytes();
-            let sealed = client
-                .crypt(ASTATION_ID, vec![CryptOp::seal("v", "content", &big)])
-                .unwrap()
-                .remove(0)
-                .into_text()
-                .unwrap();
-            client
-                .crypt(ASTATION_ID, vec![CryptOp::open("v", "content", &sealed)])
-                .unwrap();
-            let after_mib = at_rest();
-            let huge = text(2 << 20, 3).into_bytes();
-            client
-                .crypt(ASTATION_ID, vec![CryptOp::seal("v", "content", &huge)])
-                .unwrap();
-            let after_2mib = at_rest();
-            for _ in 0..20 {
-                client
-                    .crypt(ASTATION_ID, vec![CryptOp::seal("v", "content", &big)])
-                    .unwrap();
-            }
-            let after_20 = at_rest();
-            // The largest field a client seals and opens again (a vault
-            // entry can be this big), and the largest keyed hash a client
-            // allows (none is sent: hashes are of names and paths).
-            let field = text(largest, 4).into_bytes();
-            let sealed = client
-                .crypt(ASTATION_ID, vec![CryptOp::seal("v", "content", &field)])
-                .unwrap()
-                .remove(0)
-                .into_text()
-                .unwrap();
-            client
-                .crypt(ASTATION_ID, vec![CryptOp::open("v", "content", &sealed)])
-                .unwrap();
-            let after_largest = at_rest();
-            let value = text(largest_hash, 5).into_bytes();
-            client
-                .crypt(ASTATION_ID, vec![CryptOp::keyed_hash(&value)])
-                .unwrap();
-            let after_hash = at_rest();
-            // Idle: past the agent's wait before it gives freed memory back.
-            std::thread::sleep(Duration::from_millis(1500));
-            let idle = rss_kib(real.pid());
-            let threads = std::fs::read_dir(format!("/proc/{}/task", real.pid()))
-                .map(|d| d.count())
-                .unwrap_or(0);
-            println!(
-                "  - {transport}: unlocked with K {with_k:?}; after a 1024-op batch {after_batch:?}; after 1 MiB seal+open {after_mib:?}; after a 2 MiB seal {after_2mib:?}; after 20 more 1 MiB seals {after_20:?}; after the largest seal+open a client sends ({largest} B) {after_largest:?}; after the largest keyed hash a client allows ({largest_hash} B) {after_hash:?}; idle 1.5 s later {idle:?}; VmLck {} KiB; {threads} threads",
-                locked_kib(real.pid())
-            );
+        };
+        let big = text(1 << 20, 2);
+        seal_and_open(&big);
+        let after_mib = at_rest();
+        seal_text(&*client, "v", &text(2 << 20, 3));
+        let after_2mib = at_rest();
+        for _ in 0..20 {
+            seal_text(&*client, "v", &big);
         }
+        let after_20 = at_rest();
+        // The largest text a client seals and opens again (a vault entry can
+        // be this big).
+        seal_and_open(&text(largest, 4));
+        let after_largest = at_rest();
+        // Idle: past the agent's wait before it gives freed memory back.
+        std::thread::sleep(Duration::from_millis(1500));
+        let idle = rss_kib(real.pid());
+        let threads = std::fs::read_dir(format!("/proc/{}/task", real.pid()))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        println!(
+            "  - unlocked with K {with_k:?}; after a 1024-op batch {after_batch:?}; after 1 MiB seal+open {after_mib:?}; after a 2 MiB seal {after_2mib:?}; after 20 more 1 MiB seals {after_20:?}; after the largest seal+open a client sends ({largest} B) {after_largest:?}; idle 1.5 s later {idle:?}; VmLck {} KiB; {threads} threads",
+            locked_kib(real.pid())
+        );
     }
 
     // (e') Memory at rest split into private (RssAnon) and file-backed
@@ -2491,7 +2320,6 @@ fn perf_5_cold_start_unlock_and_memory() {
                 .search_memories(&SearchQuery {
                     text: "staging deploy".into(),
                     scope: None,
-                    project: None,
                     history: false,
                     limit: 20,
                 })
@@ -2595,11 +2423,7 @@ fn perf_5c_cold_autostart_first_contact() {
             }
             let start = Instant::now();
             if checked {
-                assert!(
-                    client
-                        .crypt(ASTATION_ID, vec![CryptOp::seal("m", "content", b"x")])
-                        .is_err()
-                );
+                assert!(client.crypt(ASTATION_ID, vec![seal_op("v", "x")]).is_err());
             } else {
                 client.status().unwrap();
             }
@@ -2668,122 +2492,83 @@ fn perf_6_ciphertext_sizes() {
         EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
             .unwrap();
     println!("\n## 6. Sizes");
-    println!("### 6a. One memory add op on the wire (JSON), project-scoped");
-    println!("| content B | plain e1 field B | ratio | op JSON off B | op JSON on B | op ratio |");
-    println!("|---|---|---|---|---|---|");
+    println!("### 6a. One memory add op on the wire (JSON), of a repo");
+    println!("| content B | e1 text B | ratio | op JSON B | op over content B |");
+    println!("|---|---|---|---|---|");
     for size in [32usize, 100, 200, 400, 1000, 4000] {
         let mut memory = fact(0);
         memory.content = text(size, 5);
         memory.content_hash = content_hash(&memory.content);
-        let off = serde_json::to_vec(&op_to_wire(&PendingOp::AddMemory {
-            memory: memory.clone(),
-        }))
-        .unwrap()
-        .len();
-        let sealed = context
-            .encrypt_memories(vec![memory.clone()])
-            .unwrap()
-            .remove(0);
-        let on = serde_json::to_vec(&json!({"op": "add", "memory": sealed}))
+        let sealed = context.seal_memories(vec![memory]).unwrap().remove(0);
+        let op = serde_json::to_vec(&json!({"op": "add", "memory": sealed}))
             .unwrap()
             .len();
         println!(
-            "| {size} | {} | {:.2} | {off} | {on} | {:.2} |",
+            "| {size} | {} | {:.2} | {op} | {} |",
             sealed.content.len(),
             sealed.content.len() as f64 / size as f64,
-            on as f64 / off as f64
+            op - size
         );
     }
-    let sealed = context.encrypt_memories(vec![fact(0)]).unwrap().remove(0);
+    let sealed = context.seal_memories(vec![fact(0)]).unwrap().remove(0);
     println!(
-        "- content_hash: {} B plain (hex SHA-256) → {} B (`h1.<kid>.<hex HMAC>`); project `github.com/agora/atem` ({} B) → {} B",
+        "- content_hash: {} B plain (hex SHA-256) → {} B (`h1.<kid>.<hex HMAC>`); repo `{REPO}` ({} B) → {} B",
         content_hash("x").len(),
         sealed.content_hash.len(),
-        "github.com/agora/atem".len(),
-        sealed.project.len()
+        REPO.len(),
+        sealed.scope.repo().len()
     );
 
-    println!(
-        "\n### 6b. One skill file (push op JSON: a sealed file is its e1 text, a plain one base64)"
-    );
-    println!(
-        "| file B | path B plain→sealed | stored file B (e1 text) | ratio | push JSON off B | push JSON on B | wire ratio |"
-    );
-    println!("|---|---|---|---|---|---|---|");
+    println!("\n### 6b. One skill file (push op JSON)");
+    println!("| file B | path B plain→sealed | e1 text B | ratio | push JSON B | push over file |");
+    println!("|---|---|---|---|---|---|");
     for size in [1usize << 10, 4 << 10, 64 << 10, 1 << 20] {
-        let files = BTreeMap::from([("SKILL.md".to_string(), text(size, 6).into_bytes())]);
-        let skill = Skill {
-            content_hash: skill_hash(&files),
-            files,
-            ..skill(0, 1, 1)
-        };
-        let off = serde_json::to_vec(&op_to_wire(&PendingOp::PushSkill {
-            skill: skill.clone(),
-            base_version: 0,
-        }))
-        .unwrap()
-        .len();
-        let sealed = context.encrypt_skills(vec![skill]).unwrap().remove(0);
-        let (path, bytes) = sealed.files.iter().next().unwrap();
-        let on = serde_json::to_vec(&json!({"op": "push", "skill": crate::memory::skill_wire::sealed_skill(&sealed).unwrap(), "base_version": 0}))
-            .unwrap()
-            .len();
+        let sealed = context.seal_skills(vec![skill(0, 1, size)]).unwrap();
+        let (path, file) = sealed[0].files.iter().next().unwrap();
+        let push = json!({"op": "push", "skill": sealed[0], "base_version": 0});
+        let push = serde_json::to_vec(&push).unwrap().len();
         println!(
-            "| {size} | 8→{} | {} | {:.2} | {off} | {on} | {:.2} |",
+            "| {size} | 8→{} | {} | {:.2} | {push} | {:.2} |",
             path.len(),
-            bytes.len(),
-            bytes.len() as f64 / size as f64,
-            on as f64 / off as f64
+            file.len(),
+            file.len() as f64 / size as f64,
+            push as f64 / size as f64
         );
     }
 
-    println!("\n### 6c. One vault write body and one cred-agent request/reply line");
+    println!("\n### 6c. One vault write body and the cred agent's frames for it");
     println!(
-        "| entry B | write body off B | write body on B | ratio | Crypt seal request line B | its reply B | Crypt open reply B |"
+        "| entry B | write body B | body over entry | seal request B | its reply B | open reply B |"
     );
-    println!("|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|");
     for size in [1usize << 10, 64 << 10, 1 << 20] {
         let payload = text(size, 7);
-        let off = serde_json::to_vec(
-            &crate::vault_client::write_vault_request("https://r", "c", "v-1", &payload, Some(1))
+        let seal = [seal_op("v-1", &payload)];
+        let request = crate::memory::agent_frame::crypt_request(ASTATION_ID, &seal).unwrap();
+        let sealed = seal_text(&*device.agent, "v-1", &payload);
+        let body =
+            crate::vault_client::write_vault_request("https://r", "c", "v-1", &sealed, Some(1))
                 .body
-                .unwrap(),
-        )
-        .unwrap()
-        .len();
-        let sealed = context.seal("v-1", "content", payload.as_bytes()).unwrap();
-        let on = serde_json::to_vec(
-            &crate::vault_client::write_vault_request("https://r", "c", "v-1", &sealed, Some(1))
-                .body
-                .unwrap(),
-        )
-        .unwrap()
-        .len();
-        let request = encode_request(&Request::Crypt {
-            astation_id: ASTATION_ID.into(),
-            ops: vec![CryptOp::seal("v-1", "content", payload.as_bytes())],
-        })
-        .unwrap()
-        .len();
-        let reply = serde_json::to_vec(&json!({"v": 2, "ok": true, "reply": {"kind": "crypted", "results": [{"sealed": sealed}]}})).unwrap().len();
-        let opened = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            payload.as_bytes(),
-        );
-        let open_reply = serde_json::to_vec(&json!({"v": 2, "ok": true, "reply": {"kind": "crypted", "results": [{"opened": opened}]}})).unwrap().len();
+                .unwrap();
+        let body = serde_json::to_vec(&body).unwrap().len();
+        let reply = |out: CryptOut| crate::memory::agent_frame::crypted_reply(&[out]).len();
         println!(
-            "| {size} | {off} | {on} | {:.3} | {request} | {reply} | {open_reply} |",
-            on as f64 / off as f64
+            "| {size} | {body} | {:.3} | {} | {} | {} |",
+            body as f64 / size as f64,
+            request.len(),
+            reply(CryptOut::Sealed { text: sealed }),
+            reply(CryptOut::Opened {
+                text: Zeroizing::new(payload)
+            })
         );
     }
     // Formula check.
-    for n in [0usize, 100, 1000] {
-        let sealed = context.seal("r", "f", &vec![b'a'; n.max(1)]).unwrap();
+    for n in [1usize, 100, 1000] {
+        let sealed = seal_text(&*device.agent, "v", &"a".repeat(n));
         println!(
-            "- e1 length for {} B: {} (formula 12 + 4·⌈(n+40)/3⌉ = {})",
-            n.max(1),
+            "- e1 length for {n} B: {} (formula 12 + 4·⌈(n+40)/3⌉ = {})",
             sealed.len(),
-            12 + 4 * (n.max(1) + 40).div_ceil(3)
+            12 + 4 * (n + 40).div_ceil(3)
         );
     }
 }
@@ -2798,145 +2583,106 @@ fn perf_6_ciphertext_sizes() {
 #[ignore]
 async fn perf_7_skill_file_wire() {
     let relay = Relay::start();
-    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let mut off = UnlockedDevice::new(a.path());
-    off.plain();
-    let mut on = UnlockedDevice::new(b.path());
-    on.set_key(EncryptionMode::On, KID, KEY);
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::On, KID, KEY);
     settle();
     println!("\n## 7. One skill file on the wire (push body up, pull body down)");
     println!(
-        "| mode | file B | file value B | value ×raw | push body B | push ×raw | pull body B | pull ×raw | push ms | pull ms |"
+        "| file B | file value B | value ×raw | push body B | push ×raw | pull body B | pull ×raw | push ms | pull ms |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|");
-    for (label, device) in [("off", &off), ("on", &on)] {
-        let knowledge = relay.knowledge(&device.paths, device.agent.clone());
-        for size in [1usize << 10, 64 << 10, 1 << 20] {
-            let files = BTreeMap::from([("SKILL.md".to_string(), text(size, 7).into_bytes())]);
-            let op = PendingOp::PushSkill {
-                skill: Skill {
-                    content_hash: skill_hash(&files),
-                    files,
-                    ..skill(0, 1, 1)
-                },
-                base_version: 0,
-            };
-            let reps = if size >= 1 << 20 { 9 } else { 21 };
-            let (mut pushes, mut pulls) = (Vec::new(), Vec::new());
-            let (mut value, mut up, mut down) = (0, 0, 0);
-            for _ in 0..reps + 1 {
-                relay.reset();
-                let start = Instant::now();
-                knowledge.push(&[&op], false).await.unwrap();
-                pushes.push(start.elapsed());
-                let (_, sent, _) = relay.traffic();
-                value = relay.data.lock().unwrap().last_file_value;
-                relay.reset_counters();
-                let start = Instant::now();
-                let pulled = knowledge.pull_skills(0).await.unwrap();
-                pulls.push(start.elapsed());
-                assert_eq!(pulled.len(), 1);
-                let PendingOp::PushSkill { skill, .. } = &op else {
-                    unreachable!()
-                };
-                assert_eq!(pulled[0].files, skill.files);
-                let (_, _, received) = relay.traffic();
-                (up, down) = (sent, received);
-            }
-            // The first run warms up.
-            pushes.remove(0);
-            pulls.remove(0);
-            println!(
-                "| {label} | {size} | {value} | {:.3} | {up} | {:.3} | {down} | {:.3} | {:.2} | {:.2} |",
-                value as f64 / size as f64,
-                up as f64 / size as f64,
-                down as f64 / size as f64,
-                ms(median(pushes)),
-                ms(median(pulls)),
-            );
-        }
-    }
-
-    // The client's own cost of each representation of one sealed skill,
-    // side by side in this process: the push body built and serialized, the
-    // pulled row parsed into a `Skill`. Legacy is `Skill`'s own serde
-    // (base64 of the e1 text), what the client sent and read before F8.
-    let context =
-        EncryptionContext::for_astation_with(ASTATION_ID, &on.paths, on.agent.clone()).unwrap();
-    println!(
-        "\n### 7b. The client's cost per sealed skill, e1-text against legacy base64 (median µs)"
-    );
-    println!("| file B | build push body e1-text | legacy | parse pulled row e1-text | legacy |");
-    println!("|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|");
+    let knowledge = relay.knowledge(&device.paths, device.agent.clone());
     for size in [1usize << 10, 64 << 10, 1 << 20] {
         let files = BTreeMap::from([("SKILL.md".to_string(), text(size, 7).into_bytes())]);
-        let sealed = context
-            .encrypt_skills(vec![Skill {
+        let op = PendingOp::PushSkill {
+            skill: Skill {
                 content_hash: skill_hash(&files),
                 files,
                 ..skill(0, 1, 1)
-            }])
+            },
+            base_version: 0,
+        };
+        let reps = if size >= 1 << 20 { 9 } else { 21 };
+        let (mut pushes, mut pulls) = (Vec::new(), Vec::new());
+        let (mut value, mut up, mut down) = (0, 0, 0);
+        for _ in 0..reps + 1 {
+            relay.reset();
+            let start = Instant::now();
+            knowledge.push(&[&op], false).await.unwrap();
+            pushes.push(start.elapsed());
+            let (_, sent, _) = relay.traffic();
+            value = relay.data.lock().unwrap().last_file_value;
+            relay.reset_counters();
+            let start = Instant::now();
+            let pulled = knowledge.pull_skills(0).await.unwrap();
+            pulls.push(start.elapsed());
+            assert_eq!(pulled.len(), 1);
+            let PendingOp::PushSkill { skill, .. } = &op else {
+                unreachable!()
+            };
+            assert_eq!(pulled[0].files, skill.files);
+            let (_, _, received) = relay.traffic();
+            (up, down) = (sent, received);
+        }
+        // The first run warms up.
+        pushes.remove(0);
+        pulls.remove(0);
+        println!(
+            "| {size} | {value} | {:.3} | {up} | {:.3} | {down} | {:.3} | {:.2} | {:.2} |",
+            value as f64 / size as f64,
+            up as f64 / size as f64,
+            down as f64 / size as f64,
+            ms(median(pushes)),
+            ms(median(pulls)),
+        );
+    }
+
+    // The client's own cost per sealed skill, without the seal: the push
+    // body built and serialized, the pulled page parsed.
+    let context =
+        EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
+            .unwrap();
+    println!("\n### 7b. The client's cost per sealed skill (median µs)");
+    println!("| file B | build push body | parse pulled row |");
+    println!("|---|---|---|");
+    for size in [1usize << 10, 64 << 10, 1 << 20] {
+        let sealed = context
+            .seal_skills(vec![skill(0, 1, size)])
             .unwrap()
             .remove(0);
         let reps = if size >= 1 << 20 { 31 } else { 201 };
-        let push_e1 = bench(reps, || {
-            let skill = crate::memory::skill_wire::sealed_skill(&sealed).unwrap();
-            std::hint::black_box(
-                serde_json::to_vec(
-                    &json!({"ops": [{"op": "push", "skill": skill, "base_version": 0}]}),
-                )
-                .unwrap(),
-            );
+        let push = bench(reps, || {
+            let op = json!({"op": "push", "skill": &sealed, "base_version": 0});
+            std::hint::black_box(serde_json::to_vec(&json!({"ops": [op]})).unwrap());
         });
-        let push_legacy = bench(reps, || {
-            std::hint::black_box(
-                serde_json::to_vec(
-                    &json!({"ops": [{"op": "push", "skill": &sealed, "base_version": 0}]}),
-                )
-                .unwrap(),
-            );
-        });
-        let e1_page = serde_json::to_vec(&fake_station_skills::page([&sealed])).unwrap();
-        let legacy_page = serde_json::to_vec(&json!({"skills": [&sealed]})).unwrap();
+        let page = serde_json::to_vec(&fake_station_skills::page([&sealed])).unwrap();
         // Parsed straight from the body, as `KnowledgeClient` does.
         #[derive(serde::Deserialize)]
-        struct Page<T> {
-            skills: Vec<T>,
+        struct Page {
+            skills: Vec<WireSkill>,
         }
-        let pull_e1 = bench(reps, || {
-            let page: Page<crate::memory::skill_wire::WireSkill> =
-                serde_json::from_slice(&e1_page).unwrap();
-            for row in page.skills {
-                std::hint::black_box(row.into_skill().unwrap());
-            }
-        });
-        let pull_legacy = bench(reps, || {
-            let page: Page<Skill> = serde_json::from_slice(&legacy_page).unwrap();
+        let pull = bench(reps, || {
+            let page: Page = serde_json::from_slice(&page).unwrap();
             std::hint::black_box(page.skills);
         });
-        println!(
-            "| {size} | {:.1} | {:.1} | {:.1} | {:.1} |",
-            us(push_e1),
-            us(push_legacy),
-            us(pull_e1),
-            us(pull_legacy)
-        );
+        println!("| {size} | {:.1} | {:.1} |", us(push), us(pull));
     }
 }
 
 // ───────────────────────── a check found while reading ─────────────────────────
 
-/// A project-scoped fact from a project this device never hashed used to fail
-/// the whole pulled page; since #132 it is kept under its hash, unresolved.
+/// A fact of a repo this host never named is kept under its hash; the rest
+/// of its pulled page is unaffected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
-async fn perf_x_an_unknown_project_hash_no_longer_stops_the_pull() {
+async fn perf_x_a_repo_this_host_never_named_stops_no_pull() {
     let relay = Relay::start();
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::On, KID, KEY);
     let other_dir = tempfile::tempdir().unwrap();
-    // Another device of the same account (same K), which used a project this one never did.
+    // Another device of the same account (same K), which used a repo this one never did.
     let mut other = UnlockedDevice::new(other_dir.path());
     other.set_key(EncryptionMode::On, KID, KEY);
     {
@@ -2944,225 +2690,37 @@ async fn perf_x_an_unknown_project_hash_no_longer_stops_the_pull() {
             EncryptionContext::for_astation_with(ASTATION_ID, &other.paths, other.agent.clone())
                 .unwrap();
         let mut memories: Vec<Memory> = (0..10).map(fact).collect();
-        memories[3].project = "github.com/agora/only-elsewhere".into();
-        memories[3].scope = Scope::Project;
-        let sealed = context.encrypt_memories(memories).unwrap();
+        memories[3].scope = Scope::Repo("github.com/agora/only-elsewhere".into());
+        let sealed = context.seal_memories(memories).unwrap();
         let mut data = relay.data.lock().unwrap();
         for memory in sealed {
             data.put_memory(memory);
         }
     }
-    // This device knows github.com/agora/atem (it pushed there), not the other project.
+    // This device knows `REPO` (it pushed there), not the other one.
     EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
         .unwrap()
-        .wire_project("github.com/agora/atem")
+        .row_scopes(vec![Scope::Repo(REPO.into())])
         .unwrap();
     let knowledge = relay.knowledge(&device.paths, device.agent.clone() as Arc<dyn CredAgentApi>);
     let pulled = knowledge.pull_memories(0).await.unwrap();
-    let unresolved = pulled
-        .iter()
-        .filter(|m| crate::memory::model::is_unresolved_project(&m.project))
-        .count();
+    let unnamed = pulled.iter().filter(|m| m.scope.is_unnamed()).count();
     println!(
-        "\npull of 10 facts with one from an unknown project: {} pulled, {unresolved} unresolved",
+        "\npull of 10 facts with one of an unnamed repo: {} pulled, {unnamed} unnamed",
         pulled.len()
     );
-    assert_eq!((pulled.len(), unresolved), (10, 1));
+    assert_eq!((pulled.len(), unnamed), (10, 1));
 }
 
-// ───────────────────────── 1d. Where a large field's time goes ─────────────────────────
+// ───────────────────────── diagnostics ─────────────────────────
 
-/// Median time of `f` on a fresh `setup()` value; what `f` returns is dropped
-/// outside the timed region.
-fn timed<S, R>(reps: usize, mut setup: impl FnMut() -> S, mut f: impl FnMut(S) -> R) -> Duration {
-    median(
-        (0..reps)
-            .map(|_| {
-                let input = setup();
-                let start = Instant::now();
-                let out = f(input);
-                let elapsed = start.elapsed();
-                drop(out);
-                elapsed
-            })
-            .collect(),
-    )
-}
-
-/// Replays, in this process, each step a large `seal` takes on its way
-/// through the socket path (client encode → agent read/parse/crypt/encode →
-/// client read/parse), with the real functions where they are reachable.
-/// Socket writes/reads and task wake-ups are not included.
-#[test]
-#[ignore]
-fn perf_1d_large_field_breakdown() {
-    use crate::memory::agent_socket::{decode_request, decode_response};
-    use crate::memory::encoding::WipingBuf;
-    let mut keys = AccountKeys::default();
-    keys.install(ACCOUNT, KID, Zeroizing::new(KEY));
-    for size in [64usize << 10, 1 << 20] {
-        let plain = text(size, 11).into_bytes();
-        let reps = 21;
-        let request = || Request::Crypt {
-            astation_id: ASTATION_ID.into(),
-            ops: vec![CryptOp::seal("v-1", "content", &plain)],
-        };
-        let line = encode_request(&request()).unwrap();
-        let bytes = line.as_bytes().to_vec();
-        let text_line = line.trim_end().to_string();
-        let results = keys
-            .crypt(
-                ACCOUNT,
-                &crate::memory::account_keys::on_status(KID),
-                vec![CryptOp::seal("v-1", "content", &plain)],
-            )
-            .unwrap();
-        let sealed = results.into_iter().next().unwrap().into_text().unwrap();
-        let reply_value = json!({"v": 2, "ok": true, "reply": {"kind": "crypted", "results": [{"sealed": sealed}]}});
-        let reply_line = serde_json::to_string(&reply_value).unwrap() + "\n";
-        let reply_bytes = reply_line.as_bytes().to_vec();
-        let read_loop = |input: &[u8]| {
-            let mut pending = WipingBuf::new();
-            for chunk in input.chunks(4096) {
-                pending.append(chunk);
-            }
-            let end = pending.0.len() - 1;
-            let copied = Zeroizing::new(pending.0.drain(..=end).collect::<Vec<u8>>());
-            assert!(std::str::from_utf8(&copied[..end]).is_ok());
-            (pending, copied)
-        };
-        let steps: Vec<(&str, Duration)> = vec![
-            (
-                "client: CryptOp::seal (base64 of the plain text)",
-                timed(reps, || (), |_| request()),
-            ),
-            (
-                "client: encode_request (JSON into a growing WipingBuf)",
-                timed(reps, request, |r| (encode_request(&r).unwrap(), r)),
-            ),
-            (
-                "client: wipe the request's base64 plain text",
-                timed(reps, request, drop),
-            ),
-            (
-                "client: wipe the request line after writing it",
-                timed(reps, || encode_request(&request()).unwrap(), drop),
-            ),
-            (
-                "agent: 4 KiB reads into a growing WipingBuf, line copied out, UTF-8 check",
-                timed(reps, || (), |_| read_loop(&bytes)),
-            ),
-            (
-                "agent: wipe the read buffer and the line copy",
-                timed(reps, || read_loop(&bytes), drop),
-            ),
-            (
-                "agent: decode_request (a RequestHead pass over the whole line, then CryptWire)",
-                timed(reps, || (), |_| decode_request(&text_line).unwrap()),
-            ),
-            (
-                "agent: AccountKeys::crypt (base64 decode, AEAD, base64 encode, wipe plain text and its base64)",
-                timed(
-                    reps,
-                    || vec![CryptOp::seal("v-1", "content", &plain)],
-                    |ops| {
-                        keys.crypt(ACCOUNT, &crate::memory::account_keys::on_status(KID), ops)
-                            .unwrap()
-                    },
-                ),
-            ),
-            (
-                "agent: serialize the reply into a growing WipingBuf",
-                timed(
-                    reps,
-                    || (),
-                    |_| {
-                        let mut buf = WipingBuf::new();
-                        serde_json::to_writer(&mut buf, &reply_value).unwrap();
-                        buf
-                    },
-                ),
-            ),
-            (
-                "agent: wipe the reply buffer",
-                timed(
-                    reps,
-                    || {
-                        let mut buf = WipingBuf::new();
-                        serde_json::to_writer(&mut buf, &reply_value).unwrap();
-                        buf
-                    },
-                    drop,
-                ),
-            ),
-            (
-                "client: read_reply (4 KiB reads into a growing WipingBuf)",
-                timed(
-                    reps,
-                    || (),
-                    |_| {
-                        let mut buf = WipingBuf::new();
-                        for chunk in reply_bytes.chunks(4096) {
-                            buf.append(chunk);
-                        }
-                        buf
-                    },
-                ),
-            ),
-            (
-                "client: decode_response (a ResponseHead pass, then CryptedResponse)",
-                timed(reps, || (), |_| decode_response(&reply_line).unwrap()),
-            ),
-            (
-                "client: wipe the reply buffer",
-                timed(
-                    reps,
-                    || {
-                        let mut buf = WipingBuf::new();
-                        buf.append(&reply_bytes);
-                        buf
-                    },
-                    drop,
-                ),
-            ),
-        ];
-        let total: Duration = steps.iter().map(|(_, d)| *d).sum();
-        println!(
-            "\n## 1d. A {} KiB seal through the JSON line path, step by step (median of {reps}; sum {:.2} ms; socket I/O and wake-ups not included)",
-            size >> 10,
-            ms(total)
-        );
-        println!("| step | ms | share |");
-        println!("|---|---|---|");
-        for (step, d) in &steps {
-            println!(
-                "| {step} | {:.3} | {:.0}% |",
-                ms(*d),
-                d.as_secs_f64() / total.as_secs_f64() * 100.0
-            );
-        }
-        let wipes: Duration = steps
-            .iter()
-            .filter(|(step, _)| step.starts_with("client: wipe") || step.starts_with("agent: wipe"))
-            .map(|(_, d)| *d)
-            .sum();
-        println!(
-            "- the wipe-only steps: {:.2} ms ({:.0}%), not counting the wipes inside AccountKeys::crypt and at each WipingBuf growth",
-            ms(wipes),
-            wipes.as_secs_f64() / total.as_secs_f64() * 100.0
-        );
-    }
-}
-
-/// Diagnostic: per-request latency of the fake relay by body size (Off).
+/// Diagnostic: per-request latency of the fake relay by body size (the key
+/// in this process).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn perf_y_relay_latency_by_body_size() {
     let relay = Relay::start();
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.plain();
-    let knowledge = relay.knowledge(&device.paths, device.agent.clone() as Arc<dyn CredAgentApi>);
+    let knowledge = test_rows::client(&relay.base, ASTATION_ID);
     for ops_n in [1usize, 5, 10, 20, 30, 40, 50] {
         let ops: Vec<PendingOp> = (0..ops_n)
             .map(|i| PendingOp::AddMemory { memory: fact(i) })
@@ -3174,10 +2732,9 @@ async fn perf_y_relay_latency_by_body_size() {
             knowledge.push(&refs, true).await.unwrap();
             samples.push(start.elapsed());
         }
-        let bytes =
-            serde_json::to_vec(&json!({"ops": ops.iter().map(op_to_wire).collect::<Vec<_>>()}))
-                .unwrap()
-                .len();
+        let sealed = knowledge.seal_ops(ops).await.unwrap().1;
+        let sealed: Vec<Value> = sealed.into_iter().map(|(_, wire)| wire).collect();
+        let bytes = serde_json::to_vec(&json!({"ops": sealed})).unwrap().len();
         let mut sorted = samples.clone();
         sorted.sort();
         println!(
@@ -3192,7 +2749,7 @@ async fn perf_y_relay_latency_by_body_size() {
         {
             let mut data = relay.data.lock().unwrap();
             for memory in (0..rows).map(fact) {
-                data.put_memory(memory);
+                data.put_memory(seal_memory(memory));
             }
         }
         let samples: Vec<Duration> = {
@@ -3218,18 +2775,14 @@ fn perf_z_pull_page_client_costs() {
     let (agent, counts) = metered(device.agent.clone() as Arc<dyn CredAgentApi>);
     let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, agent).unwrap();
     let plain: Vec<Memory> = (0..200).map(fact).collect();
-    let sealed = context.encrypt_memories(plain.clone()).unwrap();
-    let plain_json = serde_json::to_vec(&json!({"memories": plain})).unwrap();
-    let sealed_json = serde_json::to_vec(&json!({"memories": sealed})).unwrap();
-    let parse_plain = bench(21, || {
-        std::hint::black_box(serde_json::from_slice::<Value>(&plain_json).unwrap());
-    });
-    let parse_sealed = bench(21, || {
-        std::hint::black_box(serde_json::from_slice::<Value>(&sealed_json).unwrap());
+    let sealed = context.seal_memories(plain.clone()).unwrap();
+    let page = serde_json::to_vec(&json!({"memories": sealed})).unwrap();
+    let parse = bench(21, || {
+        std::hint::black_box(serde_json::from_slice::<Value>(&page).unwrap());
     });
     counts.reset();
-    let decrypt = bench(21, || {
-        std::hint::black_box(context.decrypt_memories(sealed.clone()).unwrap());
+    let open = bench(21, || {
+        std::hint::black_box(context.open_memories(sealed.clone(), true).unwrap());
     });
     let agent_per = counts.agent_time() / 22;
     let hashes = bench(21, || {
@@ -3239,52 +2792,33 @@ fn perf_z_pull_page_client_costs() {
     });
     let names = bench(21, || {
         std::hint::black_box(
-            crate::memory::project_names::ProjectNames::load_from(&device.paths.project_names)
-                .unwrap(),
+            crate::memory::repo_names::RepoNames::load_from(&device.paths.repo_names).unwrap(),
         );
     });
     println!(
-        "\n200-row page: JSON parse {:.2} ms plain vs {:.2} ms sealed ({} vs {} B); decrypt_memories {:.2} ms of which agent {:.2} ms; content_hash recompute {:.2} ms; project_names load {:.3} ms",
-        ms(parse_plain),
-        ms(parse_sealed),
-        plain_json.len(),
-        sealed_json.len(),
-        ms(decrypt),
+        "\n200-row page: JSON parse {:.2} ms ({} B); open_memories {:.2} ms of which agent {:.2} ms; content_hash recompute {:.2} ms; repo_names load {:.3} ms",
+        ms(parse),
+        page.len(),
+        ms(open),
         ms(agent_per),
         ms(hashes),
         ms(names)
     );
-    let ops: Vec<PendingOp> = plain
-        .iter()
-        .take(50)
-        .cloned()
-        .map(|memory| PendingOp::AddMemory { memory })
-        .collect();
+    let chunk = &plain[..50];
     counts.reset();
-    let encrypt = bench(21, || {
-        std::hint::black_box(
-            context
-                .encrypt_memories(
-                    ops.iter()
-                        .map(|op| match op {
-                            PendingOp::AddMemory { memory } => memory.clone(),
-                            _ => unreachable!(),
-                        })
-                        .collect(),
-                )
-                .unwrap(),
-        );
+    let seal = bench(21, || {
+        std::hint::black_box(context.seal_memories(chunk.to_vec()).unwrap());
     });
     println!(
-        "50-memory push chunk: encrypt_memories {:.2} ms of which agent {:.2} ms",
-        ms(encrypt),
+        "50-memory push chunk: seal_memories {:.2} ms of which agent {:.2} ms",
+        ms(seal),
         ms(counts.agent_time() / 22)
     );
 }
 
 /// F5: the agent serves every connection on its one thread. What a
 /// batch-1 seal (100 B) on one connection waits while another connection
-/// sends the largest seals back to back (frames or JSON lines), or stalls
+/// sends the largest seals back to back, or stalls
 /// (a frame and a line half sent, a stream of requests whose replies it
 /// never reads). Real agent, mlockall on, production clients.
 #[test]
@@ -3298,15 +2832,11 @@ fn perf_5b_a_request_while_another_connection_is_busy_or_stalled() {
     println!("| the other connection | p50 | p90 | p99 | max | the other's request, median ms |");
     println!("|---|---|---|---|---|---|");
     let real = RealAgent::start(EncryptionMode::On, None);
-    let plain = text(100, 1).into_bytes();
-    let largest = text(largest_sealed_field("v", "content"), 2).into_bytes();
+    let plain = text(100, 1);
+    let largest = text(largest_sealed_text(), 2);
     let probe = || {
         let client = real.production();
-        let seal = || {
-            client
-                .crypt(ASTATION_ID, vec![CryptOp::seal("m", "content", &plain)])
-                .unwrap();
-        };
+        let seal = || seal_text(&*client, "v", &plain);
         seal();
         let mut samples: Vec<f64> = (0..400)
             .map(|_| {
@@ -3330,32 +2860,26 @@ fn perf_5b_a_request_while_another_connection_is_busy_or_stalled() {
         );
     };
     row("none", &probe(), None);
-    for (label, framed) in [
-        ("sends the largest seal back to back, frames", true),
-        ("sends the largest seal back to back, JSON lines", false),
-    ] {
-        let stop = Arc::new(AtomicBool::new(false));
-        let busy = if framed {
-            real.production()
-        } else {
-            real.reuse()
-        };
-        let (field, stopping) = (largest.clone(), stop.clone());
-        let other = std::thread::spawn(move || {
-            let mut times = Vec::new();
-            while !stopping.load(Ordering::Relaxed) {
-                let t = Instant::now();
-                busy.crypt(ASTATION_ID, vec![CryptOp::seal("v", "content", &field)])
-                    .unwrap();
-                times.push(t.elapsed());
-            }
-            times
-        });
-        std::thread::sleep(Duration::from_millis(100));
-        let samples = probe();
-        stop.store(true, Ordering::Relaxed);
-        row(label, &samples, Some(median(other.join().unwrap())));
-    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy = real.production();
+    let (field, stopping) = (largest.clone(), stop.clone());
+    let other = std::thread::spawn(move || {
+        let mut times = Vec::new();
+        while !stopping.load(Ordering::Relaxed) {
+            let t = Instant::now();
+            seal_text(&*busy, "v", &field);
+            times.push(t.elapsed());
+        }
+        times
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let samples = probe();
+    stop.store(true, Ordering::Relaxed);
+    row(
+        "sends the largest seal back to back",
+        &samples,
+        Some(median(other.join().unwrap())),
+    );
     // Stalled: a frame half sent (after a status that agreed to frames), a
     // line half sent, and requests whose replies are never read, written
     // until the agent stops reading them.
@@ -3368,12 +2892,9 @@ fn perf_5b_a_request_while_another_connection_is_busy_or_stalled() {
     std::io::BufReader::new(&framed)
         .read_line(&mut agreed)
         .unwrap();
-    assert!(agreed.contains("\"frames\":1"), "{agreed}");
-    let frame = crate::memory::agent_frame::crypt_request(
-        ASTATION_ID,
-        &[CryptOp::seal("v", "content", &largest)],
-    )
-    .unwrap();
+    assert!(agreed.contains("\"frames\":2"), "{agreed}");
+    let frame =
+        crate::memory::agent_frame::crypt_request(ASTATION_ID, &[seal_op("v", &largest)]).unwrap();
     framed.write_all(&frame[..frame.len() / 2]).unwrap();
     let mut line = std::os::unix::net::UnixStream::connect(&socket).unwrap();
     line.write_all(&vec![b'x'; 1 << 20]).unwrap();

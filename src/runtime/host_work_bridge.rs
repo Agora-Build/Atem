@@ -175,7 +175,7 @@ pub struct RemoteLaunch {
     pub named: Option<String>,
     /// Where a `credentials` launch's credential is looked up from, or why
     /// that couldn't be told.
-    pub place: Result<crate::creds::place::Place, String>,
+    pub place: Result<crate::runtime::session_project::Place, String>,
     pub session_id: String,
     pub process_gen: String,
     pub guard: super::super::adopt::SpawnGuard,

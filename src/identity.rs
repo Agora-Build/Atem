@@ -415,7 +415,7 @@ mod tests {
     /// like any other: since unlock custody every pairing draws fresh
     /// device keys and sets the old key files aside, so its line names no
     /// reset (moving ~/.config/atem/cred aside would lose its floors and
-    /// project names).
+    /// repo names).
     #[test]
     fn a_host_with_keys_sealed_under_the_old_id_just_pairs_again() {
         let (_dir, _scope) = crate::test_profile::temp();
