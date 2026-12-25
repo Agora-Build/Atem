@@ -381,19 +381,26 @@ fn wr_a_list_of_many_records_answers_after_one_ask() {
         assert!(paths.contains(&"d299".to_string()) && paths.contains(&"d045".to_string()));
         assert!(!paths.contains(&"d044".to_string()));
         assert!(workspaces.windows(2).all(|w| w[0].id < w[1].id));
+        assert_eq!(asks, 2);
         // A scoped caller over the same 300: none (no session, so no
-        // workspace, belongs to a project).
+        // workspace, belongs to a project). Its read has no row to read,
+        // so its job may end before the ask looks at it: answered at once,
+        // or after one `busy`.
         let service = ws_service_as(&["launch", "view"], true);
-        assert_eq!(
-            ask(&mut rig, &service).unwrap_err(),
-            ws_refused("busy", "reading the workspaces' projects")
-        );
         let caller = Sender::Remote(Box::new(service.clone())).name();
-        rig.until(|r| r.bridge.work.lists.done(&caller, None, None))
-            .await;
-        let mine = wr_workspaces(ask(&mut rig, &service));
+        let mine = match wr_list(&mut rig, &service, None, None) {
+            Ok(body) => wr_workspaces(Ok(body)),
+            Err(refused) => {
+                assert_eq!(
+                    refused,
+                    ws_refused("busy", "reading the workspaces' projects")
+                );
+                rig.until(|r| r.bridge.work.lists.done(&caller, None, None))
+                    .await;
+                wr_workspaces(wr_list(&mut rig, &service, None, None))
+            }
+        };
         assert!(mine.is_empty(), "{:?}", wr_paths(&mine));
-        assert_eq!(asks, 4);
     });
 }
 
