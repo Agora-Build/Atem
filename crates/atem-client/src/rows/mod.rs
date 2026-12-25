@@ -8,6 +8,8 @@
 //! |---|---|---|
 //! | [`fact`] | `content` (the fact's id, `content`) | `content_hash`, of the content |
 //! | [`skill`] | each path (`<scope>:<name>:<version>`, `path`), each file (the same record, `file:<the path's sealed text>`; an empty file is `""`) | `content_hash`, of the files' SHA-256 |
+//! | [`vault`] | the summary (the vault's id, `summary`), each entry (the vault's id, `content`) | |
+//! | [`directory`] | the vault [`directory::SUMMARY`]; each entry is one repo key | the hash a `repo` scope names it by |
 //!
 //! [`scope::RowScope`] is the four scope fields every row carries.
 //!
@@ -20,9 +22,11 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::credentials::statements::kid_ok;
 use crate::field_seal::FieldRefusal;
 
+pub mod directory;
 pub mod fact;
 pub mod scope;
 pub mod skill;
+pub mod vault;
 
 /// Why a row isn't built or doesn't open.
 #[derive(Debug, Clone, PartialEq, Eq)]
