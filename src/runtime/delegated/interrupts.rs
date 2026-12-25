@@ -865,9 +865,7 @@ impl HostBridge {
     /// `work_enqueue` of `a` to that session would be
     /// ([`HostBridge::admit_new_task`], among the live `sessions`), nothing
     /// stored: to the same session and process generation, in the same
-    /// workflow, through the implied route `direct` for a native member
-    /// holding `control` (designs/task-results.md §2.2), else the task's own
-    /// route at its current revision; its deadline the longest a
+    /// workflow; its deadline the longest a
     /// `work_enqueue` may ask for from `wall` (`MAX_LIFETIME_MS`: a
     /// rollback is never cut off half done by its own deadline); no context
     /// or attachments. Its stored prompt is Atem's instruction only
@@ -883,14 +881,6 @@ impl HostBridge {
         wall: u64,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Result<WorkRecord, HostWorkError> {
-        let route = if direct_admits(a) {
-            crate::runtime::host_work::TaskRoute::Direct
-        } else {
-            self.work
-                .config
-                .task_route(&of.route_id)
-                .ok_or_else(|| HostWorkError::from("forbidden"))?
-        };
         let task = hw::WorkTask {
             task_id: rb.task_id.clone(),
             workflow_id: of.task.workflow_id.clone(),
@@ -900,8 +890,7 @@ impl HostBridge {
             context: vec![],
             attachments: vec![],
         };
-        let mut record =
-            self.new_work_record(a, route.id(), route.revision(), route, digest, &task);
+        let mut record = self.new_work_record(a, digest, &task);
         record.rollback_of = Some(crate::runtime::host_work::RollbackOf {
             task_id: of.task.task_id.clone(),
         });

@@ -96,7 +96,7 @@ async fn tr_v1_task_on(
         host_now().wall_ms + 600_000,
     );
     let mut record = stored_record(rig, &id);
-    record.route_id = route.into();
+    record.route = Some(accepted_route(route));
     rig.bridge
         .work
         .store

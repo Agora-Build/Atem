@@ -91,15 +91,15 @@ folders = ["~/Dev"]
 # (put them in the profile's env_file).
 
 # -- Routes and labels (optional) ---------------------------------------------
-# Tasks from your phone or Mac (native members holding control) need no route:
-# they reach any live session through the implied route "direct". Routes are
-# for services, browser grants, host senders, messages and local
-# collaboration. No route or profile may use the id "direct".
+# A task needs no route, and no route keeps one away: a phone or Mac holding
+# control sends one to any session, a service or a browser grant to a session
+# its grant covers. Routes are for messages, host senders' included, and for
+# local collaboration.
 #
-# A route selects a profile and the principals allowed to send work. A route
+# A route selects a profile and the principals allowed to send messages. A route
 # that lists no `principals` is open to the Astation this Atem is paired with
 # (`member:<its id>`, the ID `atem status` shows on its Pairing line); a list
-# of its own replaces that default. Work targets an existing session of that
+# of its own replaces that default. A message reaches an existing session of that
 # profile's provider in any workspace under the folders, or only under the
 # route's `paths` (relative to a folder). Busy agents, drafts, approvals and
 # active control leases hold work until safe delivery is possible.

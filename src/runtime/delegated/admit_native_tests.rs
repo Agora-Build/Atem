@@ -22,7 +22,7 @@ struct AnRow {
     hash: String,
 }
 
-/// The phone's task of `prompt` through route `rm` to the rig's session,
+/// The phone's task of `prompt` to the rig's session,
 /// its deadline `expires_at`: its plaintext and the channel's
 /// `work_enqueue` of the same request.
 fn an_task(rig: &LocalRig, prompt: &str, expires_at: u64) -> (NativePlain, hw::Request) {
@@ -35,38 +35,20 @@ fn an_task(rig: &LocalRig, prompt: &str, expires_at: u64) -> (NativePlain, hw::R
 
 /// A `work_enqueue` request as a native's `task` plaintext.
 fn an_plain_of(req: &hw::Request) -> NativePlain {
-    let hw::Request::Enqueue {
-        host,
-        route_id,
-        route_revision,
-        task,
-        ..
-    } = req
-    else {
+    let hw::Request::Enqueue { host, task, .. } = req else {
         unreachable!()
     };
     NativePlain::Task {
         host: host.clone(),
-        route_id: route_id.clone(),
-        route_revision: *route_revision,
         task: task.clone(),
     }
 }
 
-/// `plain`'s task as `edit` changes it (its route, its target, its text).
-fn an_edit(
-    plain: &NativePlain,
-    edit: impl FnOnce(&mut String, &mut u64, &mut hw::WorkTask),
-) -> NativePlain {
+/// `plain`'s task as `edit` changes it (its target, its text).
+fn an_edit(plain: &NativePlain, edit: impl FnOnce(&mut hw::WorkTask)) -> NativePlain {
     let mut plain = plain.clone();
-    if let NativePlain::Task {
-        route_id,
-        route_revision,
-        task,
-        ..
-    } = &mut plain
-    {
-        edit(route_id, route_revision, task);
+    if let NativePlain::Task { task, .. } = &mut plain {
+        edit(task);
     }
     plain
 }
@@ -299,7 +281,7 @@ fn an_sealed(
     .to_json()
 }
 
-/// designs/offline-tasks.md §3.3 step 7, §3.6: the phone's task from its
+/// designs/offline-tasks.md §3.3 step 6, §3.6: the phone's task from its
 /// native mailbox becomes its delegated task, as its channel's
 /// `work_enqueue` of the same request would: principal `member:dev-phone`,
 /// that request's digest, an admission record built from the committed
@@ -324,8 +306,6 @@ fn an_a_mailbox_task_is_the_phones_delegated_task() {
         assert_eq!(r.principal, PHONE);
         let hw::Request::Enqueue {
             host: target,
-            route_id,
-            route_revision,
             task: t,
             ..
         } = &req
@@ -334,7 +314,7 @@ fn an_a_mailbox_task_is_the_phones_delegated_task() {
         };
         assert_eq!(
             r.digest,
-            hw::digest(&serde_json::to_vec(&(target, route_id, route_revision, t)).unwrap()),
+            hw::digest(&serde_json::to_vec(&(target, t)).unwrap()),
             "work_enqueue's digest of the same request"
         );
         let list = rig.bridge.membership.as_ref().unwrap().membership();
@@ -343,8 +323,6 @@ fn an_a_mailbox_task_is_the_phones_delegated_task() {
             Admission::for_native(
                 list,
                 AN_PHONE,
-                "rm",
-                1,
                 MailboxProvenance {
                     object_id: row.id.clone(),
                     signed_seq: list.head().seq,
@@ -510,56 +488,7 @@ fn an_a_task_past_its_deadline_is_a_closed_expired_record() {
     });
 }
 
-/// §3.3 step 4: the route, `direct` (a native holding `control`) or a
-/// configured route whose principals name it, at the revision named. A
-/// route the host doesn't have, another revision, a route that doesn't
-/// consent to the phone (`rh`, `project:build`'s), or `direct` at another
-/// revision: a closed record, `failed`, `not admitted: route changed`,
-/// recording the route as named. `direct` at revision 1 admits it.
-#[test]
-fn an_a_route_that_doesnt_admit_it_closes_the_task() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let _host = mb_host(&mut rig, root, &os);
-        let (base, _) = an_task(&rig, "AN_ROUTE", start + HOUR);
-        let routes = [("zz", 1), ("rm", 2), ("rh", 1), (hw::DIRECT_ROUTE, 2)];
-        for (id, revision) in routes {
-            let plain = an_edit(&base, |route_id, route_revision, task| {
-                *route_id = id.into();
-                *route_revision = revision;
-                task.task_id = uuid::Uuid::new_v4().to_string();
-            });
-            let row = an_inbox(&rig, &plain, start + HOUR);
-            an_admit(&mut rig);
-            assert_eq!(
-                settled(&rig, plain.task_id()),
-                (
-                    WorkState::Failed,
-                    details::NOT_ADMITTED_ROUTE_CHANGED.into()
-                ),
-                "{id} at {revision}"
-            );
-            let r = stored_record(&rig, plain.task_id());
-            assert_eq!((r.route_id.as_str(), r.route_revision), (id, revision));
-            assert_eq!(an_refusal(&rig, &row), None);
-        }
-        let direct = an_edit(&base, |route_id, _, task| {
-            *route_id = hw::DIRECT_ROUTE.into();
-            task.task_id = uuid::Uuid::new_v4().to_string();
-        });
-        an_inbox(&rig, &direct, start + HOUR);
-        an_admit(&mut rig);
-        let r = stored_record(&rig, direct.task_id());
-        assert_eq!(
-            (r.status.state, r.route_id.as_str()),
-            (WorkState::Queued, hw::DIRECT_ROUTE)
-        );
-    });
-}
-
-/// §3.3 step 5 (owner decision 2026-12-14): a target session the host
+/// §3.3 step 4 (owner decision 2026-12-14): a target session the host
 /// doesn't have, of another process generation, or no longer running is a
 /// closed record, `failed`, `not admitted: target session ended`. One whose
 /// project is still being read waits in the inbox (no record, no failure
@@ -574,7 +503,7 @@ fn an_a_target_session_that_ended_closes_the_task() {
         let _host = mb_host(&mut rig, root, &os);
         let (base, _) = an_task(&rig, "AN_TARGET", start + HOUR);
         let fresh = |edit: &dyn Fn(&mut hw::WorkTask)| {
-            an_edit(&base, |_, _, task| {
+            an_edit(&base, |task| {
                 task.task_id = uuid::Uuid::new_v4().to_string();
                 edit(task);
             })
@@ -622,7 +551,7 @@ fn an_a_target_session_that_ended_closes_the_task() {
     });
 }
 
-/// §3.3 step 6: the phone's 64 unresolved outcomes close a new task
+/// §3.3 step 5: the phone's 64 unresolved outcomes close a new task
 /// `not admitted: too many unresolved outcomes`; the 256 unfinished tasks
 /// close one `not admitted: the host is at capacity`, stored all the same
 /// (a closed record takes no queue slot).
@@ -781,7 +710,7 @@ fn an_one_task_whichever_transport_comes_first() {
             an_json(&before),
             "the channel's record"
         );
-        let other = an_edit(&plain, |_, _, t| t.prompt = "AN_OTHER".into());
+        let other = an_edit(&plain, |t| t.prompt = "AN_OTHER".into());
         let reused = an_inbox(&rig, &other, start + HOUR);
         an_admit(&mut rig);
         assert_eq!(
@@ -1021,8 +950,8 @@ fn an_interrupt_stops_a_running_turn_once() {
 }
 
 /// §3.5, `interrupt` with `rollback` (#265's code path): the running
-/// task's turn gets its Esc, and the rollback task, the phone's through
-/// `direct`, `rollback_of` the task, its provenance the stop's object, is
+/// task's turn gets its Esc, and the rollback task, the phone's,
+/// `rollback_of` the task, its provenance the stop's object, is
 /// stored with a durable stop intent in the row's transaction; it runs
 /// after the stopped turn. The same rollback again is a plain interrupt
 /// (no second task, no second Esc); another rollback of the task is
@@ -1047,7 +976,7 @@ fn an_interrupt_with_rollback_stops_and_queues_the_rollback() {
         assert!(pending_write(&rig, &attempt).is_some(), "the Esc");
         let r = rollback_record(&rig, &rb).expect("the rollback task stored");
         assert_eq!(r.principal, PHONE);
-        assert_eq!(r.route_id, hw::DIRECT_ROUTE);
+        assert_eq!(r.route, None);
         assert_eq!(r.rollback_of.clone().unwrap().task_id, task);
         assert_eq!(r.task.prompt, framing::rollback_line(&task, false));
         assert_eq!(
@@ -1311,7 +1240,7 @@ fn an_an_early_stop_that_no_longer_holds_cancels_nothing() {
         an_carry(&mut rig, &host, entry);
         let entry = host.s.log.set_native_roles(AN_PHONE, &["control", "view"]);
         an_carry(&mut rig, &host, entry);
-        let lapsed = an_edit(&lapsed, |_, _, _| {});
+        let lapsed = an_edit(&lapsed, |_| {});
         an_inbox(&rig, &lapsed, start + HOUR);
         an_admit(&mut rig);
         assert_eq!(
@@ -1649,87 +1578,54 @@ fn an_a_request_naming_an_older_generation_is_stale() {
     });
 }
 
-/// §3.3's order among steps 3 to 6 (review M7): a task failing two of them
-/// gets the first one's text. Past its deadline, through a route that
-/// doesn't admit it or to a session that ended: `expired before the host
-/// took it`. Through a route that doesn't admit it, to a session that
-/// ended: `route changed`. At the limits, to a session that ended: `target
-/// session ended`; through a route that doesn't admit it: `route changed`.
+/// §3.3's order among steps 3 to 5 (review M7): a task failing two of them
+/// gets the first one's text. Past its deadline, to a session that ended:
+/// `expired before the host took it`. At the limits, to a session that
+/// ended: `target session ended`.
 #[test]
-fn an_steps_three_to_six_come_in_their_order() {
+fn an_steps_three_to_five_come_in_their_order() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let _host = mb_host(&mut rig, root, &os);
         let (base, _) = an_task(&rig, "AN_ORDER", start + HOUR);
-        let bad_route = |route: &mut String, _: &mut u64, _: &mut hw::WorkTask| {
-            *route = "zz".into();
-        };
-        let ended = |_: &mut String, _: &mut u64, task: &mut hw::WorkTask| {
-            task.target.session_id = SessionId::new().to_string();
-        };
-        let both = |route: &mut String, revision: &mut u64, task: &mut hw::WorkTask| {
-            bad_route(route, revision, task);
-            ended(route, revision, task);
-        };
-        let fresh = |edit: &dyn Fn(&mut String, &mut u64, &mut hw::WorkTask)| {
-            an_edit(&base, |route, revision, task| {
+        let ended = || {
+            an_edit(&base, |task| {
                 task.task_id = uuid::Uuid::new_v4().to_string();
-                edit(route, revision, task);
+                task.target.session_id = SessionId::new().to_string();
             })
         };
-        // Step 3 before steps 4 and 5.
-        let late_route = fresh(&bad_route);
-        let late_ended = fresh(&ended);
-        for plain in [&late_route, &late_ended] {
-            an_row(
-                &rig,
-                AN_PHONE,
-                "task",
-                &plain.to_bytes().unwrap(),
-                start + 1_000,
-                None,
-            );
-        }
+        // Step 3 before step 4.
+        let late = ended();
+        an_row(
+            &rig,
+            AN_PHONE,
+            "task",
+            &late.to_bytes().unwrap(),
+            start + 1_000,
+            None,
+        );
         os.pass(2_000);
         rig.bridge.take_reading();
         an_admit(&mut rig);
-        let expired = (
-            WorkState::Expired,
-            details::EXPIRED_BEFORE_TAKEN.to_string(),
+        assert_eq!(
+            settled(&rig, late.task_id()),
+            (WorkState::Expired, details::EXPIRED_BEFORE_TAKEN.into())
         );
-        assert_eq!(settled(&rig, late_route.task_id()), expired);
-        assert_eq!(settled(&rig, late_ended.task_id()), expired);
         // Step 4 before step 5.
-        let route_ended = fresh(&both);
-        an_inbox(&rig, &route_ended, start + HOUR);
-        an_admit(&mut rig);
-        let route_changed = (
-            WorkState::Failed,
-            details::NOT_ADMITTED_ROUTE_CHANGED.to_string(),
-        );
-        assert_eq!(settled(&rig, route_ended.task_id()), route_changed);
-        // Steps 4 and 5 before step 6.
         let (first, _) = an_task(&rig, "AN_ORDER_FIRST", start + HOUR);
         an_inbox(&rig, &first, start + HOUR);
         an_admit(&mut rig);
         let template = stored_record(&rig, first.task_id());
         unknown_outcomes(&rig, &template, PHONE, 64);
-        let ended_full = fresh(&ended);
-        let route_full = fresh(&bad_route);
-        for plain in [&ended_full, &route_full] {
-            an_inbox(&rig, plain, start + HOUR);
-        }
+        let full = ended();
+        an_inbox(&rig, &full, start + HOUR);
         an_admit(&mut rig);
         assert_eq!(
-            settled(&rig, ended_full.task_id()),
-            (
-                WorkState::Failed,
-                details::NOT_ADMITTED_TARGET_ENDED.to_string()
-            )
+            settled(&rig, full.task_id()),
+            (WorkState::Failed, details::NOT_ADMITTED_TARGET_ENDED.into())
         );
-        assert_eq!(settled(&rig, route_full.task_id()), route_changed);
     });
 }
 
@@ -1751,7 +1647,7 @@ fn an_dedup_comes_before_the_standing() {
         let entry = host.s.log.set_native_roles(AN_PHONE, &["view"]);
         an_carry(&mut rig, &host, entry);
         let copy = an_inbox(&rig, &plain, start + HOUR);
-        let other = an_edit(&plain, |_, _, task| task.prompt = "AN_DEDUP_OTHER".into());
+        let other = an_edit(&plain, |task| task.prompt = "AN_DEDUP_OTHER".into());
         let reused = an_inbox(&rig, &other, start + HOUR);
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
@@ -1826,7 +1722,7 @@ fn an_interrupt_is_one_across_transports() {
 /// row stays, a failing row counted (settled only after 8 tries and a
 /// minute), nothing written and no Esc. The task's session whose launch
 /// project isn't read yet (as after a restart; final review M3): the row
-/// waits uncounted, as a task's does at step 5, so it is never settled for
+/// waits uncounted, as a task's does at step 4, so it is never settled for
 /// it (which would lose the stop's Esc too). Once each clears, the stop and
 /// its rollback go.
 #[test]

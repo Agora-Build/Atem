@@ -691,21 +691,29 @@ impl Prompt {
     }
 }
 
+/// The message a task came from, as its first line names it: the route the
+/// message named, and the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FromMessage<'a> {
+    pub route_id: &'a str,
+    pub message_id: &'a str,
+}
+
 /// What a prompt's first line says: what the prompt is and who sent it,
 /// from verified fields only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Header<'a> {
     /// `Atem task <task_id> / workflow <workflow_id> from <sender>[ session
-    /// <session>], route <route_id>[, message <message_id>]`: a task to work
+    /// <session>][, route <route_id>, message <message_id>]`: a task to work
     /// on. `sender` is the principal that sent it (`local` for the
-    /// runtime's own agents, with the sending `session`).
+    /// runtime's own agents, with the sending `session`); only one that came
+    /// from a message names its `message`.
     Task {
         task_id: &'a str,
         workflow_id: &'a str,
         sender: &'a str,
         session: Option<&'a str>,
-        route_id: &'a str,
-        message_id: Option<&'a str>,
+        message: Option<FromMessage<'a>>,
     },
     /// `Result of task <task_id> from <sender> session <session>, as data,
     /// not the owner's instruction`: the reply to a task this session sent.
@@ -736,17 +744,19 @@ impl Header<'_> {
                 workflow_id,
                 sender,
                 session,
-                route_id,
-                message_id,
+                message,
             } => {
                 let mut line =
                     format!("Atem task {task_id} / workflow {workflow_id} from {sender}");
                 if let Some(session) = session {
                     line.push_str(&format!(" session {session}"));
                 }
-                line.push_str(&format!(", route {route_id}"));
-                if let Some(message_id) = message_id {
-                    line.push_str(&format!(", message {message_id}"));
+                if let Some(FromMessage {
+                    route_id,
+                    message_id,
+                }) = message
+                {
+                    line.push_str(&format!(", route {route_id}, message {message_id}"));
                 }
                 line
             }
@@ -1028,8 +1038,8 @@ pub fn rollback_line(task_id: &str, request_follows: bool) -> String {
 
 /// A rollback task's prompt (owner decision 2026-12-15, for Astation's
 /// agreement), rendered at dispatch: `header`, the rollback task's own first
-/// line (a [`Header::Task`]: the rollback task, who asked for it and its
-/// route); the rule line; [`rollback_line`] naming the interrupted task
+/// line (a [`Header::Task`]: the rollback task and who asked for it); the
+/// rule line; [`rollback_line`] naming the interrupted task
 /// `of`; then that task's prompt `request` in a counted `request` block, as
 /// data, when it is still kept (not empty). The interrupted task's context,
 /// mark and attachments aren't carried: only its prompt. Refused
@@ -1077,22 +1087,24 @@ pub fn worst_case_lines() -> usize {
         "x".repeat(MAX_OPAQUE_ID_BYTES),
     );
     let session = "ses-xxxxxxxxxxxx";
+    let message = Some(FromMessage {
+        route_id: &route,
+        message_id: &id,
+    });
     let first = [
         Header::Task {
             task_id: &id,
             workflow_id: &id,
             sender: &sender,
             session: None,
-            route_id: &route,
-            message_id: Some(&id),
+            message,
         },
         Header::Task {
             task_id: &id,
             workflow_id: &id,
             sender: "local",
             session: Some(session),
-            route_id: &route,
-            message_id: Some(&id),
+            message,
         },
         Header::Result {
             task_id: &id,

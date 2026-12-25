@@ -36,7 +36,7 @@ use super::fetch::ListPart;
 use super::gate::{GateWait, Gates};
 use super::host_senders::host_sender_permits;
 use super::{Admission, DelegatedSender, SenderStanding};
-use crate::runtime::host_work::{Accepted, Config, Profile, WorkRecord};
+use crate::runtime::host_work::{Accepted, Config, Profile, WorkRecord, may_send_task};
 use crate::runtime::session_project::recorded_project;
 use crate::session_protocol::host::{StartCheck, StartRequest, StartVerdict};
 use crate::session_protocol::membership::ListState;
@@ -45,7 +45,7 @@ use atem_client::channel::Principal;
 use atem_client::encoding::Hash32;
 use atem_client::membership::entry::MemberKind;
 use atem_client::membership::{MemberState, MemberStatus, Membership};
-use atem_client::principal::{Authority, Need, Op};
+use atem_client::principal::Authority;
 use atem_client::session::host_work::WorkState;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -73,7 +73,7 @@ pub enum Event {
     Held,
     /// The current grant no longer covers the target, `notify` and `prompt`.
     Narrowed,
-    /// The route's revision, principals or profile changed.
+    /// The revision, principals or profile of a message's route changed.
     RouteChanged,
     /// The device list is frozen, held or faulted (or gone).
     AuthorityChanged,
@@ -159,7 +159,8 @@ pub struct StartTask {
     /// `expires_at`, compared with the delegated clock.
     pub deadline: u64,
     pub target: Target,
-    /// The route and profile it was accepted under (condition 4).
+    /// What it was accepted under: its route and profile, for a message's
+    /// task (condition 4).
     pub accepted: Accepted,
     /// Its host sender's `cancel` reached it while its attempt waited
     /// (`WorkRecord::cancel_id`, review N1): it never starts.
@@ -378,15 +379,11 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
         return Err(Event::RouteChanged);
     }
     let authority = sender.authority(view)?;
-    if !authority.allows(Need::Op(Op::Notify)) || !authority.allows(Need::Op(Op::Prompt)) {
+    let project = recorded_project(&task.accepted.project);
+    let session = &task.target.session_id;
+    if !may_send_task(&authority, &view.host_id, session, project.as_deref()) {
         return Err(Event::Narrowed);
     }
-    in_scope(
-        view,
-        &authority,
-        &task.target.session_id,
-        &task.accepted.project,
-    )?;
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Event::Expired);
     }
@@ -527,23 +524,6 @@ fn in_effect<'v>(view: &'v StartView, adm: &Admission) -> Result<InEffect<'v>, E
     })
 }
 
-/// Condition 3's scope: whether `authority` covers `session` on this
-/// host, a session whose recorded repo key is `repo_key` (the task's
-/// record's, or the launch's workspace's; `""` for none), by the project
-/// such a session belongs to (designs/projects.md §4, §7): else `Narrowed`.
-fn in_scope(
-    view: &StartView,
-    authority: &Authority,
-    session: &str,
-    repo_key: &str,
-) -> Result<(), Event> {
-    let project = recorded_project(repo_key);
-    match authority.session_in_scope(&view.host_id, session, project.as_deref()) {
-        true => Ok(()),
-        false => Err(Event::Narrowed),
-    }
-}
-
 /// What makes it wait: the journal halted (2a), a control state that
 /// doesn't read (5), the sender held (2), a deferred entry or the list
 /// held at an unknown action (2), the gate closed (5: its Station's part
@@ -625,7 +605,7 @@ pub enum LaunchVerdict {
 /// What the spawn-boundary check needs of a delegated sender's launch
 /// (`host_launch`, §3): its admission record, the profile it was approved
 /// under, the workspace it runs in and its expiry. A launch has no route:
-/// the admission's `route_id` is empty, and the profile stands for the
+/// the profile stands for the
 /// route of condition 4 (its id, revision and principals as approved); a
 /// `projects` scope is compared with the project a session in its
 /// workspace belongs to (as the launch itself was authorized).
@@ -681,8 +661,10 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
     }
     // None when the launch couldn't read it (ruling R10): a `projects`
     // scope never holds it. A launch names no session.
-    let repo_key = launch.workspace.project.as_deref().unwrap_or_default();
-    in_scope(view, &authority, "", repo_key)?;
+    let project = recorded_project(launch.workspace.project.as_deref().unwrap_or_default());
+    if !authority.session_in_scope(&view.host_id, "", project.as_deref()) {
+        return Err(Event::Narrowed);
+    }
     if now_d_ms >= launch.expires_at {
         return Err(Event::Expired);
     }

@@ -86,11 +86,11 @@ fn host_task(rig: &mut LocalRig, s: &HostSenders, prompt: &str, expires_at: u64)
     let id = phone_task(rig, &s.phone, prompt, expires_at);
     let list = rig.bridge.membership.as_ref().unwrap().membership();
     let epoch = host_sender_permits(list, "host", "host-b", None).unwrap();
-    let admission = Admission::for_host(list, "host-b", epoch, "rh", 1).unwrap();
+    let admission = Admission::for_host(list, "host-b", epoch).unwrap();
     let store = rig.bridge.work.store.as_ref().unwrap();
     let mut r = store.work(&id).unwrap().unwrap();
     r.principal = HOST_B.into();
-    r.route_id = "rh".into();
+    r.route = Some(accepted_route("rh"));
     r.delegated = Some(admission);
     r.message = Some(crate::runtime::host_work::MessageFrame {
         message_id: uuid::Uuid::new_v4().to_string(),

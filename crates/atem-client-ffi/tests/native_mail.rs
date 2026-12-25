@@ -530,7 +530,7 @@ fn the_phones_builders_seal_what_the_host_opens() {
         );
         object.object_json.len()
     };
-    // A task: work_enqueue's task, route and revision.
+    // A task: work_enqueue's task.
     let sealed: Value = serde_json::from_str(&f.sealed("task")).unwrap();
     let task = phone_task(&phone, &b, mail_like(&f, "task"), &sealed);
     let size = check_body("task", &task);
@@ -595,8 +595,6 @@ fn phone_task(
         format!("{}/auth", mail.device_id),
         log.clone(),
         mail,
-        s(&sealed["route_id"]),
-        sealed["route_revision"].as_u64().unwrap(),
         sealed["task"].to_string(),
     )
     .unwrap()
@@ -660,8 +658,6 @@ fn the_phones_builders_refuse_what_no_host_takes() {
         "dev-phone/auth".into(),
         b.clone(),
         longer,
-        s(&sealed["route_id"]),
-        1,
         sealed["task"].to_string(),
     );
     assert!(malformed(r).ends_with("plaintext_mismatch"));
@@ -673,8 +669,6 @@ fn the_phones_builders_refuse_what_no_host_takes() {
         "dev-phone/auth".into(),
         b.clone(),
         mail_like(&f, "task"),
-        "direct".into(),
-        1,
         task.to_string(),
     );
     assert!(r.is_err());

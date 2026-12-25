@@ -97,12 +97,6 @@ pub struct HostCore {
     /// A misbehaving host for client tests: rewrites its `host_enc_key`
     /// answer.
     pub host_enc_key_override: Option<fn(&mut atem_client::session::r9::HostEncKey)>,
-    /// A misbehaving host for client tests: rewrites the routes it answers
-    /// a `host_routes` with.
-    pub host_routes_override: Option<fn(&mut Vec<atem_client::session::host_work::RouteInfo>)>,
-    /// A misbehaving host for client tests: rewrites the result body (its
-    /// JSON) it answers a `host_routes` with, either form.
-    pub host_routes_result_override: Option<fn(&mut Value)>,
     /// A misbehaving host for client tests: rewrites the result body (its
     /// JSON) it answers a workspace request (`host_launch`,
     /// `workspace_list`, `workspace_browse`, `workspace_delete`) with.
@@ -216,8 +210,6 @@ impl HostCore {
             welcome_override: None,
             welcome_json_override: None,
             host_enc_key_override: None,
-            host_routes_override: None,
-            host_routes_result_override: None,
             workspace_result_override: None,
             authority_override: None,
             unlock_listed: false,
@@ -788,97 +780,6 @@ impl HostConn {
                             .to_string()
                             .into_bytes(),
                     ];
-                }
-                Some("host_routes") => {
-                    // A stand-in for the real host (routes are the runtime's
-                    // `runtime.toml`): one route, `backend`, that every
-                    // session matches, listing the caller's sessions in its
-                    // scope; a session named that isn't one of them at that
-                    // process generation is `forbidden`. Asked for the
-                    // workspace form (`include_workspace: true`), each
-                    // session with its workspace, `ws-` and the session id's
-                    // own 12 characters.
-                    use atem_client::session::host_work::{
-                        self, Request, ResultBody, RouteInfo, RouteSession, WorkspaceRouteInfo,
-                        WorkspaceRouteSession,
-                    };
-                    let Ok(request) = Request::decode(plain) else {
-                        return vec![error(code::INVALID_REQUEST, None)];
-                    };
-                    let Request::HostRoutes {
-                        session_id,
-                        process_gen,
-                        ..
-                    } = &request
-                    else {
-                        return vec![error(code::INVALID_REQUEST, None)];
-                    };
-                    let sessions: Vec<RouteSession> = core
-                        .sessions
-                        .iter()
-                        .filter(|s| core.in_scope(&authority, s))
-                        .map(|s| RouteSession {
-                            session_id: s.session_id.clone(),
-                            process_gen: s.process_gen.clone(),
-                        })
-                        .collect();
-                    if let (Some(session_id), Some(process_gen)) = (session_id, process_gen)
-                        && !sessions
-                            .iter()
-                            .any(|s| &s.session_id == session_id && &s.process_gen == process_gen)
-                    {
-                        return vec![error(code::FORBIDDEN, None)];
-                    }
-                    let mut routes = vec![RouteInfo {
-                        id: "backend".into(),
-                        revision: 1,
-                        profile_id: "backend".into(),
-                        label: "Backend Claude".into(),
-                        sessions,
-                    }];
-                    if let Some(rewrite) = core.host_routes_override {
-                        rewrite(&mut routes);
-                    }
-                    let body = if request.asks_workspace_routes() {
-                        ResultBody::WorkspaceRoutes {
-                            routes: routes
-                                .into_iter()
-                                .map(|r| WorkspaceRouteInfo {
-                                    id: r.id,
-                                    revision: r.revision,
-                                    profile_id: r.profile_id,
-                                    label: r.label,
-                                    sessions: r
-                                        .sessions
-                                        .into_iter()
-                                        .map(|s| WorkspaceRouteSession {
-                                            workspace_id: format!(
-                                                "ws-{}",
-                                                s.session_id.trim_start_matches("ses-")
-                                            ),
-                                            session_id: s.session_id,
-                                            process_gen: s.process_gen,
-                                        })
-                                        .collect(),
-                                })
-                                .collect(),
-                        }
-                    } else {
-                        ResultBody::Routes { routes }
-                    };
-                    let a = &core.attachments[&self.id];
-                    let mut answer = host_work::result(
-                        &uuid(0x9006),
-                        &id,
-                        request.host(),
-                        &a.attachment_gen,
-                        &a.channel_id,
-                        body,
-                    );
-                    if let Some(rewrite) = core.host_routes_result_override {
-                        rewrite(&mut answer["data"]["result"]);
-                    }
-                    return vec![answer.to_string().into_bytes()];
                 }
                 Some(
                     "host_launch" | "workspace_list" | "workspace_browse" | "workspace_delete",

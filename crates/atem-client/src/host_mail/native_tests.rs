@@ -354,8 +354,6 @@ fn task(f: &NativeFields) -> NativePlain {
             attachments: vec![],
         },
         host,
-        route_id: "direct".into(),
-        route_revision: 1,
     }
 }
 
@@ -687,14 +685,12 @@ fn plaintexts_are_read_strictly() {
             digest(b"x")
         ),
         // A task: an unknown field at each level, an empty attachments
-        // list (the canonical form omits it), another route grammar.
+        // list (the canonical form omits it), a route.
         task_text.replacen(r#""kind":"task""#, r#""kind":"task","note":"x""#, 1),
         task_text.replacen(r#""host":{"#, r#""host":{"extra":1,"#, 1),
         task_text.replacen(r#""task":{"#, r#""task":{"attachments":[],"#, 1),
         task_text.replacen(r#""target":{"#, r#""target":{"extra":1,"#, 1),
-        task_text.replacen(r#""route_id":"direct""#, r#""route_id":"no route""#, 1),
-        task_text.replacen(r#""route_revision":1"#, r#""route_revision":0"#, 1),
-        task_text.replacen(r#""route_revision":1"#, r#""route_revision":1.5"#, 1),
+        task_text.replacen(r#","task":{"#, r#","route_id":"backend","task":{"#, 1),
         task_text.replacen(r#""kind":"task","#, "", 1),
         "[]".to_owned(),
         "\"cancel\"".to_owned(),
@@ -1495,13 +1491,9 @@ fn a_refusal_never_hands_back_an_unchecked_task() {
         // Nothing writes it, nothing reads it.
         assert!(plain.to_bytes().is_err());
         let value = match &plain {
-            NativePlain::Task {
-                host,
-                route_id,
-                route_revision,
-                task,
-            } => json!({"kind": "task", "host": host, "route_id": route_id,
-                        "route_revision": route_revision, "task": task}),
+            NativePlain::Task { host, task } => {
+                json!({"kind": "task", "host": host, "task": task})
+            }
             _ => unreachable!(),
         };
         let text = crate::canonical::jcs(&value).unwrap();

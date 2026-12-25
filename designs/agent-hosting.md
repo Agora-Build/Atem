@@ -157,7 +157,7 @@ problem when it first appears (`atem runtime: runtime.toml: …`).
 |---|---|
 | `id` | Opaque id: 1–128 bytes of letters, digits, `.`, `_`, `:`, `-`; unique |
 | `revision` | 1 to 2^53 − 1 (what every client reads); raise it when the profile's approvals or launch settings change |
-| `label` | 1–128 bytes, no control character (C0, DEL or C1); the label clients show (`host_profiles`, `host_routes`) |
+| `label` | 1–128 bytes, no control character (C0, DEL or C1); the label clients show (`host_profiles`) |
 | `provider` | `claude` or `codex` |
 | `args` | Extra CLI arguments (≤ 256, ≤ 64 KiB, no NUL); a Claude profile's may not pass `--settings` (the entry is skipped), nor `CLAUDE_CLI_ARGS` in its environment (a launch is refused `settings_args`) |
 | `env_names` | Variable names the agent may receive (≤ 128) |
@@ -222,17 +222,13 @@ entry. At most 64 profiles and 64 routes. A route has no display label of its
 own (its `labels` are selectors that address agents in local collaboration,
 never sent to clients): clients show its profile's `label`.
 
-A native member holding `control` (a phone, the Mac) needs no route to send
-a task: it names `direct`, the implied route that reaches every live session
-(section 4; [task-results.md](task-results.md) §2). Routes are for
-services, browser grants, host senders, messages and local collaboration.
-The id `direct` is reserved: a route or a profile of that id is skipped
-(``[[routes]] entry 1 (`direct`) skipped: the id is reserved for native
-members' tasks; rename the route``).
+A task (`work_enqueue`) needs no route: who may send one to a session is
+[messages-and-tasks.md](messages-and-tasks.md) §2. Routes are for messages
+and local collaboration.
 
 Workers adopted from a build before workspaces have no
-workspace: no route reaches them (their queued tasks don't run) until
-they're launched again, and `runtime.log` says so for each as it is adopted.
+workspace: no route reaches them (their messages' queued tasks don't run)
+until they're launched again, and `runtime.log` says so for each as it is adopted.
 
 **Principals.** Entries are `member:<device_id>`, `service:<device_id>` or
 `browser:<grant_id>`: enrolled identities, not hostnames or logins. A
@@ -320,9 +316,9 @@ removed profile fences launches that haven't started, a launch waiting for
 its agent's sign-in included (`sign_in_canceled`, [agent-auth.md](agent-auth.md)
 §4). Raise `revision` when approvals or launch settings (`provider`, `args`,
 `auth`, `model`, `models`) change: requests name the revision they were made
-under, a mismatch is `forbidden`, and work queued under an older revision, or
-under a route that no longer lists its sender, fails at once for every sender
-(`route changed`). A profile edit that keeps its id and revision is no change of
+under, a mismatch is `forbidden`, and a message's work queued under an older
+revision, or under a route that no longer lists its sender, fails at once
+for every sender (`route changed`). A profile edit that keeps its id and revision is no change of
 approval: its queued work stays blocked until it expires, and clients keep
 reading the profile's options under the old revision. Running sessions keep
 what their launch had (their `models` too). A mistake in the file turns nothing off: a
@@ -400,8 +396,8 @@ host's `atem pair` installs a missing one), `atem unpair` removes it, and
 
 ## 4. Who may launch and send work
 
-Every request needs two things: the caller's current account permission
-(checked from the device list on each request) and, for work, the
+Every request needs the caller's current account permission (checked from
+the device list on each request). A message to an agent also needs the
 owner's local consent in `runtime.toml` (a route). A launch needs no local
 consent: pairing is the consent, and whoever the device list lets launch may
 use any profile.
@@ -410,20 +406,13 @@ use any profile.
 |---|---|---|---|
 | List and use profiles, launch | `control` role | `launch` op, no `sessions` restriction | `launch` op, no session in the grant |
 | List and browse workspaces | as launching | same | same |
-| List routes (`host_routes`) | `control` role (`direct` alone) | `notify` op (routes listed only with `prompt` too) | `notify` op (routes listed only with `prompt` too) |
 | Enqueue and manage work | `control` role | `notify` and `prompt` ops | `notify` and `prompt` ops |
 | Host or project notices, uploads | any member | `message` op | refused |
-| Local consent | route `principals` (messages); tasks need no route (`direct`); a launch needs none | route `principals`; a launch needs none | same |
+| Local consent | route `principals` (messages); a task and a launch need none | same | none: a browser sends no message |
 
-- **Natives' tasks need no route** (owner decision 2026-12-13; agreed with
-  Astation, #120 7689758065; [task-results.md](task-results.md) §2). A
-  native member holding `control` sends a task to any live session through
-  the implied route `direct` (revision 1), which `host_routes` lists to it
-  alone: no `[[routes]]` entry is needed for phones or the Mac. Routes stay
-  the consent for services, browser grants, messages and
-  local collaboration. `direct` is reserved: a route or profile of that id
-  is skipped when `runtime.toml` loads.
-
+- **A task needs no local consent.** A member device holding `control` sends
+  one to any session on the host; a service or a browser grant to a session
+  its scope covers ([messages-and-tasks.md](messages-and-tasks.md) §2).
 - Notices need no local consent. A native member can store host and project
   notices; a service needs `message` and its scope must cover the destination.
   A task sent as a message's `agent` recipient needs both rows: the message
@@ -455,7 +444,7 @@ use any profile.
   - no `revoke` record, no removal or hold, and no device-list update
     deferred on this host; the list not frozen, held or faulted;
   - its current grant still covers the target with `notify` and `prompt`,
-    and the route still lists it at the recorded revision;
+    and a message's route still lists it at the recorded revision;
   - the revocation gate open: the host read its own Station's control feed
     up to the head the Station announced in the last 60 seconds, and
     fetched the device list up to its head. A native member's task may
@@ -463,7 +452,7 @@ use any profile.
 
   The sender's channel, key and `control_gen` are no conditions: expiry and
   renewal change nothing, and the task runs while its sender is offline. A
-  narrowing or a route change fails only unstarted tasks (`sender's
+  narrowing or a message's route change fails only unstarted tasks (`sender's
   authorization narrowed`, `route changed`), a removal or a revoke cancels
   them (`sender revoked`), and a hold pauses them (`paused`). A task waiting
   for the gate (`revocations not yet checked`), a hold or a deferred entry
@@ -487,8 +476,8 @@ use any profile.
   room names are labels, not authority.
 - **Security is at user authentication.** Who may reach an agent is decided
   here: the device list authenticates the caller and carries its account
-  permission (the table above), and a profile or route that lists it is your
-  consent. Every request is bound to its channel's principal, is checked
+  permission (the table above), and a route that lists it is your consent to its
+  messages. Every request is bound to its channel's principal, is checked
   against current authority when accepted and again before it dispatches, and
   travels only inside end-to-end `atem-ch1` channels that the Station can't
   read or alter. A principal allowed to reach an agent (here, or with
@@ -620,8 +609,7 @@ A forwarding service can't speak for a member: it publishes as itself.
 
 A service scoped to `projects` reaches an `agent` recipient whose session
 belongs to a project its scope lists ([projects.md](projects.md) §4, §7),
-and a `project` notice's route only when
-`host_routes` would list that route to it: the route consents to it and at
+and a `project` notice's route only when the route consents to it and at
 least one of its live sessions is in the service's scope (a profile names
 no project, its workspaces do; Atem's reading, for Astation, host-work-v1
 §5, "Publish").
@@ -639,11 +627,10 @@ it queues their exact snapshots.
 ## 7. Directed work
 
 A task comes from `work_enqueue` or from an `agent` message recipient. It names
-a route and an exact target: a live session (launched locally or remotely)
-of its process generation; through `direct` (a native member holding
-`control`, below), any such session whose launch record the runtime has
-read; through a configured route, one whose provider is the route's profile's and whose
-workspace the route covers (under a root configured now and, with `paths`,
+an exact target: a live session (launched locally or remotely) of its
+process generation, whose launch record the runtime has read. A message's
+recipient also names a route: the session's provider is the route's
+profile's and its workspace one the route covers (under a root configured now and, with `paths`,
 at or under one of them). A session outside every root, or in a root
 itself, has no workspace, and no route reaches it. A session whose
 workspace's project couldn't be read (a native's launch there; host-work-v1
@@ -652,37 +639,6 @@ other for callers not scoped to `projects`; no session is in a `projects`
 scope while a host reads no repos document ([projects.md](projects.md) §4). The runtime renders the prompt with the task and workflow ids and each
 context snapshot (version and digest), and adds verified screenshot paths.
 
-**Which route (a task composer).** A client that composes a task for a
-session asks `host_routes` (feature `host.routes`, listed with hosting on;
-under the `notify` op; agreed with Astation, #120 comment 7370905131;
-[protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §4, "Routes
-for a task composer"), for that session (its `session_id` and
-`process_gen`) or for all. The runtime answers from the same checks
-`work_enqueue` makes: the routes whose `principals` name the caller (or the
-paired Astation by default) while it holds `notify` and `prompt`, each with
-its current revision, its profile's id and label, and the live sessions in
-the caller's scope that match the profile; asked with `include_workspace:
-true` (a host listing `host.workspaces` too), the `workspace_routes` form
-names each session's workspace. To a native member holding `control` it
-lists one route, `direct` (revision 1, `profile_id` `direct`, label `Any
-session`), whatever routes name it, with every live session in its scope
-(in the workspace form, those in a workspace); `work_enqueue` names it at
-revision 1, and still takes a configured route that names the native (a
-task composed before). A service or browser grant never gets `direct`, and
-a message can't name it (agreed with Astation, #120 7689758065;
-[task-results.md](task-results.md) §2). It never names a route's
-principals. It lists and accepts only live sessions: a named session that is
-unknown, ended, of another process generation or out of scope is
-`forbidden` (an ended one only here: `work_enqueue` still queues a task for
-a registered session that isn't live, which waits blocked; Atem's reading,
-for Astation's confirmation). It is a read: `work_enqueue` still names the
-`route_id` and `route_revision`, so when the owner approves a new revision
-in between, the enqueue is `forbidden`, with no detail (Atem's reading, for
-Astation's confirmation: the agreed text named `route changed`, a settled
-task's detail), and on any `forbidden` from `work_enqueue` the client reads
-the routes again (one route: it selects it; several: it shows a choice),
-never re-sending the prompt by itself.
-
 **Scheduling.** The runtime checks the queue every 100 ms; no model call or
 agent polling is involved. Tasks run FIFO per session, mark tasks included. An
 earlier task that is blocked, being submitted, submitted or uncertain holds
@@ -690,8 +646,8 @@ later tasks for its session (an offline sender's task, until its deadline);
 other sessions go on. A task is blocked while:
 
 - an earlier task holds the session;
-- the sender has no authorized channel open (its route consent changing fails
-  the task instead: `route changed`);
+- the sender has no authorized channel open (a message's route consent
+  changing fails its task instead: `route changed`);
 - the target session is gone, not live, has no chat, or isn't `ready`
   (working, waiting or unknown);
 - the terminal has unsent input (a draft);
@@ -747,7 +703,7 @@ reply isn't pushed: poll it.
 the turn and fails the task, `turn interrupted`). A task not submitted by its
 `expires_at`, or still awaiting its result or of unknown outcome at it,
 becomes `expired`; nothing is resubmitted. A task whose sender's authority or
-whose route approval changed fails before its deadline (section 4, section 2).
+whose message's route approval changed fails before its deadline (section 4, section 2).
 
 **Delegated senders** (section 2;
 [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §11.6). A delegated sender's task (section 4) is dispatched by the host
@@ -927,8 +883,7 @@ Delegated work adds these (section 2):
   receiving host's mailbox.
 - **Not implemented:** remote selector routing and context subscriptions.
   Remote senders resolve recipients (host, route, session, process)
-  themselves; `host_routes` (section 7) tells them the routes they may name
-  and the sessions each matches.
+  themselves.
   Local collaboration expands selectors once and persists that resolution, and
   so, with host senders on, does a host sender's receiving host.
 - **Not implemented:** cross-instance result routing and workflow limits.
@@ -983,8 +938,7 @@ shared directory.
 fake CLIs in temp profiles: a skipped `runtime.toml` entry and a file that
 isn't TOML with the host still on, approved exports, launch deduplication and adoption after restart,
 scoped and local consent, drafts, leases, approvals, cancel and expiry, sender
-fencing and the failures it causes, route changes, a task composer's
-`host_routes` read and read again after a revision change, launches through
+fencing and the failures it causes, route changes, a task that names no route, launches through
 a file that stops being TOML, message fanout, uploads, mark tasks, replies read with
 `reply_query`, records kept with their payloads dropped, and sign-in modes and
 models (an `env` launch refused for no key, a signed-out `oauth` launch

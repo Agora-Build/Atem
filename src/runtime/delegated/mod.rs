@@ -159,8 +159,6 @@ pub struct Admission {
     /// None for a native member, whose gate is the host's own Station's
     /// (design I.5.8), not a feed of its own.
     pub feed: Option<FeedRef>,
-    pub route_id: String,
-    pub route_revision: u64,
     /// The ops it held (`notify` and `prompt` among them), sorted: a
     /// service's grant's, every op for a native member holding `control`,
     /// none for a host sender (a project's `messaging` is its whole grant).
@@ -175,14 +173,14 @@ pub struct Admission {
     pub device_list_seq: u64,
     /// A native's task admitted from its native mailbox, or a rollback task
     /// a native's `interrupt` from there queued (designs/offline-tasks.md
-    /// §3.3 step 7): the object it came in, for logs. None for every other
+    /// §3.3 step 6): the object it came in, for logs. None for every other
     /// task (written as before: no field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<MailboxProvenance>,
 }
 
 /// The native mailbox object a task came in (designs/offline-tasks.md
-/// §3.3 step 7): its object id and the head its sender signed at
+/// §3.3 step 6): its object id and the head its sender signed at
 /// (`signed_at_head.seq`). For logs: nothing decides on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailboxProvenance {
@@ -209,8 +207,8 @@ pub fn native_authority(list: &Membership, device_id: &str) -> Option<Authority>
 }
 
 impl Admission {
-    /// The record of a host sender's task (design I.4.1) admitted through
-    /// `route_id` at `route_revision` on `list`, its sender in the
+    /// The record of a host sender's task (design I.4.1) admitted
+    /// on `list`, its sender in the
     /// membership epoch `epoch` ([`host_senders::host_sender_permits`]): its
     /// principal `host:<host_id>` and principal key (the hex SHA-256 of its
     /// newest `add_host` key, kept for audit: authorization follows the
@@ -219,13 +217,7 @@ impl Admission {
     /// `list`. Mailbox admission (`admit_pass.rs`) is its caller; tests make
     /// host senders' tasks with it too.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn for_host(
-        list: &Membership,
-        host_id: &str,
-        epoch: u64,
-        route_id: &str,
-        route_revision: u64,
-    ) -> Option<Admission> {
+    pub fn for_host(list: &Membership, host_id: &str, epoch: u64) -> Option<Admission> {
         use atem_client::host_principal::{host_principal, host_principal_key};
         let key = &list.host(host_id)?.host_key;
         Some(Admission {
@@ -236,8 +228,6 @@ impl Admission {
                 epoch,
             },
             feed: None,
-            route_id: route_id.to_owned(),
-            route_revision,
             ops_at_admission: Vec::new(),
             scope_at_admission: Value::Null,
             grant_expires_at: None,
@@ -247,8 +237,8 @@ impl Admission {
     }
 
     /// The record of native member `device_id`'s task admitted from its
-    /// native mailbox (designs/offline-tasks.md §3.3 step 7), through
-    /// `route_id` at `route_revision` on `list`: what its channel's
+    /// native mailbox (designs/offline-tasks.md §3.3 step 6),
+    /// on `list`: what its channel's
     /// `work_enqueue` would freeze ([`Admission::freeze`]: principal
     /// `member:<id>`, its key's digest, every op for a native holding
     /// `control`, no scope or expiry, the head's `seq`), and the object it
@@ -256,8 +246,6 @@ impl Admission {
     pub fn for_native(
         list: &Membership,
         device_id: &str,
-        route_id: &str,
-        route_revision: u64,
         mailbox: MailboxProvenance,
     ) -> Option<Admission> {
         let authority = native_authority(list, device_id)?;
@@ -266,13 +254,7 @@ impl Admission {
         };
         Some(Admission {
             mailbox: Some(mailbox),
-            ..Admission::freeze(
-                &authority,
-                sender,
-                route_id,
-                route_revision,
-                list.head().seq,
-            )
+            ..Admission::freeze(&authority, sender, list.head().seq)
         })
     }
 
@@ -286,14 +268,11 @@ impl Admission {
         }
     }
 
-    /// The record of a task `authority` enqueued through `route_id` at
-    /// `route_revision`, its sender classified `sender` ([`classify`]) on
+    /// The record of a task `authority` enqueued, its sender classified `sender` ([`classify`]) on
     /// the device list whose head is `device_list_seq`.
     pub fn freeze(
         authority: &Authority,
         sender: DelegatedSender,
-        route_id: &str,
-        route_revision: u64,
         device_list_seq: u64,
     ) -> Admission {
         let feed = match &sender {
@@ -325,8 +304,6 @@ impl Admission {
             principal_key: service_key_fingerprint(&authority.key).unwrap_or_default(),
             sender,
             feed,
-            route_id: route_id.to_owned(),
-            route_revision,
             ops_at_admission: op_names(&ops).into_iter().map(String::from).collect(),
             scope_at_admission,
             grant_expires_at: authority.expires_at,
@@ -529,7 +506,7 @@ mod tests {
         );
     }
 
-    /// designs/offline-tasks.md §3.3 step 7: a native's task from its
+    /// designs/offline-tasks.md §3.3 step 6: a native's task from its
     /// native mailbox is admitted as its channel's `work_enqueue` would
     /// freeze it (`Admission::freeze` of the native's authority on the list,
     /// at its head), with the object it came in; none for a device that
@@ -559,8 +536,7 @@ mod tests {
             object_id: "1c0f7d0e-6a59-4a1b-9e8f-3d2c1b0a9f8e".into(),
             signed_seq: head,
         };
-        let a =
-            Admission::for_native(&log.log, "dev-phone", "direct", 1, provenance.clone()).unwrap();
+        let a = Admission::for_native(&log.log, "dev-phone", provenance.clone()).unwrap();
         let sender = DelegatedSender::Native {
             device_id: "dev-phone".into(),
         };
@@ -568,7 +544,7 @@ mod tests {
             a,
             Admission {
                 mailbox: Some(provenance),
-                ..Admission::freeze(&phone, sender, "direct", 1, head)
+                ..Admission::freeze(&phone, sender, head)
             }
         );
         let text = serde_json::to_string(&a).unwrap();
@@ -580,14 +556,12 @@ mod tests {
             DelegatedSender::Native {
                 device_id: "dev-phone".into(),
             },
-            "direct",
-            1,
             head,
         );
         assert!(!serde_json::to_string(&channel).unwrap().contains("mailbox"));
         for device in ["svc-bot", "dev-old", "dev-unknown"] {
             assert_eq!(
-                Admission::for_native(&log.log, device, "direct", 1, a.mailbox.clone().unwrap()),
+                Admission::for_native(&log.log, device, a.mailbox.clone().unwrap()),
                 None,
                 "{device}"
             );
@@ -674,7 +648,7 @@ mod tests {
         let SenderClass::Delegated(sender) = classify(&phone.name(), &log.log, &NoFeeds) else {
             panic!("a native member is delegated");
         };
-        let a = Admission::freeze(&phone, sender.clone(), "r", 3, head);
+        let a = Admission::freeze(&phone, sender.clone(), head);
         assert_eq!(
             a,
             Admission {
@@ -682,8 +656,6 @@ mod tests {
                 principal_key: service_key_fingerprint(&phone.key).unwrap(),
                 sender,
                 feed: None,
-                route_id: "r".into(),
-                route_revision: 3,
                 // A native member holding `control` holds every op.
                 ops_at_admission: op_names(&Op::ALL.into_iter().collect())
                     .into_iter()
@@ -703,7 +675,7 @@ mod tests {
         let SenderClass::Delegated(sender) = classify(&bot.name(), &log.log, &covers) else {
             panic!("a covered service is delegated");
         };
-        let a = Admission::freeze(&bot, sender, "r", 1, head);
+        let a = Admission::freeze(&bot, sender, head);
         assert_eq!(a.principal, "service:svc-bot");
         assert_eq!(a.principal_key, service_key_fingerprint(&bot.key).unwrap());
         assert_eq!(a.feed, Some(feed()));

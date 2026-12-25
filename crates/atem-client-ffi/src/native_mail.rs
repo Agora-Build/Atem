@@ -253,8 +253,6 @@ pub(crate) fn seal_task_with(
     auth_key_id: &str,
     log: &MembershipLog,
     mail: &NativeMailData,
-    route_id: &str,
-    route_revision: u64,
     task_json: &str,
 ) -> Result<NativeMailObject> {
     let task = strict(task_json)?;
@@ -268,8 +266,6 @@ pub(crate) fn seal_task_with(
             "atem_device_id": to.host.host_id,
             "host_trust_gen": to.host.host_trust_gen,
         },
-        "route_id": route_id,
-        "route_revision": safe_int(route_revision, "route_revision")?,
         "task": task,
     }))?;
     seal_for(provider, auth_key_id, &list, mail, &plain)
@@ -418,8 +414,8 @@ pub(crate) fn open_native_envelope_with(
 }
 
 /// A task (`work_enqueue`'s `task`, `task_json`: `{task_id, workflow_id,
-/// target, expires_at, prompt, context}`, no attachments) to `mail.host_id`
-/// on route `route_id` at `route_revision`, sealed and signed: the
+/// target, expires_at, prompt, context}`, no attachments) to `mail.host_id`,
+/// sealed and signed: the
 /// `atem-native-envelope`'s id and wire JSON. The task's `target` must name the
 /// host at the generation the list holds (`native_mail_recipient`) and its
 /// `expires_at` must be `mail.expires_at`. The provider signs with
@@ -431,8 +427,6 @@ pub fn native_mail_seal_task(
     auth_key_id: String,
     log: Arc<MembershipLog>,
     mail: NativeMailData,
-    route_id: String,
-    route_revision: u64,
     task_json: String,
 ) -> Result<NativeMailObject> {
     seal_task_with(
@@ -440,8 +434,6 @@ pub fn native_mail_seal_task(
         &auth_key_id,
         &log,
         &mail,
-        &route_id,
-        route_revision,
         &task_json,
     )
 }

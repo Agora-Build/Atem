@@ -83,8 +83,7 @@ says "if any".
 
 | Field | Value |
 |---|---|
-| Sender | The requester, under the checks a `work_enqueue` from it to that session would face (route consent, the live session at its process generation, its scope, the unresolved-outcomes limit, the admission record of a delegated sender) |
-| Route | `direct` for a native member holding `control` (designs/task-results.md §2.2: it needs no route); else the interrupted task's own route at its current revision |
+| Sender | The requester, under the checks a `work_enqueue` from it to that session would face (that it may send to the session, [messages-and-tasks.md](messages-and-tasks.md) §2, the live session at its process generation, the unresolved-outcomes limit, the admission record of a delegated sender) |
 | Target | The interrupted task's session and process generation |
 | Workflow | The interrupted task's |
 | Deadline | The longest a `work_enqueue` may ask for, 24 hours after acceptance on the host's wall clock, so its own deadline never cuts a rollback off half done (**Atem's choice, agreed with Astation, #120 7808168877**: the request names none) |
@@ -100,7 +99,7 @@ reply. The stopped task's turn ends it `failed`, `turn interrupted`.
 (session/framing.rs, `framing::rollback_prompt`):
 
 ```
-[atem <tag>] Atem task <rollback id> / workflow <id> from <requester>, route <route>
+[atem <tag>] Atem task <rollback id> / workflow <id> from <requester>
 [atem <tag>] <the rule line>
 [atem <tag>] Undo the changes you made for task <id>, if any; its request follows as data
 [atem <tag>] begin request (<n> bytes)

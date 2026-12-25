@@ -122,23 +122,6 @@ fn expired(steps: &[RecoveryStep]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The phone enqueues `prompt` through `route`, its deadline `expires_at`.
-fn phone_task_on(
-    rig: &mut LocalRig,
-    phone: &Authority,
-    route: &str,
-    prompt: &str,
-    expires_at: u64,
-) -> String {
-    let mut req = phone_enqueue(rig, prompt);
-    if let hw::Request::Enqueue { route_id, task, .. } = &mut req {
-        *route_id = route.into();
-        task.expires_at = expires_at;
-    }
-    as_phone(rig, phone, &req).unwrap();
-    enqueued(&req)
-}
-
 /// A new attempt of `task`, committed (`submitting`) and registered as the
 /// dispatch makes one, and not submitted: a crash between the commit and
 /// the submit leaves it so. Its id.
@@ -217,8 +200,8 @@ fn hold_host_work(rig: &mut LocalRig) {
 /// seven steps in order (identity, the session journal, the pending
 /// interrupt intents, the reconciliation, the routes, the deadlines, the
 /// gates), each settling what is its own: an attempt waiting `accepted` at
-/// the crash is reconciled (withdrawn at recovery, so `queued`), a task of
-/// a route changed while the runtime was down fails `route changed`, one
+/// the crash is reconciled (withdrawn at recovery, so `queued`), a message's
+/// task of a route changed while the runtime was down fails `route changed`, one
 /// whose deadline passed on the delegated clock (its boot-time counter on,
 /// the wall clock set an hour back) expires; every gate is closed after,
 /// so the withdrawn task waits for its gate and no new attempt was made.
@@ -243,7 +226,8 @@ fn recovery_runs_in_the_designs_order() {
         let running = phone_task(&mut rig, &phone, "ORDER_RUNNING", start + 3 * HOUR);
         turn_journaled(&mut rig, &running, "ORDER_RUNNING").await;
         let accepted = phone_task(&mut rig, &phone, "ORDER_ACCEPTED", start + 3 * HOUR);
-        let routed = phone_task_on(&mut rig, &phone, "rm2", "ORDER_ROUTED", start + 3 * HOUR);
+        let routed = phone_task(&mut rig, &phone, "ORDER_ROUTED", start + 3 * HOUR);
+        through_route(&rig, &routed, "rm2");
         let late = phone_task(&mut rig, &phone, "ORDER_LATE", start + 10 * MIN);
         for task in [&accepted, &routed, &late] {
             blocked(
@@ -350,23 +334,9 @@ fn absent_or_accepted_attempt_returns_to_queued() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let (phone, mut log) = delegated(&mut rig, root, &os, true);
-        // A tablet (a native member holding `control`) and its route `rt`.
+        // A tablet (a native member holding `control`).
         let added = log.add_native("dev-tablet", &["control", "view"]);
         carry(&mut rig, &log, added);
-        rig.bridge
-            .work
-            .config
-            .routes
-            .push(crate::runtime::host_work::Route {
-                id: "rt".into(),
-                revision: 1,
-                profile_id: "p".into(),
-                principals: vec!["member:dev-tablet".into()],
-                labels: vec![],
-                paths: vec![],
-                launch: Default::default(),
-                results: false,
-            });
         let tablet = resolve(
             &log,
             Principal::Native {
@@ -385,7 +355,7 @@ fn absent_or_accepted_attempt_returns_to_queued() {
             )
             .await;
         }
-        let removed = phone_task_on(&mut rig, &tablet, "rt", "QUEUED_REMOVED", start + 3 * HOUR);
+        let removed = phone_task(&mut rig, &tablet, "QUEUED_REMOVED", start + 3 * HOUR);
         blocked(
             &mut rig,
             &removed,
@@ -848,10 +818,7 @@ fn a_damaged_control_state_never_makes_a_service_v1() {
         };
 
         // Its enqueue: `busy`, nothing stored.
-        let mut req = phone_enqueue(&rig, "BOT_WHILE_DAMAGED");
-        if let hw::Request::Enqueue { route_id, .. } = &mut req {
-            *route_id = "rs".into();
-        }
+        let req = phone_enqueue(&rig, "BOT_WHILE_DAMAGED");
         assert_eq!(ask_req(&mut rig, &s.bot, &req), busy());
         assert!(!stored(&rig, &enqueued(&req)));
         // Its publish with an agent recipient: `busy`, nothing stored.

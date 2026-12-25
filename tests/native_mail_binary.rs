@@ -119,10 +119,7 @@ struct Rig {
 
 impl Rig {
     /// A verified host whose pinned list is [`device_list`], agent hosting
-    /// on (the profile and route `backend` for the Mac, the phone and the
-    /// tablet; natives' tasks name the implied route `direct`), its
-    /// encryption key the one the list sets, the runtime
-    /// running. The fake Station holds the same list and
+    /// on, its encryption key the one the list sets, the runtime running. The fake Station holds the same list and
     /// requires the host's relay proof at connect; it answers only
     /// once a test puts it online ([`Rig::online`]).
     fn start() -> Rig {
@@ -381,10 +378,10 @@ impl Rig {
         self.station().store_native(object)
     }
 
-    /// `device`'s task `t` (`work_enqueue`'s `task`) through the implied
-    /// route `direct`, sealed from the rig's list as it is now.
+    /// `device`'s task `t` (`work_enqueue`'s `task`), sealed from the
+    /// rig's list as it is now.
     fn task_object(&self, device: &str, t: &Value) -> SignedObject {
-        Phone::new(device).task(&self.log.log, HOST, "direct", 1, t)
+        Phone::new(device).task(&self.log.log, HOST, t)
     }
 
     /// The host's native `mailbox_done`s so far: `(link, mailbox_id,
@@ -600,14 +597,10 @@ fn reply_query(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
     dev.request(r, json!({"op":"reply_query","host":host(),"task_id":tid}))
 }
 
-/// `dev` enqueues `t` over its channel through the implied route `direct`
-/// (as a phone re-sends what the mailbox may also carry, §3.8): the reply.
-fn enqueue_direct(dev: &mut Dev, r: &mut Router, t: &Value) -> Value {
-    dev.request(
-        r,
-        json!({"op":"work_enqueue","host":host(),"route_id":"direct","route_revision":1,
-            "task":t}),
-    )
+/// `dev` enqueues `t` over its channel (as a phone re-sends what the
+/// mailbox may also carry, §3.8): the reply.
+fn enqueue_by_channel(dev: &mut Dev, r: &mut Router, t: &Value) -> Value {
+    dev.request(r, json!({"op":"work_enqueue","host":host(),"task":t}))
 }
 
 /// Waits until the host has a record of task `tid` (a mailbox's task is
@@ -659,7 +652,7 @@ fn the_fake_station_takes_natives_puts_by_the_shared_check() {
     let now = support::r9log::host_now().wall_ms;
     let launch = json!({"session_id": "ses-aaaaaaaaaaaa", "process_gen": uuid()});
     let t = support::delegated::task_until(IDS, &launch, "FAKE_TASK", now + HOUR);
-    let object = phone.task(&log.log, HOST, "direct", 1, &t);
+    let object = phone.task(&log.log, HOST, &t);
     assert_eq!(Phone::put_stored(&mut station, &object), 1);
     assert_eq!(Phone::put(&mut station, &object), Put::Stored, "again");
     assert_eq!(station.native_positions(), [1], "stored once");
@@ -803,9 +796,8 @@ fn the_fake_station_takes_a_done_for_an_earlier_generation_of_the_same_host() {
 /// host's runtime is down (its worker lives on). Started again, the host
 /// proves itself to its Station, announces `host.native_mail`, reads its
 /// native mailbox and marks the object done (the Station keeps nothing),
-/// admits the task (a delegated task of the phone's, on the implied route
-/// `direct`, its admission naming the mailbox object it came in), and runs
-/// it on the fake agent once its gate opens; at its turn's end it completes
+/// admits the task (a delegated task of the phone's, its admission naming
+/// the mailbox object it came in), and runs it on the fake agent once its gate opens; at its turn's end it completes
 /// with its answer. The phone, back on a channel, reads it with
 /// `work_query` and `reply_query`. One attempt, the prompt written once.
 #[test]
@@ -842,7 +834,7 @@ fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer
         format!("member:{PHONE}"),
         "{admitted}"
     );
-    assert_eq!(admitted["route_id"], "direct", "{admitted}");
+    assert_eq!(admitted["route"], Value::Null, "{admitted}");
     assert_eq!(
         admitted["delegated"]["mailbox"],
         json!({"object_id": object_id(&object), "signed_seq": signed_seq}),
@@ -1195,7 +1187,7 @@ fn a_replayed_object_is_a_duplicate_and_runs_once() {
         &rig.log.log,
         HOST,
         &object_id(&object),
-        &support::phone::task_plain(&rig.log.log, HOST, "direct", 1, &other),
+        &support::phone::task_plain(&rig.log.log, HOST, &other),
         other["expires_at"].as_u64().unwrap(),
     );
     assert_eq!(rig.put(&reused), 3);
@@ -1290,7 +1282,7 @@ fn the_channel_and_the_mailbox_copy_are_one_task_in_either_order() {
     rig.fault("hold_host_work");
     // The channel first.
     let first = task(IDS, &launch, "NATIVE_CHANNEL_FIRST", HOUR);
-    let reply = enqueue_direct(&mut phone, &mut r, &first);
+    let reply = enqueue_by_channel(&mut phone, &mut r, &first);
     assert_eq!(reply["result"]["work"]["state"], "queued", "{reply}");
     let before = record(&rig, &first["task_id"]);
     assert!(before["delegated"]["mailbox"].is_null(), "{before}");
@@ -1312,7 +1304,7 @@ fn the_channel_and_the_mailbox_copy_are_one_task_in_either_order() {
         object_id(&object),
         "{admitted}"
     );
-    let reply = enqueue_direct(&mut phone, &mut r, &second);
+    let reply = enqueue_by_channel(&mut phone, &mut r, &second);
     let now = stored(&rig, &second["task_id"]);
     let answer = &reply["result"]["work"];
     assert_eq!(
@@ -1374,7 +1366,7 @@ fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads(
     );
     let t = task(IDS, &launch, "NATIVE_HELD_BY_FAULT", HOUR);
     let tid = &t["task_id"];
-    let reply = enqueue_direct(&mut phone, &mut r, &t);
+    let reply = enqueue_by_channel(&mut phone, &mut r, &t);
     assert_eq!(reply["result"]["work"]["state"], "queued", "{reply}");
     wait_stored(&rig, tid, "blocked", MAILBOX_WAIT);
     rig.two_passes();
@@ -1413,7 +1405,7 @@ fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads(
         rig.native_part()
     );
     let next = task(IDS, &launch, "NATIVE_HELD_BY_RESET", HOUR);
-    enqueue_direct(&mut phone, &mut r, &next);
+    enqueue_by_channel(&mut phone, &mut r, &next);
     wait_stored(&rig, &next["task_id"], "blocked", MAILBOX_WAIT);
     rig.two_passes();
     assert!(attempts(&rig, &next["task_id"]).is_empty());
@@ -1453,8 +1445,8 @@ fn an_announced_native_mailbox_holds_a_caught_up_native_by_its_own_rows_only() {
     assert_eq!(rig.native()["undecided"], json!([PHONE]));
     let mine = task(IDS, &launch, "NATIVE_HELD_BY_ITS_ROW", HOUR);
     let theirs = task(IDS, &launch, "NATIVE_TABLETS_TASK", HOUR);
-    enqueue_direct(&mut phone, &mut r, &mine);
-    enqueue_direct(&mut tablet, &mut r, &theirs);
+    enqueue_by_channel(&mut phone, &mut r, &mine);
+    enqueue_by_channel(&mut tablet, &mut r, &theirs);
     wait_stored(&rig, &mine["task_id"], "blocked", MAILBOX_WAIT);
     in_turn(&rig, &theirs["task_id"], "NATIVE_TABLETS_TASK");
     complete_turn(&rig, &theirs["task_id"]);
@@ -1470,7 +1462,7 @@ fn an_announced_native_mailbox_holds_a_caught_up_native_by_its_own_rows_only() {
 /// §3.5 with `rollback` (owner decision 2026-12-15): while the phone's
 /// task runs (another of its tasks queued behind it), the phone puts an
 /// `interrupt` with `rollback`. The host admits it by `work_interrupt`'s
-/// own path: the rollback task (the phone's, through `direct`, its
+/// own path: the rollback task (the phone's, its
 /// admission naming the interrupt's object) and its durable stop intent
 /// stored with the row's removal, then one Esc. The stopped turn ends
 /// (`failed`, `turn interrupted`); the rollback task runs next on the same
@@ -1490,9 +1482,9 @@ fn an_interrupt_with_rollback_by_mail_stops_the_turn_and_the_rollback_runs_next(
     let running = task(IDS, &launch, "NATIVE_TO_ROLL_BACK", HOUR);
     let behind = task(IDS, &launch, "NATIVE_QUEUED_BEHIND", HOUR);
     let tid = &running["task_id"];
-    enqueue_direct(&mut phone, &mut r, &running);
+    enqueue_by_channel(&mut phone, &mut r, &running);
     in_turn(&rig, tid, "NATIVE_TO_ROLL_BACK");
-    enqueue_direct(&mut phone, &mut r, &behind);
+    enqueue_by_channel(&mut phone, &mut r, &behind);
     wait_stored(&rig, &behind["task_id"], "blocked", BEHIND);
     let rb = json!(uuid());
     let object = Phone::new(PHONE).interrupt(
@@ -1507,14 +1499,14 @@ fn an_interrupt_with_rollback_by_mail_stops_the_turn_and_the_rollback_runs_next(
     assert_eq!(
         (
             &rollback["principal"],
-            &rollback["route_id"],
+            &rollback["route"],
             &rollback["rollback_of"]["task_id"],
             &rollback["task"]["target"],
             &rollback["delegated"]["mailbox"]["object_id"],
         ),
         (
             &json!(format!("member:{PHONE}")),
-            &json!("direct"),
+            &Value::Null,
             tid,
             &running["target"],
             &json!(object_id(&object)),
@@ -1564,7 +1556,7 @@ fn a_plain_interrupt_put_while_the_host_is_down_stops_the_running_turn_once() {
         let mut phone = rig.dev(&mut r, PHONE);
         let launch = phone.session(&mut r, &rig);
         let running = task(IDS, &launch, "NATIVE_STOPPED_ACROSS", HOUR);
-        enqueue_direct(&mut phone, &mut r, &running);
+        enqueue_by_channel(&mut phone, &mut r, &running);
         running
     };
     let tid = &running["task_id"];
@@ -2012,7 +2004,7 @@ fn a_kill_after_a_mailbox_rollback_is_admitted_stops_the_turn_once() {
         let mut phone = rig.dev(&mut r, PHONE);
         let launch = phone.session(&mut r, &rig);
         let running = task(IDS, &launch, "NATIVE_CRASH_ROLLBACK", HOUR);
-        enqueue_direct(&mut phone, &mut r, &running);
+        enqueue_by_channel(&mut phone, &mut r, &running);
         (launch, running)
     };
     let _ = launch;
@@ -2083,13 +2075,13 @@ fn forged_misrouted_and_unauthorized_objects_get_no_record() {
     let unknown_key_task = made("NATIVE_UNKNOWN_KEY");
     let stranger_task = made("NATIVE_STRANGER");
     let viewer_task = made("NATIVE_VIEWER");
-    let plain = |t: &Value| support::phone::task_plain(list, HOST, "direct", 1, t);
+    let plain = |t: &Value| support::phone::task_plain(list, HOST, t);
     let expires = |t: &Value| t["expires_at"].as_u64().unwrap();
     let forged = phone.forged(list, HOST, &plain(&forged_task), expires(&forged_task));
     let misrouted = phone.for_other_host(
         list,
         OTHER_HOST,
-        &support::phone::task_plain(list, OTHER_HOST, "direct", 1, &misrouted_task),
+        &support::phone::task_plain(list, OTHER_HOST, &misrouted_task),
         expires(&misrouted_task),
     );
     let unknown_key = phone.to_unknown_key(

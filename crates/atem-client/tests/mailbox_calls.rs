@@ -618,8 +618,6 @@ fn native_task(keys: &Keys, from: &str, to: (&str, u64), id: &str, seal: &str) -
             attachments: vec![],
         },
         host,
-        route_id: "direct".into(),
-        route_revision: 1,
     };
     seal_native_envelope_with_ikm(
         &keys.provider,

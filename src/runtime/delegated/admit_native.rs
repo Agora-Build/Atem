@@ -29,8 +29,8 @@
 //! - **A `task`**, in `work_enqueue`'s order (§3.3), on the committed
 //!   device list and the delegated clock's `D`:
 //!   1. **Duplicate:** a record of its `task_id` with the same principal and
-//!      digest (over `host`, `route_id`, `route_revision`, `task`, as
-//!      `work_enqueue` digests its request) is nothing more, whichever
+//!      digest (over `host` and `task`, as `work_enqueue` digests its
+//!      request) is nothing more, whichever
 //!      transport brought the first (§1.6, §3.8); another is
 //!      `request_id_reused`: a refusal row and a runtime.log line, no
 //!      record.
@@ -39,18 +39,14 @@
 //!      record, before any record (security review M1).
 //!   3. **The deadline** (the envelope's `expires_at`) past on `D`, not
 //!      under a clock anchor: a closed record, `expired`.
-//!   4. **The route:** `direct` for a native holding `control`, or a
-//!      configured route consenting to it, at the revision named (the
-//!      channel's own check, `task_route_admits`): else closed, `not
-//!      admitted: route changed`.
-//!   5. **The target:** registered at the task's `process_gen` and
-//!      `running`, its project known, matching the route
-//!      (`task_session_matches`): else closed, `not admitted: target session
+//!   4. **The target:** registered at the task's `process_gen` and
+//!      `running`, one its sender may send a task to (the channel's own
+//!      check, `may_send_task`): else closed, `not admitted: target session
 //!      ended`; its project still being read, the row waits.
-//!   6. **Capacity:** the unresolved outcomes (`unresolved_capacity`), then
+//!   5. **Capacity:** the unresolved outcomes (`unresolved_capacity`), then
 //!      the store's room (`Store::work_room`): closed, with the limit's
 //!      text.
-//!   7. **The record:** a delegated task with `Admission::for_native` and
+//!   6. **The record:** a delegated task with `Admission::for_native` and
 //!      the mailbox provenance, `queued`; its early stops in the same
 //!      transaction.
 //!
@@ -164,7 +160,7 @@ enum Decision {
     Refused { reason: String, why: String },
     /// A closed record (§3.4).
     Closed(WorkRecord),
-    /// The task admitted (§3.3 step 7).
+    /// The task admitted (§3.3 step 6).
     Task(WorkRecord),
     /// A stop of a task not here yet: kept as an early stop, or held.
     Early { task_id: String, kind: &'static str },
@@ -189,7 +185,7 @@ struct After {
     line: Option<String>,
 }
 
-/// §3.5 step 5's answer about a task's target session.
+/// §3.3 step 4's answer about a task's target session.
 enum Target {
     Ok,
     Ended,
@@ -197,7 +193,7 @@ enum Target {
     Reading,
 }
 
-/// The mailbox provenance of a task from `row` (§3.3 step 7).
+/// The mailbox provenance of a task from `row` (§3.3 step 6).
 fn provenance(row: &NativeRow) -> MailboxProvenance {
     MailboxProvenance {
         object_id: row.object_id.clone(),
@@ -433,12 +429,9 @@ impl HostBridge {
         };
         match object {
             RowObject::Closed(closed) => self.closed_decision(row, at, &closed),
-            RowObject::Plain(NativePlain::Task {
-                host,
-                route_id,
-                route_revision,
-                task,
-            }) => self.task_decision(row, at, &host, &route_id, route_revision, task, cx),
+            RowObject::Plain(NativePlain::Task { host, task }) => {
+                self.task_decision(row, at, &host, task, cx)
+            }
             RowObject::Plain(plain) => self.stop_decision(row, at, &plain, cx),
         }
     }
@@ -473,14 +466,11 @@ impl HostBridge {
     }
 
     /// A `task` (§3.3, in its order).
-    #[allow(clippy::too_many_arguments)]
     fn task_decision(
         &self,
         row: &NativeRow,
         at: &NativeAt,
         host: &HostTarget,
-        route_id: &str,
-        route_revision: u64,
         mut task: hw::WorkTask,
         cx: &mut Cx,
     ) -> anyhow::Result<Decision> {
@@ -492,12 +482,7 @@ impl HostBridge {
         let principal = format!("member:{}", row.device_id);
         // `work_enqueue`'s digest of the same request (§1.6): a channel's
         // copy and this one are one task.
-        let digest = hw::digest(&serde_json::to_vec(&(
-            host,
-            route_id,
-            route_revision,
-            &task,
-        ))?);
+        let digest = hw::digest(&serde_json::to_vec(&(host, &task))?);
         // 1. Duplicate.
         if let Some(old) = store.work(&task.task_id)? {
             return Ok(if old.principal == principal && old.digest == digest {
@@ -514,45 +499,24 @@ impl HostBridge {
         // The record's deadline is the envelope's (equal to the task's: a
         // task naming another is `plaintext_mismatch`).
         task.expires_at = row.expires_at;
-        let route = self
-            .work
-            .config
-            .task_route(route_id)
-            .filter(|route| route.revision() == route_revision);
-        let profile = route
-            .map(|route| (route.profile_id().to_owned(), route.profile_revision()))
-            .unwrap_or_default();
         let closed = |state: WorkState, detail: &str| -> anyhow::Result<Decision> {
-            let record = self.closed_record(
-                &a,
-                row,
-                at,
-                (route_id, route_revision, profile.clone()),
-                digest.clone(),
-                task.clone(),
-                state,
-                detail,
-            )?;
+            let record =
+                self.closed_record(&a, row, at, digest.clone(), task.clone(), state, detail)?;
             Ok(Decision::Closed(record))
         };
         // 3. The deadline on `D` (not judged under a clock anchor).
         if row.expires_at <= at.now_d && !at.anchored {
             return closed(WorkState::Expired, details::EXPIRED_BEFORE_TAKEN);
         }
-        // 4. The route: `direct`, or a configured route naming the native,
-        // at the revision named.
-        let Some(route) = route.filter(|route| task_route_admits(*route, &a)) else {
-            return closed(WorkState::Failed, details::NOT_ADMITTED_ROUTE_CHANGED);
-        };
-        // 5. The target.
-        match self.native_target(&task, route, cx.sessions) {
+        // 4. The target.
+        match self.native_target(&a, &task, cx.sessions) {
             Target::Ok => {}
             Target::Reading => return Ok(Decision::Waits),
             Target::Ended => {
                 return closed(WorkState::Failed, details::NOT_ADMITTED_TARGET_ENDED);
             }
         }
-        // 6. Capacity: the unresolved outcomes, then the other limits.
+        // 5. Capacity: the unresolved outcomes, then the other limits.
         if let Err(refused) = self.unresolved_capacity(&a) {
             if refused.detail.as_deref() == Some(details::TOO_MANY_UNRESOLVED_OUTCOMES) {
                 return closed(WorkState::Failed, details::NOT_ADMITTED_UNRESOLVED);
@@ -562,17 +526,11 @@ impl HostBridge {
         if !store.work_room()? {
             return closed(WorkState::Failed, details::NOT_ADMITTED_AT_CAPACITY);
         }
-        // 7. The record: a delegated task, its admission and provenance.
-        let mut record = self.new_work_record(&a, route_id, route_revision, route, digest, &task);
+        // 6. The record: a delegated task, its admission and provenance.
+        let mut record = self.new_work_record(&a, digest, &task);
         record.delegated = Some(
-            Admission::for_native(
-                &at.list,
-                &row.device_id,
-                route_id,
-                route_revision,
-                provenance(row),
-            )
-            .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?,
+            Admission::for_native(&at.list, &row.device_id, provenance(row))
+                .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?,
         );
         Ok(Decision::Task(record))
     }
@@ -625,7 +583,6 @@ impl HostBridge {
             &a,
             row,
             at,
-            ("", 0, (String::new(), 0)),
             digest,
             task,
             WorkState::Failed,
@@ -635,9 +592,7 @@ impl HostBridge {
     }
 
     /// A closed record (§3.4) of `a`'s task `task` (its deadline the
-    /// envelope's), through `route` (`(route id, revision, (profile id,
-    /// revision))`, as named; no profile when the route doesn't admit it),
-    /// settled `state` with `detail`, delegated with its admission and
+    /// envelope's), settled `state` with `detail`, delegated with its admission and
     /// provenance, so its sender's `work_query` finds it.
     #[allow(clippy::too_many_arguments)]
     fn closed_record(
@@ -645,29 +600,18 @@ impl HostBridge {
         a: &Sender,
         row: &NativeRow,
         at: &NativeAt,
-        route: (&str, u64, (String, u64)),
         digest: String,
         task: hw::WorkTask,
         state: WorkState,
         detail: &str,
     ) -> anyhow::Result<WorkRecord> {
-        let (route_id, route_revision, (profile_id, profile_revision)) = route;
-        let admission = Admission::for_native(
-            &at.list,
-            &row.device_id,
-            route_id,
-            route_revision,
-            provenance(row),
-        )
-        .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?;
+        let admission = Admission::for_native(&at.list, &row.device_id, provenance(row))
+            .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?;
         Ok(WorkRecord {
             principal: a.name(),
             attachment_owner: attachment_owner(a),
             control_gen: self.host.control_gen(&a.name()),
-            route_id: route_id.to_owned(),
-            route_revision,
-            profile_id,
-            profile_revision,
+            route: None,
             project: self.session_task_project(&task.target.session_id),
             digest,
             status: WorkStatus {
@@ -691,11 +635,11 @@ impl HostBridge {
         })
     }
 
-    /// §3.3 step 5: `task`'s target session, for `route`, among `sessions`.
+    /// §3.3 step 4: the target session of `a`'s `task`, among `sessions`.
     fn native_target(
         &self,
+        a: &Sender,
         task: &hw::WorkTask,
-        route: crate::runtime::host_work::TaskRoute<'_>,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Target {
         let Some(session) = SessionId::parse(&task.target.session_id)
@@ -709,10 +653,14 @@ impl HostBridge {
         {
             return Target::Ended;
         }
-        if self.repos.repo_of(session.id.as_str()).is_none() {
+        let Some(repo) = self.repos.repo_of(session.id.as_str()) else {
             return Target::Reading;
-        }
-        if self.task_session_matches(session, route) {
+        };
+        let project = repo.and_then(recorded_project);
+        let (host, sid) = (&task.target.atem_device_id, session.id.as_str());
+        if a.remote()
+            .is_some_and(|a| may_send_task(a, host, sid, project.as_deref()))
+        {
             Target::Ok
         } else {
             Target::Ended
@@ -789,7 +737,7 @@ impl HostBridge {
                 }
                 // Its rollback task's session's project not read yet (after a
                 // restart): it can't be checked now but will be, so the row
-                // waits, uncounted, as a task's does at step 5, never
+                // waits, uncounted, as a task's does at step 4, never
                 // settled for it before the stop's own expiry; settled, it
                 // would lose the stop's Esc too (final review M3).
                 if rollback.is_some()
