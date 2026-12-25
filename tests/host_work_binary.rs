@@ -3477,6 +3477,10 @@ fn message_work_waits_for_drafts_and_fails_once_its_senders_authority_changes() 
         .log
         .narrow_service("svc-work", &ServiceScope::new([HOST]).ops(["view"]), None);
     owner.carry(&mut r, narrow);
+    // Checked under the narrowed grant before the next entry comes.
+    let (failed, narrowed) = ("failed", "sender's authorization narrowed");
+    let tid = &message["recipients"][0]["recipient_id"];
+    wait_stored(&rig, tid, failed, narrowed);
     let grant = rig.log.set_service(
         "svc-work",
         &ServiceScope::new([HOST]).ops(["launch", "message", "notify", "prompt", "view"]),
@@ -3484,12 +3488,10 @@ fn message_work_waits_for_drafts_and_fails_once_its_senders_authority_changes() 
     );
     owner.carry(&mut r, grant);
     let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    within("message work failed, not revived by the regrant", || {
-        let status = message_status(&mut service, &mut r, &message);
-        status["recipients"][0]["delivery"]["work"]["state"] == "failed"
-            && status["recipients"][0]["delivery"]["work"]["detail"]
-                == "sender's authorization narrowed"
-    });
+    let status = message_status(&mut service, &mut r, &message);
+    let work = &status["recipients"][0]["delivery"]["work"];
+    assert_eq!(work["state"], failed, "not revived by the regrant: {work}");
+    assert_eq!(work["detail"], narrowed);
     assert!(
         !std::fs::read_to_string(rig.fake.join("input"))
             .unwrap_or_default()
