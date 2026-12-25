@@ -222,7 +222,9 @@ fn retire_previous_refuses_mail_in_flight_to_the_old_key() {
 /// On the delegated clock: the wall clock set back keeps the window
 /// running (`D` never goes back), and a sleep counts (the boot-time
 /// counter): the old key goes when `D` reaches the stamp's `D` + 24 h,
-/// whatever the wall clock reads.
+/// whatever the wall clock reads. Each pass stamps the clock's record, as
+/// passes a second apart do, so `D` may follow the wall clock down by 500 ppm
+/// of the boot time passed: 1.8 s an hour, 43.2 s in 24 h.
 #[test]
 fn the_window_runs_on_the_delegated_clock_through_sleep_and_a_clock_set_back() {
     local_test(async |root| {
@@ -238,13 +240,14 @@ fn the_window_runs_on_the_delegated_clock_through_sleep_and_a_clock_set_back() {
         rig.bridge.host_key_pass();
         assert_eq!(hk_file(&rig)["previous"]["applied_d_ms"], d0);
         let accepted = |rig: &mut LocalRig| {
+            rig.bridge.work.clock_due = Instant::now();
             rig.bridge.clock_pass();
             rig.bridge.take_reading();
             let (_, receiver, _) = rig.bridge.mail_receiver().unwrap();
             receiver.recipient.keys.len()
         };
         // The wall clock set back 10 h, an hour of boot time on: `D` keeps
-        // going (an hour on), the window is open.
+        // going (an hour on, less the 1.8 s), the window is open.
         {
             let mut r = os.0.lock().unwrap();
             r.wall_ms -= 10 * HOUR;
@@ -252,7 +255,7 @@ fn the_window_runs_on_the_delegated_clock_through_sleep_and_a_clock_set_back() {
         }
         assert_eq!(accepted(&mut rig), 2);
         let d = rig.bridge.start_view().now_d_ms.unwrap();
-        assert!(d >= d0 + HOUR, "D never goes back: {d} vs {d0}");
+        assert!(d >= d0 + HOUR - 1_800, "D never goes back: {d} vs {d0}");
         // A sleep of 22 h 59 min (boot time and wall clock): still open.
         {
             let mut r = os.0.lock().unwrap();
@@ -260,8 +263,8 @@ fn the_window_runs_on_the_delegated_clock_through_sleep_and_a_clock_set_back() {
             r.boot_ns += (22 * HOUR + 59 * 60_000) * 1_000_000;
         }
         assert_eq!(accepted(&mut rig), 2);
-        // Another minute: 24 h of `D` since the application.
-        os.pass(60_000);
+        // Two more minutes: 24 h of `D` since the application.
+        os.pass(120_000);
         assert_eq!(accepted(&mut rig), 1);
         assert!(hk_file(&rig).get("previous").is_none());
         let mut position = 0;
