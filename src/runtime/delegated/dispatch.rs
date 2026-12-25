@@ -165,13 +165,16 @@ impl HostBridge {
         };
         // Condition 1, no earlier task of its session holds it (one that is
         // gone, none holds), then condition 6.
-        let blocker = self.delegated_session_blocker(r, cx);
+        let blocker = match self.delegated_session_blocker(r, cx) {
+            Some(Reason::NoAgentRunning) => Some(Reason::NoAgentRunning),
+            _ if occupied.contains(&sid) => Some(Reason::AgentWorking),
+            blocker => blocker,
+        };
         if let Some(reason) = held {
-            let busy = || occupied.contains(&sid).then_some(Reason::AgentWorking);
-            return self.give(r, before_the_host(reason, || blocker.or_else(busy)));
+            return self.give(r, before_the_host(reason, || blocker));
         }
-        if blocker != Some(Reason::NoAgentRunning) && !occupied.insert(sid.clone()) {
-            return self.give(r, Reason::AgentWorking);
+        if blocker != Some(Reason::NoAgentRunning) {
+            occupied.insert(sid.clone());
         }
         if let Some(reason) = blocker {
             return self.give(r, reason);
@@ -506,6 +509,11 @@ impl HostBridge {
         if !s.chat_v1 {
             return Some(Reason::AgentNotReady);
         }
+        // Another item's prompt is on its way in: its turn isn't known yet.
+        let holder = self.host.lease_holder(sid);
+        if holder.is_some() && holder == self.host_work_attachment() {
+            return Some(Reason::AgentWorking);
+        }
         match s.chat.status().state {
             ChatState::Ready => {}
             ChatState::Working | ChatState::Waiting => return Some(Reason::AgentWorking),
@@ -519,7 +527,7 @@ impl HostBridge {
         let held = s.chat.has_unsent_input(s.draft_count())
             || super::super::prompt_block(s).is_some()
             || self.host.prompt_block(sid).is_some()
-            || self.host.lease_holder(sid).is_some();
+            || holder.is_some();
         held.then_some(Reason::AgentNotReady)
     }
 }

@@ -957,11 +957,14 @@ fn a_row_a_store_fault_keeps_undecided_holds_only_its_own_senders_starts() {
             .await;
         assert_eq!(ad_inbox_rows(&rig), 1, "undecided");
         assert!(!rig.bridge.work.admit_failures.is_empty(), "tried, failed");
-        assert_eq!(said(&rig, &b_task), "delivered (host not ready)");
+        // Passed over: the agent has C's now, from the moment its prompt
+        // goes in to its turn's end, one step each way.
+        waits(&mut rig, &b_task, "agent working").await;
+        assert_eq!(stored(&rig, &b_task).n, 3);
         complete(&mut rig, &c_task).await;
-        passes(&mut rig, 3);
+        waits(&mut rig, &b_task, "host not ready").await;
+        assert_eq!(stored(&rig, &b_task).n, 4);
         assert_eq!(ad_inbox_rows(&rig), 1);
-        assert_eq!(said(&rig, &b_task), "delivered (host not ready)");
         assert!(!input(&rig).contains("AD_F_B"));
         ad_fault_ends(&rig);
         rig.until(|r| input(r).contains("AD_F_B")).await;
@@ -1012,7 +1015,7 @@ fn an_undecided_inbox_row_holds_its_sender_across_a_restart() {
         rig.until_within(Duration::from_secs(20), |r| input(r).contains("AD_R_C"))
             .await;
         assert!(!input(&rig).contains("AD_R_B"));
-        assert_eq!(said(&rig, &b_task), "delivered (host not ready)");
+        waits(&mut rig, &b_task, "agent working").await;
         ad_fault_ends(&rig);
         complete(&mut rig, &c_task).await;
         rig.until(|r| input(r).contains("AD_R_B")).await;
