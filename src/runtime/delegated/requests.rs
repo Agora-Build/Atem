@@ -10,7 +10,7 @@ use super::*;
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::authority::{Caller, Grounds, Refused, interaction};
 use crate::runtime::delegated::resolve::{ResolveRefusal, resolve};
-use crate::runtime::delegated::start::Event;
+use crate::runtime::delegated::start::{Event, StartTask};
 use crate::session_protocol::host::{Immutable, Withdrawal};
 use crate::session_protocol::wire::ReceiptState;
 
@@ -86,8 +86,8 @@ impl HostBridge {
             .unwrap_or_default();
         let now_d = self.start_view().now_d_ms.unwrap_or(0);
         let host_id = self.host.context().atem_device_id.clone();
-        let session = r.session_id();
-        let project = self.task_project(r);
+        let task = StartTask::of(r);
+        let (session, project) = task.reaches(&self.projects());
         rule(
             &authority.name(),
             authority.key.as_bytes(),

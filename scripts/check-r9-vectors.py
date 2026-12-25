@@ -11631,7 +11631,7 @@ ITEM_FEATURES = {
 # A `work_interrupt` with `rollback` goes only to a host listing this too
 # (host-work-v1 §11.2).
 ITEM_ROLLBACK_FEATURE = "host.interrupt_rollback"
-MAX_ITEM_SESSIONS = 32  # the agents one message reaches (host-work-v1 §5)
+MAX_ITEM_SESSIONS = 32  # the agents one message reaches (messages-and-tasks.md §3)
 MAX_ACTIVITY_ENTRIES = 64
 MAX_ITEM_ADDRESS_BYTES = 32 + 1 + 128 + 1 + 256 + 1 + 16
 

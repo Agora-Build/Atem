@@ -874,12 +874,13 @@ the task is next looked at: the live sessions that belong to the project,
 narrowed by `repo` and `session`, never the session that sent the task. With
 one, the task runs on it: the choice is recorded once, with the session's
 `process_gen`, and kept. With several, the task ends `cancelled`, `several
-agents match: <session ids>`. With none, it waits `blocked`, `no agent
-running`, until it expires, and holds no other task.
+agents match: <session ids>`, at once, also while a reason of §11.6 would
+make it wait. With none, it waits `blocked`, `no agent running`, until it
+expires, and holds no other task.
 
 The host checks, in order: an existing `task_id` (the same principal and the
 same digest over host and task return the status while the caller may still
-send to the session, else `forbidden`; anything else is
+send there, else `forbidden`; anything else is
 `request_id_reused`); permission and target (`forbidden`, §2 "Work"); the
 expiry (`invalid_request`; a browser grant's task expires no later than its
 grant); storage (`busy` at a capacity limit or on a storage failure). The
@@ -1070,8 +1071,8 @@ Each names a task of the caller's own; the owner's `work_query` and
 `reply_query` (a native member holding `control` at the head) read any
 sender's. The sender is the principal and key that enqueued the task, with
 its current authority: still on the device list under that key, not
-revoked, its grant unexpired and covering the task's session with `notify`
-and `prompt` (§2). A renewed grant is the same sender's. Anything else is `forbidden`; a service is `busy` while the
+revoked, its grant unexpired and covering the task with `notify` and
+`prompt` (§2): its agent's session, or its address while it has no agent. A renewed grant is the same sender's. Anything else is `forbidden`; a service is `busy` while the
 host's control state doesn't read (§11.1). An `outcome_unknown` task is
 reconciled from its receipt first, and written only when that changed it.
 
@@ -1817,7 +1818,8 @@ which a revoke or hold wouldn't stop. (**Atem's reading**, step 4.) A
 sender's request about its own task (§4, "Query, cancel") is
 `forbidden` once its current grant no longer covers the task; a grant with
 `projects` covers the tasks of sessions that belong to one of them
-([../projects.md](../projects.md) §4, §7).
+([../projects.md](../projects.md) §4, §7), and while a task has no agent, one
+whose address names one of them.
 
 **The effects on tasks, as built in step 4 (Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470),
 except the last item, `host.delegated` off, which that answer doesn't
@@ -5723,7 +5725,8 @@ choice, a Station that answers otherwise doesn't match the vectors):
     `result not delivered: no project with messaging holds both hosts`,
     `sender gone; reply kept, not delivered`, or `reply kept, not
     delivered:` `its return grant expired` or
-    `its task ended`. A delivery queued but not started is cancelled when
+    `its task ended`. One to the owner's terminal is always kept, and says
+    nothing: `atem message status` is where it is read. A delivery queued but not started is cancelled when
     that stops holding (`not delivered: <why>`), the reply kept. A delivery
     task that ends settles its row: `delivered` once its turn completed;
     else kept, `not delivered: <the task's detail>` (expired unstarted,
@@ -7302,7 +7305,8 @@ rules into each host sender's task, and the start check asks them again.
   whose turn may run gets an interrupt intent (reason `revoke`, the
   revocation the entry's `seq` in decimal). A newer
   `add_host` does nothing. Tasks awaiting their result or of unknown
-  outcome are kept.
+  outcome are kept. A task this host sent to an address on itself follows
+  the same project entries, the rule asked of this host alone.
 - **Crash safety.** Host-work keeps its own applied device-list `seq` in
   `host-work.sqlite`, naming its list's genesis, and writes the effects of
   every entry after it with the new `seq` in one transaction, in its own

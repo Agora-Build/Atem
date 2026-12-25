@@ -18,7 +18,8 @@
 //!   the entry and interrupts its running ones (an interrupt intent each).
 //!   For a host sender: its `remove_host`, and a `project_set` or
 //!   `project_remove` after which it or this host left the project, the
-//!   project is gone or its `messaging` is off. For a browser grant: its
+//!   project is gone or its `messaging` is off; for a task this host sent to
+//!   an address on itself, the same project entries. For a browser grant: its
 //!   issuer's `remove`, or a `set_roles` without `control`. Each entry is
 //!   judged on the list as of that entry, so a later one revives nothing.
 //!   They are written in one transaction with host-work's own applied
@@ -259,6 +260,9 @@ pub fn list_effects(
 ///   under the task's project ([`host_sender_permits`], `Narrowed`). A newer `add_host` (a new key)
 ///   changes nothing. This host's own removal is the device list's (every
 ///   principal fenced, a new identity's store).
+/// - `local`'s, sent to an address: a project entry after which that project
+///   has no messaging here ([`messages`], `Narrowed`), as its start check
+///   asks.
 /// - A browser grant: its issuer's `remove`, or its `set_roles` without
 ///   `control` (`Removed`).
 /// - A member's own task: nothing here. The start check stops it on the
@@ -278,6 +282,10 @@ fn ended(
         (DelegatedSender::Host { host_id, epoch }, _) if adm.device_list_seq < seq => {
             let project = r.target_project().unwrap_or_default();
             host_sender_permits(then?, this_host, host_id, project, Some(*epoch)).err()
+        }
+        (DelegatedSender::Local, _) if adm.device_list_seq < seq => {
+            let project = r.target_project()?;
+            (!messages(then?, project, this_host, this_host)).then_some(Event::Narrowed)
         }
         (DelegatedSender::Browser { issuer, .. }, Action::Remove { device_id }) => {
             (issuer == device_id && adm.device_list_seq < seq).then_some(Event::Removed)

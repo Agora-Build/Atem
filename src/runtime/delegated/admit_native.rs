@@ -493,8 +493,12 @@ impl HostBridge {
         if row.expires_at <= at.now_d && !at.anchored {
             return closed(WorkState::Expired, details::EXPIRED_BEFORE_TAKEN);
         }
+        // The record it becomes, its admission with the object it came in.
+        let admission = Admission::for_native(&at.list, &row.device_id, provenance(row))
+            .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?;
+        let record = self.new_work_record(&a, admission, digest.clone(), &task);
         // 4. The target.
-        match self.native_target(&a, &task, cx.sessions) {
+        match self.native_target(&a, &record, cx.sessions) {
             Target::Ok => {}
             Target::Reading => return Ok(Decision::Waits),
             Target::Ended => {
@@ -511,12 +515,8 @@ impl HostBridge {
         if !store.work_room()? {
             return closed(WorkState::Failed, details::NOT_ADMITTED_AT_CAPACITY);
         }
-        // 6. The record, its admission with the object it came in.
-        let admission = Admission::for_native(&at.list, &row.device_id, provenance(row))
-            .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?;
-        Ok(Decision::Task(
-            self.new_work_record(&a, admission, digest, &task),
-        ))
+        // 6. The record.
+        Ok(Decision::Task(record))
     }
 
     /// A refused task's `closed` row (§3.4): after its dedup and the
@@ -577,7 +577,8 @@ impl HostBridge {
 
     /// A closed record (§3.4) of `a`'s task `task` (its deadline the
     /// envelope's), settled `state` with `detail`, with its admission and
-    /// provenance, so its sender's `work_query` finds it.
+    /// provenance, so its sender's `work_query` finds it. It reached no agent
+    /// and has none.
     #[allow(clippy::too_many_arguments)]
     fn closed_record(
         &self,
@@ -592,49 +593,35 @@ impl HostBridge {
         let admission = Admission::for_native(&at.list, &row.device_id, provenance(row))
             .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?;
         let mut record = self.new_work_record(a, admission, digest, &task);
+        (record.agent, record.project, record.named) = (None, String::new(), None);
         record.status.state = state;
         record.status.detail = detail.to_owned();
         Ok(record)
     }
 
-    /// §3.3 step 4: the target of `a`'s `task`, a session among `sessions` or
-    /// an address on this host.
+    /// §3.3 step 4: the target of `a`'s task `record`, a session among
+    /// `sessions` or an address on this host.
     fn native_target(
         &self,
         a: &Sender,
-        task: &hw::WorkTask,
+        record: &WorkRecord,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Target {
-        let host = self.work_host();
-        let (sid, project) = match task.target.aim() {
-            Aim::Session {
-                session_id,
-                process_gen,
-            } => {
-                let running = SessionId::parse(session_id)
-                    .and_then(|id| sessions.get(&id))
-                    .is_some_and(|s| {
-                        s.process_gen == *process_gen
-                            && s.state == crate::runtime::broker::SessionState::Running
-                    });
-                if !running {
-                    return Target::Ended;
-                }
-                if self.repos.repo_of(session_id).is_none() {
-                    return Target::Reading;
-                }
-                (session_id.as_str(), self.project_of(session_id))
+        if let Some(agent) = &record.agent {
+            let running = SessionId::parse(&agent.session_id)
+                .and_then(|id| sessions.get(&id))
+                .is_some_and(|s| {
+                    s.process_gen == agent.process_gen
+                        && s.state == crate::runtime::broker::SessionState::Running
+                });
+            if !running {
+                return Target::Ended;
             }
-            Aim::Project {
-                project_id,
-                session,
-                ..
-            } => (session.as_deref().unwrap_or(""), Some(project_id.clone())),
-        };
-        if task.target.host() == &host
-            && a.remote()
-                .is_some_and(|a| may_send_task(a, &host.atem_device_id, sid, project.as_deref()))
-        {
+            if self.repos.repo_of(&agent.session_id).is_none() {
+                return Target::Reading;
+            }
+        }
+        if self.task_in_scope(record, a) {
             Target::Ok
         } else {
             Target::Ended

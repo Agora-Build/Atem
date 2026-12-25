@@ -195,6 +195,72 @@ fn applied(rig: &LocalRig) -> u64 {
     host_senders::applied_seq(&rig.bridge.work.store.as_ref().unwrap().db, &genesis).unwrap()
 }
 
+/// designs/messages-and-tasks.md §3: the agents a task's address leads to are
+/// fixed the first time there are any, also while the start check would make
+/// it wait (its gate closed): with several it ends at once. A sender whose
+/// standing ends the task comes first.
+#[test]
+fn several_agents_end_a_task_that_would_wait() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut s = host_senders_host(&mut rig, root, &os);
+        let phone = s.phone.clone();
+        let one = rig.sid.clone();
+        let other = start_session(&mut rig, root, &root.join("project")).await;
+        for sid in [&one, &other] {
+            rig.joins(sid).await;
+        }
+        rig.bridge.start_view().gates = Gates::default();
+        let send = |rig: &mut LocalRig| {
+            let req = build_enqueue(rig, None, "SEVERAL_AGENTS", start + HOUR);
+            as_phone(rig, &phone, &req).unwrap();
+            enqueued(&req)
+        };
+        let task = send(&mut rig);
+        passes(&mut rig, 1);
+        let mut ids = [one.to_string(), other.to_string()];
+        ids.sort();
+        let several = format!("several agents match: {}", ids.join(", "));
+        assert_eq!(settled(&rig, &task), (WorkState::Cancelled, several));
+        let task = send(&mut rig);
+        let device_id = "dev-phone".into();
+        sign_and_carry(&mut rig, &mut s, ListAction::Remove { device_id });
+        passes(&mut rig, 1);
+        assert_eq!(settled(&rig, &task), outcome(Event::Removed));
+    });
+}
+
+/// designs/messages-and-tasks.md §3: the one agent an address led to is
+/// recorded before its turn may start, and kept by the runtime started again,
+/// with another agent in the project by then.
+#[test]
+fn a_restart_before_the_start_keeps_the_agent() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let s = host_senders_host(&mut rig, root, &os);
+        let one = rig.sid.clone();
+        rig.joins(&one).await;
+        rig.bridge.start_view().gates = Gates::default();
+        let req = build_enqueue(&rig, None, "KEPT_AGENT", start + HOUR);
+        as_phone(&mut rig, &s.phone, &req).unwrap();
+        let task = enqueued(&req);
+        blocked(&mut rig, &task, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        let other = start_session(&mut rig, root, &root.join("project")).await;
+        rig.joins(&other).await;
+        restart(&mut rig, root, &os, false, false);
+        for sid in [&one, &other] {
+            rig.joins(sid).await;
+        }
+        rig.bridge.start_view().gates.open_own_station(ORIGIN);
+        turn_journaled(&mut rig, &task, "KEPT_AGENT").await;
+        assert_eq!(stored_record(&rig, &task).agent, Some(rig.agent()));
+    });
+}
+
 /// designs/projects.md §6: `remove_host` of B, applied while B's tasks are
 /// queued, waiting `accepted` and executing. Host-work's own pass (its
 /// scheduling held, so nothing else acts) cancels the queued one, `sender
@@ -318,6 +384,49 @@ fn leaving_the_project_fails_unstarted_tasks_and_interrupts_running_turns() {
         turn_interrupted(&mut rig, &running).await;
         rig.until(|r| settled(r, &running).0 != WorkState::Submitted)
             .await;
+    });
+}
+
+/// designs/messages-and-tasks.md §10: a task this host sent to an address on
+/// itself follows the rule another host's does, also while it runs. A project
+/// entry that keeps `messaging` on and this host in it changes nothing;
+/// `messaging` off fails the task not started and interrupts the running turn.
+#[test]
+fn messaging_off_stops_this_hosts_own_tasks() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut s = host_senders_host(&mut rig, root, &os);
+        let sid = rig.sid.clone();
+        rig.joins(&sid).await;
+        let [running, queued] = ["OWN_RUNNING", "OWN_QUEUED"].map(|prompt| {
+            let request = crate::runtime::collab::SendRequest {
+                text: prompt.into(),
+                expires_ms: HOUR,
+                ..send_request("build/host")
+            };
+            let sent = rig.bridge.collab_send(None, request, &rig.sessions);
+            sent.unwrap()
+        });
+        turn_journaled(&mut rig, &running, "OWN_RUNNING").await;
+        blocked(&mut rig, &queued, BEHIND).await;
+        hold_host_work(&mut rig);
+        sign_and_carry(&mut rig, &mut s, hs_renamed_without_b());
+        ticks(&mut rig, 1);
+        assert_eq!(settled(&rig, &queued).0, WorkState::Blocked);
+        assert!(intents(&rig, &running).is_empty());
+        sign_and_carry(&mut rig, &mut s, hs_muted());
+        ticks(&mut rig, 1);
+        assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
+        intent_of_entry(&rig, &running, s.log.log.head().seq);
+        rig.bridge.work.scheduled = Instant::now();
+        passes(&mut rig, 2);
+        escs_delivered(&mut rig, 1).await;
+        turn_interrupted(&mut rig, &running).await;
+        rig.until(|r| settled(r, &running).0 == WorkState::Failed)
+            .await;
+        assert_eq!(settled(&rig, &running).1, "turn interrupted");
     });
 }
 

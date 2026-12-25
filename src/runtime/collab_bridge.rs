@@ -1027,6 +1027,9 @@ impl HostBridge {
             Ok(Address::Astation) => bail!("a task goes to an agent, not to {}", request.to),
             Err(why) => bail!("invalid address {}: {why}", request.to),
         };
+        if request.text.trim().is_empty() {
+            bail!("a task needs text");
+        }
         if !(1_000..=hw::MAX_LIFETIME_MS).contains(&request.expires_ms) {
             bail!("expiry must be between 1s and 24h");
         }
@@ -1037,9 +1040,6 @@ impl HostBridge {
             &request.memory,
             &request.vault,
         )?;
-        if request.text.trim().is_empty() && specs.is_empty() {
-            bail!("a task needs text");
-        }
         let origin = from
             .map(|from| {
                 sessions

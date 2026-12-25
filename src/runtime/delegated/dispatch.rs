@@ -147,16 +147,15 @@ impl HostBridge {
         };
         let placed = self.place(r, cx.sessions);
         let Some(target) = r.agent.clone() else {
-            // None matches now, or several do; its sender's standing and its
-            // deadline end it all the same.
+            // Its sender's standing and its deadline end it first. Several
+            // agents matching end it at once, also while it would wait: the
+            // set is fixed the first time it isn't empty. With none it waits.
             let checked = may_start(&self.start_view(), &StartTask::of(r), Some(now_d));
-            return match checked.map_err(|event| event.outcome()) {
-                Err((state, detail)) if state.terminal() => self.settle_task(r, state, detail),
-                Err((_, detail)) => self.block(r, detail),
-                Ok(()) => match placed {
-                    Placed::Several(why) => self.settle_task(r, WorkState::Cancelled, &why),
-                    _ => self.block(r, NO_AGENT_RUNNING),
-                },
+            return match (checked.map_err(|event| event.outcome()), placed) {
+                (Err((state, detail)), _) if state.terminal() => self.settle_task(r, state, detail),
+                (_, Placed::Several(why)) => self.settle_task(r, WorkState::Cancelled, &why),
+                (Err((_, detail)), _) => self.block(r, detail),
+                (Ok(()), _) => self.block(r, NO_AGENT_RUNNING),
             };
         };
         let sid = target.session_id.clone();

@@ -533,6 +533,7 @@ fn an_a_target_session_that_ended_closes_the_task() {
         );
         assert_eq!(settled(&rig, unknown.task_id()), ended);
         assert_eq!(settled(&rig, other_gen.task_id()), ended);
+        assert_eq!(stored_record(&rig, unknown.task_id()).agent, None);
         // The session exited.
         let exited = fresh(&|_| {});
         an_inbox(&rig, &exited, start + HOUR);
@@ -639,6 +640,9 @@ fn an_a_refused_tasks_closed_row_becomes_not_admitted() {
         assert!(r.task.prompt.is_empty() && r.task.context.is_empty());
         assert_eq!(r.principal, PHONE);
         assert_eq!(r.delegated.mailbox.unwrap().object_id, row.id);
+        // It reached no agent: `atem message status` names none.
+        let shown = rig.bridge.collab_status(None, &task).unwrap();
+        assert_eq!((r.agent, shown.session_id), (None, None));
         let read = status(ask(&mut rig, &host.s.phone, Q::Query(&task)));
         assert_eq!(read.detail, details::NOT_ADMITTED_INVALID_TASK);
         // The same refusal again: nothing more.

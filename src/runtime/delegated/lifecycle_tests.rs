@@ -255,6 +255,27 @@ fn bot_task(rig: &mut LocalRig, s: &Senders, prompt: &str, expires_at: u64) -> S
     enqueued(&req)
 }
 
+/// A `work_enqueue` of `prompt` to the project `build` on this host (its
+/// session part `session`), its deadline `expires_at`.
+fn build_enqueue(
+    rig: &LocalRig,
+    session: Option<&str>,
+    prompt: &str,
+    expires_at: u64,
+) -> hw::Request {
+    let aim = Aim::Project {
+        project_id: crate::session_protocol::membership::r9log::project_id(PROJECT),
+        repo: None,
+        session: session.map(String::from),
+    };
+    let mut req = phone_enqueue(rig, prompt);
+    if let hw::Request::Enqueue { task, .. } = &mut req {
+        task.target = Target::new(rig.bridge.work_host(), aim).unwrap();
+        task.expires_at = expires_at;
+    }
+    req
+}
+
 /// The phone enqueues `prompt` with its deadline at `expires_at`.
 fn phone_task(rig: &mut LocalRig, phone: &Authority, prompt: &str, expires_at: u64) -> String {
     let mut req = phone_enqueue(rig, prompt);
@@ -607,6 +628,81 @@ fn narrowing_fails_only_uncovered_unstarted_tasks() {
         assert!(!input(&rig).contains("NARROW_SECOND"));
         assert!(attempts(&rig, &second).is_empty());
     });
+}
+
+/// designs/messages-and-tasks.md §2, §4.2, §10: while a service's task has no
+/// agent, its scope is asked about the address, as at the enqueue: a service
+/// scoped to the project, or to the session the address names, has its task
+/// back for the same enqueue, queries it and its reply, interrupts it (nothing
+/// runs) and cancels it. Once its grant no longer covers the address, each of
+/// these is `forbidden`, and so is a new task there.
+#[test]
+fn a_task_with_no_agent_is_judged_by_its_address() {
+    use atem_client::channel::Principal;
+    const OPS: [&str; 4] = ["interrupt", "notify", "prompt", "view"];
+    const NO_AGENT: &str = "no agent running";
+    for (scope, session) in [
+        (BotScope::Projects, None),
+        (BotScope::Sessions, Some(OTHER_SESSION)),
+    ] {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let start = host_now().wall_ms;
+            let os = ManualOs::at(start);
+            let mut s = delegated_host(&mut rig, root, &os, start + 3 * HOUR, scope, &OPS);
+            let bot = s.bot.clone();
+            let [first, second] = ["NO_AGENT_FIRST", "NO_AGENT_SECOND"].map(|prompt| {
+                let req = build_enqueue(&rig, session, prompt, start + HOUR);
+                let sent = status(ask_req(&mut rig, &bot, &req));
+                assert_eq!(sent.state, WorkState::Queued);
+                req
+            });
+            let task = enqueued(&first);
+            blocked(&mut rig, &task, NO_AGENT).await;
+            let waits = (WorkState::Blocked, NO_AGENT.to_string());
+            let again = status(ask_req(&mut rig, &bot, &first));
+            assert_eq!((again.state, again.detail), waits);
+            let queried = status(ask(&mut rig, &bot, Q::Query(&task)));
+            assert_eq!((queried.state, queried.detail), waits);
+            assert_eq!(
+                ask(&mut rig, &bot, Q::Reply(&task)),
+                Ok(ResultBody::Reply { reply: None })
+            );
+            let interrupted = status(ask(&mut rig, &bot, Q::Interrupt(&task)));
+            assert_eq!(interrupted.state, WorkState::Blocked);
+            let cancelled = status(ask(&mut rig, &bot, Q::Cancel(&task)));
+            assert_eq!(cancelled.state, WorkState::Cancelled);
+            let queried = status(ask(&mut rig, &bot, Q::Query(&task)));
+            assert_eq!(queried.state, WorkState::Cancelled);
+            // Its grant covers the rig's session alone.
+            let scope = ServiceScope::new(["host"])
+                .sessions(Some([rig.sid.as_str()]))
+                .ops(OPS);
+            let out = s.log.set_service("svc-bot", &scope, start + 3 * HOUR);
+            carry(&mut rig, &s.log, out);
+            let bot = resolve(
+                &s.log,
+                Principal::Service {
+                    device_id: "svc-bot".into(),
+                },
+            );
+            let task = enqueued(&second);
+            assert_eq!(settled(&rig, &task), waits);
+            assert_eq!(ask_req(&mut rig, &bot, &second), forbidden());
+            for q in [
+                Q::Query(&task),
+                Q::Reply(&task),
+                Q::Interrupt(&task),
+                Q::Cancel(&task),
+            ] {
+                assert_eq!(ask(&mut rig, &bot, q), forbidden());
+            }
+            let new = build_enqueue(&rig, session, "NO_AGENT_THIRD", start + HOUR);
+            assert_eq!(ask_req(&mut rig, &bot, &new), forbidden());
+            passes(&mut rig, 1);
+            assert_eq!(settled(&rig, &task), outcome(Event::Narrowed));
+        });
+    }
 }
 
 /// VII.A test 8 ("A widening or a pure renewal changes nothing"), design

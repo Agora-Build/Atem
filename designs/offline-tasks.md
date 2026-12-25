@@ -654,7 +654,7 @@ signature covers and the Station saw. Such a refusal hands back only what
 the record needs, `NativeClosed {task_id, workflow_id, expires_at}`: the
 task's ids as read (UUID v4s) and the body's `expires_at`, never the task
 that failed its checks (review of rows 1 and 2, L3; for admission, §8
-row 6). A `plaintext_mismatch` (the task's `host`, target or deadline
+row 6). A closed record names no agent: its task reached none. A `plaintext_mismatch` (the task's `host`, target or deadline
 contradicting the body, or the object's `id` equal to an id the plaintext
 names: the task's, its workflow's, a stop's or a rollback's) carries
 nothing and leaves no record.

@@ -1582,12 +1582,6 @@ impl HostBridge {
         })
     }
 
-    /// The project the session of task `r` belongs to now, by what the
-    /// record keeps of it, which outlives the session.
-    pub(super) fn task_project(&self, r: &super::host_work::WorkRecord) -> Option<String> {
-        self.projects().of(&r.project, r.named.as_deref())
-    }
-
     /// The projects' repos documents (`project_documents`): those held given
     /// to the start check when they change.
     fn documents_pass(&mut self) {

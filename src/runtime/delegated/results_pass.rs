@@ -324,7 +324,8 @@ impl HostBridge {
             .store
             .as_ref()
             .and_then(|store| collab::sent(&store.db, &d.task_id).ok().flatten());
-        // One the owner's terminal sent has no session to deliver into.
+        // One the owner's terminal sent has no session to deliver into:
+        // kept, and shown with no detail (`collab::view`).
         let origin = sent.and_then(|(sent, ..)| sent.origin);
         let Some(origin) = origin else {
             return Check::Keep(collab_bridge::SENDER_GONE);

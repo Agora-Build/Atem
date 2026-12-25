@@ -975,6 +975,40 @@ fn rb_delivered(rig: &mut LocalRig, id: &str) -> String {
     item.reply.unwrap().detail
 }
 
+/// The answer to a task the owner's terminal sent is read with `atem message
+/// status` and delivered nowhere: nothing is said of a delivery, before the
+/// pass that keeps it and after.
+#[test]
+fn an_answer_to_the_owners_terminal_has_no_detail() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let now = host_now().wall_ms;
+        let os = ManualOs::at(now);
+        let mut host = sp_host(&mut rig, root, &os);
+        let request = crate::runtime::collab::SendRequest {
+            expires_ms: HOUR,
+            ..send_request("build/host-b")
+        };
+        let id = rig
+            .bridge
+            .collab_send(None, request, &rig.sessions)
+            .unwrap();
+        let objects = [
+            rb_from_b(&rig, &host, now, &rb_shows(&id, WorkState::Submitted)),
+            rb_from_b(&rig, &host, now, &rb_reply(&id, "RB_TO_TERMINAL")),
+        ];
+        ad_deliver(&mut rig, &mut host, &objects);
+        rig.bridge.results_drain();
+        for _ in 0..2 {
+            assert_eq!(rb_delivered(&mut rig, &id), "");
+            rig.bridge.remote_deliveries(&rig.sessions);
+        }
+        let item = rig.bridge.collab_status(None, &id).unwrap();
+        assert_eq!(item.reply.unwrap().text, "RB_TO_TERMINAL");
+        assert_eq!(rb_deliveries(&rig), []);
+    });
+}
+
 /// Review M1: a reply waiting for its delivery (queued, or due) is kept
 /// as data once its sender is no longer at the `add_host` generation and
 /// membership epoch its result came under: verified again (a newer

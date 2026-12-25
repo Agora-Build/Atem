@@ -879,10 +879,9 @@ fn a_revoked_senders_requests_are_refused_and_its_attachments_fenced() {
 
 /// Ruling T32b, PR 11 setup review note 2 (I1's remaining paths): while
 /// the control state doesn't read, every request of a service is `busy`
-/// and stores nothing (its revocation and hold can't be checked): a
-/// notice-only `message_publish`, `attachment_put`, `host_profiles`,
-/// `host_launch` and its query too; the phone, a native, is
-/// unaffected.
+/// and stores nothing (its revocation and hold can't be checked):
+/// `attachment_put`, `host_profiles`, `host_launch` and its query too; the
+/// phone, a native, is unaffected.
 #[test]
 fn a_damaged_control_state_answers_every_service_request_busy() {
     local_test(async |root| {

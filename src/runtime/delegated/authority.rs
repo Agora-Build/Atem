@@ -7,9 +7,9 @@
 //!   the host's device list: still a member under that key (a new key is a
 //!   new member, R9.2), no `revoke` record, its grant unexpired, `notify`
 //!   and `prompt` in that grant, and the grant still covering the task's
-//!   target (design I.3.3: "readable within the new grant"; a `projects`
-//!   scope by the project the task's session belongs to,
-//!   designs/projects.md §4). A changed `control_gen` doesn't forbid
+//!   target (design I.3.3: "readable within the new grant"): the session
+//!   its agent is and the project that one belongs to, or what its address
+//!   names while it has no agent (`StartTask::reaches`). A changed `control_gen` doesn't forbid
 //!   anything (a renewal, any `set_roles`; I.4.5). A browser grant is the sender of its own tasks: its
 //!   channel's authority is its grant's, resolved for each request (R9.6),
 //!   and the grant never changes. `local` has no channel: the sending
@@ -98,8 +98,8 @@ pub struct Grounds<'a> {
     /// The time a grant's expiry is compared with: the host's wall clock,
     /// or the delegated clock's `D` when that is later.
     pub now_ms: u64,
-    /// The project the task's session belongs to (designs/projects.md §4;
-    /// none: it belongs to none, and a `projects` scope leaves it out).
+    /// The task's project (`StartTask::reaches`; none: its session belongs to
+    /// none, and a `projects` scope leaves it out).
     pub project: Option<&'a str>,
 }
 

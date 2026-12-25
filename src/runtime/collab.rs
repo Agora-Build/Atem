@@ -635,6 +635,7 @@ pub(super) fn view(
             cancels: vec![],
         });
     }
+    let to_terminal = sender.is_none();
     let (sent, state, detail) = sent.ok_or_else(|| anyhow!("not found: {id}"))?;
     let item = ItemView {
         task_id: sent.task_id,
@@ -649,7 +650,12 @@ pub(super) fn view(
     if item.state != "accepted" {
         return Ok(item);
     }
-    crate::runtime::delegated::results_back::view(&store.db, item, announced)
+    let mut item = crate::runtime::delegated::results_back::view(&store.db, item, announced)?;
+    // An answer to the owner's terminal is delivered nowhere: it is read here.
+    if to_terminal && let Some(reply) = &mut item.reply {
+        reply.detail.clear();
+    }
+    Ok(item)
 }
 
 /// A task's state by its wire name.

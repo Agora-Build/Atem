@@ -210,6 +210,24 @@ impl StartTask {
             list_stop: r.list_stop.map(|stop| stop.event),
         }
     }
+
+    /// The session and the project a sender's scope is asked about
+    /// ([`may_send_task`]; designs/messages-and-tasks.md §2), the same at its
+    /// enqueue, for each request about it and before its start: its agent's
+    /// session and the project that one belongs to; while it has no agent,
+    /// its address's session part (`""` for none) and project.
+    pub fn reaches(&self, projects: &Projects<'_>) -> (&str, Option<String>) {
+        match (&self.agent, &self.address) {
+            (None, Some(to)) => (
+                to.session.as_deref().unwrap_or_default(),
+                Some(to.project_id.clone()),
+            ),
+            (agent, _) => (
+                agent.as_ref().map_or("", |agent| &agent.session_id),
+                projects.of(&self.repo_key, self.named.as_deref()),
+            ),
+        }
+    }
 }
 
 /// The host's own device-list fetch on its Station link, as the
@@ -345,6 +363,15 @@ impl StartView {
         self.live.get(attempt_id)
     }
 
+    /// What it judges a project by.
+    fn projects(&self) -> Projects<'_> {
+        Projects {
+            list: self.list.as_ref().map(|list| &*list.membership),
+            repos: &self.repos,
+            host_id: &self.host_id,
+        }
+    }
+
     /// The event a start refused `attempt_id` for, if one did.
     pub fn refused(&self, attempt_id: &str) -> Option<Event> {
         self.refused.get(attempt_id).copied()
@@ -427,22 +454,15 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
     {
         return Err(Event::Narrowed);
     }
-    let untold = match (sender.authority(view)?, &task.agent, &task.address) {
-        (Some(authority), Some(agent), _) => {
+    let untold = match sender.authority(view)? {
+        Some(authority) => {
+            let (session, project) = task.reaches(&view.projects());
             let (repo_key, named) = (&task.repo_key, task.named.as_deref());
-            project_in_scope(view, repo_key, named, |project| {
-                may_send_task(&authority, &view.host_id, &agent.session_id, project)
+            project_in_scope(view, project, repo_key, named, |project| {
+                may_send_task(&authority, &view.host_id, session, project)
             })?
         }
-        // No agent yet: the grant covers the address.
-        (Some(authority), None, Some(to)) => {
-            let session = to.session.as_deref().unwrap_or_default();
-            if !may_send_task(&authority, &view.host_id, session, Some(&to.project_id)) {
-                return Err(Event::Narrowed);
-            }
-            Ok(())
-        }
-        _ => Ok(()),
+        None => Ok(()),
     };
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Event::Expired);
@@ -607,26 +627,23 @@ fn grant_revoked(view: &StartView, adm: &Admission) -> bool {
         .is_some_and(|(grant_id, revoked)| revoked.contains(grant_id, 0))
 }
 
-/// Condition 3's scope for a session of this host with the recorded repo
-/// key `repo_key` (the task's record's, or the launch's workspace's; `""`
-/// for none), its launch having named `named`: the project it belongs to
-/// (designs/projects.md §4, §7) is `in_scope`, else `Narrowed`. While that
-/// project can't be told (`Projects::untold`), the inner wait,
-/// `EffectsPending`: the caller's last, after its deadline.
+/// Condition 3's scope: `project` (a task's, [`StartTask::reaches`], or the
+/// one a launch's session belongs to, designs/projects.md §4, §7) is
+/// `in_scope`, else `Narrowed`. While the project of a session with the
+/// recorded repo key `repo_key` (`""` for none, or for no session yet), its
+/// launch having named `named`, can't be told (`Projects::untold`), the
+/// inner wait, `EffectsPending`: the caller's last, after its deadline.
 fn project_in_scope(
     view: &StartView,
+    project: Option<String>,
     repo_key: &str,
     named: Option<&str>,
     in_scope: impl Fn(Option<&str>) -> bool,
 ) -> Result<Result<(), Event>, Event> {
-    let projects = Projects {
-        list: view.list.as_ref().map(|list| &*list.membership),
-        repos: &view.repos,
-        host_id: &view.host_id,
-    };
-    if in_scope(projects.of(repo_key, named).as_deref()) {
+    if in_scope(project.as_deref()) {
         Ok(Ok(()))
-    } else if projects
+    } else if view
+        .projects()
         .untold(repo_key, named, |id| in_scope(Some(id)))
         .is_some()
     {
@@ -763,9 +780,13 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
         // Still `launch` with no `sessions` scope, as the device list gives
         // it (as `host_launch` was authorized, §3).
         Some(authority) if !launch.profile.permits(&authority) => return Err(Event::Narrowed),
-        Some(authority) => project_in_scope(view, repo_key, launch.named.as_deref(), |project| {
-            authority.session_in_scope(&view.host_id, "", project)
-        })?,
+        Some(authority) => {
+            let named = launch.named.as_deref();
+            let project = view.projects().of(repo_key, named);
+            project_in_scope(view, project, repo_key, named, |project| {
+                authority.session_in_scope(&view.host_id, "", project)
+            })?
+        }
         None => Ok(()),
     };
     if now_d_ms >= launch.expires_at {

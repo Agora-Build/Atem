@@ -246,7 +246,7 @@ pub enum MessageCommands {
         /// Send a task
         #[arg(long, required = true)]
         task: bool,
-        /// PROJECT[/HOST][/REPO][/SESSION], as `atem message directory` lists them
+        /// PROJECT[/HOST[/REPO[/SESSION]]], as `atem message directory` lists them
         #[arg(long, value_name = "ADDRESS")]
         to: String,
         #[arg(long)]
@@ -2748,6 +2748,8 @@ mod tests {
         ] {
             assert!(send(bad).is_err(), "{bad:?}");
         }
+        let Err(help) = send(&["--help"]) else { panic!("help") };
+        assert!(help.to_string().contains("PROJECT[/HOST[/REPO[/SESSION]]]"), "{help}");
     }
 
     #[test]

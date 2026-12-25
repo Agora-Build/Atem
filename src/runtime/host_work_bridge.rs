@@ -2,7 +2,7 @@
 use super::*;
 use crate::runtime::delegated::authority::Caller;
 use crate::runtime::delegated::feeds::{FeedStore, Feeds, StandingsPublisher};
-use crate::runtime::delegated::start::StartView;
+use crate::runtime::delegated::start::{StartTask, StartView};
 use crate::runtime::delegated::{Admission, details};
 use crate::runtime::host_clock::HostClock;
 use crate::runtime::host_work::{
@@ -1217,38 +1217,32 @@ impl HostBridge {
     /// Whether `a` may send `record`'s new task to its target: a session on
     /// this host at the target's process generation, its launch record read
     /// (so the task records its project), or an address on this host; and
-    /// `a`'s right to send it a task ([`may_send_task`]), an address's by
-    /// the project and the session it names.
+    /// `a`'s right to send it there ([`HostBridge::task_in_scope`]).
     fn work_allowed(
         &self,
         record: &WorkRecord,
         a: &Sender,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> bool {
-        use atem_client::session::items::Aim;
+        let there = record.agent.as_ref().is_none_or(|agent| {
+            SessionId::parse(&agent.session_id)
+                .and_then(|id| sessions.get(&id))
+                .is_some_and(|s| s.process_gen == agent.process_gen)
+                && self.repos.repo_of(&agent.session_id).is_some()
+        });
+        there && self.task_in_scope(record, a)
+    }
+
+    /// Whether `a` may send `record`'s new task where it goes: this host, and
+    /// what its scope covers ([`may_send_task`] of [`StartTask::reaches`]).
+    fn task_in_scope(&self, record: &WorkRecord, a: &Sender) -> bool {
         let host = self.work_host();
-        let (sid, project) = match record.task.target.aim() {
-            Aim::Session {
-                session_id,
-                process_gen,
-            } => {
-                let there = SessionId::parse(session_id)
-                    .and_then(|id| sessions.get(&id))
-                    .is_some_and(|s| s.process_gen == *process_gen);
-                if !there || self.repos.repo_of(session_id).is_none() {
-                    return false;
-                }
-                (session_id.as_str(), self.project_of(session_id))
-            }
-            Aim::Project {
-                project_id,
-                session,
-                ..
-            } => (session.as_deref().unwrap_or(""), Some(project_id.clone())),
-        };
+        let task = StartTask::of(record);
+        let (session, project) = task.reaches(&self.projects());
         record.task.target.host() == &host
-            && a.remote()
-                .is_some_and(|a| may_send_task(a, &host.atem_device_id, sid, project.as_deref()))
+            && a.remote().is_some_and(|a| {
+                may_send_task(a, &host.atem_device_id, session, project.as_deref())
+            })
     }
 
     /// The launch project a task to `sid` is recorded with: its session's
@@ -4576,6 +4570,33 @@ provider = "claude"
                 send(&mut rig, request),
                 Err("the prompt with its context is over 32 KiB".into())
             );
+            assert_eq!(rows(&rig, "outbox"), 0);
+            assert_eq!(rows(&rig, "counters"), 0);
+        });
+    }
+
+    /// A task has a request (designs/messages-and-tasks.md §1): a blank text
+    /// is refused, whatever context goes with it.
+    #[test]
+    fn a_blank_text_is_refused_with_a_context_too() {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let memories = crate::memory::store::Store::open(&root.join("knowledge.db")).unwrap();
+            memories
+                .upsert_memory(&crate::memory::model::Memory {
+                    id: "mem_f00dbabe".into(),
+                    content: "a short one".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            for memory in [vec![], vec!["mem_f00dbabe".to_string()]] {
+                let request = crate::runtime::collab::SendRequest {
+                    text: " \n".into(),
+                    memory,
+                    ..send_request("build/host")
+                };
+                assert_eq!(send(&mut rig, request), Err("a task needs text".into()));
+            }
             assert_eq!(rows(&rig, "outbox"), 0);
             assert_eq!(rows(&rig, "counters"), 0);
         });
