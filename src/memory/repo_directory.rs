@@ -33,7 +33,8 @@
 //!   (`EncryptionContext::learn_names`) and record the mapping.
 //!
 //! An entry that doesn't open or isn't a repo key is skipped, counted for a
-//! log line its caller rate-limits (`damaged_line`); one the relay served in
+//! log line its caller rate-limits (`damaged_line`); one under a listed key
+//! this host doesn't hold stops the read; one the relay served in
 //! plain text, or under a kid the list doesn't name, is never read
 //! (`without_unreadable`). Agents never get its contents: nothing applies or
 //! injects a vault, `atem vault` hides it (`list` unless `--all`; `read` and
@@ -334,7 +335,7 @@ fn open_names(
     let sealed: Vec<(&str, VaultField, &str)> = entries
         .iter()
         .filter(|entry| entry.kind == "content" && entry.content.starts_with("e1."))
-        .map(|entry| (vault_id, VaultField::RepoName, entry.content.as_str()))
+        .map(|entry| (vault_id, VaultField::Entry, entry.content.as_str()))
         .collect();
     let mut names = Vec::new();
     let mut damaged = 0;
@@ -350,6 +351,70 @@ fn open_names(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::crypto::EncryptionMode;
+    use crate::memory::fake_astation::{ASTATION_ID, UnlockedDevice, make_listed};
+    use crate::memory::row_ops::UNAVAILABLE_KID;
+
+    const KID: &str = "0123abcd";
+    const NEXT: &str = "89abcdef";
+    const REPO: &str = "github.com/agora/atem";
+
+    /// A host that holds [`KID`]'s key, current while the account migrates
+    /// to it.
+    fn host(dir: &tempfile::TempDir) -> UnlockedDevice {
+        let mut device = UnlockedDevice::new(dir.path());
+        device.set_key(EncryptionMode::Enabling, KID, [7; 32]);
+        device
+    }
+
+    fn context(device: &UnlockedDevice) -> EncryptionContext {
+        EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
+            .unwrap()
+    }
+
+    fn entry(content: String) -> VaultEntry {
+        VaultEntry {
+            seq: 1,
+            entry_no: 1,
+            version: 1,
+            kind: "content".into(),
+            writer_id: "dev-2".into(),
+            content,
+            created_at: "2026-12-25T00:00:00Z".into(),
+        }
+    }
+
+    /// An entry under a listed key this host doesn't hold stops the read: it
+    /// isn't damaged, and a writer that skipped it would add its name again.
+    #[test]
+    fn an_entry_under_a_key_this_host_lacks_stops_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = host(&dir);
+        make_listed(&device.paths, &device.server.astation, NEXT);
+        let sealed = atem_client::rows::vault::seal_entry(NEXT, &[8; 32], "v-1", REPO).unwrap();
+        let error = open_names(&context(&device), "v-1", vec![entry(sealed)]).unwrap_err();
+        assert!(format!("{error:#}").contains(UNAVAILABLE_KID), "{error:#}");
+    }
+
+    /// The current key hasn't arrived yet: what an older one sealed still
+    /// opens. An entry that holds no repo key is counted as damaged.
+    #[test]
+    fn entries_open_under_an_older_key_before_the_current_one_is_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut device = host(&dir);
+        let texts = [
+            ("v-1", VaultField::RepoName, REPO),
+            ("v-1", VaultField::Entry, "no repo key"),
+        ];
+        let sealed = context(&device).seal_vault(&texts).unwrap();
+        device.state(EncryptionMode::Enabling, Some(NEXT));
+        let rotated = context(&device);
+        assert_eq!(rotated.kid.as_deref(), Some(NEXT));
+        assert!(rotated.seal_vault(&texts).is_err(), "its key isn't here");
+        let entries = sealed.into_iter().map(entry).collect();
+        let (names, damaged) = open_names(&rotated, "v-1", entries).unwrap();
+        assert_eq!((names, damaged), (vec![REPO.to_string()], 1));
+    }
 
     #[test]
     fn the_line_for_damaged_entries() {

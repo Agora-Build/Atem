@@ -174,11 +174,13 @@ MVP.
 - **What a file contains:** frontmatter with `name` and `description`, plus a
   type under `metadata.type` or a top-level `type`. The memory's `content` is
   the file body.
-- **Scope:** type `project` or `reference` gets the `repo` scope, and `user`
-  or `feedback` the default scope: the project, else the host. While the scope
-  can't be told (a folder with no Git remote has no `repo`; a session no
-  runtime can place has no default), the file isn't harvested, and a note says
-  so.
+- **Scope:** that of the checkout Claude wrote the file in, whatever session
+  runs the sync, so the harvest asks no runtime. Type `project` or `reference`
+  gets the `repo` scope. `user` or `feedback` gets the project the checkout is
+  in ([projects.md](projects.md), section 4), else the host. A file whose
+  scope can't be told isn't harvested, and `atem sync` says why, once: a
+  folder with no Git remote has no `repo` scope, and a project whose repos this
+  host hasn't read yet can't be told.
 - **Edits and deletes:** a local `harvest_map` maps
   `origin = <atem_id>:<file path>` to a memory id, a content hash, and a
   status (`synced`, `held_back`, or `excluded`). If the file's content
@@ -453,8 +455,8 @@ credential named in memory is always fetched when it is used, never copied.
 
 - Skills that share a name get other directory names
   ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "What a host
-  applies"). The user's own directory serves every checkout, so there a skill
-  gives way to a closer one of any repo or project of this host.
+  applies"): in the user's own directory a skill gives way to one of any repo
+  this host can name and of any project it is in, checked out here or not.
 - Every directory atem writes gets a `.atem-skill` marker file (scope, name,
   version, hash). atem **never overwrites a skill directory it didn't
   create.** A name clash with an unmanaged skill is reported as skipped.
@@ -1164,9 +1166,11 @@ four scope fields:
 A delete marker is returned with `deleted: true` and no files; `restore`
 refuses it.
 
-The concurrent-push note has a pointer, with the flag of the skill's scope: *"…
-both versions are kept and v5 is now the latest. See them with `atem skill
-history <name> --scope host`."*
+The concurrent-push note has a pointer: *"… both versions are kept and v5 is now
+the latest. See them with `atem skill history <name> --project <address>`."* A
+command Atem prints names the scope whole (`--project <address>`, `--repo
+<key>`, `--scope host`, `--scope global`), so it means the same skill wherever it
+is run. For a repo this host can't name, no command is printed.
 
 ## Future: binary files in skills (not implemented)
 

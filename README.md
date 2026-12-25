@@ -619,36 +619,22 @@ unlocked (`atem cred unlock`); see below. See `designs/atem-memory.md`.
 
 ### End-to-end encryption
 
-Turned on or off in Astation (Settings > Security > End-to-End Encryption).
-When it is on, memory content, skill files and vault content are encrypted on
-this machine before they reach the relay, and repo names become keyed hashes.
-Your Mac, verified Atem devices holding the account key, and holders of the
-recovery material can decrypt that content. The relay still sees routing identifiers and metadata,
-such as timestamps and ciphertext sizes; it is not authoritative for device
-trust or encryption state. Migration cannot prove that a server erased old
+Always on: memory content, skill files and vault content are encrypted on this
+machine before they reach the relay, and repo names become keyed hashes. Your
+Mac, verified Atem devices holding the account key, and holders of the recovery
+material can decrypt that content. The relay still sees routing identifiers and
+metadata, such as timestamps and ciphertext sizes; it is not authoritative for
+device trust or encryption state, and it can't prove that it erased old
 plaintext backups.
 
 The device must be verified (`atem pair`) and unlocked (`atem cred unlock`).
-While it is locked, `atem sync` keeps changes queued. Switching encryption on
-or off migrates existing data; each verified atem finishes its part at its next
-`atem cred unlock` (`atem sync` alone doesn't contact Astation). **Turning on**
-or **Turning off** is a pending migration, even when the field counts show
-no remaining plaintext or obsolete fields. Astation commits the final state
-after accepting a verified migration completion; the CLI can then disconnect.
-Turning encryption off migrates shared data to plaintext; local Astation
-Keychain credentials keep their protection. The local `knowledge.db` stays
-plain text (mode 0600). See the [user guide](docs/credentials.md) and
+While it is locked, `atem sync` keeps changes queued. When the account's key
+changes, the runtime seals the existing rows again under the new one. The local
+`knowledge.db` stays plain text (mode 0600). See the [user guide](docs/credentials.md) and
 [protocol design](designs/e2e-encryption.md).
 
-**Planned (owner decision 2026-11-08), not implemented:** encryption stops
-being optional for memory, skills and vault notes. New accounts start with it
-on; accounts still off get a notice and are then migrated (content that only
-came from the relay stays held back from your agents until its author device
-republishes it or you approve it in Astation); the relay stops
-accepting plain text; and the Astation setting becomes a status display (no
-Turn Off). Alongside come signed writes and a check that a pulled row never
-rolls back what Atem already holds, and the encrypted path gets performance
-budgets, set from measurements, that block a release when broken. It needs Astation's agreement; tracked in Atem issue #130.
+**Planned, not implemented:** signed writes, and a check that a pulled row never
+rolls back what Atem already holds; tracked in Atem issue #130.
 
 ### Dev Servers
 

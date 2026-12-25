@@ -50,6 +50,8 @@ pub struct HarvestSummary {
     /// or deleted.
     pub invalidated: usize,
     pub held_back: Vec<String>,
+    /// Why notes weren't taken in (`Harvested::scope`), each reason once.
+    pub not_saved: Vec<String>,
 }
 
 /// Whether harvest may retire memory `id`, which is linked from `origin`:
@@ -129,7 +131,15 @@ pub fn harvest_into_store(store: &Store, items: &[Harvested], prefix: &str, atem
         if prev.as_ref().is_some_and(|p| p.content_hash == h.hash) {
             continue; // unchanged (synced, held back, or excluded)
         }
-        let Some(scope) = &h.scope else { continue };
+        let scope = match &h.scope {
+            Ok(scope) => scope,
+            Err(why) => {
+                if !sum.not_saved.contains(why) {
+                    sum.not_saved.push(why.clone());
+                }
+                continue;
+            }
+        };
         // The file changed: the memory it used to yield (if harvest owns it) is outdated.
         let outdated = match &prev {
             Some(p) if p.status == HarvestStatus::Synced && !p.memory_id.is_empty()
@@ -221,7 +231,7 @@ pub fn too_large_note(op: &PendingOp) -> String {
 /// `apply_batch`'s notes.
 #[cfg(test)]
 pub fn apply_push_results(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult]) -> Result<Vec<String>> {
-    Ok(apply_batch(store, sent, results, None)?.notes)
+    Ok(apply_batch(store, &tests::test_ctx().1, sent, results, None)?.notes)
 }
 
 /// What applying a batch's results did (`apply_batch`).
@@ -268,7 +278,7 @@ struct Applied {
 /// `Store::in_transaction` (not nestable).
 ///
 /// Returns the notes, and what stays queued for a refusal for now.
-fn apply_batch(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], sealed_under: Option<&SealState>) -> Result<Applied> {
+fn apply_batch(store: &Store, ctx: &Ctx, sent: &[(i64, PendingOp)], results: &[OpResult], sealed_under: Option<&SealState>) -> Result<Applied> {
     if results.len() != sent.len() {
         return Ok(Applied {
             notes: vec![format!(
@@ -278,7 +288,7 @@ fn apply_batch(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], s
             ..Default::default()
         });
     }
-    store.in_transaction(|| apply_paired_results(store, sent, results, sealed_under))
+    store.in_transaction(|| apply_paired_results(store, ctx, sent, results, sealed_under))
 }
 
 /// How many syncs in a row, over at least `REFUSED_FOR_NOW_SECS`, may
@@ -288,7 +298,7 @@ fn apply_batch(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], s
 pub const REFUSED_FOR_NOW_SYNCS: i64 = 5;
 pub const REFUSED_FOR_NOW_SECS: i64 = 24 * 3600;
 
-fn apply_paired_results(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], sealed_under: Option<&SealState>) -> Result<Applied> {
+fn apply_paired_results(store: &Store, ctx: &Ctx, sent: &[(i64, PendingOp)], results: &[OpResult], sealed_under: Option<&SealState>) -> Result<Applied> {
     let mut notes = Vec::new();
     let conflicts = settle_conflicts(sent, results);
     // Each refusal for now goes on its op's run, or starts a new one when
@@ -412,7 +422,7 @@ fn apply_paired_results(store: &Store, sent: &[(i64, PendingOp)], results: &[OpR
         store.ack(*n)?;
     }
     notes.extend(refused_for_now_notes(sent, results, &deferred));
-    notes.extend(settle_skills(store, sent, results, &conflicts)?);
+    notes.extend(settle_skills(store, ctx, sent, results, &conflicts)?);
     Ok(Applied {
         notes,
         retried: deferred.iter().filter(|(_, d)| **d == Deferred::Retry).map(|(&i, _)| sent[i].1.clone()).collect(),
@@ -435,22 +445,28 @@ fn excerpt(content: &str) -> String {
     }
 }
 
+/// ` <lead> <the command that lists the skill's versions>.`; nothing when no
+/// option names its scope (`Ctx::flag`).
+fn see_history(lead: &str, ctx: &Ctx, scope: &Scope, name: &str) -> String {
+    ctx.flag(scope).map(|flag| format!(" {lead} `atem skill history {name} {flag}`.")).unwrap_or_default()
+}
+
 /// The note for a concurrent edit where this machine's edit already
 /// landed as `version` (the latest now).
-fn concurrent_note(skill: &Skill, version: i64) -> String {
+fn concurrent_note(ctx: &Ctx, skill: &Skill, version: i64) -> String {
     format!(
-        "skill {}: another machine pushed an edit at the same time; both versions are kept and v{} is now the latest. See them with `atem skill history {} {}`.",
-        skill.name, version, skill.name, skill.scope.flag()
+        "skill {}: another machine pushed an edit at the same time; both versions are kept and v{} is now the latest.{}",
+        skill.name, version, see_history("See them with", ctx, &skill.scope, &skill.name)
     )
 }
 
 /// The note for a concurrent edit settled by coalescing: what is true now
 /// is that the other machine's `current` is the latest, and this machine's
 /// edit goes on top as `next` at the next sync.
-fn concurrent_pending_note(skill: &Skill, current: i64, next: i64) -> String {
+fn concurrent_pending_note(ctx: &Ctx, skill: &Skill, current: i64, next: i64) -> String {
     format!(
-        "skill {}: another machine pushed an edit at the same time; its v{current} is the latest for now, and this machine's edit will be pushed on top as v{next} at the next sync. Both versions are kept: see them with `atem skill history {} {}`.",
-        skill.name, skill.name, skill.scope.flag()
+        "skill {}: another machine pushed an edit at the same time; its v{current} is the latest for now, and this machine's edit will be pushed on top as v{next} at the next sync. Both versions are kept.{}",
+        skill.name, see_history("See them with", ctx, &skill.scope, &skill.name)
     )
 }
 
@@ -696,7 +712,7 @@ fn rebased_skills(sent: &[(i64, PendingOp)], posted: &std::result::Result<Vec<Op
 /// `Rebased` and `Unchecked` settle the whole skill once; `Superseded` and
 /// `Withdrawn` are per push (already acked), so a later conflict of the
 /// skill in the batch (a re-add after a delete) is still settled.
-fn settle_skills(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], conflicts: &BTreeMap<usize, Settled>) -> Result<Vec<String>> {
+fn settle_skills(store: &Store, ctx: &Ctx, sent: &[(i64, PendingOp)], results: &[OpResult], conflicts: &BTreeMap<usize, Settled>) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     let mut done: Vec<SkillKey> = Vec::new();
     for (&i, &settled) in conflicts {
@@ -722,14 +738,14 @@ fn settle_skills(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult],
                 let ahead = conflicts.iter()
                     .filter(|(j, s)| **s == Settled::Rebased && same(j))
                     .all(|(j, _)| results[*j].check == ConflictCheck::Ahead);
-                notes.push(if ahead { ahead_note(skill, current, latest) } else { concurrent_pending_note(skill, current, latest) });
+                notes.push(if ahead { ahead_note(skill, current, latest) } else { concurrent_pending_note(ctx, skill, current, latest) });
             }
             Settled::Superseded => {
                 let latest = (i + 1..sent.len()).filter(|j| same(j) && results[*j].ok)
                     .filter_map(|j| results[j].version)
                     .max();
                 if results[i].check == ConflictCheck::Concurrent {
-                    notes.push(concurrent_note(skill, latest.unwrap_or(skill.version)));
+                    notes.push(concurrent_note(ctx, skill, latest.unwrap_or(skill.version)));
                 }
             }
             // The delete or purge stands; nothing to add.
@@ -851,7 +867,7 @@ pub fn apply_pulled_skills(store: &Store, items: &[Skill]) -> Result<i64> {
 ///
 /// Returns the highest seq (the next cursor), held rows included: the pull
 /// moves on; and the notes, given once the page committed.
-pub fn apply_pulled_skill_rows(store: &Store, items: &[PulledSkill]) -> Result<(i64, Vec<String>)> {
+pub fn apply_pulled_skill_rows(store: &Store, ctx: &Ctx, items: &[PulledSkill]) -> Result<(i64, Vec<String>)> {
     let mut max = 0;
     let mut notes = Vec::new();
     for item in items {
@@ -867,7 +883,7 @@ pub fn apply_pulled_skill_rows(store: &Store, items: &[PulledSkill]) -> Result<(
                     // Its own push, applied but not acknowledged yet, comes
                     // back with the same content: nothing to say.
                     if skill.content_hash != local.content_hash {
-                        notes.push(shadowed_note(skill));
+                        notes.push(shadowed_note(ctx, skill));
                     }
                     continue;
                 }
@@ -887,10 +903,10 @@ pub fn apply_pulled_skill_rows(store: &Store, items: &[PulledSkill]) -> Result<(
 
 /// The note for a pulled version kept out of the local copy because an
 /// edit of that skill here still waits to sync.
-fn shadowed_note(skill: &Skill) -> String {
+fn shadowed_note(ctx: &Ctx, skill: &Skill) -> String {
     format!(
-        "skill {}: another machine pushed an edit (v{}) while this machine's edit waits to sync; this machine's edit stays here and goes out after it, and both versions are kept. See them with `atem skill history {} {}`.",
-        skill.name, skill.version, skill.name, skill.scope.flag()
+        "skill {}: another machine pushed an edit (v{}) while this machine's edit waits to sync; this machine's edit stays here and goes out after it, and both versions are kept.{}",
+        skill.name, skill.version, see_history("See them with", ctx, &skill.scope, &skill.name)
     )
 }
 
@@ -942,12 +958,12 @@ impl SyncOutcome {
         }
     }
 
-    /// Record a failed request. `single` is the op when exactly one was sent
-    /// (a 413 then means that op alone is too large).
-    fn failed(&mut self, e: ApiError, single: Option<&PendingOp>) {
-        match (e, single) {
+    /// Record a failed request that carried `sent` (a 413 to one op alone
+    /// means that op is too large).
+    fn failed(&mut self, e: ApiError, sent: &[(i64, PendingOp)]) {
+        match (e, sent) {
             (ApiError::Offline(_), _) => self.offline = true,
-            (ApiError::Http(413, _), Some(op)) => {
+            (ApiError::Http(413, _), [(_, op)]) => {
                 self.relay_error = true;
                 self.note(too_large_note(op));
             }
@@ -964,10 +980,10 @@ impl SyncOutcome {
 /// acked), stop the group; `Err`: the request failed, nothing acked.
 /// Ops refused for now (`Deferred::Retry`) are `held` for the rest of the
 /// sync, and the sync is incomplete.
-fn finish_chunk(store: &Store, chunk: &[(i64, PendingOp)], posted: std::result::Result<Vec<OpResult>, ApiError>, sealed_under: &SealState, held: &mut Held, out: &mut SyncOutcome) -> Result<std::result::Result<bool, ApiError>> {
+fn finish_chunk(store: &Store, ctx: &Ctx, chunk: &[(i64, PendingOp)], posted: std::result::Result<Vec<OpResult>, ApiError>, sealed_under: &SealState, held: &mut Held, out: &mut SyncOutcome) -> Result<std::result::Result<bool, ApiError>> {
     match posted {
         Ok(results) => {
-            let applied = apply_batch(store, chunk, &results, Some(sealed_under))?;
+            let applied = apply_batch(store, ctx, chunk, &results, Some(sealed_under))?;
             for note in applied.notes {
                 out.note(note);
             }
@@ -1030,27 +1046,6 @@ impl Held {
             }
         }
     }
-}
-
-/// The note for a memory batch carrying an invalidation that the relay
-/// rejected as a bad request: a relay from before outdating facts existed.
-pub fn invalidate_unsupported_note(queued: usize) -> String {
-    format!("This relay doesn't support outdating facts yet — update the relay (Astation). {} change(s) stay queued.", queued)
-}
-
-/// Record the request for `sent` failing with `e`; the group stops there.
-fn group_failed(store: &Store, e: ApiError, sent: &[(i64, PendingOp)], is_mem: bool, out: &mut SyncOutcome) -> Result<()> {
-    if is_mem
-        && matches!(e, ApiError::Http(400, _))
-        && sent.iter().any(|(_, op)| matches!(op, PendingOp::InvalidateMemory { .. })) {
-        let queued = store.pending()?.iter().filter(|(_, op)| op.is_memory()).count();
-        out.relay_error = true;
-        out.note(invalidate_unsupported_note(queued));
-        return Ok(());
-    }
-    let single = if sent.len() == 1 { Some(&sent[0].1) } else { None };
-    out.failed(e, single);
-    Ok(())
 }
 
 /// One push group's ops sealed ahead of their POST (F2), by queue `n`: each
@@ -1207,7 +1202,7 @@ async fn chunk_wire(client: &KnowledgeClient, ahead: &mut ReadAhead, chunk: &[(i
 /// and a conflict that couldn't be checked stops the push. An op refused
 /// for now (`defer_refusals`) holds back its skill or memory for the rest
 /// of the sync (`Held`); the others go on.
-async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk_size: usize, out: &mut SyncOutcome) -> Result<()> {
+async fn push_group(store: &Store, client: &KnowledgeClient, ctx: &Ctx, is_mem: bool, chunk_size: usize, out: &mut SyncOutcome) -> Result<()> {
     let mut after = i64::MIN;
     let mut ahead = ReadAhead::new();
     let mut held = Held::default();
@@ -1230,11 +1225,17 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
         // ops sealed ahead stays live (`confirm_sealed`).
         let context = match client.context().await {
             Ok(context) => context,
-            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+            Err(e) => {
+                out.failed(e, &chunk);
+                return Ok(());
+            }
         };
         let (state, named) = match client.seal_state_in(&context, chunk.iter().map(|(_, op)| op.clone()).collect()) {
             Ok((state, named)) => (state, chunk.iter().map(|&(n, _)| n).zip(named).collect::<Vec<_>>()),
-            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+            Err(e) => {
+                out.failed(e, &chunk);
+                return Ok(());
+            }
         };
         // The first group, or the read-ahead fell behind: seal from here.
         // Only a group that asked the agent (deletes and invalidations alone
@@ -1246,12 +1247,18 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
             ahead.through = group.last().map_or(last, |&(n, _)| n);
             match seal_ahead(client, &mut ahead, group).await {
                 Ok(group_asked) => asked |= group_asked,
-                Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+                Err(e) => {
+                    out.failed(e, &chunk);
+                    return Ok(());
+                }
             }
         }
         let (wire, unchecked) = match chunk_wire(client, &mut ahead, &named, &state, asked).await {
             Ok(wire) => wire,
-            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+            Err(e) => {
+                out.failed(e, &chunk);
+                return Ok(());
+            }
         };
         // Ops the agent sealed in an earlier request: still unlocked, and
         // still under the kid that counts (K rotation v2)? A moved kid seals
@@ -1267,9 +1274,15 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
                 .await
             {
                 Ok((now, sealed)) => (sealed.into_iter().map(|(_, wire)| wire).collect(), now),
-                Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+                Err(e) => {
+                    out.failed(e, &chunk);
+                    return Ok(());
+                }
             },
-            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+            Err(e) => {
+                out.failed(e, &chunk);
+                return Ok(());
+            }
         };
         // Seal the next group while this chunk is in flight, once the
         // read-ahead no longer covers the next chunk.
@@ -1297,7 +1310,7 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
         let posted = judge_mode_refusals(&wire, check_conflicts(client, &chunk, &wire, posted).await);
         let unsettled = has_unchecked_conflict(&chunk, &posted);
         held.skills.extend(rebased_skills(&chunk, &posted));
-        match finish_chunk(store, &chunk, posted, &state, &mut held, out)? {
+        match finish_chunk(store, ctx, &chunk, posted, &state, &mut held, out)? {
             Ok(true) if unsettled => return conflict_unchecked(out),
             Ok(true) => {}
             Ok(false) => return Ok(()),
@@ -1336,26 +1349,36 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
                     };
                     let (single_state, single) = match single {
                         Ok(single) => single,
-                        Err(e) => return group_failed(store, e, &one, is_mem, out),
+                        Err(e) => {
+                            out.failed(e, &one);
+                            return Ok(());
+                        }
                     };
                     let posted = check_conflicts(client, &one, &single, client.post_ops(&single, is_mem).await).await;
                     let posted = judge_mode_refusals(&single, posted);
                     let unsettled = has_unchecked_conflict(&one, &posted);
                     held.skills.extend(rebased_skills(&one, &posted));
-                    match finish_chunk(store, &one, posted, &single_state, &mut held, out)? {
+                    match finish_chunk(store, ctx, &one, posted, &single_state, &mut held, out)? {
                         Ok(true) if unsettled => return conflict_unchecked(out),
                         Ok(true) => {}
                         Ok(false) => return Ok(()),
-                        Err(e) => return group_failed(store, e, &one, is_mem, out),
+                        Err(e) => {
+                            out.failed(e, &one);
+                            return Ok(());
+                        }
                     }
                 }
             }
-            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+            Err(e) => {
+                out.failed(e, &chunk);
+                return Ok(());
+            }
         }
         // The next group failed to seal while this chunk was in flight: the
         // push stops here, as it did when that chunk's seal failed.
         if let Some(e) = ahead_failed {
-            return group_failed(store, e, &[], is_mem, out);
+            out.failed(e, &[]);
+            return Ok(());
         }
         after = last;
     }
@@ -1451,9 +1474,9 @@ fn conflict_unchecked(out: &mut SyncOutcome) -> Result<()> {
     Ok(())
 }
 
-async fn push_all(store: &Store, client: &KnowledgeClient, out: &mut SyncOutcome) -> Result<()> {
-    push_group(store, client, true, MEMORY_PUSH_CHUNK, out).await?;
-    push_group(store, client, false, SKILL_PUSH_CHUNK, out).await?;
+async fn push_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut SyncOutcome) -> Result<()> {
+    push_group(store, client, ctx, true, MEMORY_PUSH_CHUNK, out).await?;
+    push_group(store, client, ctx, false, SKILL_PUSH_CHUNK, out).await?;
     Ok(())
 }
 
@@ -1484,7 +1507,7 @@ async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut 
             |store: &Store, rows: &[Memory]| Ok((apply_pulled_memories(store, rows)?, Vec::new()))).await?
     };
     if memories {
-        let (fetching, opening) = (client.clone(), client.clone());
+        let (fetching, opening, pulling) = (client.clone(), client.clone(), ctx.clone());
         pull_pages(store, out, &skill_cursor_key(client.account()),
             move |since| {
                 let client = fetching.clone();
@@ -1492,10 +1515,10 @@ async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut 
             },
             move |mut rows: Vec<WireSkill>| {
                 let client = opening.clone();
-                rows.retain(|row| ctx.sent(&row.scope));
+                rows.retain(|row| pulling.sent(&row.scope));
                 async move { client.open_skills(rows).await }
             },
-            apply_pulled_skill_rows).await?;
+            |store: &Store, rows: &[PulledSkill]| apply_pulled_skill_rows(store, &ctx, rows)).await?;
         let held = store.take_new_held_skills()?;
         if !held.is_empty() {
             out.note(held_note(&held));
@@ -1638,12 +1661,12 @@ where
         let page = match in_flight.pages.recv().await {
             Some(Ok(page)) => page,
             Some(Err(e)) => {
-                out.failed(e, None);
+                out.failed(e, &[]);
                 return Ok(false);
             }
             // The fetching always ends with a last page or a failure.
             None => {
-                out.failed(ApiError::Decode("the page requests stopped".into()), None);
+                out.failed(ApiError::Decode("the page requests stopped".into()), &[]);
                 return Ok(false);
             }
         };
@@ -1659,7 +1682,7 @@ where
         let opened = match page.opened().await {
             Ok(opened) => opened,
             Err(e) => {
-                out.failed(e, None);
+                out.failed(e, &[]);
                 return Ok(false);
             }
         };
@@ -1896,7 +1919,7 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
     match client {
         Some(c) => {
             let c = &c.for_sync().await;
-            push_all(store, c, &mut out).await?;
+            push_all(store, c, ctx, &mut out).await?;
             if !out.offline {
                 pull_all(store, c, ctx, &mut out).await?;
             }
@@ -1933,13 +1956,13 @@ pub const SKILL_HISTORY_UNAVAILABLE: &str = "The relay is temporarily unavailabl
 /// is the Station's own "no such skill version" means the version is
 /// missing; any other 404 (a route the relay doesn't have) is reported as
 /// the error it is.
-pub fn skill_history_error(e: ApiError, scope: &Scope, name: &str, version: Option<i64>) -> anyhow::Error {
+pub fn skill_history_error(e: ApiError, ctx: &Ctx, scope: &Scope, name: &str, version: Option<i64>) -> anyhow::Error {
     match (e, version) {
         (ApiError::Offline(_), _) => anyhow!(SKILL_HISTORY_OFFLINE),
         (ApiError::Http(401, _), _) => anyhow!(SKILL_HISTORY_UNAUTHORIZED),
         (ApiError::Http(503, _), _) => anyhow!(SKILL_HISTORY_UNAVAILABLE),
         (ApiError::Http(404, body), Some(v)) if crate::memory::api::is_missing_version(&body) => {
-            anyhow!("Skill {name} has no version {v}. See `atem skill history {name} {}`.", scope.flag())
+            anyhow!("Skill {name} has no version {v}.{}", see_history("See", ctx, scope, name))
         }
         (ApiError::Http(410, _), Some(v)) => anyhow!("v{} of skill {} was purged: its files were erased, so it can't be restored.", v, name),
         (e, _) => anyhow!("{}", e),
@@ -1954,13 +1977,13 @@ pub fn skill_history_error(e: ApiError, scope: &Scope, name: &str, version: Opti
 /// another machine's version and leave the one meant, maybe a leaked
 /// credential, in place. Purging every version needs no number and always
 /// goes.
-pub fn check_purge(store: &Store, scope: &Scope, name: &str, versions: Option<&[i64]>) -> Result<()> {
+pub fn check_purge(store: &Store, ctx: &Ctx, scope: &Scope, name: &str, versions: Option<&[i64]>) -> Result<()> {
     if versions.is_none() || !store.has_queued_push(scope, name)? {
         return Ok(());
     }
-    let scope_flag = scope.flag();
     bail!(
-        "Skill {name} has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check `atem skill history {name} {scope_flag}` before purging a version. Nothing was purged; `--all-versions` purges every version now."
+        "Skill {name} has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check them before purging one.{} Nothing was purged; `--all-versions` purges every version now.",
+        see_history("See", ctx, scope, name)
     )
 }
 
@@ -1969,11 +1992,11 @@ pub fn check_purge(store: &Store, scope: &Scope, name: &str, versions: Option<&[
 /// unpushed newer one). History is never rewritten. Refuses purged versions
 /// and delete markers, and re-runs the secret check like `skill add`. Queues
 /// the push; the caller syncs.
-pub async fn restore_skill(store: &Store, client: &KnowledgeClient, atem_id: &str, scope: &Scope, name: &str, version: i64) -> Result<Skill> {
+pub async fn restore_skill(store: &Store, client: &KnowledgeClient, ctx: &Ctx, scope: &Scope, name: &str, version: i64) -> Result<Skill> {
     let old = client.skill_version(scope, name, version).await
-        .map_err(|e| skill_history_error(e, scope, name, Some(version)))?;
+        .map_err(|e| skill_history_error(e, ctx, scope, name, Some(version)))?;
     if old.deleted {
-        bail!("v{} of skill {} is a delete marker; it has no files to restore. See `atem skill history {} {}`.", version, name, name, scope.flag());
+        bail!("v{} of skill {} is a delete marker; it has no files to restore.{}", version, name, see_history("See", ctx, scope, name));
     }
     let problems = skill_file_problems(&old.files);
     if !problems.is_empty() {
@@ -1983,7 +2006,7 @@ pub async fn restore_skill(store: &Store, client: &KnowledgeClient, atem_id: &st
         );
     }
     let relay_latest = client.skill_versions(scope, name).await
-        .map_err(|e| skill_history_error(e, scope, name, None))?
+        .map_err(|e| skill_history_error(e, ctx, scope, name, None))?
         .iter().map(|v| v.version).max().unwrap_or(0);
     let local_latest = store.get_skill(scope, name)?.map(|s| s.version).unwrap_or(0);
     let base_version = relay_latest.max(local_latest);
@@ -1991,7 +2014,7 @@ pub async fn restore_skill(store: &Store, client: &KnowledgeClient, atem_id: &st
     let skill = Skill {
         scope: scope.clone(), name: name.to_string(), version: base_version + 1,
         content_hash: skill_hash(&files), files,
-        source_agent: "cli".into(), source_machine: atem_id.to_string(), created_at: now_secs(), deleted: false, seq: 0,
+        source_agent: "cli".into(), source_machine: ctx.atem_id.clone(), created_at: now_secs(), deleted: false, seq: 0,
     };
     store.put_skill(&skill)?;
     store.enqueue(&PendingOp::PushSkill { skill: skill.clone(), base_version })?;
@@ -2098,7 +2121,7 @@ mod tests {
     const P: &str = "m1:/home/u/.claude/projects/x/memory/";
 
     fn h(file: &str, scope: Scope, content: &str) -> Harvested {
-        Harvested { origin: format!("{}{}", P, file), scope: Some(scope), content: content.into(), hash: content_hash(content) }
+        Harvested { origin: format!("{}{}", P, file), scope: Ok(scope), content: content.into(), hash: content_hash(content) }
     }
 
     fn dialf() -> Scope {
@@ -2626,7 +2649,7 @@ mod tests {
     /// the batch applied as sealed under `state`.
     fn sync_round(s: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], state: &SealState) -> Vec<String> {
         s.set_state(SYNC_RUNS, s.get_state(SYNC_RUNS).unwrap() + 1).unwrap();
-        apply_batch(s, sent, results, Some(state)).unwrap().notes
+        apply_batch(s, &test_ctx().1, sent, results, Some(state)).unwrap().notes
     }
 
     fn on(kid: &str) -> SealState {
@@ -3156,39 +3179,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn old_relay_rejecting_invalidate_says_update() {
-        let s = Store::open_in_memory().unwrap();
-        let old = valid("mem_old", "port 8765");
-        s.upsert_memory(&old).unwrap();
-        replace_memory(&s, &old, "port 9000", None, "cli", "m1").unwrap();
-        queue_memories(&s, &["later"]);
-        let (base, _log) = stub_relay(Box::new(|m, p, body| {
-            if let Some(r) = empty_pulls(m, p) {
-                return r;
-            }
-            if body["ops"].as_array().unwrap().iter().any(|o| o["op"] == "invalidate") {
-                return (400, serde_json::json!({"error": "unknown op"}));
-            }
-            ok_results(p, body)
-        })).await;
-        let (_td, ctx) = test_ctx();
-        let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
-        assert_eq!(out.notes, vec!["This relay doesn't support outdating facts yet — update the relay (Astation). 3 change(s) stay queued.".to_string()]);
-        assert!(out.relay_error);
-        assert_eq!(s.pending_count().unwrap(), 3);
-
-        // Any other 400 keeps today's note.
-        let s2 = Store::open_in_memory().unwrap();
-        queue_memories(&s2, &["a"]);
-        let (base2, _log2) = stub_relay(Box::new(|m, p, _| {
-            empty_pulls(m, p).unwrap_or((400, serde_json::json!({"error": "bad op"})))
-        })).await;
-        let out2 = run_sync(&s2, Some(&client(&base2, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
-        assert_eq!(out2.notes.len(), 1);
-        assert!(out2.notes[0].contains("400") && !out2.notes[0].contains("outdating"), "{:?}", out2.notes);
-    }
-
-    #[tokio::test]
     async fn clean_sync_records_last_sync_and_pull_error_does_not() {
         let s = Store::open_in_memory().unwrap();
         let (base, _log) = stub_relay(Box::new(|m, p, _| empty_pulls(m, p).unwrap())).await;
@@ -3278,7 +3268,7 @@ mod tests {
     async fn restore_pushes_old_files_as_a_new_version() {
         let s = Store::open_in_memory().unwrap();
         let (base, _log) = stub_relay(history_relay()).await;
-        let sk = restore_skill(&s, &client(&base, "ast-a"), "m1", &Scope::Global, "demo", 4).await.unwrap();
+        let sk = restore_skill(&s, &client(&base, "ast-a"), &test_ctx().1, &Scope::Global, "demo", 4).await.unwrap();
         assert_eq!(sk.version, 6);
         assert_eq!(sk.files.get("SKILL.md").unwrap(), b"# v4 body");
         assert_eq!((sk.source_agent.as_str(), sk.source_machine.as_str(), sk.deleted), ("cli", "m1", false));
@@ -3293,7 +3283,7 @@ mod tests {
         let (base, _log) = stub_relay(history_relay()).await;
         let c = client(&base, "ast-a");
         for (v, want) in [(1, "was purged"), (3, "delete marker"), (2, "possible credentials"), (9, "has no version 9")] {
-            let err = restore_skill(&s, &c, "m1", &Scope::Global, "demo", v).await.unwrap_err().to_string();
+            let err = restore_skill(&s, &c, &test_ctx().1, &Scope::Global, "demo", v).await.unwrap_err().to_string();
             assert!(err.contains(want), "{v}: {err}");
         }
         assert_eq!(s.pending_count().unwrap(), 0);
@@ -3302,28 +3292,37 @@ mod tests {
     #[tokio::test]
     async fn restore_offline_says_so_plainly() {
         let s = Store::open_in_memory().unwrap();
-        let err = restore_skill(&s, &client("http://127.0.0.1:1", "ast-a"), "m1", &Scope::Global, "demo", 4).await.unwrap_err();
+        let err = restore_skill(&s, &client("http://127.0.0.1:1", "ast-a"), &test_ctx().1, &Scope::Global, "demo", 4).await.unwrap_err();
         assert_eq!(err.to_string(), SKILL_HISTORY_OFFLINE);
     }
 
     #[test]
     fn concurrent_push_note_points_to_history() {
+        let project = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
+        let mut ctx = test_ctx().1;
+        ctx.projects.insert(project.into(), "dialf".into());
         let note = |scope: Scope| {
             let files = BTreeMap::from([("SKILL.md".to_string(), b"# s".to_vec())]);
             let skill = Skill {
                 scope, name: "demo".into(), version: 2, content_hash: skill_hash(&files), files,
                 source_agent: "cli".into(), source_machine: "m1".into(), created_at: 1, deleted: false, seq: 0,
             };
-            concurrent_note(&skill, 3)
+            concurrent_note(&ctx, &skill, 3)
         };
         assert_eq!(note(Scope::Global), "skill demo: another machine pushed an edit at the same time; both versions are kept and v3 is now the latest. See them with `atem skill history demo --scope global`.");
         let repo = note(Scope::Repo("github.com/a/b".into()));
         assert!(repo.ends_with("See them with `atem skill history demo --repo github.com/a/b`."), "{repo}");
+        // Run in another project's checkout, `--scope project` would name
+        // that one's skill.
+        let project = note(Scope::Project(project.into()));
+        assert!(project.ends_with("See them with `atem skill history demo --project dialf`."), "{project}");
+        let unnamed = note(Scope::Repo(format!("h1.0123abcd.{}", "a".repeat(64))));
+        assert!(unnamed.ends_with("v3 is now the latest."), "{unnamed}");
     }
 
     #[test]
     fn skill_history_errors_are_plain() {
-        let msg = |e: ApiError, v: Option<i64>| skill_history_error(e, &Scope::Global, "demo", v).to_string();
+        let msg = |e: ApiError, v: Option<i64>| skill_history_error(e, &test_ctx().1, &Scope::Global, "demo", v).to_string();
         assert_eq!(msg(ApiError::Http(401, "{\"error\":\"invalid or unbound session\"}".into()), Some(4)), SKILL_HISTORY_UNAUTHORIZED);
         assert_eq!(msg(ApiError::Http(401, "x".into()), None), SKILL_HISTORY_UNAUTHORIZED);
         assert!(SKILL_HISTORY_UNAUTHORIZED.contains("Astation (latest version)") && !SKILL_HISTORY_UNAUTHORIZED.contains("queued"));
@@ -3767,9 +3766,9 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         let (base, _log) = stub_relay(Box::new(|_, _, _| (404, serde_json::json!("404 page not found")))).await;
         let c = client(&base, "ast-a");
-        let err = restore_skill(&s, &c, "m1", &Scope::Global, "demo", 4).await.unwrap_err();
+        let err = restore_skill(&s, &c, &test_ctx().1, &Scope::Global, "demo", 4).await.unwrap_err();
         assert_eq!(err.to_string(), "relay returned 404: \"404 page not found\"");
-        let err = c.skill_versions(&Scope::Global, "demo").await.map_err(|e| skill_history_error(e, &Scope::Global, "demo", None)).unwrap_err();
+        let err = c.skill_versions(&Scope::Global, "demo").await.map_err(|e| skill_history_error(e, &test_ctx().1, &Scope::Global, "demo", None)).unwrap_err();
         assert_eq!(err.to_string(), "relay returned 404: \"404 page not found\"");
         assert_eq!(s.pending_count().unwrap(), 0);
     }
@@ -4174,7 +4173,7 @@ mod tests {
     #[tokio::test]
     async fn a_version_purge_waits_until_the_skills_edits_have_synced() {
         let refused = |s: &Store, scope: &Scope, name: &str| {
-            check_purge(s, scope, name, Some(&[1])).map(|()| String::new()).unwrap_or_else(|e| e.to_string())
+            check_purge(s, &test_ctx().1, scope, name, Some(&[1])).map(|()| String::new()).unwrap_or_else(|e| e.to_string())
         };
         let s = Store::open_in_memory().unwrap();
         queue_skill(&s, "deploy");
@@ -4183,12 +4182,12 @@ mod tests {
         s.enqueue(&PendingOp::PushSkill { skill: project, base_version: 0 }).unwrap();
         assert_eq!(
             refused(&s, &Scope::Global, "deploy"),
-            "Skill deploy has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check `atem skill history deploy --scope global` before purging a version. Nothing was purged; `--all-versions` purges every version now."
+            "Skill deploy has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check them before purging one. See `atem skill history deploy --scope global`. Nothing was purged; `--all-versions` purges every version now."
         );
         assert!(refused(&s, &Scope::Repo("github.com/acme/dialf".into()), "lint").contains("`atem skill history lint --repo github.com/acme/dialf`"));
         // Another skill, and every version, are not held up.
         assert_eq!(refused(&s, &Scope::Global, "other"), "");
-        assert!(check_purge(&s, &Scope::Global, "deploy", None).is_ok());
+        assert!(check_purge(&s, &test_ctx().1, &Scope::Global, "deploy", None).is_ok());
 
         // A conflict that stays unsettled keeps the push queued: still refused.
         let (base, _log) = stub_relay(Box::new(|m, p, _| {

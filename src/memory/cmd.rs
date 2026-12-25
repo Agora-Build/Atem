@@ -6,7 +6,7 @@ use crate::cli::{MemoryCommands, ScopeArgs, SkillCommands};
 use crate::memory::adapters::{skill_targets, valid_skill_name, Agent, Ctx, ReportLine};
 use crate::memory::api::KnowledgeClient;
 use crate::memory::block::{contains_reserved, one_line};
-use crate::memory::harvest::{claude_memory_dir, NoteScopes};
+use crate::memory::harvest::claude_memory_dir;
 use crate::memory::model::{content_hash, display_id, format_date, format_datetime, new_memory_id, now_secs, parse_confidence, parse_date, skill_hash, HeldSkill, Memory, Scope, Skill};
 use crate::memory::place::Here;
 use crate::memory::secrets::{find_secrets, SecretFinding};
@@ -176,6 +176,9 @@ fn print_outcome(out: &SyncOutcome, problem: Option<&PairingProblem>, paired: bo
         println!("Harvested from Claude: {} new, {} outdated", h.added, h.invalidated);
         for hb in &h.held_back {
             println!("  held back (possible credential): {}", hb);
+        }
+        for why in &h.not_saved {
+            println!("  {why}");
         }
     }
     println!("{}", sync_status_line(out, problem, paired));
@@ -452,16 +455,6 @@ fn credential_findings(ctx: &Ctx) -> Vec<String> {
     out
 }
 
-/// Where what Claude saved here goes. While the default scope can't be told,
-/// its notes of that scope wait for a later sync.
-async fn note_scopes(here: &Here) -> NoteScopes {
-    let (scopes, unknown) = here.note_scopes().await;
-    if let Some(why) = unknown {
-        eprintln!("note: Claude's user and feedback notes are left for a later sync: {why:#}");
-    }
-    scopes
-}
-
 pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
     crate::auth::require_pairing("Atem Memory")?;
     let here = Here::current(allow_tracked)?;
@@ -473,7 +466,7 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
         print_credential_findings(ctx);
         bail!(why.clone());
     }
-    let harvest = if no_harvest || !harvest_enabled() { None } else { Some(note_scopes(&here).await) };
+    let harvest = (!no_harvest && harvest_enabled()).then(|| here.note_scopes());
     let opts = SyncOptions { harvest, directory: true };
     let out = match sync::run_sync(&store, c.as_ref().ok(), ctx, &opts).await {
         Ok(out) => out,
@@ -750,7 +743,7 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
                 }
             };
             let confirm = |question: &str| crate::cli::confirm_destructive(question, yes);
-            if !purge_skill(&store, &scope, &ctx.label(&scope), &name, versions, history, confirm).await? {
+            if !purge_skill(&store, ctx, &scope, &name, versions, history, confirm).await? {
                 println!("Cancelled; nothing was purged.");
                 return Ok(());
             }
@@ -777,7 +770,7 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
             let scope = here.scope(&scope).await?;
             let c = client().await.map_err(history_client_error)?;
             let versions = c.skill_versions(&scope, &name).await
-                .map_err(|e| sync::skill_history_error(e, &scope, &name, None))?;
+                .map_err(|e| sync::skill_history_error(e, ctx, &scope, &name, None))?;
             if versions.is_empty() {
                 println!("No history for skill {} ({}).", name, ctx.label(&scope));
             }
@@ -789,7 +782,7 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
             check_history_name(&name)?;
             let scope = here.scope(&scope).await?;
             let c = client().await.map_err(history_client_error)?;
-            let restored = sync::restore_skill(&store, &c, &ctx.atem_id, &scope, &name, version).await?;
+            let restored = sync::restore_skill(&store, &c, ctx, &scope, &name, version).await?;
             println!("Restored {} v{} as v{}.", name, version, restored.version);
             let report = best_effort_sync_report(&store, ctx).await;
             for l in skill_report_lines(&report, ctx, &store.live_skills()?, &scope, &name) {
@@ -809,8 +802,8 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
 /// copy's version); `Ok(false)` when it was declined.
 async fn purge_skill<H, HF>(
     store: &Store,
+    ctx: &Ctx,
     scope: &Scope,
-    label: &str,
     name: &str,
     versions: Option<Vec<i64>>,
     history: H,
@@ -820,16 +813,16 @@ where
     H: FnOnce() -> HF,
     HF: std::future::Future<Output = Option<Vec<crate::memory::api::SkillVersionInfo>>>,
 {
-    sync::check_purge(store, scope, name, versions.as_deref())?;
+    sync::check_purge(store, ctx, scope, name, versions.as_deref())?;
     let which = match &versions {
         None => "every version".to_string(),
         Some(v) => purged_version_label(v[0], history().await.as_deref()),
     };
-    if !confirm(&format!("Erase {which} of skill '{name}' ({}) from the relay and every machine? This can't be undone.", label))? {
+    if !confirm(&format!("Erase {which} of skill '{name}' ({}) from the relay and every machine? This can't be undone.", ctx.label(scope)))? {
         return Ok(false);
     }
     store.in_transaction(|| {
-        sync::check_purge(store, scope, name, versions.as_deref())?;
+        sync::check_purge(store, ctx, scope, name, versions.as_deref())?;
         if let Some(cur) = store.get_skill(scope, name)? {
             let hits_latest = versions.as_ref().map(|v| v.contains(&cur.version)).unwrap_or(true);
             if hits_latest {
@@ -1315,8 +1308,8 @@ mod tests {
         let mine = global_skill("deploy", 2);
         s.put_skill(&mine).unwrap();
         s.enqueue(&PendingOp::PushSkill { skill: mine.clone(), base_version: 1 }).unwrap();
-        let err = purge_skill(&s, &Scope::Global, "global", "deploy", Some(vec![1]), no_history, never).await.unwrap_err();
-        assert!(err.to_string().contains("Run `atem sync`, then check `atem skill history deploy --scope global`"), "{err}");
+        let err = purge_skill(&s, &skill_ctx().1, &Scope::Global, "deploy", Some(vec![1]), no_history, never).await.unwrap_err();
+        assert!(err.to_string().contains("Run `atem sync`, then check them before purging one. See `atem skill history deploy --scope global`."), "{err}");
         assert!(purges(&s).is_empty());
         // --all-versions goes.
         let asked = std::cell::RefCell::new(String::new());
@@ -1324,7 +1317,7 @@ mod tests {
             *asked.borrow_mut() = question.to_string();
             Ok(true)
         };
-        assert!(purge_skill(&s, &Scope::Global, "global", "deploy", None, no_history, yes).await.unwrap());
+        assert!(purge_skill(&s, &skill_ctx().1, &Scope::Global, "deploy", None, no_history, yes).await.unwrap());
         assert!(asked.borrow().starts_with("Erase every version of skill 'deploy' (global)"), "{}", asked.borrow());
         assert_eq!(purges(&s).len(), 1);
 
@@ -1341,7 +1334,7 @@ mod tests {
             s.enqueue(&PendingOp::PushSkill { skill: edit, base_version: 2 }).unwrap();
             Ok(true)
         };
-        let err = purge_skill(&s, &Scope::Global, "global", "deploy", Some(vec![2]), history, edit_meanwhile).await.unwrap_err();
+        let err = purge_skill(&s, &skill_ctx().1, &Scope::Global, "deploy", Some(vec![2]), history, edit_meanwhile).await.unwrap_err();
         assert!(err.to_string().contains("hasn't synced yet"), "{err}");
         assert!(purges(&s).is_empty());
         assert!(!s.get_skill(&Scope::Global, "deploy").unwrap().unwrap().deleted);
@@ -1350,9 +1343,9 @@ mod tests {
         // (that version) tombstoned; declining changes nothing.
         let s = Store::open_in_memory().unwrap();
         s.put_skill(&global_skill("deploy", 2)).unwrap();
-        assert!(!purge_skill(&s, &Scope::Global, "global", "deploy", Some(vec![2]), || async { None }, |_: &str| Ok(false)).await.unwrap());
+        assert!(!purge_skill(&s, &skill_ctx().1, &Scope::Global, "deploy", Some(vec![2]), || async { None }, |_: &str| Ok(false)).await.unwrap());
         assert!(purges(&s).is_empty());
-        assert!(purge_skill(&s, &Scope::Global, "global", "deploy", Some(vec![2]), || async { None }, |_: &str| Ok(true)).await.unwrap());
+        assert!(purge_skill(&s, &skill_ctx().1, &Scope::Global, "deploy", Some(vec![2]), || async { None }, |_: &str| Ok(true)).await.unwrap());
         assert_eq!(purges(&s), vec![PendingOp::PurgeSkill { scope: Scope::Global, name: "deploy".into(), versions: Some(vec![2]) }]);
         assert!(s.get_skill(&Scope::Global, "deploy").unwrap().unwrap().deleted);
     }

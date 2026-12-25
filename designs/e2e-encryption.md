@@ -135,7 +135,7 @@ relay's part (new accounts on, plain writes refused) stays planned
 | Relay database dump, stolen backup | protected | Rows hold only ciphertext, keys sealed to devices, signed grants and statements, and HMAC'd names. No key that decrypts anything is on the server. |
 | Relay operator or Cloudflare, actively malicious | partial (can deny service) | Built: key swaps fail the commit-then-reveal safety code; every key grant and mode change is signed; plain text is rejected while encryption is on, so the relay can't read content or inject plain text. **Not implemented:** signatures on memory and skill writes (step 3) and on credential rows and manifests (step 5), and the signed counters and directory floor that make older credential values fail (step 5). See the rows on replay and rollback. |
 | Relay hides an invalidation or a recent memory write | partial | A device that never saw the newer write can be shown the older one. This is withholding, not forgery, and it stays partial. Built: a local invalidation is kept when a pulled row lacks it, and a skill's lower version is skipped. **Not implemented:** refusing an older state of other memory fields and of deletions (see "Anti-rollback check on pulled rows"). |
-| Relay serves an older ciphertext of a record again, or changes its unsigned metadata (scope, repo hash, validity), while encryption is on | exposed until signed writes (build step 3) and the anti-rollback check | The associated data binds a ciphertext to its record id and field only (`account_keys::field_aad`); nothing signs the metadata or the version, and pulled memory rows overwrite local ones without a version check (`sync::apply_pulled_memories`; see "Anti-rollback check on pulled rows"). **Planned (owner decision 2026-11-08), not implemented:** both are required, since agents read injected memory and skills. |
+| Relay serves an older ciphertext of a record again, or changes its unsigned metadata (scope, repo hash, validity), while encryption is on | exposed until signed writes (build step 3) and the anti-rollback check | The associated data binds a ciphertext to its record and field only (`atem_client::rows`: a fact's id; the name of a skill's scope with its own name and version; a vault's id); nothing signs the metadata or the version, and pulled memory rows overwrite local ones without a version check (`sync::apply_pulled_memories`; see "Anti-rollback check on pulled rows"). **Planned (owner decision 2026-11-08), not implemented:** both are required, since agents read injected memory and skills. |
 | Valid pairing session on an unverified device | protected | Astation seals keys only to verified device keys. **Not implemented:** other devices dropping writes without a certified device signature (step 3). Today an unverified device can't read and syncs nothing (no push, no pull, no vault). |
 | Another non-root user on the box | protected | Files are 0600. The cred agent socket is 0600 and checks the caller's UID (`SO_PEERCRED`). |
 | Copied disk, VM snapshot or backup of a box | protected but for the residual within W | The device keys are sealed (`device_keys.sealed`) by a storage key only Astation holds, and the storage key changes at every unlock, so copies older than the last unlock can't be opened. See "Unlock policy". **Superseded by unlock custody, built (the cutover, plan row 13)** ("Unlock custody (#234)", agreed with Astation, #120 7727695614): the storage key is held by every custodian through the Station, and a copy of the disk no older than the window W opens through a custodian the Station kept stale, with the owner's approval. Old copies can't be opened only beyond W. W = 7 days (owner decision, 2026-12-14). The owner accepts the residual: within 7 days of a disk image, through a custodian the Station kept stale, with the owner's approval. |
@@ -3459,7 +3459,8 @@ rotation (`remaining` 0) once every repo's name is recorded
   `repo_names.json` (so it also reaches the credential-project reports). An
   entry that doesn't open or isn't a repo key is skipped, with a log line; one
   the relay served in plain text, or under a kid the list doesn't name, is
-  never read.
+  never read. One under a listed kid whose `K` this host lacks fails the read:
+  skipped, its name would be added again.
 - **Log lines** (a read that fails, a write that fails, damaged entries,
   names past the cap) go out at most once an hour per kind: through the
   store in a sync (each CLI command is a process of its own), in memory in
@@ -4093,9 +4094,9 @@ it:
   or higher one. The version is relay-supplied and unsigned, so an older
   genuine skill sent under a higher number replaces the newer one.
 - **Vault.** Reads keep no local state, so nothing is compared.
-- **Ciphertext.** The associated data binds a ciphertext to its record id and
-  field only (`field_aad`), so an older ciphertext of the same record still
-  opens.
+- **Ciphertext.** The associated data binds a ciphertext to its record and
+  field only (`atem_client::rows`), so an older ciphertext of the same record
+  still opens.
 
 Planned:
 

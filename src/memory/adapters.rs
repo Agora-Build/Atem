@@ -81,6 +81,11 @@ impl Ctx {
             Scope::Repo(repo) => format!("repo {}", repo_name(repo, self.repo.as_ref())),
         }
     }
+
+    /// The options that name `scope` in a command shown here ([`Scope::flag`]).
+    pub fn flag(&self, scope: &Scope) -> Option<String> {
+        scope.flag(|id| self.projects.get(id).cloned())
+    }
 }
 
 /// Where a scope's facts and skills are written: a repo's and a project's in
@@ -196,8 +201,9 @@ fn distance(scope: &Scope) -> usize {
 /// The skills installed at `level`, each with its directory's name: its own,
 /// or `<name>-<scope>` when a closer scope's skill has that name, or
 /// `<name>-<project address>` when another project's has it. The user's own
-/// skills directory serves every checkout, so there a skill gives way to a
-/// closer one of any repo or project of this host.
+/// skills directory serves every checkout, so there a skill gives way to one
+/// of any repo this host can name and of any project it is in: an agent would
+/// take the user's own before a checkout's of the same name.
 fn installs<'a>(ctx: &Ctx, skills: &'a [Skill], level: Level) -> Vec<(String, &'a Skill)> {
     let here = |s: &&Skill| !s.deleted && ctx.applies(&s.scope);
     let on_host = |s: &&Skill| {

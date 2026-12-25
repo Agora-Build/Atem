@@ -236,25 +236,18 @@ unlocked (`atem cred unlock`); see below. See the
 
 ### End-to-end encryption
 
-Turned on or off in Astation (Settings > Security > End-to-End Encryption).
-When it is on, memory content, skill files and vault content are encrypted on
-this machine before they reach the relay, and repo names become keyed hashes.
-Your Mac, verified Atem devices holding the account key, and holders of the
-recovery material can decrypt that content. The relay still sees routing identifiers and metadata,
-such as timestamps and ciphertext sizes; it is not authoritative for device
-trust or encryption state. Migration cannot prove that a server erased old
+Always on: memory content, skill files and vault content are encrypted on this
+machine before they reach the relay, and repo names become keyed hashes. Your
+Mac, verified Atem devices holding the account key, and holders of the recovery
+material can decrypt that content. The relay still sees routing identifiers and
+metadata, such as timestamps and ciphertext sizes; it is not authoritative for
+device trust or encryption state, and it can't prove that it erased old
 plaintext backups.
 
 The device must be verified (`atem pair`) and unlocked (`atem cred unlock`).
-While it is locked, `atem sync` keeps changes queued. Switching encryption on
-or off migrates existing data; each verified atem finishes its part at its next
-`atem cred unlock` (`atem sync` alone doesn't contact Astation). **Turning on**
-or **Turning off** is a pending migration, even when the field counts show
-no remaining plaintext or obsolete fields. Astation commits the final state
-after accepting a verified migration completion; the CLI can then disconnect.
-Turning encryption off migrates shared data to plaintext; local Astation
-Keychain credentials keep their protection. The local `knowledge.db` stays
-plain text (mode 0600). See the [user guide](https://github.com/Agora-Build/Atem/blob/main/docs/credentials.md)
+While it is locked, `atem sync` keeps changes queued. When the account's key
+changes, the runtime seals the existing rows again under the new one. The local
+`knowledge.db` stays plain text (mode 0600). See the [user guide](https://github.com/Agora-Build/Atem/blob/main/docs/credentials.md)
 and [protocol design](https://github.com/Agora-Build/Atem/blob/main/designs/e2e-encryption.md).
 
 ### Dev Servers

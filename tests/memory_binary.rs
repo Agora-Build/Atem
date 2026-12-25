@@ -4,7 +4,7 @@
 //! even when it refuses to sync, and reports credentials in the agents'
 //! files; `atem status` shows the store and writes nothing. On a host in a
 //! project: the scope of what is added, in a terminal and in an agent's
-//! session, and what applies where.
+//! session, and of what Claude saved by itself, and what applies where.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -118,8 +118,10 @@ fn purge_asks_first_and_status_shows_the_store() {
 /// What is added with no scope named goes to the project of the checkout it
 /// is added in, else to this host; in an agent's session, to the session's
 /// project, whatever folder it is in. `--scope project` where no project
-/// matches names those to pick from. A list and the agents' files have what
-/// applies where it runs, each with its scope.
+/// matches names those to pick from. What Claude saved by itself in a folder
+/// goes where that folder is, whatever session syncs it, and the sync says
+/// once what it can't save. A list and the agents' files have what applies
+/// where it runs, each with its scope.
 #[test]
 fn what_is_added_in_a_project_goes_to_it() {
     let sandbox = Sandbox::new();
@@ -150,12 +152,39 @@ fn what_is_added_in_a_project_goes_to_it() {
     let why = "Error: No single project matches here. Pick one with --project: dialf.\n";
     assert_eq!((ran.code, ran.stderr.as_str()), (1, why), "{ran:?}");
 
-    // An agent of the checkout's session, in another folder.
+    // An agent of the checkout's session, in another folder; and then in a
+    // repo with no remote, where Claude saved notes.
+    let bare = sandbox.home.join("bare");
+    std::fs::create_dir(&bare).unwrap();
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&bare)
+        .status();
+    assert!(git.unwrap().success());
+    let encoded = std::fs::canonicalize(&bare).unwrap();
+    let encoded = encoded.to_str().unwrap();
+    let encoded = encoded.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let notes = sandbox.home.join(".claude/projects").join(encoded);
+    let notes = notes.join("memory");
+    std::fs::create_dir_all(&notes).unwrap();
+    for (kind, text) in [
+        ("user", "Prefers ripgrep"),
+        ("project", "The build needs clang"),
+        ("reference", "The board is on the wiki"),
+    ] {
+        let note = format!("---\ntype: {kind}\n---\n{text}\n");
+        std::fs::write(notes.join(format!("{kind}.md")), note).unwrap();
+    }
     let done = sandbox.dir.path().join("done");
+    let go = sandbox.dir.path().join("go");
     let script = sandbox.script(
         "agent",
-        "cd /
+        "echo AGENT_READY
+until [ -e \"$MEMORY_GO\" ]; do sleep 0.05; done
+cd /
 \"$MEMORY_ATEM\" memory add 'Page the ops channel' > \"$MEMORY_DONE.out\" 2>&1 < /dev/null
+cd \"$MEMORY_BARE\"
+\"$MEMORY_ATEM\" sync > \"$MEMORY_DONE.sync\" 2>&1 < /dev/null
 touch \"$MEMORY_DONE\"
 while IFS= read -r line; do :; done",
     );
@@ -166,13 +195,25 @@ while IFS= read -r line; do :; done",
             ("CLAUDE_CLI_BIN", script.to_str().unwrap()),
             ("MEMORY_ATEM", support::atem_bin().to_str().unwrap()),
             ("MEMORY_DONE", done.to_str().unwrap()),
+            ("MEMORY_GO", go.to_str().unwrap()),
+            ("MEMORY_BARE", bare.to_str().unwrap()),
         ],
     );
-    support::within("the agent's `atem memory add`", || done.exists());
+    // Shown on the session's terminal: the runtime knows the session.
+    frontend.shows("AGENT_READY");
+    std::fs::write(&go, "").unwrap();
+    support::within("the agent's `atem` commands", || done.exists());
     let said = std::fs::read_to_string(sandbox.dir.path().join("done.out")).unwrap();
     assert!(
         said.lines().next().unwrap().ends_with(" (project dialf)"),
         "{said}"
+    );
+    let synced = std::fs::read_to_string(sandbox.dir.path().join("done.sync")).unwrap();
+    let not_saved = "Claude's project and reference notes in this folder aren't saved, because it has no Git remote.";
+    assert!(
+        synced.contains("Harvested from Claude: 1 new, 0 outdated")
+            && synced.matches(not_saved).count() == 1,
+        "{synced}"
     );
     frontend.send(b"\x1dx");
     sandbox.track();
@@ -184,7 +225,7 @@ while IFS= read -r line; do :; done",
             "(project dialf) Page the ops channel",
             "(repo dialf) The tests need Valkey",
         ],
-        ["(host) The fan is loud"],
+        ["(host) The fan is loud", "(host) Prefers ripgrep"],
     );
     let sync = run(&sandbox, &["sync"], &checkout, None).0;
     let read = |path: std::path::PathBuf| std::fs::read_to_string(path).unwrap();
@@ -212,8 +253,8 @@ while IFS= read -r line; do :; done",
         all.filter(|fact| list.contains(fact.split_once(") ").unwrap().1))
             .count()
     };
-    assert_eq!(facts(&list(&checkout, &[])), 5);
-    assert_eq!(facts(&list(&sandbox.home, &[])), 1);
-    assert_eq!(facts(&list(&sandbox.home, &["--all"])), 5);
+    assert_eq!(facts(&list(&checkout, &[])), 6);
+    assert_eq!(facts(&list(&sandbox.home, &[])), 2);
+    assert_eq!(facts(&list(&sandbox.home, &["--all"])), 6);
     assert_eq!(facts(&list(&checkout, &["--scope", "repo"])), 1);
 }

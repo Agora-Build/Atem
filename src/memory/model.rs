@@ -67,11 +67,15 @@ impl Scope {
         }
     }
 
-    /// The options of an `atem` command that name it.
-    pub fn flag(&self) -> String {
+    /// The options that name it in a command Atem prints, wherever that is
+    /// run (`--scope project` and `--scope repo` name what is there);
+    /// `address` gives a project's by its id. None for a project it doesn't
+    /// know and for a repo this host can't name.
+    pub fn flag(&self, address: impl FnOnce(&str) -> Option<String>) -> Option<String> {
         match self {
-            Scope::Repo(repo) if !self.is_unnamed() => format!("--repo {repo}"),
-            scope => format!("--scope {}", scope.name()),
+            Scope::Global | Scope::Host(_) => Some(format!("--scope {}", self.name())),
+            Scope::Project(id) => address(id).map(|address| format!("--project {address}")),
+            Scope::Repo(repo) => (!self.is_unnamed()).then(|| format!("--repo {repo}")),
         }
     }
 
@@ -482,6 +486,19 @@ mod tests {
         assert!(Scope::of("host", "").is_err());
         assert!(Scope::of("machine", "m").is_err());
         assert!(Scope::Repo(format!("h1.0123abcd.{}", "a".repeat(64))).is_unnamed());
+    }
+
+    /// A printed command names its scope whole: what `--scope project` and
+    /// `--scope repo` name depends on where it is run.
+    #[test]
+    fn a_printed_scope_is_the_same_wherever_it_is_run() {
+        let flag = |scope: Scope| scope.flag(|id| (id == "p").then(|| "dialf".to_string()));
+        assert_eq!(flag(Scope::Global).as_deref(), Some("--scope global"));
+        assert_eq!(flag(Scope::Host("h".into())).as_deref(), Some("--scope host"));
+        assert_eq!(flag(Scope::Project("p".into())).as_deref(), Some("--project dialf"));
+        assert_eq!(flag(Scope::Repo("github.com/a/b".into())).as_deref(), Some("--repo github.com/a/b"));
+        assert_eq!(flag(Scope::Project("gone".into())), None);
+        assert_eq!(flag(Scope::Repo(format!("h1.0123abcd.{}", "a".repeat(64)))), None);
     }
 
     #[test]

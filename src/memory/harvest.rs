@@ -9,8 +9,8 @@ use crate::memory::model::{content_hash, Scope};
 pub struct Harvested {
     /// "<atem_id>:<absolute file path>" — stable per file per machine.
     pub origin: String,
-    /// None: its scope isn't known here (`NoteScopes`), so it isn't saved.
-    pub scope: Option<Scope>,
+    /// Its scope, or why it isn't saved (`NoteScopes`).
+    pub scope: Result<Scope, String>,
     pub content: String,
     pub hash: String,
 }
@@ -50,23 +50,30 @@ pub fn parse_memory_file(text: &str) -> Option<(String, String)> {
     Some((ty, body.to_string()))
 }
 
-/// The scopes of what Claude saves by itself (memory-and-vault-scopes.md
-/// "Adding").
-#[derive(Debug, Clone, Default)]
+/// Why a `project` or `reference` note isn't saved.
+const NO_REPO: &str = "Claude's project and reference notes in this folder aren't saved, because it has no Git remote.";
+
+/// The scopes of what Claude saved by itself in a checkout
+/// (memory-and-vault-scopes.md "Adding").
+#[derive(Debug, Clone)]
 pub struct NoteScopes {
     /// Of `project` and `reference` notes: the checkout's repo, if it has a
     /// repo key.
     pub repo: Option<Scope>,
-    /// Of `user` and `feedback` notes: the default scope, once it is known.
-    pub default: Option<Scope>,
+    /// Of `user` and `feedback` notes: the checkout's project, else this
+    /// host; or why that can't be told yet.
+    pub default: Result<Scope, String>,
 }
 
 impl NoteScopes {
-    /// A `note_type` note's scope; none for a type Atem doesn't take in.
-    fn of(&self, note_type: &str) -> Option<Option<Scope>> {
+    /// A `note_type` note's scope, or why it isn't saved; none for a type
+    /// Atem doesn't take in.
+    fn of(&self, note_type: &str) -> Option<Result<Scope, String>> {
         match note_type {
-            "user" | "feedback" => Some(self.default.clone()),
-            "project" | "reference" => Some(self.repo.clone()),
+            "user" | "feedback" => Some(self.default.clone().map_err(|why| {
+                format!("Claude's user and feedback notes are left for a later sync: {why}")
+            })),
+            "project" | "reference" => Some(self.repo.clone().ok_or_else(|| NO_REPO.into())),
             _ => None,
         }
     }
@@ -133,16 +140,22 @@ mod tests {
     }
 
     fn scopes() -> NoteScopes {
-        NoteScopes { repo: Some(Scope::Repo("github.com/acme/dialf".into())), default: Some(Scope::Host("host-1234".into())) }
+        NoteScopes { repo: Some(Scope::Repo("github.com/acme/dialf".into())), default: Ok(Scope::Host("host-1234".into())) }
     }
 
     #[test]
     fn a_notes_type_gives_its_scope() {
         let scopes = scopes();
-        for (ty, scope) in [("user", &scopes.default), ("feedback", &scopes.default), ("project", &scopes.repo), ("reference", &scopes.repo)] {
-            assert_eq!(scopes.of(ty).as_ref(), Some(scope), "{ty}");
+        let (repo, default) = (scopes.repo.clone().unwrap(), scopes.default.clone().unwrap());
+        for (ty, scope) in [("user", &default), ("feedback", &default), ("project", &repo), ("reference", &repo)] {
+            assert_eq!(scopes.of(ty), Some(Ok(scope.clone())), "{ty}");
         }
         assert_eq!(scopes.of("journal"), None);
+        // Neither scope is known: each kind of note says why it isn't saved.
+        let none = NoteScopes { repo: None, default: Err("the repos aren't read yet".into()) };
+        assert_eq!(none.of("reference"), Some(Err(NO_REPO.into())));
+        let later = "Claude's user and feedback notes are left for a later sync: the repos aren't read yet";
+        assert_eq!(none.of("user"), Some(Err(later.into())));
     }
 
     #[test]
@@ -156,7 +169,7 @@ mod tests {
         std::fs::write(d.join("notes.txt"), "---\ntype: user\n---\nnope\n").unwrap();
         let got = harvest_dir(d, "host-1234", &scopes()).unwrap();
         assert_eq!(got.len(), 2);
-        assert_eq!(got[0].scope, scopes().repo);
+        assert_eq!(got[0].scope.as_ref().ok(), scopes().repo.as_ref());
         assert_eq!(got[0].content, "DialF uses TCP 8765");
         assert_eq!(got[0].origin, format!("host-1234:{}", d.join("a.md").display()));
         assert!(got[0].origin.starts_with(&origin_prefix("host-1234", d)));

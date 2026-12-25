@@ -439,7 +439,8 @@ pub struct EncryptionContext {
     locked: bool,
     astation_id: String,
     agent: Arc<dyn CredAgentApi>,
-    names_path: PathBuf,
+    /// The profile's: the repo names, and the committed device list beside.
+    paths: CredPaths,
     /// The kids the newest `k_backup` lists, and those an applied `on`
     /// retired (`KeyReport::retired_by_on`: never what the agent retires
     /// failing closed), as the agent gave them: what a verified host drops
@@ -799,7 +800,7 @@ impl EncryptionContext {
             locked: status.locked,
             astation_id: astation_id.into(),
             agent,
-            names_path: paths.repo_names.clone(),
+            paths: paths.clone(),
             listed: status.listed.clone(),
             retired_by_on: report.retired_by_on.clone(),
             hashable: status
@@ -1201,12 +1202,27 @@ impl EncryptionContext {
             .into_iter()
             .map(|row| match row {
                 PulledSkill::Row(skill) => Ok(skill),
-                PulledSkill::Held(held) => bail!(
-                    "skill {} v{} ({}) can't be opened on this device ({}), so this can't finish. Remove that version with `atem skill rm {} --purge --version {} {}`, then try again.",
-                    held.name, held.version, held.scope.name(), held.reason, held.name, held.version, held.scope.flag()
-                ),
+                PulledSkill::Held(held) => {
+                    let remove = held.scope.flag(|id| self.project_address(id)).map(|flag| {
+                        format!(
+                            " Remove that version with `atem skill rm {} --purge --version {} {flag}`, then try again.",
+                            held.name, held.version
+                        )
+                    });
+                    bail!(
+                        "skill {} v{} ({}) can't be opened on this device ({}), so this can't finish.{}",
+                        held.name, held.version, held.scope.name(), held.reason, remove.unwrap_or_default()
+                    )
+                }
             })
             .collect()
+    }
+
+    /// The address of project `id` at the committed device list.
+    fn project_address(&self, id: &str) -> Option<String> {
+        let pairing = crate::memory::custody::pairing_of(&self.paths);
+        let (list, _) = crate::session_protocol::membership::committed_head(&pairing).ok()?;
+        list.project(id).map(|project| project.address.clone())
     }
 
     /// One version (`atem skill restore`, `skill_version`). One this context
@@ -1428,7 +1444,7 @@ impl EncryptionContext {
 
     /// repo_names.json.
     pub fn repo_names(&self) -> Result<RepoNames> {
-        RepoNames::load_from(&self.names_path)
+        RepoNames::load_from(&self.paths.repo_names)
     }
 
     /// The repo keys repo_names.json records for this account (never the
@@ -1444,7 +1460,7 @@ impl EncryptionContext {
     }
 
     fn remember(&self, names: Vec<(String, String)>) -> Result<()> {
-        crate::memory::repo_names::remember(&self.names_path, &self.data_account, names)
+        crate::memory::repo_names::remember(&self.paths.repo_names, &self.data_account, names)
     }
 }
 
@@ -1622,7 +1638,7 @@ fn relay_clients(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use crate::memory::fake_astation::{ASTATION_ID, UnlockedDevice};
+    use crate::memory::fake_astation::{ASTATION_ID, DEVICE_ID, UnlockedDevice, commit_list, manager_log};
     use crate::memory::cred_agent::{Reply, Request};
     use crate::memory::model::skill_hash;
     use crate::memory::test_rows;
@@ -1768,6 +1784,28 @@ mod tests {
         assert!(matches!(&pulled[0], PulledSkill::Held(held) if held.version == 2 && held.scope == Scope::Global), "{pulled:?}");
         let error = context.open_every_skill(sealed, true).unwrap_err().to_string();
         assert!(error.contains("`atem skill rm sample --purge --version 2 --scope global`"), "{error}");
+    }
+
+    /// The command to remove a version that doesn't open names its scope
+    /// whole (a migration runs in no checkout), and there is none for a repo
+    /// this host can't name.
+    #[test]
+    fn a_version_that_does_not_open_is_removed_by_its_projects_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, _) = device(dir.path(), EncryptionMode::On);
+        let mut list = manager_log(&device.paths, &device.server.astation);
+        let project = list.set_project("dialf", &[DEVICE_ID], false);
+        commit_list(&device.paths, &list.log, DEVICE_ID);
+        let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone()).unwrap();
+        let error = |scope: Scope| {
+            let mut sealed = context.seal_skills(vec![skill(scope, &[("SKILL.md", b"# ship")])]).unwrap();
+            sealed[0].version = 2;
+            context.open_every_skill(sealed, true).unwrap_err().to_string()
+        };
+        let named = error(Scope::Project(project));
+        assert!(named.contains("`atem skill rm sample --purge --version 2 --project dialf`"), "{named}");
+        let unnamed = error(repo(&test_rows::repo_hash("github.com/acme/elsewhere")));
+        assert!(unnamed.ends_with("so this can't finish."), "{unnamed}");
     }
 
     #[test]

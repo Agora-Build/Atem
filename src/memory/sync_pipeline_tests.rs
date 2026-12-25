@@ -3417,7 +3417,7 @@ async fn two_machines_pushing_the_same_skill_keep_both_versions_readable() {
     assert_eq!(
         out.notes,
         vec![format!(
-            "skill deploy: {CONCURRENT}; its v1 is the latest for now, and this machine's edit will be pushed on top as v2 at the next sync. Both versions are kept: see them with `atem skill history deploy --scope global`."
+            "skill deploy: {CONCURRENT}; its v1 is the latest for now, and this machine's edit will be pushed on top as v2 at the next sync. Both versions are kept. See them with `atem skill history deploy --scope global`."
         )]
     );
     assert!(!out.relay_error && !out.offline);
@@ -3532,7 +3532,7 @@ async fn a_conflict_holds_the_skill_back_and_coalesces_its_pushes() {
     assert_eq!(
         out.notes,
         vec![format!(
-            "skill deploy: {CONCURRENT}; its v1 is the latest for now, and this machine's edit will be pushed on top as v2 at the next sync. Both versions are kept: see them with `atem skill history deploy --scope global`."
+            "skill deploy: {CONCURRENT}; its v1 is the latest for now, and this machine's edit will be pushed on top as v2 at the next sync. Both versions are kept. See them with `atem skill history deploy --scope global`."
         )]
     );
     // Seven of chunk 1 and `last` were acked; deploy's two pushes wait as one.

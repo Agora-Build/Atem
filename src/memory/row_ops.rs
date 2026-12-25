@@ -25,7 +25,8 @@ pub const UNAVAILABLE_KID: &str = "encrypted field uses an unavailable key id";
 pub enum VaultField {
     Summary,
     Entry,
-    /// An entry of the directory of repo names: one repo key.
+    /// An entry whose text must be a repo key to be sealed (the directory of
+    /// repo names'). It opens as any other entry.
     RepoName,
 }
 
@@ -166,8 +167,8 @@ fn opened<T>(row: Result<T, RowRefusal>, out: impl FnOnce(T) -> CryptOut) -> Res
 
 impl AccountKeys {
     /// Runs `ops` for `account` under `status` (the agent's, at its
-    /// committed head), results in order. A seal, a hash and a directory
-    /// entry use the current kid while it may seal
+    /// committed head), results in order. A seal and a hash use the current
+    /// kid while it may seal
     /// ([`KeyStatus::may_seal`]); an open the kid its text names while that
     /// may open ([`KeyStatus::may_open`]: an older listed kid only until
     /// `on`); a scope under a named kid any kid the newest `k_backup` lists
@@ -252,13 +253,8 @@ impl AccountKeys {
             CryptOp::OpenVault { id, field, text } => {
                 let row = match field {
                     VaultField::Summary => vault::open_summary(key_of, &id, &text),
-                    VaultField::Entry => vault::open_entry(key_of, &id, &text),
-                    VaultField::RepoName => {
-                        let (kid, key) = current()?;
-                        directory::read(key_of, kid, key, &id, &[text]).and_then(|read| {
-                            let name = read.names.into_values().next();
-                            name.ok_or(RowRefusal::BadRow("the entry holds no repo key"))
-                        })
+                    VaultField::Entry | VaultField::RepoName => {
+                        vault::open_entry(key_of, &id, &text)
                     }
                 };
                 return opened(row, |text| CryptOut::Opened { text });
@@ -425,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vault_text_opens_as_its_own_field_and_a_directory_entry_holds_a_repo_key() {
+    fn a_vault_text_opens_as_its_own_field_and_only_a_repo_key_is_sealed_as_one() {
         let seal = |field, text: &str| {
             let op = CryptOp::SealVault {
                 id: "v-1".into(),
@@ -451,9 +447,8 @@ mod tests {
         let entry = seal(VaultField::Entry, "hello").unwrap();
         assert_eq!(open(VaultField::Entry, &entry).as_deref(), Some("hello"));
         assert_eq!(open(VaultField::Summary, &entry), None);
-        assert_eq!(open(VaultField::RepoName, &entry), None, "no repo key");
         let name = seal(VaultField::RepoName, REPO).unwrap();
-        assert_eq!(open(VaultField::RepoName, &name).as_deref(), Some(REPO));
+        assert_eq!(open(VaultField::Entry, &name).as_deref(), Some(REPO));
         assert!(seal(VaultField::RepoName, "hello").is_err());
         let empty = seal(VaultField::Summary, "").unwrap();
         assert_eq!(open(VaultField::Summary, &empty).as_deref(), Some(""));

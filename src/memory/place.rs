@@ -102,16 +102,11 @@ impl Here {
     /// the host and `global`.
     fn applied(&self, profile: &Path) -> Vec<Scope> {
         let key = self.repo_key();
-        let in_folders = |root: &Path| {
-            let folders = crate::runtime::host_work::Config::load(profile)
-                .config
-                .roots();
-            crate::runtime::workspace_launch::locate_local(&folders, root).is_some()
-        };
+        let folders = crate::runtime::host_work::Config::load(profile).roots;
         let mut applied = Vec::new();
         if let Some(repo) = &self.ctx.repo
             && !key.is_empty()
-            && in_folders(&repo.root)
+            && folders.hold(&repo.root)
         {
             applied.push(Scope::Repo(key.into()));
             let projects = self.projects().matching(key);
@@ -147,8 +142,11 @@ impl Here {
     /// Where what is added goes when no scope is named: the project, else
     /// this host.
     pub async fn default_scope(&self) -> Result<Scope> {
-        let project = self.project().await?;
-        Ok(project.map_or_else(|| Scope::Host(self.ctx.atem_id.clone()), Scope::Project))
+        Ok(self.project_or_host(self.project().await?))
+    }
+
+    fn project_or_host(&self, project: Option<String>) -> Scope {
+        project.map_or_else(|| Scope::Host(self.ctx.atem_id.clone()), Scope::Project)
     }
 
     /// The scope `told` names, else [`Here::default_scope`].
@@ -189,16 +187,15 @@ impl Here {
         }
     }
 
-    /// The scopes of what Claude saved by itself in this checkout, and why
-    /// the default one isn't known, if it isn't.
-    pub async fn note_scopes(&self) -> (NoteScopes, Option<anyhow::Error>) {
+    /// The scopes of what Claude saved by itself in this checkout: its repo,
+    /// and its own project, else this host, whatever session asks.
+    pub fn note_scopes(&self) -> NoteScopes {
         let repo = Some(self.repo_key()).filter(|key| !key.is_empty());
-        let (default, unknown) = match self.default_scope().await {
-            Ok(scope) => (Some(scope), None),
-            Err(why) => (None, Some(why)),
-        };
-        let repo = repo.map(|key| Scope::Repo(key.into()));
-        (NoteScopes { repo, default }, unknown)
+        let place = self.projects().place(self.repo_key(), None);
+        NoteScopes {
+            repo: repo.map(|key| Scope::Repo(key.into())),
+            default: place.map(|place| self.project_or_host(place.project)),
+        }
     }
 }
 
@@ -277,12 +274,7 @@ mod tests {
             let origin = ["remote", "add", "origin", &url];
             let steps = [&["init", "-q"][..], &origin];
             for args in &steps[..if repo.is_empty() { 1 } else { 2 }] {
-                let git = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&dir)
-                    .args(*args)
-                    .status();
-                assert!(git.unwrap().success(), "git {args:?}");
+                git(&dir, args);
             }
             dir
         }
@@ -294,6 +286,15 @@ mod tests {
         fn own(&self) -> Scope {
             Scope::Host(self.id.clone())
         }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status();
+        assert!(git.unwrap().success(), "git {args:?}");
     }
 
     fn told(scope: Option<&str>, repo: Option<&str>, project: Option<&str>) -> ScopeArgs {
@@ -336,8 +337,43 @@ mod tests {
         assert_eq!(host.at(host.dir.path()).ctx.applied, last);
     }
 
+    /// A checkout is inside the host's `folders` when its canonical root is
+    /// one of them or below one: the folder itself, a worktree where Claude
+    /// Code makes its own, and one a symlink leads to. Not one a symlink in
+    /// a folder leads out to, nor one in a folder whose name only starts
+    /// alike.
+    #[test]
+    fn a_checkout_inside_the_folders() {
+        let host = Host::new();
+        let applies = |path: &Path| {
+            let applied = host.at(path).ctx.applied;
+            applied.contains(&Scope::Repo(ATEM.into()))
+        };
+        let folder = host.checkout("work", ATEM);
+        assert!(applies(&folder), "the folder itself");
+        let atem = host.checkout("work/atem", ATEM);
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let commit = [&commit[..], &["-c", "commit.gpgsign=false", "commit"]].concat();
+        git(
+            &atem,
+            &[&commit[..], &["-q", "--allow-empty", "-m", "first"]].concat(),
+        );
+        git(&atem, &["worktree", "add", "-q", ".claude/worktrees/fix"]);
+        assert!(applies(&atem.join(".claude/worktrees/fix")), "a worktree");
+
+        let sibling = host.checkout("work2/atem", ATEM);
+        assert!(!applies(&sibling), "work2 isn't work");
+        let link = |to: &Path, at: std::path::PathBuf| {
+            std::os::unix::fs::symlink(to, &at).unwrap();
+            at
+        };
+        assert!(!applies(&link(&sibling, folder.join("out"))), "led out");
+        assert!(applies(&link(&atem, host.dir.path().join("in"))), "led in");
+    }
+
     /// In a session it is the session's project, else the one project that
-    /// holds the folder's repo; an error while that can't be told.
+    /// holds the folder's repo; an error while that can't be told. What
+    /// Claude saved in the folder goes to the folder's, in a session too.
     #[test]
     fn the_project_it_runs_in() {
         let mut host = Host::new();
@@ -347,8 +383,14 @@ mod tests {
         let checkout = host.checkout("work/atem", ATEM);
         let here = host.at(&checkout);
         let folder = |here: &Here| here.project_of(Caller::default());
-        assert_eq!(folder(&here).unwrap(), Some(atem));
-        assert_eq!(folder(&host.at(host.dir.path())).unwrap(), None);
+        assert_eq!(folder(&here).unwrap(), Some(atem.clone()));
+        let home = host.at(host.dir.path());
+        assert_eq!(folder(&home).unwrap(), None);
+        let notes = here.note_scopes();
+        assert_eq!(notes.repo, Some(Scope::Repo(ATEM.into())));
+        assert_eq!(notes.default, Ok(Scope::Project(atem)));
+        let notes = home.note_scopes();
+        assert_eq!((notes.repo, notes.default), (None, Ok(host.own())));
 
         let session = |project: Option<&String>| Place {
             project: project.cloned(),
@@ -362,11 +404,15 @@ mod tests {
 
         // Two projects hold it: no single one. A third can't be read yet.
         host.project("ops", &mine, &[ATEM], true);
-        assert_eq!(folder(&host.at(&checkout)).unwrap(), None);
+        let several = host.at(&checkout);
+        assert_eq!(folder(&several).unwrap(), None);
+        assert_eq!(several.note_scopes().default, Ok(host.own()));
         let other = host.checkout("work/other", "github.com/agora-build/other");
         host.project("unread", &mine, &["github.com/agora-build/other"], false);
-        let error = folder(&host.at(&other)).unwrap_err().to_string();
+        let untold = host.at(&other);
+        let error = folder(&untold).unwrap_err().to_string();
         assert!(error.contains("project unread aren't read"), "{error}");
+        assert_eq!(untold.note_scopes().default, Err(error));
     }
 
     /// The scopes the options name, and the three refusals

@@ -98,7 +98,7 @@ Writes follow the same table:
 
 - An agent gets every scope that applies, each fact labelled with its scope. A closer scope hides nothing.
 - When a repo is in two of the host's projects, both projects' rows apply there, each labelled with its project.
-- When two skills that apply share a name, the closest scope's keeps it (repo, project, host, global). The others are installed as `<name>-<scope>`. When two projects' skills share a name, each is installed as `<name>-<project address>`.
+- When two skills that apply share a name, the closest scope's keeps it (repo, project, host, global). The others are installed as `<name>-<scope>`. When two projects' skills share a name, each is installed as `<name>-<project address>`. The user's own skills directory serves every checkout, so there a skill gives way to one of the same name of any repo the host can name and of any project it is in.
 - A host never stores or applies a `project` row of a project it isn't in at its committed device list, or a `host` row of another host.
 - A `repo` row whose hash the host can't name is kept and not applied.
 - Vaults are never put into an agent's files. `atem vault list` shows those whose scope applies where it runs, each with its scope. `--all` shows every vault the host is sent. `atem vault read` and `write` take the id of any vault the host is sent.

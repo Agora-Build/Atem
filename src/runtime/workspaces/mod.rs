@@ -764,6 +764,16 @@ impl Roots {
         None
     }
 
+    /// Whether `dir` is one of the folders or below one, whatever symlinks
+    /// either is reached through.
+    pub fn hold(&self, dir: &Path) -> bool {
+        let canonical = |dir: &Path| std::fs::canonicalize(dir).ok();
+        canonical(dir).is_some_and(|dir| {
+            let mut roots = self.roots.iter().filter_map(|root| canonical(&root.dir));
+            roots.any(|root| dir.starts_with(root))
+        })
+    }
+
     /// The root configured exactly as `root`.
     fn root(&self, root: &str) -> Result<&Root, PathRefusal> {
         self.roots
