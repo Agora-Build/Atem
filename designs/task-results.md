@@ -42,10 +42,10 @@ The host tells a result delivery from its record: a `local` task that a
 reply's delivery names (`collab_results::delivered_by`), or another host's
 reply's (`results_back::delivery_of`).
 
-The prompt needs no change. A remote task's rendering has no closing line
-(the `collab.rs:1320-1336` test: no `Answer with`), so the agent is never
-asked to reply; a local task's keeps its closing line (`atem message reply
-<id> <text>`), and the reply the agent makes is the task's answer.
+The prompt needs no change. A remote sender's task has no closing line, so
+its agent is never asked to reply; one sent on this host keeps its closing
+line (`Answer with: atem message reply <id> <text>`). Whoever sent the task,
+a reply the agent makes is its answer.
 
 ### 1.2 The wire
 

@@ -800,10 +800,9 @@ and a tag an agent copies into another session's output aren't hidden.
 - **Atem's lines** each start with `[atem T] ` and hold only verified fields:
   ids, the sender principal (the channel's), context kinds, ids,
   versions and digests, attachment ids and the paths of verified screenshots.
-  A task with a mark adds its mark's lines (§6). One sent on this host from a
-  session names it, `from local session <session id>`. One an agent sent, here
-  or from another host, ends with `Answer with: atem message reply <task_id>
-  <text>`.
+  A task with a mark adds its mark's lines (§6). One sent on this host
+  names the session that sent it, if one did (`from local session <session
+  id>`), and ends with `Answer with: atem message reply <task_id> <text>`.
 - **Counted blocks.** Sender text (the prompt, a context's text, a mark) is
   only inside `begin`/`end` lines. `n` is the length in bytes of the text as
   rendered (escaped); when it doesn't end with a newline, one is added before

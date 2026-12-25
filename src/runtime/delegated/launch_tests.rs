@@ -348,7 +348,7 @@ fn a_clearable_reason_waits_then_expired_before_the_spawn() {
 /// Design I.4.3, "Launches": a reason that can't clear ends a delegated
 /// launch `failed` at once with the event's detail, nothing spawned: the
 /// sender revoked or removed (`sender revoked`), narrowed off `launch`
-/// (`sender's authorization narrowed`), its profile changed (`route
+/// (`sender's authorization narrowed`), its profile changed (`profile
 /// changed`). Never `outcome_unknown`, also when the reason arrives after
 /// the launch was handed out: its check at the spawn boundary fails it.
 #[test]
