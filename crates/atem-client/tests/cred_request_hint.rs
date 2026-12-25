@@ -521,7 +521,8 @@ fn the_ack_entries() {
         assert_eq!(identity.unlock_key(), None);
         assert_eq!(identity.cred_request_key(), Some(&key(&log)));
     }
-    let edits: [(&str, &Value, &dyn Fn(&mut Value)); 5] = [
+    type Edit<'a> = &'a dyn Fn(&mut Value);
+    let edits: [(&str, &Value, Edit); 5] = [
         ("a device on a resolved", &resolved_ack, &|a| {
             a["device_id"] = json!("dev-phone")
         }),
