@@ -111,7 +111,8 @@ pub struct Sent {
 }
 
 impl Sent {
-    pub fn from_session(&self) -> Option<&str> {
+    /// The session that sent it, if one did.
+    pub fn sender_session(&self) -> Option<&str> {
         self.origin.as_ref().map(|o| o.target.session_id.as_str())
     }
 
@@ -154,7 +155,7 @@ impl Sent {
                 session: self.session.clone(),
             },
             workflow_id: self.workflow_id.clone(),
-            from_session: self.from_session().map(str::to_owned),
+            from_session: self.sender_session().map(str::to_owned),
             text: self.text.clone(),
             context: self.context.clone(),
             reply_to: None,
@@ -607,7 +608,7 @@ pub(super) fn view(
 ) -> Result<ItemView> {
     let sent = sent(&store.db, id)?;
     let work = store.work(id)?;
-    let sender = sent.as_ref().and_then(|(sent, ..)| sent.from_session());
+    let sender = sent.as_ref().and_then(|(sent, ..)| sent.sender_session());
     if let Some(scope) = scope
         && sender != Some(scope)
         && work.as_ref().map(WorkRecord::session_id) != Some(scope)

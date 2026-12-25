@@ -367,19 +367,16 @@ fn each_status_form_moves_the_row() {
             ("queued".into(), "on B".into(), None, None)
         );
         assert_eq!(rows(&rig, "mailbox_results"), 0, "drained at once");
-        let refused = |id: &str| ResultPlain::Refusal {
-            object_id: id.into(),
-            refused: "busy".into(),
-        };
-        let receipt = |id: &str| {
-            let code = "forbidden".into();
-            rb_status(id, Delivery::Refused { code })
-        };
-        let forms: [(&dyn Fn(&str) -> ResultPlain, &str); 2] =
-            [(&receipt, "forbidden"), (&refused, "busy")];
-        for (plain, code) in forms {
+        for code in ["forbidden", "busy"] {
             let id = rb_send(&mut rig);
-            let object = rb_from_b(&rig, &host, now, &plain(&id));
+            let refused = code.to_string();
+            let plain = if code == "forbidden" {
+                rb_status(&id, Delivery::Refused { code: refused })
+            } else {
+                let object_id = id.clone();
+                ResultPlain::Refusal { object_id, refused }
+            };
+            let object = rb_from_b(&rig, &host, now, &plain);
             rb_receive(&mut rig, &mut host, &[object]);
             assert_eq!(
                 sp_rows(&rig, &id),

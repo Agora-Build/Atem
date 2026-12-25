@@ -1087,7 +1087,7 @@ impl HostBridge {
             self.collab_accept(&sent, false, sessions)?;
         } else {
             let store = self.work.store.as_ref().unwrap();
-            if let Some(from) = sent.from_session() {
+            if let Some(from) = sent.sender_session() {
                 collab::check_send(store, &collab::LIMITS, from, &sent.workflow_id, now)?;
             }
             let tx = store.db.unchecked_transaction()?;
@@ -1121,7 +1121,7 @@ impl HostBridge {
         let own = sent.host_id == host.atem_device_id;
         let store = self.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction()?;
-        if let Some(from) = sent.from_session() {
+        if let Some(from) = sent.sender_session() {
             let now = sent.created_at;
             collab::count_send(&tx, &collab::LIMITS, from, &sent.workflow_id, now)?;
         }
@@ -1132,7 +1132,7 @@ impl HostBridge {
             store.enqueue(&WorkRecord::new(
                 admission,
                 Sender::Local.owner(),
-                sent.from_session().map(str::to_owned),
+                sent.sender_session().map(str::to_owned),
                 task,
                 hw::digest(&serde_json::to_vec(sent)?),
                 "waiting for a ready agent",
@@ -1302,7 +1302,7 @@ impl HostBridge {
         let Some((sent, state, _)) = collab::sent(&store.db, &id)? else {
             bail!("item {id} wasn't sent from this host");
         };
-        if caller.is_some_and(|c| sent.from_session() != Some(c.as_str())) {
+        if caller.is_some_and(|c| sent.sender_session() != Some(c.as_str())) {
             bail!(
                 "item {id} wasn't sent by this session; only the session that sent it (or the owner, outside any session) cancels it"
             );

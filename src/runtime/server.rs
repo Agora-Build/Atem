@@ -566,7 +566,7 @@ fn needs_sessions(incoming: &Incoming) -> bool {
                 | ClientMsg::MessageReply { .. }
                 | ClientMsg::MessageStatus { .. }
                 | ClientMsg::MessageCancel { .. }
-                | ClientMsg::MessageDirectory { .. }
+                | ClientMsg::MessageDirectory
                 | ClientMsg::TaskList { .. }
                 | ClientMsg::TaskResolve { .. }
                 | ClientMsg::Caller
