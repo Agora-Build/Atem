@@ -278,6 +278,7 @@ fn a_service_scoped_to_projects_reaches_its_projects_sessions() {
     let mut v = view(&scoped);
     // No document held: a session with no repo key is in no project; any
     // other's can't be told, so its task waits, by its deadline.
+    bot.accepted.project.clear();
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
     bot.accepted.project = ATEM.into();
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::EffectsPending));
