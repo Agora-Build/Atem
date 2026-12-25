@@ -176,6 +176,7 @@ impl HostBridge {
         let host_id = self.host.context().atem_device_id.clone();
         let runs = |sid: &str| runs(cx.sessions, sid);
         let removed = membership.removed(&host);
+        let own_removal = removed.is_some_and(|removed| removed.seq.is_some());
         let waits = membership.recovery_wait(&host).is_some();
 
         // Station refuses this host, and its list doesn't say why.
@@ -189,8 +190,10 @@ impl HostBridge {
             self.locks.holder.left_project();
         }
         // While a pairing waits for the account's recovery the list doesn't
-        // say what this host may hold: compared once it does.
+        // say what this host may hold: compared once it does. What a removed
+        // host deletes is the holder's to begin.
         if !waits
+            && !own_removal
             && std::mem::take(&mut self.locks.compare)
             && let Some(paths) = self.locks.paths.clone()
         {
@@ -259,7 +262,7 @@ impl HostBridge {
         let passed = self.locks.holder.pass(&Facts {
             list,
             host_id: &host_id,
-            removed: removed.is_some_and(|removed| removed.seq.is_some()),
+            removed: own_removal,
             runs: &runs,
             now: host.wall_ms,
             at: Instant::now(),

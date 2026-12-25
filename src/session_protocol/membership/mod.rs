@@ -3478,6 +3478,12 @@ impl CommittedHost {
     pub fn projects(&self) -> BTreeMap<String, String> {
         host_projects(&self.list, &self.host_id)
     }
+
+    /// The `seq` of its latest own `remove_host`, though it may have been
+    /// paired again since.
+    pub fn removal(&self) -> Option<u64> {
+        last_removal(&self.list, &self.host_id)
+    }
 }
 
 /// The projects `list` has the host `host_id` in: address by id.

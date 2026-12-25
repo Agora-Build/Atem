@@ -258,7 +258,8 @@ fn a_host_station_refuses_locks_and_keeps_its_keys() {
 }
 
 /// The entries a Station still answers a host it refused are a carriage as
-/// any: its own `remove_host` among them locks the host, and its keys go.
+/// any: its own `remove_host` among them locks the host, and its keys go,
+/// with all it stores.
 #[test]
 fn a_host_that_reads_its_removal_deletes_its_keys() {
     use crate::app::retry::Failure;
@@ -266,7 +267,9 @@ fn a_host_that_reads_its_removal_deletes_its_keys() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let (mut log, agent, _) = lock_rig(&mut rig, root);
+        let store = stored(root, &[]);
         pass_until_state(&mut rig, LockState::Unlocked, CredCause::Grant);
+        assert_eq!(names(&store), ["global", "own"]);
         let known = log.entries.len();
         log.add_native("dev-tablet", &["view"]);
         let host_id = "host".to_string();
@@ -285,6 +288,7 @@ fn a_host_that_reads_its_removal_deletes_its_keys() {
         ] {
             assert!(!profile.join(gone).exists(), "{gone}");
         }
+        assert!(names(&store).is_empty());
     });
 }
 

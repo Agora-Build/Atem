@@ -21,6 +21,13 @@ fn listed_kid_key(account: &str, kid: &str) -> String {
     format!("listed_kid:{account}:{kid}")
 }
 
+/// The `sync_state` key that holds the `seq` of this host's own
+/// `remove_host` in `account`'s list the store was last emptied for
+/// (`Store::empty_for`). None: it was never removed.
+fn emptied_for_key(account: &str) -> String {
+    format!("emptied_for:{account}")
+}
+
 /// The skill pull cursor for `account`; see `memory_cursor_key`.
 pub fn skill_cursor_key(account: &str) -> String {
     format!("skill_cursor:{account}")
@@ -271,6 +278,21 @@ impl Store {
             }
             Ok(new)
         })
+    }
+
+    /// Deletes all it holds, cursors and unsent changes included, for this
+    /// host's own `remove_host` at `removal` in `account`'s list; nothing
+    /// when that was done. In the caller's transaction (`may_hold::compare`).
+    pub fn empty_for(&self, account: &str, removal: u64) -> Result<()> {
+        let (key, removal) = (emptied_for_key(account), i64::try_from(removal)?);
+        if self.get_state(&key)? == removal {
+            return Ok(());
+        }
+        for table in ["pending_ops", "memories", "skills", "held_skills", "replacements", "harvest_map"] {
+            self.conn.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        self.conn.execute("DELETE FROM sync_state WHERE key NOT LIKE 'emptied_for:%'", [])?;
+        self.set_state(&key, removal)
     }
 
     /// Deletes every row of a project outside `stay`, with its unsent

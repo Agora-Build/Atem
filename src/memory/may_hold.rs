@@ -10,9 +10,11 @@ use crate::paths::{CredPaths, PairingPaths, ProfilePaths};
 use crate::session_protocol::membership::{CommittedHost, committed_host};
 
 /// Deletes from `store` what this host may not hold by the device list it
-/// committed: the rows of projects it isn't in, with their unsent changes.
-/// Nothing by a list that isn't settled ([`CommittedHost::settled`]). Gives
-/// this host as the list has it; none without a pinned list.
+/// committed: everything, once, when the list removed it, though it was
+/// paired again since; and the rows of projects it isn't in, with their
+/// unsent changes. Nothing by a list that isn't settled
+/// ([`CommittedHost::settled`]). Gives this host as the list has it; none
+/// without a pinned list.
 ///
 /// It runs in the caller's transaction, before that stores anything: an
 /// entry is committed before the runtime deletes by it, so what is stored by
@@ -24,6 +26,9 @@ pub fn compare(store: &Store, pairing: &PairingPaths) -> Result<Option<Committed
         Err(refused) => bail!(refused.text),
     };
     if host.settled {
+        if let Some(removal) = host.removal() {
+            store.empty_for(host.list.account_id(), removal)?;
+        }
         store.leave_projects(host.projects().keys())?;
     }
     Ok(Some(host))
@@ -35,7 +40,10 @@ pub fn settle(paths: &CredPaths) -> Result<()> {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let profile = ProfilePaths::in_dir(paths.profile_dir());
-    if !profile.knowledge.exists() {
+    // A host without a store that was removed gets one: that it is empty for
+    // this removal keeps what is saved in it from now on.
+    let removed = || committed_host(&profile.pairing).is_ok_and(|host| host.removal().is_some());
+    if !profile.knowledge.exists() && !removed() {
         return Ok(());
     }
     let store = Store::open(&profile.knowledge)?;
@@ -170,7 +178,9 @@ mod tests {
     use super::*;
     use crate::memory::fake_astation::commit_list;
     use crate::memory::model::Scope;
-    use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
+    use crate::memory::store::memory_cursor_key;
+    use crate::session_protocol::membership::r9log::{MAC, TestLog, project_id, secret};
+    use atem_client::membership::entry::Action;
     use serde_json::json;
 
     const HOST: &str = "host";
@@ -185,6 +195,12 @@ mod tests {
     }
 
     impl Rig {
+        /// This host's own `remove_host`.
+        fn remove(&mut self) {
+            let host_id = HOST.to_string();
+            self.log.append(MAC, Action::RemoveHost { host_id });
+        }
+
         fn new() -> Rig {
             let dir = tempfile::tempdir().unwrap();
             let paths = CredPaths::in_dir(dir.path());
@@ -226,6 +242,7 @@ mod tests {
     }
 
     const ALL: [&str; 5] = ["app", "global", "own", "repo", "web"];
+    const NONE: [&str; 0] = [];
 
     /// What a host holds of a project goes at the entry that takes it out,
     /// with its unsent changes and with nothing queued in their place; the
@@ -271,5 +288,74 @@ mod tests {
         std::fs::write(&rig.pairing.membership, settled).unwrap();
         rig.settle();
         assert_eq!(rig.names(), ["global", "own", "repo", "web"]);
+    }
+    /// Its own `remove_host` empties a host's store: its rows in every scope,
+    /// its unsent changes and its cursors, none of it queued as a deletion.
+    /// Once: what is saved afterwards stays.
+    #[test]
+    fn a_removed_host_keeps_nothing() {
+        let mut rig = Rig::new();
+        let store = open(&rig.paths);
+        let cursor = memory_cursor_key("ast-a");
+        store.set_state(&cursor, 40).unwrap();
+        store.record_replacement("mem_new", "mem_old").unwrap();
+        rig.remove();
+        rig.settle();
+        assert_eq!(rig.names(), ALL, "not committed");
+        rig.commit();
+        rig.settle();
+        assert_eq!(rig.names(), NONE);
+        assert_eq!(store.get_state(&cursor).unwrap(), 0);
+        put(&store, &Scope::Host(HOST.into()), "later");
+        rig.settle();
+        assert_eq!(rig.names(), ["later"]);
+    }
+
+    /// One that was off when it was removed, and is paired again, deletes
+    /// what it held then too, once; one that is only paired again, nothing.
+    #[test]
+    fn a_host_paired_again_keeps_what_it_holds_unless_it_was_removed() {
+        let mut rig = Rig::new();
+        let store = open(&rig.paths);
+        let cursor = memory_cursor_key("ast-a");
+        store.set_state(&cursor, 40).unwrap();
+        rig.log.add_host(HOST, 2, &secret("paired again"));
+        rig.commit();
+        rig.settle();
+        assert_eq!(rig.names(), ALL);
+        assert_eq!(store.get_state(&cursor).unwrap(), 40);
+
+        rig.remove();
+        rig.log.add_host(HOST, 3, &secret("after the removal"));
+        rig.log.set_project("app", &[HOST], false);
+        rig.commit();
+        rig.settle();
+        assert_eq!(rig.names(), NONE);
+        assert_eq!(store.get_state(&cursor).unwrap(), 0);
+        put(&store, &Scope::Project(project_id("app")), "app");
+        store.set_state(&cursor, 50).unwrap();
+        rig.log.add_native("dev-tablet", &["view"]);
+        rig.commit();
+        rig.settle();
+        assert_eq!(rig.names(), ["app"]);
+        assert_eq!(store.get_state(&cursor).unwrap(), 50);
+    }
+
+    /// A host that has no store yet and was removed before keeps what is
+    /// saved in its first one; one that never was isn't given a store.
+    #[test]
+    fn a_host_without_a_store_keeps_what_it_saves_after_a_removal() {
+        let mut rig = Rig::new();
+        let knowledge = ProfilePaths::in_dir(rig.paths.profile_dir()).knowledge;
+        std::fs::remove_file(&knowledge).unwrap();
+        rig.settle();
+        assert!(!knowledge.exists());
+        rig.remove();
+        rig.log.add_host(HOST, 2, &secret("paired again"));
+        rig.commit();
+        rig.settle();
+        put(&open(&rig.paths), &Scope::Host(HOST.into()), "first");
+        rig.settle();
+        assert_eq!(rig.names(), ["first"]);
     }
 }

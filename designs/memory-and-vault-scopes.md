@@ -156,7 +156,7 @@ The vault keeps its id, entries and history, and nothing is sealed again. From t
 - What is in the host's own scope stays on the host when it leaves a project. So does what it saved in other scopes.
 - A skill directory the user edited by hand stays. An agent that is running may still know what it read.
 - An erase leaves no deletion rows. Each host acts on the device list, not on a message from Station.
-- A host that pairs again without being removed keeps its `host` rows. One that was removed starts with none.
+- A host that pairs again without being removed keeps its `host` rows. One that was removed starts with none: one that was off meanwhile deletes what it holds when it reads its own `remove_host` in the list it was paired again with.
 - **Deleting a project:** the apps ask whether its memory, skills and vaults move to Global or are deleted. To move them, the app must finish Change Scope on every row before it signs `project_remove`. If one fails, it doesn't sign. Whatever is still in the project when Station stores the entry is erased.
 
 ## Changing the account key

@@ -259,8 +259,11 @@ there's no window where it's readable by others:
   to replace which (see "Two replacements of the same fact").
 - `pending_ops`: an outbound queue of `add`/`delete`/`invalidate` memory and
   `push`/`delete`/`purge` skill, applied locally first.
-- `sync_state`: the last pulled `seq`, per account (paired Astation id), and
-  the last clean sync time.
+- `sync_state`: the last pulled `seq`, per account (paired Astation id), the
+  last clean sync time, and, on a host that was removed, the `seq` of the own
+  `remove_host` all of the above was last deleted for (by the account of the
+  device list). A host removed while it was off, and paired again, finds a
+  later one in its list and deletes it then.
 - `harvest_map`: see above.
 - Drift is detected with the hash stored in each skill's `.atem-skill`
   marker.
