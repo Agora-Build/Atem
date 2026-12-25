@@ -11,9 +11,9 @@ workspaces under the owner's folders, routes that cover any workspace,
 in `host_launch`, `workspace_delete`, idle expiry, the pruning of bare
 clones, `atem status`'s `Workspaces:`). Not built: launch on message with a
 created workspace.
-**Not implemented:** OS service installation and boot startup, automatic
-remote launch when work arrives, and durable delivery through the Station (outbox,
-replay, offline senders); section 12 lists the rest.
+**Not implemented:** automatic remote launch when work arrives, and durable
+delivery through the Station (outbox, replay, offline senders); section 12
+lists the rest.
 
 Agent hosting lets an authorized device or service start a new Claude Code or
 Codex session on this machine, send it messages and queue work for it. Every
@@ -64,6 +64,24 @@ Hosting needs:
 how they are launched and who may send them work. None is needed: with no
 file the host has the built-in profiles and no folder. The sample is
 [configs/runtime.example.toml](../configs/runtime.example.toml).
+
+`atem pair` asks for the folders once (`src/pair_folders.rs`). Pairing is the
+consent to run agents on this machine, so before it connects, when the file
+has no `folders` key (or doesn't exist) and a terminal is there, the command
+says that every manager device of the account can start agents on this
+machine as this user, that the folders limit where agents start, not what
+they can read, and which file changes them later. Then it asks for them on
+one line, separated by commas (empty for none), read from the terminal, never
+from stdin. The list goes through the loader's own folder checks
+(`host_work::read_folders`, `usable_folders`); what a load would skip is said
+in its words, and the question is asked again. The answer is written as
+`folders = [...]` at the top of the file (a new file is 0600; an existing one
+keeps every other line and its mode; replaced atomically), an empty answer as
+`folders = []`, so the question comes once, and a running runtime is told to
+reload. Nothing is asked with the key already there, with no terminal, or
+about a file the loader refuses (not private, a link, not TOML): a key in it
+would have no effect. A terminal that closes before the answer fails the
+command before it connects.
 
 The file must be a regular file owned by this user, mode 0600 (no group or
 other bits), at most 256 KiB, UTF-8, and not a symlink.
@@ -330,10 +348,51 @@ runtime, never reads `runtime.toml` first: a mistake in the file keeps no
 runtime. `atem status` is the report of what the file gives (`Folders:`,
 `runtime.toml:`).
 
-**Lifetime.** On a host with a pinned device list (and no host-work database
-error) the runtime stays up with zero sessions. Otherwise the usual idle exit
-applies (10 minutes with no sessions and no clients). Frontends in tmux, Herdr or any terminal
+**Lifetime.** A paired host's runtime never exits when idle: while a pairing
+record exists there is no idle exit. On a profile that isn't paired the usual
+idle exit applies (10 minutes with no sessions and no clients), and after
+`atem unpair` it applies again. Frontends in tmux, Herdr or any terminal
 are clients; the runtime and its workers own the sessions.
+
+### The boot service
+
+A paired host's runtime starts with the machine through a service of this
+user, never a system one, for the default profile (`src/service.rs`). There
+is no `atem service` command: `atem pair` installs it after every run that
+succeeds (a paired and verified host's `atem pair` installs a missing one),
+`atem unpair` removes it, and `atem status` shows it on its `Service:` line.
+
+- Linux: the systemd user unit `atem-runtime.service` with lingering, so it
+  starts at boot without a login; `KillMode=process`, so workers and the cred
+  agent outlive the runtime. Without lingering no unit is left (the user's
+  systemd manager would end the agents at logout) and `atem pair` says what
+  to run; lingering turned off after the install leaves the enabled unit,
+  shown as `installed (starts only at login: lingering is off; run atem pair
+  again)`. systemd runs no program whose path holds a quote or a backslash:
+  no unit is written for one.
+- macOS: the LaunchAgent `build.agora.atem.runtime` (it starts at login),
+  with `AbandonProcessGroup` for the same reason as `KillMode=process`. A
+  start or restart whose `kickstart` fails (launchd holds no such job: a
+  `bootstrap` right after a `bootout` can fail) runs `bootstrap` again,
+  which loads the job and starts it.
+- The service's runtime gets only `HOME` and `PATH`, as they were at the
+  install; its output goes to `runtime.log`.
+- While it is installed, a command that finds no runtime starts it through
+  the service, and `atem runtime restart` or a replacement by another build
+  restarts it there, each first moving the unit to that build. `atem runtime
+  restart` with no runtime running moves the unit too; on macOS that load
+  starts the runtime, and the command says so. A frontend
+  that reconnects after a restart starts the service as installed: it never
+  rewrites the unit or restarts a running runtime, so an older build's
+  frontend can't stop a newer runtime. An install that fails over a working
+  service keeps the old file.
+- Boot starts only the runtime: no agent restarts, no replayed prompts, no
+  credential unlock, no new access.
+- `ATEM_SERVICE=off` installs, removes and calls nothing. Tests set it, and
+  the module's commands run through a recorder in its unit tests: no test
+  registers a real service or reboots the machine. A development build run
+  against the default profile sets it too (`scripts/run-local-dev-tests.sh`
+  does): its commands would otherwise move the unit to that build.
 
 ## 4. Who may launch and send work
 
@@ -429,7 +488,7 @@ use any profile.
   v0.9.0 (#128) a host without a pinned device list serves no remote client
   (earlier builds served r8 sessions to the paired Astation over a link that
   is neither end to end nor authenticated at Atem's end), and agent
-  collaboration refuses to run there until `atem pair verify` pins a list.
+  collaboration refuses to run there until `atem pair` pins a list.
   Atem's own lines in a rendered prompt are
   framed (a tag per prompt, counted blocks, look-alikes of its marker escaped;
   the delegated host-work design, III.2, and host-work v1 §4 "Rendering"), so
@@ -714,7 +773,8 @@ are never stored.
 The database is bound to one account, host device id and host trust
 generation, at the first pass after the host is verified (an unverified host
 binds nothing; hosting waits for verification). When that identity changes (a
-new pairing, or `atem pair verify`, which moves to the next trust generation),
+new pairing, or `atem pair` verifying an existing one again, which moves to
+the next trust generation),
 the runtime moves the database aside as `host-work.sqlite.retired-<ms>` (kept,
 never read again; `runtime.log` names it), fences launches that haven't
 started, and starts an empty one. Nothing it held could be honored again:
@@ -870,27 +930,6 @@ every paired host (section 2; section 14, "Host senders on a dev
 host"). **Not implemented:** the
 shared directory.
 
-### OS service and boot startup (not implemented)
-
-There is no `atem service` command; nothing starts Atem at boot. The approved
-design:
-
-- Optional and explicit. Installing or upgrading Atem creates no service.
-  `atem service install|status|start|stop|restart|update|uninstall` would
-  manage it for the current user and profile, never as root.
-- Linux: a `systemd --user` unit with lingering enabled (checked at install),
-  the broker in the foreground, `KillMode=process` so workers and the cred agent
-  survive broker restarts. macOS: a system LaunchDaemon with `UserName` for boot
-  start (a LaunchAgent only starts at login), detached workers preserved.
-- Install hands an existing runtime to the service without a duplicate broker:
-  the old broker exits, the managed one adopts the workers.
-- A manager-owned runtime is replaced only through the manager; clients of
-  other builds must not replace or downgrade it. An explicit stop stays stopped.
-- Boot starts only the runtime: no agent restarts, no replayed prompts, no
-  credential unlock, no new access.
-- Tests use isolated profiles and unit names and never register a real service
-  or reboot the machine.
-
 ## 13. Tests
 
 `tests/host_work_binary.rs` runs the real runtime, encrypted r9 clients and
@@ -948,8 +987,8 @@ VII.A, its V.2 step 7). Every paired host runs delegated work, in every
 build: nothing turns it on.
 
 1. **What it needs.**
-   - A verified pairing with a pinned device list (`atem pair`, then `atem
-     pair verify` if it isn't verified).
+   - A verified pairing with a pinned device list (`atem pair`; run it
+     again if the verification didn't finish).
    - `runtime.toml` with the folders, and any profiles and routes, the
      check uses (sections 2 and 4).
    - The selected Station ([astation-connection.md](astation-connection.md)).
@@ -964,7 +1003,8 @@ build: nothing turns it on.
      unresolved outcomes) and, while the delegated clock holds deadlines
      back, `Clock:`.
 3. **Known limits for the check.**
-   - **A re-verify during the check** (`atem pair verify` on the dev host)
+   - **A re-verify during the check** (`atem pair` on a dev host that is
+     paired and whose verification isn't recorded)
      moves the host's records aside and starts a fresh store for the new
      identity. The live link is never carried over to the new identity
      (host-work-v1 §11.4, "An identity change", Atem's reading of
@@ -981,7 +1021,7 @@ build: nothing turns it on.
      acknowledged there. A stop applied before is applied again in the new
      store and acknowledged under the new identity.
      - Covered against the fake Station (`control_feed_binary`): the real
-       `atem pair verify` on a live relay link up to its `verifyCommit`
+       `atem pair`, verifying the existing pairing, on a live relay link up to its `verifyCommit`
        (its rebind to the next trust generation on that link), the list
        `deviceVerified` would pin written by the test, a held
        `control_sync` and ack answered late (the page dropped; the ack

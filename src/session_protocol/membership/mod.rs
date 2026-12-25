@@ -648,8 +648,8 @@ pub fn host_removed_text(removed: HostRemoved) -> String {
 /// no route and starts no custody rotation.
 ///
 /// The wait counts time this host runs: within one boot from the pin,
-/// across a reboot only what was persisted (§R9.5 "Timing"; the runtime
-/// stays up while it waits, `HostBridge::recovery_holds_runtime`).
+/// across a reboot only what was persisted (§R9.5 "Timing"; a paired
+/// host's runtime never exits when idle, so it runs while it waits).
 ///
 /// An older build reads such a `membership.json` without its `held` (an
 /// unknown field) and drops it at its next write: the host is then one its
@@ -1399,22 +1399,6 @@ impl MembershipHost {
             RecoveryWait::TakingEffect if self.held_failed => Some(RecoveryWait::NotApplied),
             wait => Some(wait),
         }
-    }
-
-    /// Whether a host paired during the account's recovery keeps its
-    /// runtime up (#234 item 2): while it waits on an open list (not frozen,
-    /// faulted or held, not removed by `atem unpair`), or its held entries
-    /// are about to apply. A list whose own state stops it never decides
-    /// its recovery, so it holds nothing.
-    pub fn recovery_holds_runtime(&self, now: &HostNow) -> bool {
-        !self.is_frozen()
-            && self.faulted.is_none()
-            && self.held.is_none()
-            && !self.unpaired
-            && matches!(
-                self.recovery_wait(now),
-                Some(RecoveryWait::Waiting { .. } | RecoveryWait::TakingEffect)
-            )
     }
 
     /// A pairing's held tail, while one is kept.
@@ -3432,7 +3416,7 @@ pub struct ListRefused {
 /// signers at the committed head outside the runtime: account Credentials
 /// (e2e-encryption.md "Reading" step 1; `atem cred get`, the cred agent's
 /// credential ops). Refused, naming the list's state, when none is pinned
-/// (`atem pair verify` pins one), when it doesn't read, when it is frozen
+/// (`atem pair` pins one), when it doesn't read, when it is frozen
 /// (a fork: it verifies nothing), or while a recorded write fault holds it.
 /// An unfinished write a plain crash left (a carriage or an intent) is no
 /// refusal: `membership.json` is still the committed head, and the runtime's
@@ -3460,7 +3444,7 @@ pub fn committed_head(
     if !store::present(&pairing.membership) {
         return Err(ListRefused {
             state: "not_pinned",
-            text: "no device list is pinned (`atem pair verify` pins one)".into(),
+            text: "no device list is pinned (`atem pair` pins one)".into(),
         });
     }
     let failed = || ListRefused {

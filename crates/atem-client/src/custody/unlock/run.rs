@@ -54,7 +54,7 @@
 //! `owner_denied` with `revoked`; [`Ended::OwnerDenied`] keeps it with the
 //! custodian that sent it, so the host records a hint naming that device
 //! (shown in `atem status`). Only the Astation-link path keeps today's
-//! `revoked` recording, which blocks `atem pair verify`. Beside an automatic
+//! `revoked` recording, which blocks a new verification. Beside an automatic
 //! refusal `revoked` means nothing and is dropped (Atem's reading, for
 //! Astation's agreement: "Deny and revoke" is the owner's).
 use super::check::{DeniedCode, HeldKid};

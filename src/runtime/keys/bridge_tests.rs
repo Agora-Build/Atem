@@ -2,9 +2,9 @@
 // local rig: a pinned list whose newest `k_backup` names KID, an in-process
 // cred agent (`Given`) and a migrator that reports through it. The glue the
 // units don't see: the status read and refreshed, a migration due → started
-// → failed (said) → kept (need `on`), `on` ending the need, the idle hold
-// following it (never on an agent that can't be read: re-review M-1), an
-// absent agent read as such, a re-pin resetting what counts through the
+// → failed (said) → kept (need `on`), `on` ending the need, an agent that
+// can't be read said as such (re-review M-1), an absent agent read as
+// such, a re-pin resetting what counts through the
 // path that restarts the channels (M1; re-review M-4).
 // Included into the host-work bridge's local tests (`include!`).
 
@@ -143,13 +143,12 @@ fn the_keys_pass_glue_in_the_bridge() {
                 None,
             )));
         rig.bridge.keys.migration.set_migrator(migrator.clone());
-        // The host lacks KID's K: it says so, and the need holds the runtime.
+        // The host lacks KID's K: it says so.
         keys_until(&mut rig, "the need", |rig| {
             rig.bridge.keys_status().is_some_and(|l| {
                 l.starts_with(&format!("waiting for a manager (this host lacks key {KID}"))
             })
         });
-        assert!(rig.bridge.keys_holds_runtime());
         // The Mac's `enabling` and grant: a migration is due; it fails, and
         // the status says so.
         let host = HostKeyIdentity {
@@ -169,9 +168,8 @@ fn the_keys_pass_glue_in_the_bridge() {
                 l.contains("the last pass failed") && l.contains("the relay refused the session")
             })
         });
-        assert!(rig.bridge.keys_holds_runtime(), "a migration is still due");
-        // An agent that can't be read holds nothing (re-review of PR B,
-        // M-1): `Memory key:` says why instead.
+        // An agent that can't be read (re-review of PR B, M-1): `Memory
+        // key:` says why.
         let given = Arc::new(crate::runtime::custody::jobs::Given(agent.clone(), None));
         rig.bridge
             .keys
@@ -180,12 +178,10 @@ fn the_keys_pass_glue_in_the_bridge() {
         keys_until(&mut rig, "no agent", |rig| {
             rig.bridge.keys_status().as_deref() == Some(crate::runtime::keys::STATUS_NO_AGENT)
         });
-        assert!(!rig.bridge.keys_holds_runtime());
         rig.bridge.keys.carrier.set_source(given);
         keys_until(&mut rig, "the agent again", |rig| {
             rig.bridge.keys.unreadable.is_none()
         });
-        assert!(rig.bridge.keys_holds_runtime());
         // The next pass keeps its report: the need is `on`.
         *migrator.fail.lock().unwrap() = false;
         rig.bridge.keys.migration = crate::runtime::keys::Migration::new(migrator.clone());
@@ -193,14 +189,12 @@ fn the_keys_pass_glue_in_the_bridge() {
             rig.bridge.keys_status()
                 == Some(format!("{KID} (migrated; waiting for a manager's on)"))
         });
-        assert!(rig.bridge.keys_holds_runtime());
-        // `on`: nothing more is needed, nothing holds the runtime.
+        // `on`: nothing more is needed.
         let (on, _) = sign(key_state_request(&log.log, MAC, KeyMode::On, KID).unwrap());
         agent.key_put(on.as_ref(), &[]).unwrap();
         keys_until(&mut rig, "on", |rig| {
             rig.bridge.keys_status() == Some(format!("{KID} (on)"))
         });
-        assert!(!rig.bridge.keys_holds_runtime());
         // No agent: said as such (review 2 of PR B, I2).
         rig.bridge
             .keys

@@ -4363,8 +4363,9 @@ own Station's feed:
     got (session-v1 R9.7b): the host's account, device and trust
     generation, its device list's genesis and its `host_channel_key`.
     The host never relabels that association another identity's. When
-    its identity changes while the link is up (`atem pair verify`
-    rebinding it to its next trust generation on the live link, or a new
+    its identity changes while the link is up (`atem pair` verifying an
+    existing pairing again, which
+    rebinds it to its next trust generation on the live link, or a new
     trust generation, account, genesis or key applied there), and also
     when it changes while Astation authenticates the link again (the link
     is offline until Astation answers, then comes back on the same
@@ -5192,7 +5193,7 @@ names its reason; the reasons are stable and snake_case.
    **Agreed with Astation (2026-11-11, #120 comment 6810116314).** The
    current trust generation is the host's own, from its pairing
    (`pairing/trust_gen`), never one read from its device list, which may
-   lag behind its own new `add_host` after `atem pair verify` (every mail
+   lag behind its own new `add_host` after a new verification (every mail
    to its new generation would then be refused for good). Only a key this
    host made waits (amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**): a key id it
    never made is refused `enc_key_not_accepted` beyond its head too, after
@@ -7013,7 +7014,7 @@ Astation requires, so a build without it couldn't pair.
   with the pin or failing it), `r9/host_enc_tests.rs`, and
   `tests/astation_op_binary.rs` (through the real binary, Astation's side
   signed as it signs it, `tests/support/astation.rs` `Ceremony`: a full
-  `atem pair verify` with and without the key entry, a record that can't be
+  verification by `atem pair` with and without the key entry, a record that can't be
   written aborting with no reveal, another account refused).
 
 #### Native envelopes (agreed with Astation 2026-12-14; `interrupt` by owner decision 2026-12-15)

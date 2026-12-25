@@ -6122,7 +6122,7 @@ principals = ["local"]
             assert_eq!(
                 error.to_string(),
                 "collaboration unavailable: collaboration needs a pinned device list: \
-                 run `atem pair verify`"
+                 run `atem pair`"
             );
             assert!(
                 !std::fs::read_to_string(rig.fake.join("input"))

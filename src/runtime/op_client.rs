@@ -1,4 +1,4 @@
-//! The CLI side of an Astation operation (`atem pair`, `atem pair verify`,
+//! The CLI side of an Astation operation (`atem pair`,
 //! `atem cred unlock|projects`): asks `atem runtime` (started on demand) to
 //! run it on its link, shows what it prints, answers its questions from the
 //! terminal (`/dev/tty`, never stdin) and ends with its result. It never opens a connection to Astation itself.

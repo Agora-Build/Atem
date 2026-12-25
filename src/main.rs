@@ -25,6 +25,7 @@ mod token;
 mod tui;
 mod vault_client;
 mod memory;
+mod pair_folders;
 mod pair_verify;
 mod pairing;
 mod pairing_wire;

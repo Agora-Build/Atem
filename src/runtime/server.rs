@@ -27,12 +27,9 @@ use tokio::sync::{Notify, mpsc};
 
 /// Unsent output per frontend before its stream is dropped for a fresh restore.
 pub const BACKLOG_LIMIT: usize = 256 * 1024;
-/// Without sessions or clients for this long, the runtime exits.
+/// Without sessions or clients for this long, an unpaired profile's
+/// runtime exits (a paired host's never exits when idle).
 pub const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
-/// With unlock custody's rotation running or due, an idle runtime stays at
-/// least this long (row 9's review, M1/M2): bounded, so a rotation that
-/// can't go on (its Station unreachable) never keeps it up for good.
-pub const CUSTODY_IDLE_HOLD: Duration = Duration::from_secs(30 * 60);
 const TICK: Duration = Duration::from_millis(16);
 /// Messages one client may queue before its reader waits.
 const CLIENT_QUEUE: usize = 8;
@@ -50,7 +47,8 @@ pub const BUSY_RESTART: &str = "Atem's runtime is busy";
 pub const RESTARTING_NOW: &str = "Atem's runtime is restarting; try again in a moment";
 
 pub struct Options {
-    /// Exit after this long with no sessions and no clients.
+    /// Exit after this long with no sessions, no clients and no pairing
+    /// record.
     pub idle: Duration,
     /// Peers must run as this user.
     pub uid: u32,
@@ -283,7 +281,8 @@ struct ActiveOp {
 }
 
 /// Serves frontends on `listener` with `app` as the host until `shutdown`
-/// completes, the runtime has been idle for `options.idle`, or a client of
+/// completes, an unpaired profile's runtime has been idle for
+/// `options.idle`, or a client of
 /// another protocol asks a runtime without live sessions to restart.
 pub async fn serve(
     mut app: App,
@@ -944,40 +943,37 @@ impl Server {
         self.sessions.values().filter(|s| s.is_live()).count()
     }
 
-    /// No live session, no launch under way and no client: the runtime may
-    /// exit (workers that ended or can't be adopted stay on disk).
+    /// A pairing record exists (`status::profile_paired`; with no profile,
+    /// the default profile's record, `App::link_pairing`).
+    fn paired(&self) -> bool {
+        match &self.options.profile {
+            Some(profile) => crate::status::profile_paired(profile),
+            None => self
+                .app
+                .link_pairing
+                .as_ref()
+                .is_some_and(|pairing| pairing.record.exists()),
+        }
+    }
+
+    /// No live session, no launch under way, no client and no pairing
+    /// record: the runtime may exit (workers that ended or can't be adopted
+    /// stay on disk). A paired host's runtime never exits when idle,
+    /// whatever `options.idle` says: the account's devices reach it at any
+    /// time. The record is read last, only by a runtime with nothing else
+    /// to stay for, so after `atem unpair` the idle exit applies again.
     fn idle_expired(&mut self) -> bool {
-        // A host paired during the account's recovery waits for it with
-        // the runtime up (#234 item 2).
-        let idle = !self
-            .bridge
-            .as_ref()
-            .is_some_and(|b| b.hosting_enabled() || b.recovery_holds_runtime())
-            && self.live_count() == 0
+        let idle = self.live_count() == 0
             && self.launching == 0
             && !self.adopting
-            && self.clients.values().all(|c| c.greeted && c.passive);
+            && self.clients.values().all(|c| c.greeted && c.passive)
+            && !self.paired();
         if !idle {
             self.idle_since = None;
             return false;
         }
         let since = *self.idle_since.get_or_insert_with(Instant::now);
-        // Unlock custody with a rotation running or due (row 9's review,
-        // M1/M2): held for a bounded time, so the first rotation after
-        // `atem pair` or a keep-alive isn't cut short by the idle exit.
-        // An open key need (K rotation v2; review 2 of PR B, I4) holds it
-        // the same bounded time: no hint goes, no manager reaches the host
-        // and no migration runs while the runtime is down.
-        let limit = if self
-            .bridge
-            .as_ref()
-            .is_some_and(|b| b.custody_holds_runtime() || b.keys_holds_runtime())
-        {
-            self.options.idle.max(CUSTODY_IDLE_HOLD)
-        } else {
-            self.options.idle
-        };
-        since.elapsed() >= limit
+        since.elapsed() >= self.options.idle
     }
 
     fn insert_session(&mut self, session: BrokerSession) {
@@ -2118,11 +2114,7 @@ impl Server {
                     // ok, the next pass reads the list it pinned first, so
                     // the reconnect proves its route with the new
                     // host_channel_key at the new head.
-                    let verified = ok
-                        && matches!(
-                            kind,
-                            super::protocol::OpKind::Pair | super::protocol::OpKind::PairVerify
-                        );
+                    let verified = ok && kind == super::protocol::OpKind::Pair;
                     if self.app.verification_ended(verified)
                         && let Some(bridge) = self.bridge.as_mut()
                     {

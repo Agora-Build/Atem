@@ -645,7 +645,7 @@ pub fn write_verified_trust(config: &Path, account: &str, device: &str) {
 }
 
 /// Writes `config`'s trust state with no Astation verified (the pairing
-/// left as it is): `atem pair verify` then runs its ceremony.
+/// left as it is): `atem pair` then runs its ceremony.
 pub fn write_unverified_trust(config: &Path) {
     std::fs::create_dir_all(super::profile::CredPaths::in_dir(config).dir).unwrap();
     std::fs::write(

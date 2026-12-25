@@ -44,8 +44,8 @@
 //!   (`membership::store`: temp, fsync, rename, directory fsync), so a host
 //!   whose cred agent is locked still opens its mail. A generation's first
 //!   key is
-//!   - made in the verification ceremony (`atem pair`, and `atem pair
-//!     verify` in the next generation), after `verifyKeys`, vouched for by
+//!   - made in the verification ceremony (`atem pair`, an existing
+//!     pairing's in the next generation), after `verifyKeys`, vouched for by
 //!     the ceremony's new `host_channel_key` (`enc_sig`), its id recorded
 //!     before the reveal carries it, and kept with the device list's pin as
 //!     the `current` key (in every build);
@@ -1086,7 +1086,7 @@ thread_local! {
 }
 
 /// In a verification ceremony, after `verifyKeys` (host-work-v1 §11.5;
-/// `atem pair` and `atem pair verify`, in every build: the reveal carries
+/// `atem pair`, on a first pairing or an existing one, in every build: the reveal carries
 /// the key, required): a new key for the ceremony's trust generation (its
 /// id neither made nor retired in that generation's record), its `enc_sig`
 /// by the ceremony's new `host_channel_key` (the shared core's
@@ -1149,7 +1149,7 @@ pub fn make_for_ceremony_locked(
     })
 }
 
-/// With the device list's pin (`atem pair` and `atem pair verify`;
+/// With the device list's pin (`atem pair`;
 /// `MembershipHost::pin_locked`, under `trust_gen.lock`, before the list
 /// itself is written): the ceremony's key is kept as the `current` key of
 /// `pairing/host_enc_key` for its trust generation (a new v2 file: no

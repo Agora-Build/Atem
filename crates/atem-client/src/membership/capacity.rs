@@ -234,7 +234,7 @@ impl std::error::Error for ChangeRefusal {}
 ///   to judge;
 /// - a host's encryption key (`host_enc_key`, II.4.1) takes one entry per
 ///   host and rotation and is never paced: the key a host gets after
-///   `atem pair verify` must not wait (it gets no host-sender mail until
+///   a new verification must not wait (it gets no host-sender mail until
 ///   the entry lands), nor must a rotation with `retire_previous` after a
 ///   suspected compromise; it adds no member or host. Each is signed by a
 ///   manager with a fresh confirmation, so nothing drafts them in bulk.

@@ -214,10 +214,9 @@ pub struct UnknownTask {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpKind {
-    /// First pairing (`atem pair`).
+    /// `atem pair`, by the profile's state: pair and verify, or verify an
+    /// existing pairing.
     Pair,
-    /// `atem pair verify`.
-    PairVerify,
     CredUnlock,
     CredProjects,
 }
@@ -226,7 +225,6 @@ impl OpKind {
     pub fn as_str(self) -> &'static str {
         match self {
             OpKind::Pair => "pair",
-            OpKind::PairVerify => "pair_verify",
             OpKind::CredUnlock => "cred_unlock",
             OpKind::CredProjects => "cred_projects",
         }
@@ -968,7 +966,7 @@ mod tests {
             ClientMsg::CredLock,
             ClientMsg::AstationOp {
                 request_id: "r".into(),
-                kind: OpKind::PairVerify,
+                kind: OpKind::Pair,
                 options: OpOptions::default(),
             },
             ClientMsg::AstationOp {

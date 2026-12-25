@@ -148,8 +148,8 @@ fn read_no_follow(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// Removes the record (nothing when there is none).
 fn remove_record(paths: &PairingPaths) -> Result<()> {
     match std::fs::remove_file(&paths.station_route) {
-        Ok(()) => {},
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     match std::fs::remove_file(&paths.record) {
@@ -510,7 +510,8 @@ pub fn bind_new(src: &Sources, expected: &TrustState, astation_id: &str) -> Resu
     })
 }
 
-/// `atem pair verify`: every verification ceremony reveals a fresh
+/// The verification of an existing pairing (`atem pair` on a paired
+/// host): every verification ceremony reveals a fresh
 /// `host_channel_key`, so it runs under a new binding in the next trust
 /// generation (a host binding change, §R9.2): an `add_host` a previous,
 /// aborted ceremony may have had signed names a key this host never kept,
@@ -811,7 +812,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `atem pair verify`'s rebind: the next generation, durable, the
+    /// A new verification's rebind: the next generation, durable, the
     /// pairing and its session kept; refused (nothing written) when the
     /// pairing moved meanwhile, for another Astation or with no record.
     #[test]

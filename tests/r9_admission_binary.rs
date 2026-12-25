@@ -191,7 +191,11 @@ fn clients_share_the_link_and_are_fenced_one_by_one() {
     // named by every welcome.
     let config = rig.sandbox.config().join("config.toml");
     let text = std::fs::read_to_string(&config).unwrap_or_default();
-    std::fs::write(&config, format!("display_name = \"私のパソコン 🚀\"\n{text}")).unwrap();
+    std::fs::write(
+        &config,
+        format!("display_name = \"私のパソコン 🚀\"\n{text}"),
+    )
+    .unwrap();
     rig.start();
     let sid = rig.session();
     let wall = r9log::host_now().wall_ms;
@@ -622,8 +626,8 @@ fn a_pending_recovery_shows_in_the_welcome_and_atem_status() {
 #[test]
 fn a_pin_while_the_runtime_runs_is_picked_up() {
     const NO_PIN: &str =
-        "no device list pinned: Atem serves remote sessions only over r9 (run atem pair verify)";
-    const NO_PIN_LINE: &str = "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair verify)";
+        "no device list pinned: Atem serves remote sessions only over r9 (run atem pair)";
+    const NO_PIN_LINE: &str = "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair)";
     let mut rig = Rig::new(false, |_| {});
     rig.start();
     let mut router = Router::new(&rig.astation);

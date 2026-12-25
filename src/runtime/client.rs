@@ -129,12 +129,11 @@ fn start_runtime(log: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Starts the runtime through its installed service (`restart`: after one
-/// was stopped to be replaced), else detached, as when the service manager
-/// refuses.
-fn start_by_service(log: &Path, restart: bool) -> Result<()> {
+/// Starts the runtime through its installed service, as `how` says, else
+/// detached, as when the service manager refuses.
+fn start_by_service(log: &Path, how: crate::service::Start) -> Result<()> {
     let service = crate::service::find();
-    match crate::service::start(service.as_ref(), &crate::service::System, restart) {
+    match crate::service::start(service.as_ref(), &crate::service::System, how) {
         Some(Ok(())) => Ok(()),
         Some(Err(error)) => {
             crate::diagnostics::warn(format!(
@@ -163,10 +162,10 @@ impl RuntimeClient {
     pub async fn connect_or_start() -> Result<Self> {
         let locator = Locator::default_paths();
         let log = locator.log.clone();
-        let start = || start_by_service(&log, false);
+        let start = || start_by_service(&log, crate::service::Start::ThisBuild);
         let client = Self::connect_or_start_with(&locator, start, START_WAIT).await?;
         let own = crate::memory::cred_agent::build_id();
-        let restart = || start_by_service(&log, true);
+        let restart = || start_by_service(&log, crate::service::Start::Restart);
         replace_other_build(client, &locator, own, &restart, START_WAIT, |line| {
             crate::diagnostics::warn(line)
         })
@@ -209,13 +208,16 @@ impl RuntimeClient {
     }
 
     /// A frontend's way back after its runtime restarted: the next runtime
-    /// (started by the client that asked for the restart; this build's when
-    /// none comes up), never replacing it.
+    /// (started by the client that asked for the restart), never replacing
+    /// it. When none comes up, the service as installed is started, its
+    /// unit neither rewritten nor restarted (a frontend of an older build
+    /// would otherwise stop the newer runtime); with no service, this
+    /// build's runtime.
     pub async fn reconnect() -> Result<Self> {
         let locator = Locator::default_paths();
         let log = locator.log.clone();
-        Self::connect_or_start_with(&locator, &move || start_by_service(&log, false), START_WAIT)
-            .await
+        let start = move || start_by_service(&log, crate::service::Start::Installed);
+        Self::connect_or_start_with(&locator, &start, START_WAIT).await
     }
 
     /// The runtime at `locator`, if one answers; `passive`: a client that
@@ -785,17 +787,30 @@ pub(crate) async fn restart_runtime(
     ))
 }
 
+/// What `atem runtime restart` prints when no runtime was running and
+/// moving the service to this build started one (`service::follow`).
+const STARTED_BY_SERVICE: &str =
+    "Atem's runtime wasn't running; the Atem service now runs this build and started it.";
+
 /// `atem runtime restart` for this user's runtime.
 pub async fn restart() -> Result<()> {
     let locator = Locator::default_paths();
     let log = locator.log.clone();
-    let start = move || start_by_service(&log, true);
+    let start = move || start_by_service(&log, crate::service::Start::Restart);
     let own = crate::memory::cred_agent::build_id();
     // With nothing to restart, the service still moves to this build.
     if RuntimeClient::existing_at(&locator, true).await?.is_none() {
         let service = crate::service::find();
-        if let Err(error) = crate::service::follow(service.as_ref(), &crate::service::System) {
-            crate::diagnostics::warn(format!("Couldn't update the Atem service ({error})."));
+        match crate::service::follow(service.as_ref(), &crate::service::System) {
+            // The service manager started one as it read the new file.
+            Ok(true) => {
+                println!("{STARTED_BY_SERVICE}");
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                crate::diagnostics::warn(format!("Couldn't update the Atem service ({error})."))
+            }
         }
     }
     println!(
