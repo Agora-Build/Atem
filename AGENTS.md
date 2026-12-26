@@ -83,7 +83,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Messages between local agents (`atem message`) | `src/runtime/collab*.rs` | `messages-and-tasks.md` |
 | Atem Memory, skills, sync | `src/memory/` | `atem-memory.md`, `memory-and-vault-scopes.md` |
 | Keys: the cred agent, unlock custody, the account key | `src/memory/` (`cred_agent.rs`, `agent_socket.rs`, `custody*.rs`, `account_keys.rs`), `src/runtime/{custody,keys}/` | `e2e-encryption.md` |
-| Account Credentials (`atem cred get`, `run`, `list`, `default`), Agora connections (`agora.rs`) | `src/creds/` | `credentials.md`, `e2e-encryption.md` |
+| Account Credentials (`atem cred get`, `run`, `list`, `default`, `request`), Agora connections (`agora.rs`) | `src/creds/`, `src/runtime/cred_requests*.rs` | `credentials.md`, `e2e-encryption.md` |
 | Vault | `src/vault_client.rs` | `vault.md`, `memory-and-vault-scopes.md` |
 | Identity, config, the profile's layout | `src/identity.rs`, `config.rs`, `paths.rs`, `profile.rs`, `records.rs`, `machine_key.rs` | `atem-identity.md` |
 | Pairing gate, tokens | `src/auth.rs`, `token.rs` | `credentials.md` |

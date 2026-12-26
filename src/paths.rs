@@ -27,6 +27,8 @@ pub struct ProfilePaths {
     pub legacy_pairing: PathBuf,
     pub pairing: PairingPaths,
     pub cred: CredPaths,
+    /// `knowledge.db`: this host's memory and skills (`memory::store`).
+    pub knowledge: PathBuf,
 }
 
 impl ProfilePaths {
@@ -37,6 +39,7 @@ impl ProfilePaths {
             legacy_pairing: dir.join("pairing.json"),
             pairing: PairingPaths::in_dir(dir),
             cred: CredPaths::in_dir(dir),
+            knowledge: dir.join("knowledge.db"),
         }
     }
 }

@@ -40,6 +40,10 @@ pub struct Caller {
     /// Why the session's repo and project can't be told yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untold: Option<String>,
+    /// What the owner denied the session (designs/credentials.md
+    /// "Requests"): a lookup of it is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied: Vec<String>,
 }
 
 impl Caller {
@@ -55,6 +59,7 @@ impl Caller {
                 ..place
             }),
             untold,
+            denied: Vec::new(),
         }
     }
 }

@@ -220,9 +220,7 @@ impl HostBridge {
         if task.session_id() != from.as_str() || task.process_gen() != session.process_gen {
             bail!("mismatch: task {id} was not sent to this session");
         }
-        if results::delivered_by(&store.db, &id)?.is_some()
-            || crate::runtime::delegated::results_back::delivery_of(&store.db, &id)?.is_some()
-        {
+        if store.delivers(&id)? {
             bail!("task {id} delivers a result as data; it takes no reply");
         }
         // An identical retry returns the reply recorded, whatever happened
@@ -457,6 +455,32 @@ impl HostBridge {
             [&grant.task_id],
         )?;
         tx.commit()?;
+        Ok(true)
+    }
+
+    /// One line of Atem's own for `session`, under the id `workflow_id`,
+    /// queued as a reply's delivery is, in the caller's transaction. False
+    /// when it can't be queued now.
+    pub(super) fn collab_line(
+        &self,
+        session: &BrokerSession,
+        workflow_id: &str,
+        line: &str,
+    ) -> Result<bool> {
+        let store = self.work.store.as_ref().unwrap();
+        if !store.work_room()? {
+            return Ok(false);
+        }
+        let Ok(admission) = self.admission(&Sender::Local) else {
+            return Ok(false);
+        };
+        let target = self.collab_origin(session).target;
+        let expires_at = host_now().wall_ms + hw::MAX_LIFETIME_MS;
+        let task = results::delivery_task(workflow_id, &target, expires_at, line, vec![])?;
+        let digest = hw::digest(line.as_bytes());
+        let mut record = self.new_work_record(&Sender::Local, admission, digest, &task);
+        record.atem_line = true;
+        store.enqueue(&record)?;
         Ok(true)
     }
 

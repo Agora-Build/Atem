@@ -441,6 +441,8 @@ pub async fn serve(
 const UNVERIFIED: &str =
     "the calling process could not be verified (it ended or was replaced); run the command again";
 
+const NO_SESSION_HOST: &str = "this host's session host isn't running";
+
 /// Refuses a session's unlock after the owner denied one.
 pub(super) const UNLOCK_DENIED_HERE: &str =
     "the owner denied an unlock for this session; it can't ask for another";
@@ -509,6 +511,7 @@ fn needs_sessions(incoming: &Incoming) -> bool {
                 | ClientMsg::MessageCancel { .. }
                 | ClientMsg::MessageDirectory
                 | ClientMsg::Caller
+                | ClientMsg::CredRequest { .. }
                 | ClientMsg::AstationOp {
                     kind: super::protocol::OpKind::CredUnlock,
                     ..
@@ -1124,6 +1127,7 @@ impl Server {
                 | ClientMsg::MessageSend { .. }
                 | ClientMsg::MessageReply { .. }
                 | ClientMsg::MessageCancel { .. }
+                | ClientMsg::CredRequest { .. }
                 | ClientMsg::AstationOp { .. }
                 | ClientMsg::Attach { .. }
                 | ClientMsg::Restart => return self.error(id, RESTARTING_NOW, message.op()),
@@ -1672,13 +1676,26 @@ impl Server {
                     return;
                 };
                 let caller = caller.map(|sid| {
-                    let place = match &self.bridge {
-                        Some(bridge) => bridge.credential_place(sid.as_str()),
-                        None => Err("this host's session host isn't running".to_string()),
-                    };
-                    crate::runtime::session_project::Caller::in_session(sid.as_str(), place)
+                    use crate::runtime::session_project::Caller;
+                    match &mut self.bridge {
+                        Some(bridge) => bridge.caller_in(sid.as_str()),
+                        None => Caller::in_session(sid.as_str(), Err(NO_SESSION_HOST.into())),
+                    }
                 });
                 self.send(id, &RuntimeMsg::Caller(caller.unwrap_or_default()));
+            }
+            ClientMsg::CredRequest { reference, why } => {
+                let Ok(from) = self.session_or_owner(id, "cred_request") else {
+                    return;
+                };
+                let asked = match &mut self.bridge {
+                    Some(bridge) => bridge.cred_request(from.as_ref(), reference, why),
+                    None => Err(anyhow::anyhow!(NO_SESSION_HOST)),
+                };
+                match asked {
+                    Ok(request_id) => self.send(id, &RuntimeMsg::CredRequested { request_id }),
+                    Err(error) => self.error(id, format!("{error:#}"), "cred_request"),
+                }
             }
             ClientMsg::Status => {
                 let status = self.status();

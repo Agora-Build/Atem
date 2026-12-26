@@ -2,7 +2,8 @@
 // with the cred agent of `custody/bridge_tests.rs`: included after it. The
 // requests of `host.creds` end to end are `tests/custody_unlock_binary.rs`'s.
 
-use crate::runtime::host_bridge::host_work_bridge::lock_pass::{LockSource, Locks};
+use crate::memory::may_hold::test_store::{names, open as store_of, put};
+use crate::runtime::host_bridge::host_work_bridge::lock_pass::{CredReads, Locks};
 use atem_client::account_key::SignedStatement;
 use atem_client::session::creds::{CredCause, CredState, LockState};
 
@@ -13,6 +14,8 @@ struct KeepsLock {
     lock: std::sync::Mutex<Option<SignedStatement>>,
     down: std::sync::atomic::AtomicBool,
     asked: std::sync::atomic::AtomicUsize,
+    /// What was read again, after an approval.
+    read: std::sync::Mutex<Vec<String>>,
 }
 
 impl KeepsLock {
@@ -21,13 +24,19 @@ impl KeepsLock {
     }
 }
 
-impl LockSource for KeepsLock {
-    fn newest(&self) -> Result<Option<SignedStatement>, String> {
+impl CredReads for KeepsLock {
+    fn newest_lock(&self) -> Result<Option<SignedStatement>, String> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("HTTP 503".into());
         }
         Ok(self.lock.lock().unwrap().clone())
+    }
+
+    fn read_again(&self, request: &atem_client::credentials::CredRequest) -> Result<(), String> {
+        let reference = request.reference.clone();
+        self.read.lock().unwrap().push(reference);
+        Ok(())
     }
 }
 
@@ -64,6 +73,26 @@ fn open_agent(
 
 fn cred(rig: &LocalRig) -> CredState {
     rig.bridge.locks.holder.cred(&|_| false)
+}
+
+/// The store of the profile `root` has, with rows and unsent changes of
+/// each project in `projects`, of this host (`own`) and of the account
+/// (`global`), and Claude's own file recorded as written.
+fn stored(root: &Path, projects: &[&str]) -> crate::memory::store::Store {
+    use crate::memory::model::Scope;
+    use crate::memory::place::Here;
+    use crate::session_protocol::membership::r9log::project_id;
+    let store = store_of(&crate::paths::CredPaths::in_dir(&root.join("profile")));
+    for project in projects {
+        put(&store, &Scope::Project(project_id(project)), project);
+    }
+    put(&store, &Scope::Host("host".into()), "own");
+    put(&store, &Scope::Global, "global");
+    let profile = root.join("profile");
+    std::fs::create_dir_all(profile.join("home/.claude")).unwrap();
+    let here = Here::on(&profile, None, "host".into(), None, false).unwrap();
+    crate::memory::sync::apply_all(&store, &here.ctx).unwrap();
+    store
 }
 
 /// Passes until the lock state is `state`, begun by `cause`.
@@ -166,7 +195,8 @@ fn a_station_that_does_not_answer_is_asked_for_the_statement_again() {
 
 /// A host that was removed, and is paired again while the account's recovery
 /// is pending, isn't removed: the committed list still ends in the earlier
-/// removal, and its new `add_host` is held behind the recovery.
+/// removal, and its new `add_host` is held behind the recovery. What it
+/// stores stays too.
 #[test]
 fn a_host_paired_again_during_a_recovery_keeps_its_new_keys() {
     use crate::session_protocol::membership::{HostPin, MembershipHost};
@@ -207,9 +237,11 @@ fn a_host_paired_again_during_a_recovery_keeps_its_new_keys() {
         let status = rig.bridge.device_list_status().expect("a pinned list");
         assert_eq!(status.state, "waiting");
 
+        let store = stored(root, &["app"]);
         let (agent, _) = open_agent(&mut rig, root);
         pass_until_state(&mut rig, LockState::Unlocked, CredCause::Grant);
         assert!(agent.status().unwrap().unlocked);
+        assert_eq!(names(&store), ["app", "global", "own"]);
         let profile = root.join("profile");
         for kept in [
             "cred/device_keys.sealed",
@@ -239,7 +271,8 @@ fn a_host_station_refuses_locks_and_keeps_its_keys() {
 }
 
 /// The entries a Station still answers a host it refused are a carriage as
-/// any: its own `remove_host` among them locks the host, and its keys go.
+/// any: its own `remove_host` among them locks the host, and its keys go,
+/// with all it stores.
 #[test]
 fn a_host_that_reads_its_removal_deletes_its_keys() {
     use crate::app::retry::Failure;
@@ -247,7 +280,12 @@ fn a_host_that_reads_its_removal_deletes_its_keys() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let (mut log, agent, _) = lock_rig(&mut rig, root);
+        let store = stored(root, &[]);
         pass_until_state(&mut rig, LockState::Unlocked, CredCause::Grant);
+        assert_eq!(names(&store), ["global", "own"]);
+        let written = root.join("profile/home/.claude/CLAUDE.md");
+        let written = || std::fs::read_to_string(&written).unwrap_or_default();
+        assert!(written().contains("a fact of own"));
         let known = log.entries.len();
         log.add_native("dev-tablet", &["view"]);
         let host_id = "host".to_string();
@@ -266,6 +304,9 @@ fn a_host_that_reads_its_removal_deletes_its_keys() {
         ] {
             assert!(!profile.join(gone).exists(), "{gone}");
         }
+        assert!(names(&store).is_empty());
+        assert!(!written().contains("a fact of"), "{}", written());
+        assert!(store.due_checkouts().unwrap().is_empty());
     });
 }
 
@@ -287,6 +328,70 @@ fn a_host_that_leaves_a_project_is_told_once() {
         assert_eq!(locks.left_project(&log.log, "host"), Some(false));
         log.remove_project("web");
         assert_eq!(locks.left_project(&log.log, "host"), Some(true));
+    });
+}
+
+/// The runtime deletes what the host stores of a project when it commits the
+/// entry that takes the host out of it, and at its first look, as it may
+/// have stopped in between; never because Station refuses the host.
+#[test]
+fn a_host_that_leaves_a_project_deletes_what_it_stored_of_it() {
+    use crate::app::retry::Failure;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let mut log = TestLog::genesis("acct", &secret("delegated astation"));
+        log.add_host("host", 1, &secret("delegated host"));
+        log.set_project("app", &["host"], false);
+        log.set_project("web", &["host"], false);
+        rig.pin(&root.join("profile"), &log, "delegated host");
+        let store = stored(root, &["app", "web", "left"]);
+        let _agent = open_agent(&mut rig, root);
+        pass_until(&mut rig, "the first look", |_| {
+            names(&store) == ["app", "global", "own", "web"]
+        });
+
+        let known = log.entries.len();
+        log.set_project("app", &[], false);
+        rig.app.connect_retry.failed(Failure::UnknownHost);
+        pass_until_state(&mut rig, LockState::Locked, CredCause::Removed);
+        assert_eq!(names(&store), ["app", "global", "own", "web"], "refused");
+
+        let written = root.join("profile/home/.claude/CLAUDE.md");
+        pass_until(&mut rig, "the agents' files", |_| {
+            store.due_checkouts().unwrap().is_empty()
+        });
+        std::fs::remove_file(&written).unwrap();
+        let pages = log.entries[known..].iter();
+        rig.app.removal = pages.map(|e| vec![e.object().clone()]).collect();
+        pass_until(&mut rig, "the entry", |_| {
+            names(&store) == ["global", "own", "web"]
+        });
+        pass_until(&mut rig, "them again", |_| written.exists());
+    });
+}
+
+/// A comparison that failed is tried again, with no other entry and no
+/// start.
+#[test]
+fn a_comparison_that_failed_is_tried_again() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let _rig = lock_rig(&mut rig, root);
+        drop(stored(root, &["left"]));
+        let db = root.join("profile/knowledge.db");
+        let aside = root.join("profile/aside.db");
+        std::fs::rename(&db, &aside).unwrap();
+        std::fs::create_dir(&db).unwrap();
+        pass_until(&mut rig, "it fails", |rig| {
+            rig.bridge.locks.compare_failed.is_some()
+        });
+        std::fs::remove_dir(&db).unwrap();
+        std::fs::rename(&aside, &db).unwrap();
+        pass_until(&mut rig, "the comparison", |rig| {
+            rig.bridge.locks.compare_failed.is_none()
+        });
+        let store = store_of(&crate::paths::CredPaths::in_dir(&root.join("profile")));
+        assert_eq!(names(&store), ["global", "own"]);
     });
 }
 

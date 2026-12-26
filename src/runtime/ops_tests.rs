@@ -2994,9 +2994,8 @@ fn the_runtimes_migrator_moves_the_relay_data_and_the_agent_keeps_the_report() {
 
 /// The runtime's migrator on a host that never used the account's repo
 /// (its repo_names.json forgotten, as on a freshly paired host): the
-/// pass doesn't fail; it migrates the vault and leaves the fact and both
-/// skill versions under that repo as they are, and the agent keeps a
-/// report that says so (`remaining`, which `key_info` serves). Once the
+/// pass doesn't fail; it leaves the fact, both skill versions and the vault
+/// under that repo as they are, and the agent keeps a report that says so (`remaining`, which `key_info` serves). Once the
 /// host learns the name, the next pass migrates them and reports 0.
 #[test]
 fn the_runtimes_migrator_leaves_rows_of_unknown_repos_and_reports_them() {
@@ -3027,8 +3026,8 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_repos_and_reports_them() {
         };
         assert_eq!(
             (report.kid.as_str(), report.remaining),
-            (SECOND_KID, 3),
-            "one fact, two skill versions"
+            (SECOND_KID, 4),
+            "one fact, two skill versions, one vault"
         );
         {
             let relay = relay.lock().unwrap();
@@ -3037,12 +3036,9 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_repos_and_reports_them() {
                 "left as it was"
             );
             assert_eq!(relay.skills[0].files, before.skills[0].files);
-            assert!(
-                relay
-                    .vault_summary
-                    .starts_with(&format!("e1.{SECOND_KID}.")),
-                "the vault migrates whole"
-            );
+            assert_eq!(relay.vault_scope, before.vault_scope);
+            assert_eq!(relay.vault_summary, before.vault_summary);
+            assert_eq!(relay.vault_entries, before.vault_entries);
         }
         let key_status = device.agent.key_status().unwrap();
         assert_eq!(key_status.migration, Some(report.clone()));
@@ -3076,7 +3072,7 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_repos_and_reports_them() {
         else {
             panic!("a pass")
         };
-        assert_eq!(report.remaining, 3);
+        assert_eq!(report.remaining, 4);
         assert_eq!(
             run_migrator_with(&profile, &device, Some(inputs.clone()))
                 .await
@@ -3599,6 +3595,7 @@ fn a_lagging_list_never_blanks_a_newer_kids_vault() {
         .unwrap();
         {
             let mut relay = relay.lock().unwrap();
+            relay.vault_scope = atem_client::rows::scope::RowScope::global();
             relay.vault_summary = sealed[0].clone();
             for entry_row in &mut relay.vault_entries {
                 entry_row["content"] = json!(sealed[1]);

@@ -58,6 +58,22 @@ pub async fn caller(client: &mut RuntimeClient) -> Result<Caller> {
     .await
 }
 
+/// Asks the managers for access to `reference`: the open request's id, none
+/// when the owner denied this session one.
+pub async fn cred_request(
+    client: &mut RuntimeClient,
+    reference: String,
+    why: String,
+) -> Result<Option<String>> {
+    let request = ClientMsg::CredRequest { reference, why };
+    client.send(&request).await?;
+    reply(client, request.op(), |m| match m {
+        RuntimeMsg::CredRequested { request_id } => Some(request_id),
+        _ => None,
+    })
+    .await
+}
+
 pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     use crate::cli::MessageCommands;
     crate::auth::require_pairing("agent collaboration")?;

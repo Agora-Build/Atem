@@ -104,14 +104,10 @@ impl TaskTurns {
     }
 }
 
-/// `task_id` delivers a result to the session that sent its task (a local
-/// reply's, `Frame::Result`, or another host's, `Frame::HostResult`): its
-/// prompt is a reply as data, never a task turn. A store that can't be
-/// read says so too: no mark.
-fn delivers_a_result(store: &Store, task_id: &str) -> bool {
-    let local = crate::runtime::collab::results::delivered_by(&store.db, task_id);
-    let remote = crate::runtime::delegated::results_back::delivery_of(&store.db, task_id);
-    !matches!((local, remote), (Ok(None), Ok(None)))
+/// `task_id` only hands its session something ([`Store::delivers`]): never a
+/// task turn. A store that can't be read says so too: no mark.
+fn delivers(store: &Store, task_id: &str) -> bool {
+    store.delivers(task_id).unwrap_or(true)
 }
 
 impl HostBridge {
@@ -131,7 +127,7 @@ impl HostBridge {
             .work
             .store
             .as_ref()
-            .is_none_or(|store| delivers_a_result(store, &r.task.task_id));
+            .is_none_or(|store| delivers(store, &r.task.task_id));
         if live(receipt_id) && !delivery {
             self.task_turns.noted.insert(
                 receipt_id.to_string(),
@@ -225,7 +221,7 @@ impl HostBridge {
             .work
             .store
             .as_ref()
-            .is_none_or(|store| delivers_a_result(store, &r.task.task_id))
+            .is_none_or(|store| delivers(store, &r.task.task_id))
         {
             return;
         }
@@ -279,9 +275,7 @@ impl HostBridge {
                 .map(|m| m.message_id.clone())
                 .collect();
             for turn in turns {
-                if retained.contains(&turn.user_message_id)
-                    && !delivers_a_result(store, &turn.task_id)
-                {
+                if retained.contains(&turn.user_message_id) && !delivers(store, &turn.task_id) {
                     let prompt = turn.prompt.as_deref().unwrap_or_default();
                     let mark = TaskMark::of(&turn.task_id, prompt);
                     session.chat.mark_task(&turn.user_message_id, mark);

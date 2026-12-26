@@ -37,6 +37,7 @@ use std::collections::BTreeMap;
 use atem_client::credentials::base_url::{
     DEFAULT_OPENAI_BASE_URL, DEFAULT_UPSTREAM, base_url_ok, key_ok,
 };
+use atem_client::credentials::list::Entry;
 use atem_client::credentials::names::NAMES_LIST;
 use atem_client::credentials::read::{
     ManifestPin, PinnedManifest, ReadGrants, Signed, VerifiedDirectory, check_directory,
@@ -55,8 +56,8 @@ use super::place::Words;
 use super::station::{CredStation, RowView, StationError};
 use crate::memory::cred_agent::{CredAgentApi, Request};
 use crate::memory::cred_keys::{
-    CRED_LOCKED, Coded, CredRow, CredScope, LIST_UNAVAILABLE, NO_SECRET, Opened, OpenedContent,
-    is_agora,
+    CRED_LOCKED, Coded, CredRow, CredScope, LIST_UNAVAILABLE, MAX_NAMES, NO_SECRET, Opened,
+    OpenedContent, is_agora,
 };
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
@@ -67,6 +68,8 @@ use crate::token::TokenSpec;
 /// `cred_unavailable`: anything that can clear without a change to the
 /// account's Credentials (exit 1).
 pub const UNAVAILABLE: &str = "cred_unavailable";
+/// `Failure.code`: the owner denied the session a request for it (exit 3).
+pub const DENIED: &str = "denied";
 
 /// Why a read gave no value: `atem cred get`'s exit code, a code (the
 /// shared core's refusal class, `cred_unavailable`, `cred_locked` or
@@ -133,6 +136,12 @@ impl Failure {
     /// Exit 3: no scope of the caller's gives it.
     pub fn no_access(detail: impl Into<String>) -> Self {
         Self::new(3, RefusalClass::NoGrant.code(), detail)
+    }
+
+    /// Exit 3: the owner denied this session `word`.
+    pub fn denied(word: &str) -> Self {
+        let detail = format!("the owner denied this session's request for {word}");
+        Self::new(3, DENIED, detail)
     }
 
     /// The failure of `word`'s lookup, one of several: it names it.
@@ -232,13 +241,30 @@ impl Found {
     }
 }
 
-/// The list of names as read, and the scopes of the caller's order a lookup
-/// can use: each in the directory and granted, up to the first in it that
-/// isn't granted, which ends a lookup.
+/// The list of names as read, and what of it the caller can use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
     pub list: NamesList,
-    pub usable: Vec<Scope>,
+    pub usable: Usable,
+}
+
+/// What a lookup finds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Usable {
+    /// The scopes of the caller's order it can use: each in the directory
+    /// and granted, up to the first in it that isn't granted, which ends a
+    /// lookup.
+    pub scopes: Vec<Scope>,
+    /// What this host keeps for the caller's session alone, which the list
+    /// of names doesn't say.
+    pub session: Vec<Reference>,
+}
+
+impl Usable {
+    pub fn has(&self, entry: &Entry) -> bool {
+        entry.scopes().iter().any(|s| self.scopes.contains(s))
+            || self.session.iter().any(|r| r.same(entry.reference()))
+    }
 }
 
 /// Which credential the `credentials` launch mode's scope holds.
@@ -566,6 +592,8 @@ pub struct Reader<'a> {
     pub station: &'a dyn CredStation,
     pub agent: &'a dyn CredAgentApi,
     pub place: &'a Place,
+    /// What the owner denied the caller's session: never given.
+    pub denied: &'a [String],
 }
 
 impl Reader<'_> {
@@ -959,26 +987,77 @@ impl Reader<'_> {
         Ok(list)
     }
 
-    /// `atem cred list` and `atem cred default`: the list of names, read as
-    /// any row is, and the scopes of `order` a lookup can use. No other row
-    /// is read.
-    pub fn names(&self, order: &[Scope]) -> Result<Listing, Failure> {
+    /// The commands that show or name credentials: the list of names, read
+    /// as any row is, and what of it a lookup in `order` can use. With
+    /// `kept`, in a session, the rows of this host the list doesn't name are
+    /// looked at too: one may be kept to it.
+    pub fn names(&self, order: &[Scope], kept: bool) -> Result<Listing, Failure> {
         let read = self.walk(order, &[NAMES_LIST], |reader, mut walk| {
             let list = reader.names_list(&mut walk)?;
-            let mut usable = Vec::new();
+            let mut usable = Usable::default();
+            let mut host = None;
             for (scope, (scope_hmac, _)) in order.iter().zip(walk.hmacs) {
                 match reader.reach(walk.opened, scope_hmac) {
-                    Ok(Some(_)) => usable.push(scope.clone()),
+                    Ok(Some(_)) => {
+                        usable.scopes.push(scope.clone());
+                        if matches!(scope, Scope::Host(_)) {
+                            host = Some((scope, *scope_hmac));
+                        }
+                    }
                     Ok(None) => {}
                     Err(_) => break,
                 }
+            }
+            if let Some(host) = host.filter(|_| kept && reader.place.session.is_some()) {
+                usable.session = reader.kept_to_session(&mut walk, host, &list, &usable)?;
             }
             Ok(Listing { list, usable })
         })?;
         Ok(read.unwrap_or_else(|| Listing {
             list: NamesList::empty(),
-            usable: Vec::new(),
+            usable: Usable::default(),
         }))
+    }
+
+    /// The references of `list` not in `usable` that `host`, this host's
+    /// scope, has a row for all the same: one kept to the caller's session.
+    fn kept_to_session(
+        &self,
+        walk: &mut Walk<'_>,
+        (host, scope_hmac): (&Scope, Hash32),
+        list: &NamesList,
+        usable: &Usable,
+    ) -> Result<Vec<Reference>, Stop> {
+        let at = |stop: Stop| stop.at(host, &self.words());
+        let unnamed: Vec<&Reference> = list
+            .entries()
+            .iter()
+            .filter(|entry| !usable.has(entry))
+            .map(Entry::reference)
+            .collect();
+        let mut kept = Vec::new();
+        let Reached::Pinned(manifest, grant) =
+            self.scope_manifest(walk, &scope_hmac).map_err(at)?
+        else {
+            return Ok(kept);
+        };
+        let index = self.index(walk.opened)?;
+        for references in unnamed.chunks(MAX_NAMES) {
+            let names: Vec<&str> = references.iter().map(|r| r.as_str()).collect();
+            for (_, hmacs) in self.hmacs(&index, std::slice::from_ref(host), &names)? {
+                for (reference, name_hmac) in references.iter().zip(&hmacs) {
+                    if manifest.entry(name_hmac).is_none() {
+                        continue;
+                    }
+                    let row = (host, reference.as_str());
+                    let row = self.row(&manifest, &grant, name_hmac, row, &Take::Content, None);
+                    if row.map_err(at)?.is_some() {
+                        kept.push((*reference).clone());
+                    }
+                }
+            }
+        }
+        Ok(kept)
     }
 
     /// The credential `word` means (a reference, or a service alone by its
@@ -996,6 +1075,9 @@ impl Reader<'_> {
             reader.prefetch(&mut walk)?;
             let list = reader.names_list(&mut walk)?;
             let reference = meant(&list, defaults, word, self.place)?;
+            if is_denied(reader.denied, reference.as_str()) {
+                return Err(Failure::denied(reference.as_str()).into());
+            }
             let mut listed = Vec::new();
             for entry in list.entries() {
                 if entry.reference().same(&reference) {
@@ -1027,10 +1109,13 @@ impl Reader<'_> {
     }
 
     /// The Agora connection whose App ID is `app_id`, among those a lookup
-    /// in `order` finds; exit 3 when it is none of them.
-    pub fn of_app_id(&self, order: &[Scope], app_id: &str) -> Result<Found, Failure> {
+    /// in `order` finds, or with none, among those in any scope this host
+    /// has the key of; exit 3 when it is none of them.
+    pub fn of_app_id(&self, order: Option<&[Scope]>, app_id: &str) -> Result<Found, Failure> {
         let none = || Failure::no_access(format!("no Agora connection has the App ID {app_id}"));
-        self.walk(order, &[NAMES_LIST], |reader, mut walk| {
+        let this_host = Scope::Host(self.device.device_id.clone());
+        let scopes = order.unwrap_or(&[Scope::Global]);
+        self.walk(scopes, &[NAMES_LIST], |reader, mut walk| {
             reader.prefetch(&mut walk)?;
             let list = reader.names_list(&mut walk)?;
             for entry in list.entries() {
@@ -1040,13 +1125,27 @@ impl Reader<'_> {
                 if !is_agora(reference) {
                     continue;
                 }
+                let lookups: Vec<&[Scope]> = match order {
+                    Some(order) => vec![order],
+                    None => (entry.scopes().iter())
+                        .chain([&this_host])
+                        .map(std::slice::from_ref)
+                        .collect(),
+                };
                 let index = reader.index(walk.opened)?;
-                let hmacs = reader.hmacs(&index, order, &[reference.as_str()])?;
-                match reader.lookup(&mut walk, order, &hmacs, reference, &Take::Content) {
-                    Ok(Some(found)) if found.app_id() == Some(app_id) => return Ok(found),
-                    // Another project's, or one this host can't use.
-                    Ok(_) | Err(Stop::Fail(Failure { exit: 3, .. })) => {}
-                    Err(stop) => return Err(stop),
+                for scopes in lookups {
+                    let hmacs = reader.hmacs(&index, scopes, &[reference.as_str()])?;
+                    match reader.lookup(&mut walk, scopes, &hmacs, reference, &Take::Content) {
+                        Ok(Some(found)) if found.app_id() == Some(app_id) => {
+                            if is_denied(reader.denied, reference.as_str()) {
+                                return Err(Failure::denied(reference.as_str()).into());
+                            }
+                            return Ok(found);
+                        }
+                        // Another project's, or one this host can't use.
+                        Ok(_) | Err(Stop::Fail(Failure { exit: 3, .. })) => {}
+                        Err(stop) => return Err(stop),
+                    }
                 }
             }
             Err(none().into())
@@ -1258,11 +1357,16 @@ impl Reader<'_> {
     }
 }
 
+/// Whether `word` is one of `denied`, what the owner denied a session.
+pub fn is_denied(denied: &[String], word: &str) -> bool {
+    denied.iter().any(|d| d.eq_ignore_ascii_case(word))
+}
+
 /// What `word` means (designs/credentials.md "Lookup"): the credential of
 /// that name or reference in `list`, else what the service `word` alone
 /// means at `place`. Exit 2 when the list has neither; exit 1 with the
 /// choices when the service has several credentials and no default.
-fn meant(
+pub(super) fn meant(
     list: &NamesList,
     defaults: &[HostDefault],
     word: &str,

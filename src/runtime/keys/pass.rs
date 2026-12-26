@@ -10,6 +10,7 @@ use super::*;
 use crate::runtime::keys::carrier::Done;
 use crate::runtime::keys::need::{NeedAction, NeedFacts};
 use crate::runtime::keys::{REFRESH_MS, log as keys_log};
+use atem_client::push::KeyPlain;
 
 impl HostBridge {
     /// Whether the host serves for its keys: a pinned list (paired), neither
@@ -142,7 +143,7 @@ impl HostBridge {
         };
         // Push's own suppression (a halted journal, the recovery wait)
         // opens no episode either (review 2 of PR B, M2).
-        let suppressed = self.r9_call(|r9, parts| r9.key_hints_suppressed(parts));
+        let suppressed = self.r9_call(|r9, parts| r9.hints_suppressed(parts));
         let facts = NeedFacts {
             status,
             link_up: self.r9_link.is_some() && self.r9.relay_up(),
@@ -156,7 +157,7 @@ impl HostBridge {
                     created_at,
                 } => {
                     let opened = self.r9_call(|r9, parts| {
-                        r9.key_need_opened(&need_id, created_at, plain, parts)
+                        r9.episode_opened(&need_id, created_at, plain, &[], parts)
                     });
                     match opened {
                         Ok(custodians) => self.keys.asked = custodians,
@@ -168,7 +169,9 @@ impl HostBridge {
                     }
                 }
                 NeedAction::Close { need_ids, reason } => {
-                    self.r9_call(|r9, parts| r9.key_need_closed(&need_ids, reason, parts));
+                    self.r9_call(|r9, parts| {
+                        r9.episodes_closed::<KeyPlain, _>(&need_ids, reason, parts)
+                    });
                     self.keys.asked.clear();
                 }
             }

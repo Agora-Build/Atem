@@ -263,7 +263,8 @@ impl Rig {
     }
 
     /// `atem runtime` with the rig's hooks, its output appended to
-    /// `runtime.log`.
+    /// `runtime.log`; it reads credentials from `station.json` when that is
+    /// written by then.
     fn spawn(&self) -> Child {
         let output = std::fs::OpenOptions::new()
             .create(true)
@@ -276,6 +277,10 @@ impl Rig {
             Via::Astation => self.astation.url.clone(),
             Via::Routed => "ws://127.0.0.1:1/ws".into(),
         };
+        let credentials = self.sandbox.config().join("station.json");
+        if credentials.exists() {
+            command.env("ATEM_TEST_CRED_STATION", credentials);
+        }
         command
             .arg("runtime")
             .env("PATH", "/usr/bin:/bin")

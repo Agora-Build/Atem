@@ -447,8 +447,10 @@ impl VaultClient {
     /// Reads every vault's history back and checks its migrated fields,
     /// each vault checked while the next one's history is fetched. A field
     /// the relay served in plain text, or under a retired or unlisted kid,
-    /// is never read (the migration dropped it): left out of the check.
-    pub async fn verify_encryption_migration(&self) -> Result<()> {
+    /// is never read (the migration dropped it): left out of the check. So
+    /// is a vault the migration left because this host can't name its repo;
+    /// gives how many it left (the report's `remaining`).
+    pub async fn verify_encryption_migration(&self) -> Result<u64> {
         let encryption = self.encryption().await?;
         let kid = encryption.kid.clone().ok_or_else(|| anyhow!("migration key is missing"))?;
         let list: Vec<VaultListItem> = self.send(list_vaults_request(&self.base, &self.client_id)).await?.json().await?;
@@ -463,41 +465,45 @@ impl VaultClient {
                     .into_iter()
                     .filter(|entry| context.unreadable_text(&entry.content).is_none())
                     .collect();
+                let names = context.repo_names()?;
+                if context.drops_repo(&names, &item.scope) {
+                    return Ok(0);
+                }
+                if !vault_under_kid(&item, &entries, &kid) && context.leaves(&names, &item.scope) {
+                    return Ok(1);
+                }
+                crate::memory::migration::verify_field(item.scope.repo(), "h1", context.mode, &kid)?;
                 crate::memory::migration::verify_field(&item.summary, "e1", context.mode, &kid)?;
                 for entry in &entries {
                     crate::memory::migration::verify_field(&entry.content, "e1", context.mode, &kid)?;
                 }
                 open_summaries(context, vec![item.clone()])?;
                 open_entries(context, &item.vault_id, entries)?;
-                Ok(())
+                Ok(0)
             })
         };
         let mut list = list.into_iter();
-        let Some(mut item) = list.next() else { return Ok(()) };
+        let Some(mut item) = list.next() else { return Ok(0) };
         let mut entries = self.history(&item.vault_id).await?;
+        let mut left = 0;
         loop {
-            let Some(next) = list.next() else { return check(item, entries).await };
+            let Some(next) = list.next() else { return Ok(left + check(item, entries).await?) };
             let (checked, fetched) = tokio::join!(check(item, entries), self.history(&next.vault_id));
-            checked?;
+            left += checked?;
             (item, entries) = (next, fetched?);
         }
     }
 
-    /// Every vault's sealed fields moved under the counting `enabling`
-    /// state's kid. A field the relay served in plain text, or under a
-    /// retired or unlisted kid, is dropped, never read or sealed (encryption
-    /// is the only mode): such an entry is left out of the rewrite (the
-    /// relay keeps it, and nothing reads it), and such a summary, which the
-    /// relay's rewrite always sets, goes empty. A
-    /// field already under the counting kid is left out too, and a vault
-    /// with nothing else to move isn't rewritten (re-review 2 of PR B, I-1
-    /// (a)); the read-back checks the sealed ones.
+    /// Every vault's sealed fields, and the hash of a `repo` vault's repo,
+    /// moved under the counting `enabling` state's kid (`to_rewrite` says
+    /// which; `known`: the repo keys of the directory of repo names). The
+    /// read-back checks the moved ones and counts the vaults left.
     ///
     /// A vault is rewritten in calls of at most [`REWRITE_CALL_BYTES`]
     /// (`rewrite_calls`), in order, each its own transaction on the relay:
     /// a pass that stops partway leaves the calls before it applied, and
     /// the next pass leaves out what they moved (already under the kid).
-    pub async fn migrate_encryption(&self) -> Result<()> {
+    pub async fn migrate_encryption(&self, known: &[String]) -> Result<()> {
         use crate::memory::crypto::EncryptionMode;
         let encryption = self.encryption().await?;
         if encryption.mode != EncryptionMode::Enabling {
@@ -514,36 +520,10 @@ impl VaultClient {
             let entries = self.history(&item.vault_id).await?;
             snapshot.push((item, entries));
         }
-        let kid = encryption.kid.clone().unwrap_or_default();
-        let under = |value: &str| crate::memory::crypto::under_kid(value, "e1", &kid);
-        let snapshot: Vec<(VaultListItem, Vec<VaultEntry>)> = snapshot
-            .into_iter()
-            .filter_map(|(mut item, entries)| {
-                let entries = encryption.without_unreadable(
-                    entries,
-                    "vault entries",
-                    |context, entry: &VaultEntry| {
-                        context.unreadable_text(&entry.content)
-                    },
-                );
-                let entries: Vec<VaultEntry> =
-                    entries.into_iter().filter(|entry| !under(&entry.content)).collect();
-                match encryption.unreadable_text(&item.summary) {
-                    // Plain: emptied, since the relay's rewrite always sets
-                    // the summary, and plain text is never sealed.
-                    Some(Unreadable::Plain) => item.summary = String::new(),
-                    // Sealed under a kid the list doesn't name (a newer
-                    // one, on a host whose list lags): the vault is left out
-                    // of the rewrite, never blanked (review of the last
-                    // round of PR B, I-1).
-                    // (A text has no repo: never `Repo`.)
-                    Some(Unreadable::Kid | Unreadable::Repo) => return None,
-                    None if under(&item.summary) && entries.is_empty() => return None,
-                    None => {}
-                }
-                Some((item, entries))
-            })
-            .collect();
+        let known = known.to_vec();
+        let snapshot = encryption
+            .blocking(move |encryption| to_rewrite(encryption, snapshot, &known))
+            .await?;
 
         // Each vault is opened and sealed again, all its calls at once,
         // while the one before it is POSTed; a call prepared by an earlier
@@ -575,15 +555,14 @@ impl VaultClient {
                     let too_large = error.downcast_ref::<VaultStatus>().is_some_and(|answer| {
                         answer.status == reqwest::StatusCode::PAYLOAD_TOO_LARGE
                     });
-                    let entries = body["entries"].as_array().cloned().unwrap_or_default();
+                    let half = crate::memory::api::json_len(&body) / 2;
+                    let (head, entries) = without_entries(body);
                     // The route takes less than the budget assumes: a call of
                     // several entry versions goes again in calls of half its
                     // bytes (as memory and skill POSTs do); one that can't be
                     // cut further ends its vault.
                     if too_large && entries.len() > 1 {
-                        let half = crate::memory::api::json_len(&body) / 2;
-                        let summary = body["summary"].as_str().unwrap_or_default();
-                        for call in rewrite_calls(summary, entries, half).into_iter().rev() {
+                        for call in rewrite_calls(&head, entries, half).into_iter().rev() {
                             calls.push_front(call);
                         }
                         continue;
@@ -629,20 +608,15 @@ impl VaultClient {
     /// the pass fails at it until the relay takes it. A summary that alone
     /// is over a call's budget is named instead (every call carries it).
     async fn rewrite_call(&self, vault_id: &str, body: Value) -> Result<()> {
-        let summary_bytes =
-            crate::memory::api::json_len(&json!({"summary": body["summary"], "entries": []}));
-        let rows: Vec<(u64, u64)> = body["entries"]
-            .as_array()
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|entry| {
-                        let field = |name: &str| entry[name].as_u64().unwrap_or_default();
-                        (field("entry_no"), field("version"))
-                    })
-                    .collect()
+        let (head, entries) = without_entries(body.clone());
+        let summary_bytes = crate::memory::api::json_len(&head);
+        let rows: Vec<(u64, u64)> = entries
+            .iter()
+            .map(|entry| {
+                let field = |name: &str| entry[name].as_u64().unwrap_or_default();
+                (field("entry_no"), field("version"))
             })
-            .unwrap_or_default();
+            .collect();
         let bytes = crate::memory::api::json_len(&body);
         let request = VaultRequest {
             method: "POST",
@@ -741,10 +715,63 @@ fn open_entries(encryption: &EncryptionContext, vault_id: &str, entries: Vec<Vau
     Ok(entries)
 }
 
+/// Whether everything of a vault that a migration moves is under `kid`: its
+/// repo's hash, its summary and `entries`.
+fn vault_under_kid(item: &VaultListItem, entries: &[VaultEntry], kid: &str) -> bool {
+    use crate::memory::crypto::under_kid;
+    under_kid(item.scope.repo(), "h1", kid)
+        && under_kid(&item.summary, "e1", kid)
+        && entries.iter().all(|entry| under_kid(&entry.content, "e1", kid))
+}
+
+/// The vaults of `snapshot` a migration rewrites, each with the entry
+/// versions it moves: those not under the counting kid. A vault with
+/// everything under it isn't rewritten (re-review 2 of PR B, I-1 (a)).
+///
+/// A field the relay served in plain text, or under a retired or unlisted
+/// kid, is dropped, never read or sealed (encryption is the only mode): such
+/// an entry is left out (the relay keeps it, and nothing reads it), and a
+/// plain summary, which the relay's rewrite always sets, goes empty. A
+/// summary sealed under a kid the list doesn't name (a newer one, on a host
+/// whose list lags) leaves the whole vault out, never blanked (review of the
+/// last round of PR B, I-1).
+///
+/// A vault under a repo this host can't name is left out as a memory row is
+/// (`EncryptionContext::{leaves, drops_repo}`), after learning the names it
+/// can (`learn_names`, with `known`).
+fn to_rewrite(
+    encryption: &EncryptionContext,
+    snapshot: Vec<(VaultListItem, Vec<VaultEntry>)>,
+    known: &[String],
+) -> Result<Vec<(VaultListItem, Vec<VaultEntry>)>> {
+    use crate::memory::crypto::under_kid;
+    let kid = encryption.kid.clone().unwrap_or_default();
+    let names = encryption.learn_names(snapshot.iter().map(|(item, _)| item.scope.repo()), known)?;
+    let rewritten = snapshot.into_iter().filter_map(|(mut item, entries)| {
+        let mut entries =
+            encryption.without_unreadable(entries, "vault entries", |context, entry: &VaultEntry| {
+                context.unreadable_text(&entry.content)
+            });
+        match encryption.unreadable_text(&item.summary) {
+            Some(Unreadable::Plain) => item.summary = String::new(),
+            // (A text has no repo: never `Repo`.)
+            Some(Unreadable::Kid | Unreadable::Repo) => return None,
+            None if vault_under_kid(&item, &entries, &kid) => return None,
+            None => {}
+        }
+        if encryption.drops_repo(&names, &item.scope) || encryption.leaves(&names, &item.scope) {
+            return None;
+        }
+        entries.retain(|entry| !under_kid(&entry.content, "e1", &kid));
+        Some((item, entries))
+    });
+    Ok(rewritten.collect())
+}
+
 /// One vault's summary and every entry version, re-sealed under the counting
-/// `enabling` state's kid in two batches of cred-agent requests: the bodies
-/// of its `POST /api/vault/{id}/encryption` calls, in order
-/// (`rewrite_calls`).
+/// `enabling` state's kid in two batches of cred-agent requests, and its
+/// repo's hash under that kid: the bodies of its
+/// `POST /api/vault/{id}/encryption` calls, in order (`rewrite_calls`).
 fn migrated_vault(
     encryption: &EncryptionContext,
     item: &VaultListItem,
@@ -771,7 +798,27 @@ fn migrated_vault(
             "content": content,
         }))
         .collect();
-    Ok(rewrite_calls(&summary, rewritten, REWRITE_CALL_BYTES))
+    let mut scope = Scope::from(&item.scope);
+    encryption.name_scopes([&mut scope])?;
+    let scope = encryption.row_scopes(vec![scope])?;
+    let head = rewrite_head(&summary, scope.first().map_or("", RowScope::repo));
+    Ok(rewrite_calls(&head, rewritten, REWRITE_CALL_BYTES))
+}
+
+/// What every rewrite call of a vault carries: its sealed `summary` and, when
+/// its scope is a repo, that repo's new hash.
+fn rewrite_head(summary: &str, repo: &str) -> Value {
+    let mut head = json!({"summary": summary, "entries": []});
+    if !repo.is_empty() {
+        head["repo"] = repo.into();
+    }
+    head
+}
+
+/// A rewrite call's head ([`rewrite_head`]) and its entry versions.
+fn without_entries(mut call: Value) -> (Value, Vec<Value>) {
+    let entries = std::mem::replace(&mut call["entries"], json!([]));
+    (call, entries.as_array().cloned().unwrap_or_default())
 }
 
 /// A vault's re-sealed entry versions (`{entry_no, version, content}`)
@@ -780,20 +827,25 @@ fn migrated_vault(
 /// alone. The relay re-seals exactly the versions a call lists, in one
 /// transaction (an unknown one refuses the whole call, `404`, changing
 /// nothing), and keeps every other version as it is. Every call carries
-/// the sealed `summary`, which keeps it: before Astation #402 a call
+/// `head`, whose sealed summary keeps the vault's: before Astation #402 a call
 /// without one blanks it, after it a summary present replaces it. So a
 /// summary another device sets between two calls of a vault is put back to
 /// this pass's snapshot (once #402 is live, only a vault's first call
 /// needs it). A vault with only its summary to move is one call with no
 /// entries.
-fn rewrite_calls(summary: &str, entries: Vec<Value>, budget: usize) -> Vec<Value> {
-    let empty = crate::memory::api::json_len(&json!({"summary": summary, "entries": []}));
+fn rewrite_calls(head: &Value, entries: Vec<Value>, budget: usize) -> Vec<Value> {
+    let empty = crate::memory::api::json_len(head);
+    let with = |entries: Vec<Value>| {
+        let mut call = head.clone();
+        call["entries"] = entries.into();
+        call
+    };
     let mut calls = Vec::new();
     let (mut call, mut bytes) = (Vec::new(), empty);
     for entry in entries {
         let size = crate::memory::api::json_len(&entry);
         if !call.is_empty() && bytes + 1 + size > budget {
-            calls.push(json!({"summary": summary, "entries": std::mem::take(&mut call)}));
+            calls.push(with(std::mem::take(&mut call)));
             bytes = empty;
         }
         // A comma before every entry but a call's first.
@@ -801,7 +853,7 @@ fn rewrite_calls(summary: &str, entries: Vec<Value>, budget: usize) -> Vec<Value
         call.push(entry);
     }
     if !call.is_empty() || calls.is_empty() {
-        calls.push(json!({"summary": summary, "entries": call}));
+        calls.push(with(call));
     }
     calls
 }
@@ -948,7 +1000,7 @@ mod tests {
             |n: u32, len: usize| json!({"entry_no": n, "version": 1, "content": "x".repeat(len)});
         let entries: Vec<Value> = (1..=10).map(|n| entry(n, 300)).collect();
         let budget = 1000;
-        let calls = rewrite_calls("e1.summary", entries.clone(), budget);
+        let calls = rewrite_calls(&rewrite_head("e1.summary", ""), entries.clone(), budget);
         assert_eq!(calls.len(), 5);
         for call in &calls {
             assert_eq!(call["summary"], "e1.summary");
@@ -973,7 +1025,7 @@ mod tests {
         let mut mixed = entries[..2].to_vec();
         mixed.push(entry(99, 2000));
         mixed.extend_from_slice(&entries[2..4]);
-        let calls = rewrite_calls("s", mixed, budget);
+        let calls = rewrite_calls(&rewrite_head("s", ""), mixed, budget);
         let sizes: Vec<usize> = calls
             .iter()
             .map(|c| c["entries"].as_array().unwrap().len())
@@ -982,7 +1034,7 @@ mod tests {
         assert_eq!(calls[1]["entries"][0]["entry_no"], 99);
         // Only the summary to move: one call with no entries.
         assert_eq!(
-            rewrite_calls("s", Vec::new(), budget),
+            rewrite_calls(&rewrite_head("s", ""), Vec::new(), budget),
             vec![json!({"summary": "s", "entries": []})]
         );
     }

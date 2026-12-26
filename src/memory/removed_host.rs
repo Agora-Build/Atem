@@ -1,6 +1,7 @@
 //! What a host its account removed deletes (designs/credentials.md "A
-//! removed host"): once it verified its own `remove_host` and its cred
-//! agent holds no key any more. A pairing afterwards starts from fresh keys.
+//! removed host", designs/memory-and-vault-scopes.md "When things change"):
+//! once it verified its own `remove_host` and its cred agent holds no key any
+//! more. A pairing afterwards starts from fresh keys.
 use anyhow::Result;
 
 use crate::memory::trust::TrustStore;
@@ -8,22 +9,26 @@ use crate::memory::verification::wipe_file;
 use crate::paths::CredPaths;
 
 /// Deletes this host's device keys, those of earlier pairings too
-/// (`<name>.retired-<stamp>`), its copy of the list of names, its defaults
-/// and its channel key. Nothing left to delete is no error: it runs once
-/// more each time the runtime starts.
+/// (`<name>.retired-<stamp>`), its copies of the list of names and of the
+/// directory of repo names, its defaults, its channel key, and what it
+/// stores of the account's memory and skills, from the agents' files too.
+/// Nothing left to delete is no error: it runs once more each time the
+/// runtime starts.
 pub fn delete(paths: &CredPaths) -> Result<()> {
     let lock = TrustStore::lock(&paths.trust)?;
     for entry in std::fs::read_dir(&paths.dir)?.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("device_keys") || name.starts_with("unlock_auth_key") {
+        let gone = ["device_keys", "unlock_auth_key", "repo_names.json"];
+        if gone.iter().any(|gone| name.starts_with(gone)) {
             wipe_file(&entry.path())?;
         }
     }
     crate::creds::names::forget(paths)?;
     drop(lock);
     let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
-    crate::session_protocol::membership::forget_host_key(&pairing)
+    crate::session_protocol::membership::forget_host_key(&pairing)?;
+    crate::memory::may_hold::settle(paths)
 }
 
 #[cfg(test)]
@@ -47,6 +52,8 @@ mod tests {
             "unlock_auth_key.retired-1700000000",
             "cred_names.json",
             "cred_defaults.json",
+            "repo_names.json",
+            "repo_names.json.corrupt-1700000000",
             "../pairing/host_channel_key",
         ];
         for name in gone {

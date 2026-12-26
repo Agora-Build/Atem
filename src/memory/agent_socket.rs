@@ -2433,9 +2433,13 @@ impl CredAgentApi for CredAgentClient {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        match self.call(Request::Lock { stop: true })? {
-            Reply::Done => Ok(self.wait_gone(STOP_WAIT)),
-            _ => bail!("the cred agent sent an unexpected reply"),
+        match self.call(Request::Lock { stop: true }) {
+            Ok(Reply::Done) => Ok(self.wait_gone(STOP_WAIT)),
+            Ok(_) => bail!("the cred agent sent an unexpected reply"),
+            // Another process stopped it first, as the runtime does once
+            // `atem cred lock` wrote its lock: the keys went with it.
+            Err(_) if self.wait_gone(STOP_WAIT) => Ok(true),
+            Err(error) => Err(error),
         }
     }
 

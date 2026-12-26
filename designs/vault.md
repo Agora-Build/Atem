@@ -37,10 +37,10 @@ The Station serves them over HTTPS. Each carries `?id=` and `Authorization: sess
 | `GET /api/vault/<id>?since=&history=` | none | The current view. With `history`, every row. With `since`, only rows after that `seq` |
 | `POST /api/vault/<id>` | `{text, entry_id?}` | `{entry_no, version, seq}` |
 | `POST /api/vault/<id>/summary` | `{text}` | `200` |
-| `POST /api/vault/<id>/encryption` | `{summary, entries: [{entry_no, version, content}]}` | `200` |
+| `POST /api/vault/<id>/encryption` | `{summary, repo, entries: [{entry_no, version, content}]}`; `repo` only for a `repo` vault | `200` |
 
 - A summary is sealed for the vault's id, which only the Station gives. So Atem creates a vault with an empty summary and sets it with a second call.
-- `/encryption` seals a vault again under a new account key ([e2e-encryption.md](e2e-encryption.md), "Migrate and verify"). One call replaces exactly the versions it lists, in one transaction, and keeps every other version. A version the vault doesn't have refuses the call with `404`, and nothing changes. Atem sends a vault in calls of at most 768 KiB, each with the sealed summary.
+- `/encryption` seals a vault again under a new account key ([e2e-encryption.md](e2e-encryption.md), "Migrate and verify"). One call replaces exactly the versions it lists, in one transaction, and keeps every other version. A version the vault doesn't have refuses the call with `404`, and nothing changes. Atem sends a vault in calls of at most 768 KiB, each with the sealed summary and, for a `repo` vault, the repo's hash under the new key.
 
 ## Commands
 

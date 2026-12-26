@@ -170,6 +170,7 @@ atem cred get OPENAI_API_KEY            # Its value on stdout: this repo's, proj
 atem cred get OPENAI_API_KEY --global   # Every host's only (--repo <remote>, --project <address> for others)
 atem cred run NPM_TOKEN -- npm publish  # A command with it in its environment (--env-file FILE fills in a file's)
 atem cred default Agora:prod            # What "Agora" alone means here (--clear undoes it)
+atem cred request PROD_KEY --why "…"    # Ask your Mac and phones for one that doesn't work here
 ```
 
 These read the account's credentials from your

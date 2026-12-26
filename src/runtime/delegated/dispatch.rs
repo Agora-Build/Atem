@@ -283,16 +283,20 @@ impl HostBridge {
         match refused {
             // Refused before anything was recorded: never admitted (or its
             // id another submitter's). A request the session host can never
-            // take is Paused, `failed` (a result's delivery, which no command
-            // shows, Cancelled); any other is tried again with a fresh id.
+            // take is Paused, `failed` (one that only hands the session
+            // something, which no command shows, Cancelled); any other is
+            // tried again with a fresh id.
             Some(code)
                 if self
                     .host
                     .attempt_receipt(&attempt.attempt_id, &r.task.task_id)
                     .is_none() =>
             {
+                let store = self.work.store.as_ref().unwrap();
                 let reason = match code {
-                    ErrorCode::InvalidRequest if self.delivers_a_result(r)? => Reason::NotAccepted,
+                    ErrorCode::InvalidRequest if store.delivers(&r.task.task_id)? => {
+                        Reason::NotAccepted
+                    }
                     ErrorCode::InvalidRequest => Reason::Failed,
                     _ => Reason::AgentNotReady,
                 };

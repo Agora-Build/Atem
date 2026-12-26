@@ -209,7 +209,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | Request | Answer |
 |---|---|
 | `cred_requests {id}` | `cred_requests_result {re, requests}`: the open requests, oldest first, at most 64 |
-| `cred_answer {id, request_id, answer}`, with `answer` one of `session`, `repo`, `project`, `host`, `global`, `denied` | `cred_answer_result {re, request_id, outcome}`: `recorded`, or `ended` when the request already has an answer or has ended. The first answer stays |
+| `cred_answer {id, request_id, answer}`, with `answer` one of `session`, `repo`, `project`, `host`, `global`, `denied` | `cred_answer_result {re, request_id, outcome}`: `recorded`, or `ended` when the request already has an answer or has ended. The first answer stays. `busy` when the host can't keep the answer now: nothing is recorded, and it is sent again |
 
 **Approving** is an ordinary credential write, under the owner's confirmation. The owner picks where, and `answer` names it:
 
@@ -336,7 +336,7 @@ A removed host gets no grant: Station deletes its custody copies and every custo
 |---|---|
 | A host's memory | Scope keys and values, in the cred agent only, while the state is `unlocked` or `session`. A session's key proxy holds its one credential. A command holds what `cred run` gave it |
 | A host's disk, sealed | Its device keys, under the storage key its custodians hold |
-| A host's disk, in the clear | Its last verified copy of the list, the public fields of the connections it has opened, its defaults, the floor, and its newest lock statement. No value and no key |
+| A host's disk, in the clear | Its last verified copy of the list, the public fields of the connections it has opened, its defaults, the floor, and its newest lock statement. No value and no key. In its runtime's store, each open access request, with its reason, until it is answered or ends, and each denial until its session ends; both go when the host leaves the pairing |
 | Station | The rows' ciphertext, `scope_hmac`s and `name_hmac`s, kids, versions, counters and sizes; each host's sealed grants; which host fetched which row, and when; the lock statements; a keyed hash of the network of each host's link at its last unlock |
 | Station never has | A name, a service, a description, a value, a scope key, or which repo a scope is. From the grants it can tell which hosts hold a scope's key |
 

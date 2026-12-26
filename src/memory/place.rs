@@ -13,11 +13,12 @@ use crate::cli::ScopeArgs;
 use crate::memory::adapters::Ctx;
 use crate::memory::harvest::NoteScopes;
 use crate::memory::model::Scope;
-use crate::memory::repo::{detect_repo, repo_key_of};
+use crate::memory::repo::{RepoInfo, detect_repo, repo_key_of};
 use crate::profile::Sources;
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::project_documents::kept_documents;
 use crate::runtime::session_project::{Caller, Projects};
+use crate::session_protocol::membership::{committed_head, host_projects};
 
 /// `--scope project` on a host in no project.
 pub const NO_PROJECT: &str =
@@ -39,17 +40,29 @@ impl Here {
     /// In the folder `cwd`. Blocking; it reads this profile and the checkout,
     /// and asks no other process.
     pub fn at(src: &Sources, cwd: &Path, allow_tracked: bool) -> Result<Here> {
-        #[cfg(test)]
-        let home = crate::test_profile::dir().join("home");
-        #[cfg(not(test))]
-        let home = dirs::home_dir().ok_or_else(|| anyhow!("cannot find the home directory"))?;
         let atem_id = crate::identity::atem_id(&crate::auth::get_hostname());
-        let list = match crate::session_protocol::membership::committed_head(&src.paths.pairing) {
+        let list = match committed_head(&src.paths.pairing) {
             Ok((list, _)) => Some(list),
             Err(refused) if refused.state == "not_pinned" => None,
             Err(refused) => bail!(refused.text),
         };
         let profile = src.paths.cred.profile_dir();
+        Here::on(profile, list, atem_id, detect_repo(cwd), allow_tracked)
+    }
+
+    /// In the checkout `repo`, or outside one, on this host (`atem_id`) of
+    /// the profile `profile` as `list` has it. Blocking, as [`Here::at`].
+    pub fn on(
+        profile: &Path,
+        list: Option<Membership>,
+        atem_id: String,
+        repo: Option<RepoInfo>,
+        allow_tracked: bool,
+    ) -> Result<Here> {
+        #[cfg(test)]
+        let home = profile.join("home");
+        #[cfg(not(test))]
+        let home = dirs::home_dir().ok_or_else(|| anyhow!("cannot find the home directory"))?;
         let documents = list
             .as_ref()
             .map(|list| kept_documents(&crate::runtime::state_dir(profile), list, &atem_id))
@@ -57,12 +70,11 @@ impl Here {
         let mut here = Here {
             ctx: Ctx {
                 home,
-                repo: detect_repo(cwd),
+                repo,
                 projects: list
-                    .iter()
-                    .flat_map(|list| list.host_projects(&atem_id))
-                    .map(|p| (p.id.clone(), p.address.clone()))
-                    .collect(),
+                    .as_ref()
+                    .map(|list| host_projects(list, &atem_id))
+                    .unwrap_or_default(),
                 applied: Vec::new(),
                 atem_id,
                 allow_tracked,
@@ -200,7 +212,7 @@ impl Here {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::memory::crypto::write_private;
     use crate::memory::fake_astation::commit_list;
@@ -208,20 +220,20 @@ mod tests {
     use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
     use atem_client::project_repos::ReposDocument;
 
-    const ATEM: &str = "github.com/agora-build/atem";
+    pub const ATEM: &str = "github.com/agora-build/atem";
     const STATION: &str = "github.com/agora-build/station";
 
     /// A temp profile whose host is in its account's device list, and a
     /// folder in its `folders`.
-    struct Host {
-        dir: tempfile::TempDir,
+    pub struct Host {
+        pub dir: tempfile::TempDir,
         _scope: crate::test_profile::Scope,
-        id: String,
-        log: TestLog,
+        pub id: String,
+        pub log: TestLog,
     }
 
     impl Host {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let (dir, scope) = crate::test_profile::temp();
             let id = crate::identity::atem_id(&crate::auth::get_hostname());
             let mut log = TestLog::genesis("acct", &secret("place astation"));
@@ -241,17 +253,17 @@ mod tests {
             host
         }
 
-        fn sources(&self) -> Sources {
+        pub fn sources(&self) -> Sources {
             Sources::in_dir(self.dir.path())
         }
 
-        fn commit(&self) {
+        pub fn commit(&self) {
             commit_list(&self.sources().paths.cred, &self.log.log, &self.id);
         }
 
         /// A project at `address` on `host` that holds `repos`, its document
         /// kept here when `read`. Its id.
-        fn project(&mut self, address: &str, host: &str, repos: &[&str], read: bool) -> String {
+        pub fn project(&mut self, address: &str, host: &str, repos: &[&str], read: bool) -> String {
             let document = ReposDocument::build(&project_id(address), repos).unwrap();
             let hash = document.repos_hash();
             let id = (self.log).set_project_repos(address, &[host], false, Some(hash));
@@ -267,7 +279,7 @@ mod tests {
 
         /// A checkout of `repo` (`""`: with no remote) at `path` in the
         /// profile's directory.
-        fn checkout(&self, path: &str, repo: &str) -> std::path::PathBuf {
+        pub fn checkout(&self, path: &str, repo: &str) -> std::path::PathBuf {
             let dir = self.dir.path().join(path);
             std::fs::create_dir_all(&dir).unwrap();
             let url = format!("https://{repo}.git");
@@ -279,7 +291,7 @@ mod tests {
             dir
         }
 
-        fn at(&self, cwd: &Path) -> Here {
+        pub fn at(&self, cwd: &Path) -> Here {
             Here::at(&self.sources(), cwd, false).unwrap()
         }
 

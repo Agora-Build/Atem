@@ -1,6 +1,7 @@
-//! `atem cred get`, `atem cred list` and `atem cred default`, the real
-//! binary end to end (designs/credentials.md "Lookup", "What an agent may
-//! do"; e2e-encryption.md "Reading"): a temp profile paired and verified as
+//! `atem cred get`, `atem cred list`, `atem cred default` and, from a
+//! terminal, `atem cred request`, the real binary end to end
+//! (designs/credentials.md "Lookup", "What an agent may do", "Requests";
+//! e2e-encryption.md "Reading"): a temp profile paired and verified as
 //! the vectors' device `dev-1`, a device list pinned (the vectors', or one
 //! with a project that holds the repo of a checkout), a real `atem
 //! cred-agent` unlocked with `dev-1`'s keys, a real `atem runtime`, which
@@ -432,6 +433,69 @@ cred default Agora --clear",
     sandbox.track();
 }
 
+/// `atem cred request` from a terminal, over HTTP, in every build: its
+/// request's id alone on stdout, the open one's when it is asked again, by
+/// whichever word means that credential there; exit 2 for what the list
+/// doesn't have, 1 for a `--why` no request can carry (nothing is read), 5 on
+/// a host that isn't paired. A locked host asks for no unlock: the list as
+/// last read says the names, and an App ID is asked for as itself, as none
+/// can say whose it is. The answers, and an agent's session:
+/// `tests/custody_unlock_binary.rs`.
+#[test]
+fn a_request_through_the_binary() {
+    let sandbox = Sandbox::new();
+    let request = ["cred", "request", "ELSEWHERE", "--why", "Run it"];
+    let unpaired = run_http(&sandbox, &request, &sandbox.home, "http://127.0.0.1:1");
+    assert_eq!(unpaired.code, 5, "{unpaired:?}");
+    let (_host, mut books) = project_host(&sandbox, true);
+    write_books(&mut books);
+    let doc = books.doc();
+    let ask = |word: &str, why: &str| {
+        let args = ["cred", "request", word, "--why", why];
+        run_over_http(&sandbox, &args, &sandbox.home, &doc)
+    };
+    let id = |ran: &Ran| {
+        assert_eq!((ran.code, ran.stderr.as_str()), (0, ""), "{ran:?}");
+        let id = ran.stdout.strip_suffix('\n').unwrap();
+        assert_eq!(id.len(), 36, "{ran:?}");
+        id.to_string()
+    };
+    let first = id(&ask("ELSEWHERE", "Run it").0);
+    assert_eq!(id(&ask("elsewhere", "Run it again").0), first);
+    let mut all = vec![first.clone()];
+    for words in [
+        &["Slack:bot", "slack"][..],
+        // This host has the key of the project it is for.
+        &[APP_ID, "Agora:dev"],
+        // The default.
+        &["Agora", "Agora:prod", OTHER_APP_ID],
+    ] {
+        let ids: Vec<String> = words.iter().map(|w| id(&ask(w, "Run it").0)).collect();
+        assert!(ids.iter().all(|id| *id == ids[0]), "{words:?}: {ids:?}");
+        assert!(!all.contains(&ids[0]), "{words:?}");
+        all.push(ids[0].clone());
+    }
+
+    let nowhere = "atem cred: No such credential: NOWHERE\n";
+    assert_eq!(said(&ask("NOWHERE", "Run it").0), (2, nowhere));
+    let (blank, fetched) = ask("ELSEWHERE", " ");
+    assert_eq!((blank.code, fetched.len()), (1, 0), "{blank:?}");
+    assert!(
+        blank.stderr.contains("--why is 1 to 256 bytes"),
+        "{blank:?}"
+    );
+
+    let (_, _, locked) = sandbox.atem(&["cred", "lock"]);
+    assert!(locked);
+    let (ran, _) = ask("ELSEWHERE", "Run it");
+    assert_eq!((ran.code, ran.stdout.trim()), (0, first.as_str()));
+    let kept = "this host is locked; this is the list as this host last read it";
+    assert!(ran.stderr.contains(kept), "{ran:?}");
+    let (ran, _) = ask(APP_ID, "Run it");
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(!all.contains(&ran.stdout.trim().to_string()), "{ran:?}");
+}
+
 fn get(sandbox: &Sandbox, doc: Option<&Value>) -> Ran {
     run(
         sandbox,
@@ -526,8 +590,8 @@ fn the_steps_before_a_read_give_their_exit_codes() {
 fn a_terminal_asks_for_the_unlock() {
     let sandbox = Sandbox::new();
     let _host = project_host(&sandbox, false);
-    let (_, _, locked) = sandbox.atem(&["cred", "lock"]);
-    assert!(locked);
+    let (_, why, locked) = sandbox.atem(&["cred", "lock"]);
+    assert!(locked, "{why}");
     // A Station to fetch from: without one nothing is asked.
     let (doc, _) = openai_doc();
     let station = sandbox.config().join("station.json");

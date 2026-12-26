@@ -70,13 +70,13 @@ fn log(line: &str) {
 /// What the bridge hands the r9 host for the hints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HintAction {
-    /// Sign and send the unlock's first hints (`R9Host::unlock_opened`).
+    /// Sign and send the unlock's first hints (`R9Host::episode_opened`).
     Open {
         unlock_id: String,
         request_hash: Hash32,
         created_at: u64,
     },
-    /// Resolve these unlocks (`R9Host::unlock_closed`).
+    /// Resolve these unlocks (`R9Host::episodes_closed`).
     Close {
         unlock_ids: Vec<String>,
         reason: UnlockReason,
@@ -263,7 +263,7 @@ impl Carrier {
         actions
     }
 
-    /// What `R9Host::unlock_opened` gave for `unlock_id`.
+    /// What `R9Host::episode_opened` gave for `unlock_id`.
     pub fn opened(&self, unlock_id: &str, result: Result<Vec<String>, String>) {
         match result {
             Ok(custodians) if custodians.is_empty() => self

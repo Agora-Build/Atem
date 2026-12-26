@@ -1918,7 +1918,7 @@ async fn migrate_run(
     let knowledge_t = start.elapsed();
     let rewrite_crypts = crypts();
     let start = Instant::now();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     let vault_t = start.elapsed();
     let vault_crypts = crypts() - rewrite_crypts;
     let start = Instant::now();

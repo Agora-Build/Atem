@@ -28,6 +28,8 @@ const NEW_KID: &str = "89abcdef";
 pub(crate) struct RelayState {
     pub(crate) memories: Vec<WireMemory>,
     pub(crate) skills: Vec<WireSkill>,
+    /// The vault `v-test`: its scope, summary and entries.
+    pub(crate) vault_scope: RowScope,
     pub(crate) vault_summary: String,
     pub(crate) vault_entries: Vec<Value>,
     pub(crate) next_seq: i64,
@@ -47,7 +49,7 @@ pub(crate) struct RelayState {
 impl RelayState {
     /// A relay that stores nothing yet.
     pub(crate) fn empty() -> Self {
-        Self { memories: Vec::new(), skills: Vec::new(), vault_summary: String::new(), vault_entries: Vec::new(), next_seq: 1, vaults: BTreeMap::new(), vault_lists: 0, vault_call_limit: None, vault_calls: Vec::new() }
+        Self { memories: Vec::new(), skills: Vec::new(), vault_scope: RowScope::global(), vault_summary: String::new(), vault_entries: Vec::new(), next_seq: 1, vaults: BTreeMap::new(), vault_lists: 0, vault_call_limit: None, vault_calls: Vec::new() }
     }
 
     /// A relay of rows and texts no host sealed: a fact and a vault in plain
@@ -68,9 +70,9 @@ impl RelayState {
         }
     }
 
-    /// A fact and a skill's two versions of the repo ATEM_REPO, and the
-    /// vault `v-test`, sealed under `context`'s kid, as hosts writing under
-    /// the account's key leave them: what a migration moves to a newer kid.
+    /// A fact, a skill's two versions and the vault `v-test`, all of the repo
+    /// ATEM_REPO, sealed under `context`'s kid, as hosts writing under the
+    /// account's key leave them: what a migration moves to a newer kid.
     pub(crate) fn sealed_with(context: &EncryptionContext) -> Self {
         let repo = || Scope::Repo(ATEM_REPO.into());
         let skill = |version: i64, body: &str| Skill {
@@ -90,6 +92,7 @@ impl RelayState {
             .seal_skills(vec![skill(1, "# deploy v1"), skill(2, "# deploy v2")])
             .unwrap();
         let seal = |field, text: &str| context.seal_vault(&[("v-test", field, text)]).unwrap().remove(0);
+        state.vault_scope = context.row_scopes(vec![repo()]).unwrap().remove(0);
         state.vault_summary = seal(VaultField::Summary, &state.vault_summary);
         for entry in &mut state.vault_entries {
             entry["content"] = json!(seal(VaultField::Entry, entry["content"].as_str().unwrap()));
@@ -146,7 +149,7 @@ pub(crate) fn assert_all_encrypted_with(state: &RelayState, kid: &str) {
     let under = |text: &str| text.starts_with(&format!("e1.{kid}."));
     assert!(state.memories.iter().all(|row| row.is_under(kid) && under(&row.content)));
     assert!(state.skills.iter().all(|row| row.is_under(kid)));
-    assert!(under(&state.vault_summary));
+    assert!(state.vault_scope.repo().starts_with(&format!("h1.{kid}.")) && under(&state.vault_summary));
     assert!(state.vault_entries.iter().all(|entry| under(entry["content"].as_str().unwrap())));
 }
 
@@ -312,11 +315,14 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
     }
     if method == "GET" && path.starts_with("/api/vault?") {
         state.vault_lists += 1;
-        let vault = |id: &str, summary: &str| json!({
-            "vault_id": id, "scope": "global", "host": "", "project": "", "repo": "", "summary": summary,
-        });
-        let mut list = vec![vault("v-test", &state.vault_summary)];
-        list.extend(state.vaults.iter().map(|(id, (summary, _))| vault(id, summary)));
+        let vault = |id: &str, scope: &RowScope, summary: &str| {
+            let mut vault = json!(scope);
+            vault["vault_id"] = json!(id);
+            vault["summary"] = json!(summary);
+            vault
+        };
+        let mut list = vec![vault("v-test", &state.vault_scope, &state.vault_summary)];
+        list.extend(state.vaults.iter().map(|(id, (summary, _))| vault(id, &RowScope::global(), summary)));
         return Value::Array(list);
     }
     // The vaults beside `v-test`: made, given a summary, written and read
@@ -351,6 +357,7 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
                 return json!({"entry_no": entry_no, "version": 1, "seq": seq});
             }
             ("POST", "encryption") => {
+                assert_eq!(body.get("repo"), None, "only a repo's vault names one");
                 *summary = body["summary"].as_str().unwrap().into();
                 for replacement in body["entries"].as_array().unwrap() {
                     let entry = entries
@@ -368,6 +375,9 @@ fn handle_request(state: &Arc<Mutex<RelayState>>, method: &str, path: &str, body
         return Value::Array(state.vault_entries.clone());
     }
     if method == "POST" && path.starts_with("/api/vault/v-test/encryption?") {
+        if state.vault_scope.scope() == "repo" {
+            state.vault_scope = RowScope::read("repo", "", "", body["repo"].as_str().unwrap()).unwrap();
+        }
         state.vault_summary = body["summary"].as_str().unwrap().into();
         for replacement in body["entries"].as_array().unwrap() {
             let entry = state
@@ -395,7 +405,7 @@ async fn a_vault_call_the_relay_refuses_as_too_large_goes_again_in_smaller_calls
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
 
     // What the whole vault costs in one call.
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     let whole = {
         let mut relay = relay_state.lock().unwrap();
         assert_eq!(relay.vault_calls.len(), 1);
@@ -408,7 +418,7 @@ async fn a_vault_call_the_relay_refuses_as_too_large_goes_again_in_smaller_calls
     device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
     // The relay takes a little less than that: the call is cut and goes again.
     relay_state.lock().unwrap().vault_call_limit = Some(whole - 1);
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     {
     let relay = relay_state.lock().unwrap();
     assert_eq!(relay.vault_calls.first().map(|c| (c.0, c.1)), Some((3, true)), "{:?}", relay.vault_calls);
@@ -424,7 +434,7 @@ async fn a_vault_call_the_relay_refuses_as_too_large_goes_again_in_smaller_calls
     // One entry version alone refused: the error names it, as before.
     relay_state.lock().unwrap().vault_call_limit = Some(0);
     device.set_key(EncryptionMode::Enabling, "76543210", [9; 32]);
-    let error = format!("{:#}", vault.migrate_encryption().await.unwrap_err());
+    let error = format!("{:#}", vault.migrate_encryption(&[]).await.unwrap_err());
     assert!(error.contains("too large for the relay to re-seal"), "{error}");
 }
 
@@ -439,7 +449,7 @@ async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
 
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     assert_all_encrypted_with(&relay_state.lock().unwrap(), OLD_KID);
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
@@ -481,7 +491,7 @@ async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
         "a fact of this repo"
     );
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     assert_all_encrypted_with(&relay_state.lock().unwrap(), NEW_KID);
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
@@ -538,7 +548,7 @@ async fn a_context_vault_client_reads_only_with_encryption_on() {
     assert_eq!(context.read_back("v-test", 1, 1, 4).await.unwrap_err().to_string(), VAULT_NEEDS_E2E);
     *relay_state.lock().unwrap() = sealed_relay(&mut device);
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     assert_eq!(context.read("v-test", None, true).await.unwrap_err().to_string(), VAULT_NEEDS_E2E);
     device.state(EncryptionMode::On, Some(OLD_KID));
     let entries = context.read("v-test", None, true).await.unwrap();
@@ -586,7 +596,7 @@ async fn an_interrupted_migration_runs_again_and_its_report_is_kept() {
 
     let (knowledge, vault) = clients(&base, &device);
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
     let first = device.agent.migration_report(OLD_KID, 0).unwrap();
@@ -615,7 +625,7 @@ async fn migration_verification_checks_readback_and_every_vault_history_version(
     assert!(knowledge.verify_encryption_migration().await.is_err());
     assert!(vault.verify_encryption_migration().await.is_err());
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     let migrated = state.lock().unwrap().clone();
     state.lock().unwrap().memories[0].content = format!("e1.{OLD_KID}.AA==");
     assert!(knowledge.verify_encryption_migration().await.is_err());
@@ -697,7 +707,7 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
     let (knowledge, vault) = clients(&base, &device);
     device.set_key(EncryptionMode::Enabling, OLD_KID, [7; 32]);
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     device.state(EncryptionMode::On, Some(OLD_KID));
     // A rotation, and a fact the relay plants in plain text.
     device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
@@ -735,7 +745,7 @@ async fn a_rotation_never_takes_plain_text_from_the_relay() {
     assert!(!block.contains("planted instruction"), "{block}");
     // The migration skips it: never sealed, the rest moved, the read-back passes.
     knowledge.migrate_encryption(&[]).await.unwrap();
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     knowledge.verify_encryption_migration().await.unwrap();
     vault.verify_encryption_migration().await.unwrap();
     {
@@ -1168,9 +1178,10 @@ async fn a_host_that_never_used_a_repo_migrates_it_from_the_directory() {
     world.other.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
     world.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
     let known = Directory::load(&world.vault(&world.device)).await.unwrap().known();
+    assert_eq!(known, [ATEM_REPO, ELSEWHERE]);
     assert_eq!(world.knowledge.migrate_encryption(&known).await.unwrap().left, 0, "nothing left");
     let vault = world.vault(&world.device);
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     assert_eq!(world.knowledge.verify_encryption_migration().await.unwrap(), 0);
     vault.verify_encryption_migration().await.unwrap();
     {
@@ -1184,6 +1195,51 @@ async fn a_host_that_never_used_a_repo_migrates_it_from_the_directory() {
     assert_eq!(Directory::load(&vault).await.unwrap().known(), [ATEM_REPO, ELSEWHERE]);
     let report = world.device.agent.migration_report(NEW_KID, 0).unwrap();
     assert_eq!(report.remaining, 0);
+}
+
+/// A vault of a repo this host can't name is left whole, texts and hash, and
+/// counts one, as a row of that repo does; once a name is known (the
+/// directory's here) its repo's hash and every text move, and nothing is
+/// left. A vault whose texts are under the key already and whose hash isn't
+/// is still moved.
+#[tokio::test]
+async fn a_migration_leaves_a_vault_of_a_repo_it_cant_name_and_counts_it() {
+    let mut world = Elsewhere::new().await;
+    let scope = |world: &Elsewhere| world.context(&world.other).row_scopes(vec![Scope::Repo(ELSEWHERE.into())]).unwrap().remove(0);
+    let vault_of = |world: &Elsewhere| {
+        let relay = world.relay.lock().unwrap();
+        (relay.vault_scope.clone(), relay.vault_summary.clone(), relay.vault_entries.clone())
+    };
+    let put = |world: &Elsewhere, scope: RowScope| {
+        let texts = [("v-test", VaultField::Summary, "notes"), ("v-test", VaultField::Entry, "one"), ("v-test", VaultField::Entry, "two")];
+        let mut sealed = world.context(&world.other).seal_vault(&texts).unwrap();
+        let mut relay = world.relay.lock().unwrap();
+        relay.vault_entries = vec![vault_entry(8, 1, 2, &sealed.remove(2)), vault_entry(7, 1, 1, &sealed.remove(1))];
+        (relay.vault_scope, relay.vault_summary) = (scope, sealed.remove(0));
+    };
+    let old = scope(&world);
+    put(&world, old.clone());
+    world.other.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    world.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    let vault = world.vault(&world.device);
+    let before = vault_of(&world);
+    vault.migrate_encryption(&[]).await.unwrap();
+    assert_eq!(vault_of(&world), before, "left as it was");
+    assert_eq!(vault.verify_encryption_migration().await.unwrap(), 1);
+
+    vault.migrate_encryption(&[ELSEWHERE.into()]).await.unwrap();
+    assert_eq!(vault.verify_encryption_migration().await.unwrap(), 0);
+    let new = scope(&world);
+    assert!(new.repo().starts_with(&format!("h1.{NEW_KID}.")), "{new:?}");
+    assert_eq!(vault_of(&world).0, new, "the hash every host gives the repo now");
+    assert_eq!(vault.read("v-test", None, true).await.unwrap().iter().map(|entry| entry.content.as_str()).collect::<Vec<_>>(), ["two", "one"]);
+
+    // Every text under the key, the hash still the old one: not done.
+    put(&world, old);
+    assert!(vault.verify_encryption_migration().await.is_err());
+    vault.migrate_encryption(&[]).await.unwrap();
+    assert_eq!(vault_of(&world).0, new);
+    assert_eq!(vault.verify_encryption_migration().await.unwrap(), 0);
 }
 
 /// The directory dedupes: a writer opens it first and adds only what it
@@ -1336,6 +1392,10 @@ enum LeftBehind {
 /// `Replaced`.
 async fn left_behind(shape: LeftBehind) -> (Elsewhere, Option<String>) {
     let mut world = Elsewhere::new().await;
+    world.relay.lock().unwrap().vault_scope = {
+        let context = world.context(&world.other);
+        context.row_scopes(vec![Scope::Repo(ELSEWHERE.into())]).unwrap().remove(0)
+    };
     match shape {
         LeftBehind::EmptyFact => world.publish(fact("mem-empty", Scope::Repo(ELSEWHERE.into()), "", 0)),
         LeftBehind::BareSkill => {
@@ -1385,6 +1445,10 @@ async fn this_device_passes_dropping_what_it_cant_name(world: &Elsewhere) {
     assert_eq!(world.knowledge.migrate_encryption(&[]).await.unwrap().left, 0, "nothing left: it can never name those rows");
     let left = world.knowledge.verify_encryption_migration().await.unwrap();
     assert_eq!(left, 0);
+    let vault = world.vault(&world.device);
+    vault.migrate_encryption(&[]).await.unwrap();
+    assert_eq!(vault.verify_encryption_migration().await.unwrap(), 0, "nor that repo's vault");
+    assert_eq!(world.relay.lock().unwrap().vault_scope, before.vault_scope);
     let report = world.device.agent.migration_report(THIRD_KID, left).unwrap();
     assert_eq!((report.kid.as_str(), report.remaining), (THIRD_KID, 0));
     assert_eq!(world.device.agent.key_status().unwrap().status.need, Some(KeyNeed::On), "its `on` is asked");

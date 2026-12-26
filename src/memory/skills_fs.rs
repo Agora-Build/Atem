@@ -19,6 +19,10 @@ pub struct SkillMarker {
     /// The scope of the skill this dir holds.
     #[serde(flatten)]
     pub scope: Scope,
+    /// The user made this dir, and `atem skill add` took it in: it stays when
+    /// this host may not hold the skill any more. Not one Atem wrote since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hand: bool,
 }
 
 impl SkillMarker {
@@ -29,6 +33,7 @@ impl SkillMarker {
             version: skill.version,
             hash: skill_hash(&skill.files),
             scope: skill.scope.clone(),
+            by_hand: false,
         }
     }
 }
@@ -107,7 +112,17 @@ pub fn is_drifted(dir: &Path, marker: &SkillMarker) -> bool {
     }
 }
 
-pub fn write_marker(dir: &Path, marker: &SkillMarker) -> Result<()> {
+/// Takes in `dir`, which holds the files of `skill`: an edit the user made
+/// where Atem wrote the skill, or a dir of the user's own.
+pub fn adopt(dir: &Path, skill: &Skill) -> Result<()> {
+    let by_hand = match dir_state(dir) {
+        DirState::Managed(marker) => marker.by_hand,
+        _ => true,
+    };
+    write_marker(dir, &SkillMarker { by_hand, ..SkillMarker::of(skill) })
+}
+
+fn write_marker(dir: &Path, marker: &SkillMarker) -> Result<()> {
     std::fs::write(dir.join(MARKER_FILE), serde_json::to_string_pretty(marker)?)?;
     Ok(())
 }
@@ -313,7 +328,7 @@ mod tests {
         write_skill_dir(&dir, &skill_from(files, 1)).unwrap();
         std::fs::write(dir.join("SKILL.md"), "edited").unwrap();
         let now = read_skill_dir(&dir).unwrap();
-        write_marker(&dir, &SkillMarker { name: "demo".into(), version: 2, hash: skill_hash(&now), scope: Scope::Global }).unwrap();
+        write_marker(&dir, &SkillMarker { name: "demo".into(), version: 2, hash: skill_hash(&now), scope: Scope::Global, by_hand: false }).unwrap();
         let DirState::Managed(m) = dir_state(&dir) else { panic!("not managed") };
         assert!(!is_drifted(&dir, &m));
     }

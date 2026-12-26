@@ -52,6 +52,8 @@ mod agent_auth_bridge;
 pub use agent_auth_bridge::{Prepared, Ready, SignInWait};
 #[path = "collab_bridge.rs"]
 mod collab_bridge;
+#[path = "cred_requests_pass.rs"]
+mod cred_requests_pass;
 #[path = "custody/pass.rs"]
 mod custody_pass;
 #[path = "custody/unlock_pass.rs"]
@@ -71,9 +73,9 @@ mod lock_pass;
 pub(super) use delegated_feed_pass::sync_clocks;
 pub(super) use lock_pass::Locks;
 #[cfg(test)]
-pub(super) use lock_pass::NoLock;
+pub(super) use lock_pass::NoReads;
 #[cfg(not(test))]
-pub(super) use lock_pass::StationLock;
+pub(super) use lock_pass::StationReads;
 #[path = "delegated/hints.rs"]
 mod delegated_hints;
 #[path = "delegated/host_key_pass.rs"]
@@ -2100,6 +2102,9 @@ impl HostBridge {
             )
             .and_then(|p| p.render(&tag))
             .map_err(|e| format!("the prompt could not be rendered: {e}")),
+            (Some(_), None) if r.atem_line => framing::Prompt::new(&r.task.prompt)
+                .render(&tag)
+                .map_err(|e| format!("the prompt could not be rendered: {e}")),
             (Some(paths), None) => {
                 let screenshots: Vec<framing::Screenshot> = r
                     .task
@@ -2213,8 +2218,9 @@ impl HostBridge {
     /// turn's end makes it ([`Self::task_turn_end`]). With the receipt gone
     /// (evicted or lost), or the outcome not known (its agent exited, the host
     /// restarted), a person decides: what ends the task ends it only once its
-    /// agent's process is gone, since its turn may go on. A result's delivery
-    /// is Completed at its turn's end, however that ended, nothing captured.
+    /// agent's process is gone, since its turn may go on. One that only hands
+    /// its session something ([`Store::delivers`]) is Completed at its turn's
+    /// end, however that ended, nothing captured.
     /// `Some` when it completed with an answer to store, written with the
     /// record by [`Self::save_turn_end`].
     pub(super) fn reconcile(
@@ -2229,7 +2235,14 @@ impl HostBridge {
         let ended = receipt
             .as_ref()
             .is_none_or(|rc| rc.state == ReceiptState::Completed);
-        if ended && self.delivers_a_result(r)? {
+        if ended
+            && self
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .delivers(&r.task.task_id)?
+        {
             r.state.enter(Status::Completed);
             return Ok(None);
         }
@@ -2282,21 +2295,6 @@ impl HostBridge {
             || s.chat.status().state == ChatState::Waiting
             || self.approvals.values().any(|p| p.sid == sid);
         approval.then_some(Reason::WaitingForApproval)
-    }
-
-    /// Whether `r` carries a result back to its asker's agent (a local
-    /// reply's, `collab::Delivered::Result`, or another host's,
-    /// `Delivered::HostResult`): only `local`'s tasks do.
-    pub(super) fn delivers_a_result(&self, r: &WorkRecord) -> anyhow::Result<bool> {
-        use crate::runtime::collab::results;
-        use crate::runtime::delegated::results_back;
-        let Some(store) = self.work.store.as_ref() else {
-            return Ok(false);
-        };
-        let id = &r.task.task_id;
-        Ok(r.principal == "local"
-            && (results::delivered_by(&store.db, id)?.is_some()
-                || results_back::delivery_of(&store.db, id)?.is_some()))
     }
 
     /// A task's turn ended, its prompt's receipt `completed`
@@ -2591,6 +2589,8 @@ mod local_tests {
         include!("custody/bridge_tests.rs");
         // The lock state's pass (`lock_pass.rs`), with that agent.
         include!("lock_pass_tests.rs");
+        // The access requests (`cred_requests_pass.rs`), with both.
+        include!("cred_requests_tests.rs");
     }
     /// K rotation v2's keys pass in the bridge (review 2 of PR B, M8),
     /// beside the rig.

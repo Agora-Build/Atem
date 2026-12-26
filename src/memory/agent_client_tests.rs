@@ -1157,6 +1157,19 @@ fn never_starting(config: &Path, run: &Path) -> CredAgentClient {
     CredAgentClient::finding(config, Some(run.as_os_str().to_owned()), None)
 }
 
+/// The runtime sees the lock `atem cred lock` wrote and may stop the agent
+/// before the command does: the host is locked, and the command says so.
+#[test]
+fn an_agent_another_process_stopped_first_is_locked() {
+    let dir = short_dir();
+    let socket = start_agent(dir.path(), own_uid());
+    let command = CredAgentClient::at(socket.clone());
+    assert!(command.status().is_ok(), "it runs");
+    assert!(CredAgentClient::at(socket).lock_and_stop().unwrap());
+    let message = crate::memory::unlock::lock_keys_message(Some(&command)).unwrap();
+    assert!(message.starts_with("Locked"), "{message}");
+}
+
 #[test]
 fn a_held_key_directory_lock_is_never_reported_as_no_agent() {
     use crate::memory::unlock::lock_keys_message;

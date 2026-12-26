@@ -180,6 +180,7 @@ pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
             command,
         } => crate::creds::run::run(names, env_file, command).await,
         CredCommands::List { name, scopes } => crate::creds::cmd::list(name, scopes.into()).await,
+        CredCommands::Request { name, why } => crate::creds::cmd::request(name, why).await,
         CredCommands::Default { name, clear } => crate::creds::cmd::default(name, clear).await,
         CredCommands::Unlock => {
             crate::auth::require_pairing("atem cred")?;

@@ -1209,6 +1209,11 @@ pub struct WorkRecord {
     /// is as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_of: Option<RollbackOf>,
+    /// Its prompt is one line of Atem's own, the owner's answer to its
+    /// session's access request (designs/credentials.md "Requests"): the
+    /// agent reads it as Atem's line, and it takes no reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub atem_line: bool,
 }
 
 /// The session `target` names directly; none of an address.
@@ -1277,6 +1282,7 @@ impl WorkRecord {
             delegated: admission,
             ending: None,
             rollback_of: None,
+            atem_line: false,
         }
     }
 
@@ -1676,6 +1682,7 @@ fn make_tables(db: &Connection) -> Result<()> {
         d::results_back::TABLES,
         d::host_senders::TABLES,
         d::retired_dones::TABLES,
+        super::cred_requests::TABLES,
     ] {
         tx.execute_batch(tables)?;
     }
@@ -2220,6 +2227,18 @@ impl Store {
     /// clock, a device list pinned or not (step 4, Decision 10).
     pub fn has_open_tasks(&self) -> Result<bool> {
         Ok(open_records(&self.db, "work")? > 0)
+    }
+
+    /// Whether task `task_id` only hands its session something to read: a
+    /// reply to a local task, another host's answer, or a line of Atem's own
+    /// ([`WorkRecord::atem_line`]). Its turn is nobody's task: it is Completed
+    /// when that ends, however it ended, and takes no reply.
+    pub fn delivers(&self, task_id: &str) -> Result<bool> {
+        use super::collab::results::delivered_by;
+        use super::delegated::results_back::delivery_of;
+        Ok(delivered_by(&self.db, task_id)?.is_some()
+            || delivery_of(&self.db, task_id)?.is_some()
+            || self.work(task_id)?.is_some_and(|r| r.atem_line))
     }
 
     /// How many tasks are Paused with their turn over ([`State::undecided`]):

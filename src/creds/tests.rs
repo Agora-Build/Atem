@@ -106,6 +106,7 @@ impl Host {
             station,
             agent: &self.agent,
             place: &NOWHERE,
+            denied: &[],
         }
     }
 

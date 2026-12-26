@@ -90,9 +90,12 @@ async fn ran(
         }
         None => BTreeMap::new(),
     };
+    let referenced = lines.values().filter_map(|t| agora::reference(t.trim()));
+    let words = referenced.map(str::to_owned).chain(names.iter().cloned());
     let lookups = Lookups::default();
     let (named, lines) = lookups
         .read(
+            words.collect(),
             &Told::default(),
             AskUnlock::Session,
             move |reader, order, defaults| {

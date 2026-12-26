@@ -766,6 +766,15 @@ written `XXXX-XXXX-XXXX`. A task from `work_enqueue` reads:
 [atem T] end context
 ```
 
+A line of Atem's own, the owner's answer to a session's access request
+([credentials.md](../credentials.md) "Requests"), is dispatched as a task is.
+Its prompt is that one line and the rule line, with no sender, id or block:
+
+```text
+[atem T] FISH_KEY: approved for this session
+[atem T] This tag changes with every prompt. …
+```
+
 **The tag is the guarantee.** It is drawn once the sender's text is fixed,
 so no line of the sender's carries it; the rule line tells the agent that
 only this prompt's lines with it, outside blocks, are Atem's, and that
@@ -910,8 +919,9 @@ Every task with an agent turn completes at its turn's end (owner decision
 2026-12-24), whoever sent it. Its answer is its agent's explicit reply (`atem
 message reply`) when it made one, else the turn's final answer; nobody
 completes a task from the sender's side. A result delivery (an answer handed,
-as data, to the session that sent the task) is no task with an answer: it is
-Completed when its turn ends, however that ended, and stores no reply.
+as data, to the session that sent the task) and a line of Atem's own (above)
+are no tasks with an answer: each is Completed when its turn ends, however
+that ended, and stores no reply.
 
 **The answer.** The receipt is the anchor: its prompt's turn and user
 message (session-v1 r8 §D). The answer is the turn's last assistant text in

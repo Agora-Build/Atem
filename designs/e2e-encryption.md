@@ -3392,8 +3392,8 @@ used a repo can't, so a pass migrates what it can name and reports the rest:
   (`EncryptionContext::learn_names`), and recorded. So a host that used a repo
   under another key names its rows under the older one, and one that never used
   it names it from the directory.
-- A memory row or skill version under a repo it still can't name stays as it
-  is: never rewritten or dropped, and the pass doesn't fail. A row under a
+- A memory row, skill version or vault under a repo it still can't name stays
+  as it is: never rewritten or dropped, and the pass doesn't fail. A row under a
   listed kid this host doesn't hold isn't left: it fails the pass, as any row
   under that kid does (its content can't be opened either), with the way to get
   the key, never counted as a repo this host never used
@@ -3402,9 +3402,9 @@ used a repo can't, so a pass migrates what it can name and reports the rest:
   learn that name, so it is dropped unread, never counted (a host that recorded
   the name moves it; "A row under a retired or unlisted kid", above).
 - The read-back counts the rows it finds so (not under the kid, under a
-  repo it can't name) and checks every other row as before; a row
-  already under the kid whose repo it can't name is checked, not
-  counted. The count is the report's `remaining`.
+  repo it can't name; a vault, whatever it holds, is one row) and checks
+  every other row as before; a row already under the kid whose repo it can't
+  name is checked, not counted. The count is the report's `remaining`.
 - `atem status`'s `Memory key:` line and the runtime's log say how many
   were left and why ("N rows under repos this host has never used; a
   host that used them, or the directory of repo names, finishes them"),
@@ -4599,7 +4599,11 @@ What a lookup looks for, in which scopes and with which exit code is
    with the row's `sessions`.
 8. Print the value to stdout. Messages go to stderr.
 
-`atem cred list` reads the list's row and no other.
+`atem cred list` reads the list's row and, in a session, those rows of this
+host's scope that the list doesn't name there, one of which may be kept to the
+session; `atem cred default` and `atem cred request` read the list's row (a
+request by an App ID, also the rows of the connections to Agora this host has
+the key of, to tell which it is).
 
 **Signers.** A statement's signer is judged at the host's committed
 device-list head:
@@ -4736,15 +4740,16 @@ text above leaves a case open, for Astation's confirmation):
   default` still sets and clears that session's own default.
 - **The list of names** is kept as last read, in the clear, in
   `cred/cred_names.json` with its directory's counter: a read of the same or
-  an older directory never replaces it. `atem cred list` and `atem cred
-  default` use it, with a line on stderr, while the keys are locked or a
-  read is exit 1. The defaults set on this host are in
+  an older directory never replaces it. `atem cred list`, `atem cred
+  default` and `atem cred request` use it, with a line on stderr, while the
+  keys are locked or a read is exit 1. The defaults set on this host are in
   `cred/cred_defaults.json`; one for a session goes once a write finds that
   session gone. `atem unpair` removes both files.
 - **`atem cred list`** shows a credential as usable here when a scope the
   list names for it is among the caller's, and that scope is granted and
-  comes before any that isn't (`no key yet` otherwise). A credential
-  approved for one session isn't in the list, so it shows as not usable.
+  comes before any that isn't (`no key yet` otherwise), and when its row on
+  this host is kept to the caller's session. What the owner denied the
+  session isn't usable in it.
 - **The value** goes to stdout exactly, a newline after it only when
   stdout is a terminal (so `> file` and a pipe get its very bytes); every
   message to stderr. A usage error that clap itself catches exits 2, as
@@ -5006,9 +5011,10 @@ another origin.
 ### Commands
 
 atem, read-only (needs a pairing: `auth::require_pairing`).
-Built: `atem cred get`, `atem cred run`, `atem cred list` and `atem cred
-default`, with the exit codes below (their Station calls over HTTP), `atem
-cred unlock` and `atem cred lock`, and `atem status` shows the lock state, since when and why. **Not implemented:** `atem cred add`.
+Built: `atem cred get`, `atem cred run`, `atem cred list`, `atem cred
+default` and `atem cred request`, with the exit codes below (their Station
+calls over HTTP), `atem cred unlock` and `atem cred lock`, and `atem status`
+shows the lock state, since when and why. **Not implemented:** `atem cred add`.
 
 ```
 atem cred get <name> [--repo <remote>] [--project <address>] [--global]
@@ -5019,6 +5025,8 @@ atem cred list [<name or service>] [--repo <remote>] [--project <address>] [--gl
                       # name, service, where, usable here, description; never values
 atem cred default <service>[:<name>] [--clear]
                       # what a service alone means, here; the service alone shows it
+atem cred request <name> --why "<reason>"
+                      # asks the managers for one that can't be used here (credentials.md "Requests"); prints the request's id
 atem status           # verified? safety code, locked? (the only status command)
 atem cred unlock      # ask the custodians to unlock now (get asks too, when it finds the host locked)
 atem cred lock        # wipe keys from agent memory now and stop the agent; kept over a restart
@@ -5053,7 +5061,7 @@ the same case ("The `credentials` launch mode"):
 | 0 | Found; the value is on stdout | (the launch goes on) |
 | 1 | Anything else, no value printed, and never a fallback: the Station unreachable or refusing; a granted scope's manifest, or a listed name's row, that doesn't come; a running cred agent that doesn't answer or is from an older build; a signer absent from this host's committed device list; a service with several credentials and no default; a connection asked for a value it doesn't have; a runtime that can't be asked, or a place that can't be told yet (Atem's reading: #236 lists 0 and 2–6, which leave these out) | `cred_unavailable` |
 | 2 | Not in the list of names | `no_key`: no scope holds a key |
-| 3 | In the list, but in none of the caller's scopes; `--project` names one this host isn't in; a scope the order reaches is in the directory, and this read's grants hold no grant for it at the kid the directory pins (an older kid's grant included); or no index grant for the directory's `index_kid` | `cred_no_grant` |
+| 3 | `Denied`: the owner denied the caller's session it (credentials.md "Requests"). In the list, but in none of the caller's scopes; `--project` names one this host isn't in; a scope the order reaches is in the directory, and this read's grants hold no grant for it at the kid the directory pins (an older kid's grant included); or no index grant for the directory's `index_kid` | `cred_no_grant` |
 | 4 | The cred agent is locked, open for other sessions only, or not running, and the unlock was denied, timed out, or not asked (a script) | `cred_locked` (refused at once, no unlock asked: question 5). Kept apart from exit 1: a locked or absent agent is 4, a running agent that fails to answer is 1 |
 | 5 | Not paired, the device isn't verified, no device list is pinned (`atem pair` pins one), or the pinned list is held, frozen or faulted (named in the detail) | `cred_unavailable` |
 | 6 | Integrity failure, no value printed: a malformed statement, a bad signature, a signer removed, demoted, a service or not P-256, a directory below the floor or other bytes at it, a manifest that isn't its pin (counter, hash, kid), a row that isn't its manifest entry, a `ct_hash` that isn't the text's, a value that doesn't open | `cred_integrity` |

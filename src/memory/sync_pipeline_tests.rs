@@ -10,10 +10,15 @@ use crate::memory::cred_agent::{CredAgent, CredAgentApi, Reply, Request};
 use crate::memory::crypto::{
     CRYPT_BATCH_BYTES, CRYPT_BATCH_OPS, EncryptionContext, EncryptionMode,
 };
-use crate::memory::fake_astation::{ASTATION_ID, UnlockedDevice, unlock_with};
+use crate::memory::fake_astation::{
+    ASTATION_ID, CUSTODIAN, DEVICE_ID, UnlockedDevice, commit_list, manager_log, unlock_with,
+};
 use crate::memory::row_ops::{CryptOp, VaultField};
 use crate::memory::skill_wire::WireSkill;
 use crate::memory::test_rows::{repo_hash, seal_memory, seal_skill};
+use crate::paths::CredPaths;
+use crate::session_protocol::membership::r9log::{TestLog, project_id};
+use atem_client::membership::entry::Action;
 use atem_client::rows::scope::RowScope;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -2382,7 +2387,7 @@ async fn vaults_are_sealed_while_the_one_before_is_posted_and_all_read_back() {
         ASTATION_ID.into(),
     )
     .with_encryption(device.paths.clone(), recorder.clone());
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     assert!(
         overlapped.load(Ordering::SeqCst),
         "vault 2 was sealed only after vault 1 was posted"
@@ -2594,7 +2599,7 @@ async fn a_vault_over_the_cap_is_resealed_in_calls_that_each_carry_its_summary()
     let fail = Arc::new(Mutex::new(None));
     let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, recorder.clone());
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
 
     let bodies = rewrite_bodies(&log);
     assert!(bodies.len() >= 4, "{} calls", bodies.len());
@@ -2643,7 +2648,7 @@ async fn a_call_refused_midway_fails_the_pass_and_the_next_pass_finishes() {
         let fail = Arc::new(Mutex::new(Some((2, status))));
         let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
         let vault = vault_client(&base, &device, device.agent.clone());
-        let error = vault.migrate_encryption().await.unwrap_err();
+        let error = vault.migrate_encryption(&[]).await.unwrap_err();
         let text = format!("{error:#}");
         assert!(
             text.contains("vault v-1: re-sealing") && text.contains(&status.to_string()),
@@ -2661,7 +2666,7 @@ async fn a_call_refused_midway_fails_the_pass_and_the_next_pass_finishes() {
         );
 
         log.lock().unwrap().clear();
-        vault.migrate_encryption().await.unwrap();
+        vault.migrate_encryption(&[]).await.unwrap();
         let second: Vec<(u64, u64)> = rewrite_bodies(&log).iter().flat_map(rows_of).collect();
         let all: Vec<(u64, u64)> = rows.iter().map(|&(n, v, _)| (n as u64, v as u64)).collect();
         assert_eq!(
@@ -2704,7 +2709,7 @@ async fn an_entry_too_large_for_one_call_goes_alone_and_one_too_large_for_the_re
     let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, device.agent.clone());
     for pass in 0..2 {
-        let error = vault.migrate_encryption().await.unwrap_err();
+        let error = vault.migrate_encryption(&[]).await.unwrap_err();
         let text = error.to_string();
         assert!(
             text.contains("vault v-1: entry 4 version 1 is too large for the relay to re-seal"),
@@ -2757,7 +2762,7 @@ async fn a_summary_too_large_for_the_relay_is_named() {
     let fail = Arc::new(Mutex::new(None));
     let (base, _log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, device.agent.clone());
-    let error = vault.migrate_encryption().await.unwrap_err().to_string();
+    let error = vault.migrate_encryption(&[]).await.unwrap_err().to_string();
     assert!(
         error.contains("vault v-1: its summary is too large for the relay to re-seal"),
         "{error}"
@@ -2796,7 +2801,7 @@ async fn a_kid_change_between_calls_stops_the_vault_before_its_next_call() {
         ASTATION_ID.into(),
     )
     .with_encryption(paths, agent);
-    let error = vault.migrate_encryption().await.unwrap_err();
+    let error = vault.migrate_encryption(&[]).await.unwrap_err();
     assert!(
         format!("{error:#}").contains(crate::memory::crypto::KEY_CHANGED),
         "{error:#}"
@@ -4402,7 +4407,7 @@ async fn a_multi_entry_call_refused_as_too_large_goes_again_in_smaller_calls() {
     let fail = Arc::new(Mutex::new(Some((2, 413))));
     let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, device.agent.clone());
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     let bodies = rewrite_bodies(&log);
     let first = rows_of(&bodies[0]).len();
     let refused = rows_of(&bodies[1]);
@@ -4435,4 +4440,267 @@ fn a_time_ahead_of_the_clock_is_stale() {
     store.set_state("t", now + 7200).unwrap();
     assert!(!super::within(&store, "t", 3600));
     assert!(!super::within(&store, "missing", 3600));
+}
+
+// ─────────────── the device list changes what this host is sent ───────────────
+
+/// Changes the committed list of the profile `paths` is in, as a manager does.
+fn commit(
+    paths: &CredPaths,
+    astation: &crate::memory::statements::FakeAstation,
+    change: impl FnOnce(&mut TestLog),
+) {
+    let mut log = manager_log(paths, astation);
+    change(&mut log);
+    commit_list(paths, &log.log, DEVICE_ID);
+}
+
+/// `n` facts of the project `label`, from another device, on the relay.
+fn seed_project(relay: &Mutex<KeepingRelay>, device: &UnlockedDevice, label: &str, n: usize) {
+    let facts = (0..n).map(|i| {
+        let mut m = valid(&format!("mem_{label}{i:04}"), &format!("{label}: fact {i}"));
+        m.scope = Scope::Project(project_id(label));
+        m
+    });
+    let sealed = context(device).seal_memories(facts.collect()).unwrap();
+    let mut r = relay.lock().unwrap();
+    for m in sealed {
+        r.put(m);
+    }
+}
+
+fn of_project(s: &Store, label: &str) -> usize {
+    let scope = Scope::Project(project_id(label));
+    let rows = s.history_memories().unwrap();
+    rows.iter().filter(|m| m.scope == scope).count()
+}
+
+/// A host taken out of a project while it pulls stores nothing more of it,
+/// and what the pull stored before goes: a page compares again once the list
+/// changed. The pull stops there, and the next sync goes on, the project's
+/// rows dropped. One that is in the project again by then stops too, as it
+/// may not have been sent them all, and the next sync starts over.
+#[tokio::test]
+async fn a_project_left_during_a_pull_is_stored_no_further() {
+    for again in [false, true] {
+        left_during_a_pull(again).await;
+    }
+}
+
+async fn left_during_a_pull(again: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device(dir.path(), EncryptionMode::On);
+    let (paths, astation) = (device.paths.clone(), device.server.astation.clone());
+    commit(&paths, &astation, |log| {
+        log.set_project("app", &[DEVICE_ID], false);
+    });
+    let relay = Arc::new(Mutex::new(KeepingRelay::default()));
+    seed_project(&relay, &device, "app", 300);
+    let answer = keeping_relay(relay.clone());
+    let left = AtomicBool::new(false);
+    let (base, _log) = stub_relay(Box::new(move |m, p, body| {
+        let page_two = m == "GET" && p.starts_with("/api/memory?") && since(p) == 200;
+        if page_two && !left.swap(true, Ordering::SeqCst) {
+            commit(&paths, &astation, |log| {
+                log.set_project("app", &[], false);
+                if again {
+                    log.set_project("app", &[DEVICE_ID], false);
+                }
+            });
+        }
+        answer(m, p, body)
+    }))
+    .await;
+    let s = Store::open_in_memory().unwrap();
+    let (_home, ctx) = test_ctx();
+    let client = client_with(&base, &device, device.agent.clone());
+    let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    assert!(again || of_project(&s, "app") == 0);
+    assert!(out.relay_error, "not a whole sync: {:?}", out.notes);
+    assert_eq!(out.notes, [LIST_CHANGED_NOTE]);
+    let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    assert!(!out.relay_error && out.notes.is_empty(), "{:?}", out.notes);
+    assert_eq!(of_project(&s, "app"), if again { 300 } else { 0 });
+    assert_eq!(s.get_state(&memory_cursor_key(ASTATION_ID)).unwrap(), 300);
+}
+
+/// A page doesn't compare again while the list's file is the one the sync
+/// began with; once it changed it does, and a change that isn't this host's
+/// doesn't stop the pull.
+#[tokio::test]
+async fn a_page_compares_again_only_once_the_list_changed() {
+    for changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let device = device(dir.path(), EncryptionMode::On);
+        let (paths, astation) = (device.paths.clone(), device.server.astation.clone());
+        let relay = Arc::new(Mutex::new(KeepingRelay::default()));
+        seed_sealed(&relay, &device, 300);
+        let answer = keeping_relay(relay.clone());
+        let db = dir.path().join("knowledge.db");
+        let s = Store::open(&db).unwrap();
+        let (base, _log) = stub_relay(Box::new(move |m, p, body| {
+            if m == "GET" && p.starts_with("/api/memory?") && since(p) == 200 {
+                // What a comparison deletes.
+                let mut stray = valid("mem_stray", "of a project this host isn't in");
+                stray.scope = Scope::Project(project_id("app"));
+                Store::open(&db).unwrap().upsert_memory(&stray).unwrap();
+                if changed {
+                    commit(&paths, &astation, |log| {
+                        log.add_native("dev-tablet", &["view"]);
+                    });
+                }
+            }
+            answer(m, p, body)
+        }))
+        .await;
+        let (_home, ctx) = test_ctx();
+        let client = client_with(&base, &device, device.agent.clone());
+        let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+            .await
+            .unwrap();
+        assert!(!out.relay_error && out.notes.is_empty(), "{:?}", out.notes);
+        assert_eq!(s.get_state(&memory_cursor_key(ASTATION_ID)).unwrap(), 300);
+        assert_eq!(of_project(&s, "app"), if changed { 0 } else { 1 });
+    }
+}
+
+/// Nor is what was on its way to a host when it was removed.
+#[tokio::test]
+async fn a_host_removed_during_a_pull_stores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device(dir.path(), EncryptionMode::On);
+    let (paths, astation) = (device.paths.clone(), device.server.astation.clone());
+    let relay = a_relay();
+    seed_sealed(&relay, &device, 3);
+    let answer = keeping_relay(relay);
+    let (base, _log) = stub_relay(Box::new(move |m, p, body| {
+        if m == "GET" && p.starts_with("/api/memory?") {
+            commit(&paths, &astation, |log| {
+                let host_id = DEVICE_ID.to_string();
+                log.append(CUSTODIAN, Action::RemoveHost { host_id });
+            });
+        }
+        answer(m, p, body)
+    }))
+    .await;
+    let s = Store::open_in_memory().unwrap();
+    let (_home, ctx) = test_ctx();
+    let client = client_with(&base, &device, device.agent.clone());
+    let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    assert!(out.notes.contains(&LIST_CHANGED_NOTE.into()), "{out:?}");
+    assert!(s.history_memories().unwrap().is_empty());
+}
+
+/// A sync begins with the comparison, whatever it is then sent: what the
+/// runtime hasn't deleted yet goes, and isn't pushed.
+#[tokio::test]
+async fn a_sync_begins_by_deleting_what_this_host_may_not_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device(dir.path(), EncryptionMode::On);
+    let (base, log) = stub_relay(keeping_relay(a_relay())).await;
+    let s = Store::open_in_memory().unwrap();
+    let mut m = valid("mem_app", "of a project this host isn't in");
+    m.scope = Scope::Project(project_id("app"));
+    s.upsert_memory(&m).unwrap();
+    s.enqueue(&PendingOp::AddMemory { memory: m }).unwrap();
+    let (_home, ctx) = test_ctx();
+    let client = client_with(&base, &device, device.agent.clone());
+    run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    assert_eq!(of_project(&s, "app"), 0);
+    assert!(s.pending().unwrap().is_empty());
+    let sent = log.lock().unwrap();
+    assert!(
+        sent.iter().all(|(method, _, _)| method == "GET"),
+        "{sent:?}"
+    );
+}
+
+/// What the pull passed of a project while this host wasn't in it comes once
+/// it joins it: the next pull starts over, once. A host that left and joins
+/// again is sent everything again, also when it reads both at once; one whose
+/// project changes otherwise isn't.
+#[tokio::test]
+async fn a_host_that_joins_a_project_pulls_from_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device(dir.path(), EncryptionMode::On);
+    let (paths, astation) = (&device.paths, &device.server.astation);
+    let relay = Arc::new(Mutex::new(KeepingRelay::default()));
+    seed_project(&relay, &device, "app", 3);
+    let (base, log) = stub_relay(keeping_relay(relay.clone())).await;
+    let s = Store::open_in_memory().unwrap();
+    let (_home, ctx) = test_ctx();
+    let client = client_with(&base, &device, device.agent.clone());
+    // The entries that set the project (whether this host is in it, and its
+    // messaging), the project's facts it then has, and where the pull starts.
+    for (entries, facts, start) in [
+        (&[][..], 0, 0),
+        (&[(true, false)], 3, 0),
+        (&[], 3, 3),
+        (&[(true, true)], 3, 3),
+        (&[(false, true)], 0, 3),
+        (&[(true, true)], 3, 0),
+        (&[(false, true), (true, true)], 3, 0),
+        (&[], 3, 3),
+    ] {
+        commit(paths, astation, |log| {
+            for (inside, messaging) in entries {
+                let hosts = [DEVICE_ID];
+                log.set_project("app", &hosts[..usize::from(*inside)], *messaging);
+            }
+        });
+        run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+            .await
+            .unwrap();
+        assert_eq!(of_project(&s, "app"), facts, "{entries:?}");
+        assert_eq!(memory_gets(&log).last(), Some(&start), "{entries:?}");
+    }
+}
+
+/// A cursor another process started over while a pull is under way is never
+/// moved past what is to be pulled again.
+#[tokio::test]
+async fn a_cursor_started_over_during_a_pull_isnt_moved_past() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device(dir.path(), EncryptionMode::On);
+    let relay = Arc::new(Mutex::new(KeepingRelay::default()));
+    seed_sealed(&relay, &device, 600);
+    let key = memory_cursor_key(ASTATION_ID);
+    let db = dir.path().join("knowledge.db");
+    let s = Store::open(&db).unwrap();
+    let (answer, started_over) = (keeping_relay(relay.clone()), key.clone());
+    let once = AtomicBool::new(false);
+    // Page 3 is asked for once page 1 committed.
+    let (base, log) = stub_relay(Box::new(move |m, p, body| {
+        let page_three = m == "GET" && p.starts_with("/api/memory?") && since(p) == 400;
+        if page_three && !once.swap(true, Ordering::SeqCst) {
+            let other = Store::open(&db).unwrap();
+            other.set_state(&started_over, 0).unwrap();
+        }
+        answer(m, p, body)
+    }))
+    .await;
+    let (_home, ctx) = test_ctx();
+    let client = client_with(&base, &device, device.agent.clone());
+    let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    // It stops, or saw the new cursor in time and began again itself.
+    let begun = memory_gets(&log)
+        .iter()
+        .filter(|since| **since == 0)
+        .count();
+    let cursor = s.get_state(&key).unwrap();
+    assert!(
+        (out.relay_error && begun == 1 && cursor == 0) || (begun == 2 && cursor == 600),
+        "{cursor} after {begun}: {:?}",
+        out.notes
+    );
 }

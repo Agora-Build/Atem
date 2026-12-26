@@ -11,6 +11,7 @@ pub mod collab;
 pub mod collab_context;
 pub mod commands;
 pub mod cred_launch;
+pub mod cred_requests;
 pub mod custody;
 pub mod delegated;
 pub mod dotenv;

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use atem_client::rows::scope::RowScope;
-use crate::memory::block::{self, CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, CRED_RUN_INSTRUCTION, CREDENTIAL_INSTRUCTION};
+use crate::memory::block::{self, CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, CRED_REQUEST_INSTRUCTION, CRED_RUN_INSTRUCTION, CREDENTIAL_INSTRUCTION};
 use crate::memory::gitguard;
 use crate::memory::model::{Memory, Scope, Skill};
 use crate::memory::repo::{repo_name, RepoInfo};
@@ -15,13 +15,15 @@ pub enum Mark {
     Applied,
     Skipped,
     Clash,
+    /// It couldn't be written, so it holds what it held.
+    Failed,
 }
 
 impl Mark {
     pub fn symbol(&self) -> &'static str {
         match self {
             Mark::Applied => "✓",
-            Mark::Skipped => "◐",
+            Mark::Skipped | Mark::Failed => "◐",
             Mark::Clash => "✗",
         }
     }
@@ -162,12 +164,13 @@ impl Agent {
 
     pub fn instructions(&self) -> Vec<&'static str> {
         match self {
-            Agent::Claude => vec![CREDENTIAL_INSTRUCTION, CRED_RUN_INSTRUCTION],
+            Agent::Claude => vec![CREDENTIAL_INSTRUCTION, CRED_RUN_INSTRUCTION, CRED_REQUEST_INSTRUCTION],
             Agent::Codex => vec![
                 CODEX_CAPTURE_INSTRUCTION,
                 CODEX_REPLACE_INSTRUCTION,
                 CREDENTIAL_INSTRUCTION,
                 CRED_RUN_INSTRUCTION,
+                CRED_REQUEST_INSTRUCTION,
             ],
         }
     }
@@ -258,6 +261,9 @@ fn display_path(p: &Path, ctx: &Ctx) -> String {
     }
 }
 
+/// Why a file or directory Git tracks isn't written.
+pub const TRACKED: &str = "skipped: tracked by git";
+
 fn line(mark: Mark, target: String, detail: impl Into<String>) -> ReportLine {
     ReportLine { mark, target, detail: detail.into() }
 }
@@ -317,13 +323,13 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 fn write_block(path: &Path, repo_root: Option<&Path>, mems: &[Memory], agent: Agent, ctx: &Ctx) -> ReportLine {
     let target = display_path(path, ctx);
     if tracked(path, repo_root, ctx) {
-        return line(Mark::Skipped, target, "skipped: tracked by git");
+        return line(Mark::Skipped, target, TRACKED);
     }
     let existed = path.exists();
     let current = if existed {
         match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) => return line(Mark::Skipped, target, format!("skipped: unreadable ({})", e)),
+            Err(e) => return line(Mark::Failed, target, format!("skipped: unreadable ({})", e)),
         }
     } else {
         String::new()
@@ -332,15 +338,15 @@ fn write_block(path: &Path, repo_root: Option<&Path>, mems: &[Memory], agent: Ag
     let rendered = block::render_block(&sel, &agent.instructions());
     let next = match block::splice(&current, &rendered) {
         Ok(n) => n,
-        Err(e) => return line(Mark::Skipped, target, format!("skipped: {}", e)),
+        Err(e) => return line(Mark::Failed, target, format!("skipped: {}", e)),
     };
     if next != current {
         if let Some(dir) = path.parent()
             && let Err(e) = std::fs::create_dir_all(dir) {
-            return line(Mark::Skipped, target, format!("skipped: {}", e));
+            return line(Mark::Failed, target, format!("skipped: {}", e));
         }
         if let Err(e) = write_atomic(path, &next) {
-            return line(Mark::Skipped, target, format!("skipped: {}", e));
+            return line(Mark::Failed, target, format!("skipped: {}", e));
         }
     }
     if let (Some(root), false) = (repo_root, existed) {
@@ -351,13 +357,14 @@ fn write_block(path: &Path, repo_root: Option<&Path>, mems: &[Memory], agent: Ag
 
 /// Every skill whose scope applies here, installed under its name here
 /// (`installs`). A directory Atem wrote for a skill that has no such name any
-/// more (deleted, no longer applied, renamed) is removed.
-pub fn apply_skills(agent: Agent, ctx: &Ctx, skills: &[Skill]) -> Vec<ReportLine> {
+/// more (deleted, no longer applied, renamed) is removed. `due`: this host
+/// lost some of what was written here (`Store::due_checkouts`).
+pub fn apply_skills(agent: Agent, ctx: &Ctx, skills: &[Skill], due: bool) -> Vec<ReportLine> {
     let mut report = Vec::new();
     for level in [Level::User, Level::Checkout] {
         let Some((root, checkout)) = agent.skills_dir(ctx, level) else { continue };
         let installs = installs(ctx, skills, level);
-        report.extend(remove_left(&root, checkout, level, &installs, skills, ctx));
+        report.extend(remove_left(&root, checkout, level, &installs, skills, due, ctx));
         for (at, (name, s)) in installs.iter().enumerate() {
             let dir = root.join(name);
             // The one whose own name it is has it, else the first.
@@ -377,8 +384,10 @@ pub fn apply_skills(agent: Agent, ctx: &Ctx, skills: &[Skill]) -> Vec<ReportLine
 }
 
 /// Removes the directories in `root` that hold a skill of `skills` and
-/// aren't in `installs`. One of a skill this store doesn't have is left.
-fn remove_left(root: &Path, checkout: Option<&Path>, level: Level, installs: &[(String, &Skill)], skills: &[Skill], ctx: &Ctx) -> Vec<ReportLine> {
+/// aren't in `installs`. One of a skill this store doesn't have is left,
+/// unless these files are `due`: then this host held the skill and may not
+/// any more, and only a directory the user made stays.
+fn remove_left(root: &Path, checkout: Option<&Path>, level: Level, installs: &[(String, &Skill)], skills: &[Skill], due: bool, ctx: &Ctx) -> Vec<ReportLine> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).collect();
     dirs.sort();
     dirs.iter()
@@ -386,14 +395,14 @@ fn remove_left(root: &Path, checkout: Option<&Path>, level: Level, installs: &[(
         .filter_map(|dir| {
             let DirState::Managed(marker) = skills_fs::dir_state(dir) else { return None };
             let known = skills.iter().any(|s| s.scope == marker.scope && s.name == marker.name);
-            if !known || Level::of(&marker.scope) != level {
+            if !(known || due && !marker.by_hand) || Level::of(&marker.scope) != level {
                 return None;
             }
             Some(match kept(dir, checkout, &marker, ctx) {
                 Some(kept) => kept,
                 None => match std::fs::remove_dir_all(dir) {
                     Ok(()) => line(Mark::Applied, display_path(dir, ctx), "removed"),
-                    Err(e) => line(Mark::Skipped, display_path(dir, ctx), format!("skipped: {}", e)),
+                    Err(e) => line(Mark::Failed, display_path(dir, ctx), format!("skipped: {}", e)),
                 },
             })
         })
@@ -405,7 +414,7 @@ fn remove_left(root: &Path, checkout: Option<&Path>, level: Level, installs: &[(
 fn kept(dir: &Path, checkout: Option<&Path>, marker: &SkillMarker, ctx: &Ctx) -> Option<ReportLine> {
     let target = display_path(dir, ctx);
     if tracked(dir, checkout, ctx) {
-        return Some(line(Mark::Skipped, target, "skipped: tracked by git"));
+        return Some(line(Mark::Skipped, target, TRACKED));
     }
     skills_fs::is_drifted(dir, marker).then(|| {
         line(Mark::Skipped, target, format!("skipped: edited locally — run `atem skill add {}` to push the edit", dir.display()))
@@ -425,15 +434,15 @@ fn apply_one_skill(dir: &Path, checkout: Option<&Path>, s: &Skill, ctx: &Ctx) ->
             if let Some(kept) = kept(dir, checkout, marker, ctx) {
                 return kept;
             }
-            if *marker == SkillMarker::of(s) {
+            if *marker == (SkillMarker { by_hand: marker.by_hand, ..SkillMarker::of(s) }) {
                 return line(Mark::Applied, target, format!("v{} (unchanged)", s.version));
             }
         }
-        DirState::Missing if tracked(dir, checkout, ctx) => return line(Mark::Skipped, target, "skipped: tracked by git"),
+        DirState::Missing if tracked(dir, checkout, ctx) => return line(Mark::Skipped, target, TRACKED),
         DirState::Missing => {}
     }
     if let Err(e) = skills_fs::write_skill_dir(dir, s) {
-        return line(Mark::Skipped, target, format!("skipped: {}", e));
+        return line(Mark::Failed, target, format!("skipped: {}", e));
     }
     if let (Some(root), DirState::Missing) = (checkout, state) {
         let _ = gitguard::exclude_locally(root, dir);
@@ -579,6 +588,7 @@ mod tests {
         assert!(claude.contains(CREDENTIAL_INSTRUCTION) && !claude.contains(CODEX_CAPTURE_INSTRUCTION));
         assert!(codex.contains(CREDENTIAL_INSTRUCTION) && codex.contains(CODEX_CAPTURE_INSTRUCTION));
         assert!(claude.contains(CRED_RUN_INSTRUCTION) && codex.contains(CRED_RUN_INSTRUCTION));
+        assert!(claude.contains(CRED_REQUEST_INSTRUCTION) && codex.contains(CRED_REQUEST_INSTRUCTION));
     }
 
     #[test]
@@ -658,7 +668,7 @@ mod tests {
         let broken = format!("# mine\n{}\n", crate::memory::block::BEGIN);
         std::fs::write(&f, &broken).unwrap();
         let report = apply_memory(Agent::Claude, &ctx, &[]);
-        assert_eq!(report[0].mark, Mark::Skipped);
+        assert_eq!(report[0].mark, Mark::Failed);
         assert_eq!(read(f), broken);
     }
 
@@ -709,7 +719,7 @@ mod tests {
         let skills = vec![sk(Scope::Repo(unnamed.into()), "ship", 1, "# ship")];
         for agent in Agent::all() {
             apply_memory(agent, &ctx, &mems);
-            assert!(apply_skills(agent, &ctx, &skills).is_empty(), "{agent:?}");
+            assert!(apply_skills(agent, &ctx, &skills, false).is_empty(), "{agent:?}");
         }
         let repo = ctx.repo.as_ref().unwrap();
         let text = [ctx.home.join(".claude/CLAUDE.md"), ctx.home.join(".codex/AGENTS.md"), repo.root.join("CLAUDE.local.md"), repo.root.join("AGENTS.md")]
@@ -748,7 +758,7 @@ mod tests {
             sk(host(), "lint", 1, "host"),
             sk(Scope::Global, "lint", 1, "global"),
         ];
-        apply_skills(Agent::Claude, &ctx, &skills);
+        apply_skills(Agent::Claude, &ctx, &skills, false);
         assert_eq!(installed(&checkout), named(&[("deploy", "repo"), ("deploy-project", "project")]));
         assert_eq!(installed(&user), named(&[
             ("deploy-global", "global"), ("deploy-host", "host"), ("lint", "host"), ("lint-global", "global"),
@@ -756,7 +766,7 @@ mod tests {
 
         // Two projects' skills share it: each by its project's address.
         skills.push(sk(project(OPS), "deploy", 1, "ops"));
-        apply_skills(Agent::Claude, &ctx, &skills);
+        apply_skills(Agent::Claude, &ctx, &skills, false);
         assert_eq!(installed(&checkout), named(&[("deploy", "repo"), ("deploy-dialf", "project"), ("deploy-ops", "ops")]));
 
         // The names go back once nothing else has them.
@@ -768,7 +778,7 @@ mod tests {
             gone.name = "lint".into();
             skills.push(gone);
         }
-        apply_skills(Agent::Claude, &ctx, &skills);
+        apply_skills(Agent::Claude, &ctx, &skills, false);
         assert_eq!(installed(&checkout), named(&[]));
         assert_eq!(installed(&user), named(&[("deploy", "global"), ("lint", "global")]));
     }
@@ -781,7 +791,7 @@ mod tests {
             sk(Scope::Host("nixps-0001".into()), "deploy", 1, "host"),
             sk(Scope::Global, "deploy-global", 1, "its own name"),
         ];
-        let r = apply_skills(Agent::Claude, &ctx, &skills);
+        let r = apply_skills(Agent::Claude, &ctx, &skills, false);
         assert_eq!(installed(&ctx.home.join(".claude/skills")), named(&[("deploy", "host"), ("deploy-global", "its own name")]));
         let clash: Vec<_> = r.iter().filter(|l| l.mark == Mark::Clash).collect();
         assert_eq!(clash.len(), 1);
@@ -792,16 +802,16 @@ mod tests {
     fn a_skill_that_no_longer_applies_is_removed_from_the_checkout() {
         let (_td, mut ctx) = setup();
         let skills = [sk(dialf(), "run", 1, "# run"), sk(project(OPS), "page", 1, "# page")];
-        apply_skills(Agent::Claude, &ctx, &skills);
+        apply_skills(Agent::Claude, &ctx, &skills, false);
         let dir = ctx.repo.as_ref().unwrap().root.join(".claude/skills");
         assert_eq!(installed(&dir).len(), 2);
         ctx.applied.retain(|scope| *scope != project(OPS));
-        apply_skills(Agent::Claude, &ctx, &skills);
+        apply_skills(Agent::Claude, &ctx, &skills, false);
         assert_eq!(installed(&dir), named(&[("run", "# run")]));
         // A directory of a skill this store doesn't have is left.
         ctx.applied.push(project(OPS));
-        apply_skills(Agent::Claude, &ctx, &skills);
-        apply_skills(Agent::Claude, &ctx, &[]);
+        apply_skills(Agent::Claude, &ctx, &skills, false);
+        apply_skills(Agent::Claude, &ctx, &[], false);
         assert_eq!(installed(&dir).len(), 2);
     }
 
@@ -809,8 +819,8 @@ mod tests {
     fn skills_written_for_both_agents() {
         let (_td, ctx) = setup();
         let skills = vec![sk(Scope::Global, "deploy-check", 3, "# deploy")];
-        let r1 = apply_skills(Agent::Claude, &ctx, &skills);
-        let r2 = apply_skills(Agent::Codex, &ctx, &skills);
+        let r1 = apply_skills(Agent::Claude, &ctx, &skills, false);
+        let r2 = apply_skills(Agent::Codex, &ctx, &skills, false);
         assert_eq!(r1[0].mark, Mark::Applied);
         assert_eq!(r2[0].mark, Mark::Applied);
         assert!(ctx.home.join(".claude/skills/deploy-check/SKILL.md").exists());
@@ -823,7 +833,7 @@ mod tests {
         let dir = ctx.home.join(".claude/skills/review");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("SKILL.md"), "# mine").unwrap();
-        let r = apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "review", 1, "# theirs")]);
+        let r = apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "review", 1, "# theirs")], false);
         assert_eq!(r[0].mark, Mark::Clash);
         assert_eq!(read(dir.join("SKILL.md")), "# mine");
     }
@@ -831,26 +841,26 @@ mod tests {
     #[test]
     fn drifted_skill_is_not_overwritten_or_removed() {
         let (_td, ctx) = setup();
-        apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "demo", 1, "# v1")]);
+        apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "demo", 1, "# v1")], false);
         let f = ctx.home.join(".claude/skills/demo/SKILL.md");
         std::fs::write(&f, "# my edit").unwrap();
-        let r = apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "demo", 2, "# v2")]);
+        let r = apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "demo", 2, "# v2")], false);
         assert_eq!(r[0].mark, Mark::Skipped);
         let at = ctx.home.join(".claude/skills/demo");
         assert_eq!(r[0].detail, format!("skipped: edited locally — run `atem skill add {}` to push the edit", at.display()));
         let mut gone = sk(Scope::Global, "demo", 3, "");
         gone.deleted = true;
-        apply_skills(Agent::Claude, &ctx, &[gone]);
+        apply_skills(Agent::Claude, &ctx, &[gone], false);
         assert_eq!(read(f), "# my edit");
     }
 
     #[test]
     fn deleted_managed_skill_is_removed() {
         let (_td, ctx) = setup();
-        apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "demo", 1, "# v1")]);
+        apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "demo", 1, "# v1")], false);
         let mut gone = sk(Scope::Global, "demo", 2, "");
         gone.deleted = true;
-        let r = apply_skills(Agent::Claude, &ctx, &[gone]);
+        let r = apply_skills(Agent::Claude, &ctx, &[gone], false);
         assert_eq!(r[0].detail, "removed");
         assert!(!ctx.home.join(".claude/skills/demo").exists());
     }
@@ -861,7 +871,7 @@ mod tests {
         let r = apply_skills(Agent::Claude, &ctx, &[
             sk(Scope::Repo("github.com/acme/dialf".into()), "dialf-run", 1, "# run"),
             sk(Scope::Repo("github.com/acme/other".into()), "other-run", 1, "# other"),
-        ]);
+        ], false);
         assert_eq!(r.len(), 1);
         let root = &ctx.repo.as_ref().unwrap().root;
         assert!(root.join(".claude/skills/dialf-run/SKILL.md").exists());
