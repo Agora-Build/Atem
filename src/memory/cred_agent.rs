@@ -20,8 +20,8 @@ use atem_client::session::keys::ItemResult;
 
 use crate::memory::account_keys::{AccountKeys, MISSING_KEY};
 use crate::memory::cred_keys::{
-    CREDS_VERSION, Coded, CredHmacs, CredKeyring, CredRow, CredScope, Holder, LIST_UNAVAILABLE,
-    Opened, OpenedContent,
+    Coded, CredHmacs, CredKeyring, CredRow, CredScope, Holder, LIST_UNAVAILABLE, Opened,
+    OpenedContent,
 };
 use crate::memory::custody;
 use crate::memory::custody_grant;
@@ -280,8 +280,7 @@ pub enum Request {
     /// each opens again from the grant a read brings.
     CredForget,
     /// Wipes the keys. With `stop` (`atem cred lock`), the agent then stops
-    /// listening, lets requests in flight finish (briefly) and exits; an
-    /// agent from before the field ignores it and only wipes.
+    /// listening, lets requests in flight finish (briefly) and exits.
     Lock {
         #[serde(default)]
         stop: bool,
@@ -294,7 +293,7 @@ pub enum Reply {
     Status {
         /// The agent holds the keys.
         unlocked: bool,
-        /// For whom, while it does; absent from an agent older than it.
+        /// For whom, while it does.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         open: Option<Opening>,
         storage_kid: Option<String>,
@@ -302,20 +301,9 @@ pub enum Reply {
         /// The agent's `build_id`.
         build: String,
         /// The binary frames the agent reads on this connection
-        /// (agent_frame.rs); set by the socket server, absent from an agent
-        /// older than them.
+        /// (agent_frame.rs); set by the socket server.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frames: Option<u32>,
-        /// The account Credentials ops the agent serves (`CREDS_VERSION`);
-        /// absent from an agent older than
-        /// them (#236 question 6).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        creds: Option<u32>,
-        /// The unlock custody ops the agent serves (`custody_*`:
-        /// `custody::CUSTODY_VERSION`); absent from an agent older than
-        /// them, or of a build that doesn't serve them.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        custody: Option<u32>,
     },
     PublicKeys {
         device_pub: String,
@@ -434,10 +422,6 @@ pub struct AgentStatus {
     pub older_build: bool,
     /// The agent's build.
     pub build: String,
-    /// It serves account Credentials' ops (`CREDS_VERSION`).
-    pub creds: bool,
-    /// It serves unlock custody's ops (`"custody": 1`).
-    pub custody: bool,
 }
 
 impl AgentStatus {
@@ -1896,8 +1880,6 @@ impl CredAgent {
                 custodian_held: unlocked.custodian_held,
                 build: build_id().to_string(),
                 frames: None,
-                creds: Some(CREDS_VERSION),
-                custody: Some(custody::CUSTODY_VERSION),
             },
             None => Reply::Status {
                 unlocked: false,
@@ -1910,8 +1892,6 @@ impl CredAgent {
                 custodian_held: false,
                 build: build_id().to_string(),
                 frames: None,
-                creds: Some(CREDS_VERSION),
-                custody: Some(custody::CUSTODY_VERSION),
             },
         }
     }
@@ -2331,8 +2311,6 @@ pub trait CredAgentApi: Send + Sync {
                 storage_kid,
                 custodian_held,
                 build,
-                creds,
-                custody,
                 ..
             } => Ok(AgentStatus {
                 unlocked,
@@ -2341,8 +2319,6 @@ pub trait CredAgentApi: Send + Sync {
                 custodian_held,
                 older_build: build != build_id(),
                 build,
-                creds: creds == Some(CREDS_VERSION),
-                custody: custody == Some(custody::CUSTODY_VERSION),
             }),
             _ => unexpected(),
         }
@@ -2456,10 +2432,6 @@ pub trait CredAgentApi: Send + Sync {
     }
 
     /// Unlock custody: a rotation's copies, to sign and put (custody.rs).
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the rotation driver (plan row 9) calls it")
-    )]
     fn custody_begin(&self, created_at: u64, reason: custody::Reason) -> Result<custody::Copies> {
         match self.call(Request::CustodyBegin {
             created_at,
@@ -2489,10 +2461,6 @@ pub trait CredAgentApi: Send + Sync {
     }
 
     /// Unlock custody: the running rotation's copy for `device_id`.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the rotation driver (plan row 9) calls it")
-    )]
     fn custody_seal_for(&self, device_id: &str) -> Result<custody::Copies> {
         match self.call(Request::CustodySealFor {
             device_id: device_id.into(),
@@ -2504,10 +2472,6 @@ pub trait CredAgentApi: Send + Sync {
 
     /// Unlock custody: a Station answer to the put of the running rotation's
     /// copy for `device_id` (`epoch`, `storage_kid`: the rotation's).
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the rotation driver (plan row 9) calls it")
-    )]
     fn custody_answer(
         &self,
         device_id: &str,
@@ -2529,10 +2493,6 @@ pub trait CredAgentApi: Send + Sync {
     }
 
     /// Unlock custody: the running rotation's promotion.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the rotation driver (plan row 9) calls it")
-    )]
     fn custody_complete(&self, excused: Vec<String>) -> Result<custody::Completed> {
         match self.call(Request::CustodyComplete { excused })? {
             Reply::CustodyCompleted(completed) => Ok(completed),
@@ -2541,10 +2501,6 @@ pub trait CredAgentApi: Send + Sync {
     }
 
     /// Unlock custody's state.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the rotation driver (plan row 9) calls it")
-    )]
     fn custody_status(&self) -> Result<custody::Status> {
         match self.call(Request::CustodyStatus)? {
             Reply::CustodyStatus(status) => Ok(*status),
@@ -2639,9 +2595,8 @@ pub trait CredAgentApi: Send + Sync {
     }
 
     /// `atem cred lock`: wipes the unlocked keys and asks the agent to exit.
-    /// `Ok(true)` once it has stopped; `Ok(false)` when it is still there
-    /// (an agent from an older atem only wipes). In process, wiping is all
-    /// there is to it.
+    /// `Ok(true)` once it has stopped; `Ok(false)` when it is still there.
+    /// In process, wiping is all there is to it.
     fn lock_and_stop(&self) -> Result<bool> {
         match self.call(Request::Lock { stop: true })? {
             Reply::Done => Ok(true),
@@ -2695,16 +2650,8 @@ pub fn default_agent() -> std::sync::Arc<dyn CredAgentApi> {
     // Tests never reach the user's cred agent (src/test_profile.rs).
     #[cfg(test)]
     return crate::test_profile::agent();
-    #[cfg(all(unix, not(test)))]
-    {
-        crate::memory::agent_socket::shared(
-            crate::memory::agent_socket::CredAgentClient::autostart(),
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        std::sync::Arc::new(NoAgent)
-    }
+    #[cfg(not(test))]
+    crate::memory::agent_socket::shared(crate::memory::agent_socket::CredAgentClient::autostart())
 }
 
 /// Runs agent work from async code on a blocking thread: the client's
@@ -2816,31 +2763,18 @@ pub fn running_agent() -> Option<Box<dyn CredAgentApi>> {
     }
     #[cfg(not(test))]
     {
-        #[cfg(unix)]
-        {
-            // The process-wide client that never starts an agent (it has no
-            // launcher and runs no build check, like a new `existing()`).
-            // `None` only when no agent is proven to run: one that can't be
-            // reached is returned, so the caller's request says why (`atem
-            // cred lock` must never report a running agent as none).
-            let client = crate::memory::agent_socket::shared(
-                crate::memory::agent_socket::CredAgentClient::existing(),
-            );
-            if client.answers() {
-                return Some(Box::new(client));
-            }
+        // The process-wide client that never starts an agent (it has no
+        // launcher and runs no build check, like a new `existing()`).
+        // `None` only when no agent is proven to run: one that can't be
+        // reached is returned, so the caller's request says why (`atem
+        // cred lock` must never report a running agent as none).
+        let client = crate::memory::agent_socket::shared(
+            crate::memory::agent_socket::CredAgentClient::existing(),
+        );
+        if client.answers() {
+            return Some(Box::new(client));
         }
         None
-    }
-}
-
-#[cfg(not(unix))]
-struct NoAgent;
-
-#[cfg(not(unix))]
-impl CredAgentApi for NoAgent {
-    fn call(&self, _request: Request) -> Result<Reply> {
-        bail!("the cred agent needs a Unix system")
     }
 }
 

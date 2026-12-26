@@ -620,7 +620,7 @@ fn the_agents_credential_ops() {
     let capacities = host.agent.lock().unwrap().creds_capacities();
     assert!(capacities.0 > 256 && capacities.1 > 256, "{capacities:?}");
     let status = agent.status().unwrap();
-    assert!(status.creds && status.unlocked);
+    assert!(status.unlocked);
     let wire = |g: &Value| -> GrantWire {
         serde_json::from_value(json!({
             "signed": {"statement": STANDARD.encode(scenario::unhex(s(&g["statement"]))),
@@ -760,7 +760,7 @@ fn the_agents_credential_ops() {
 }
 
 /// The agent a read uses (`cmd::ready`): none running or locked is exit 4,
-/// an agent of a build without the credential ops exit 1 with what to do.
+/// an unlocked agent of another build exit 1 with what to do.
 #[test]
 fn the_agent_a_read_uses() {
     let (_dir, _scope) = crate::test_profile::temp();
@@ -777,7 +777,7 @@ fn the_agent_a_read_uses() {
         "this device's keys are locked; run `atem cred unlock`"
     );
 
-    /// An unlocked agent of a build before the credential ops.
+    /// An unlocked agent of another build.
     struct Older;
     impl CredAgentApi for Older {
         fn call(&self, request: Request) -> anyhow::Result<Reply> {
@@ -789,8 +789,6 @@ fn the_agent_a_read_uses() {
                     custodian_held: true,
                     build: "0.0.0+older".into(),
                     frames: None,
-                    creds: None,
-                    custody: None,
                 }),
                 _ => anyhow::bail!("cred agent request is malformed: unknown variant `cred_hmacs`"),
             }

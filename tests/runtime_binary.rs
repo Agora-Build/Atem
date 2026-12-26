@@ -1,5 +1,4 @@
 //! Runs the real `atem runtime` binary on a temp HOME and runtime dir.
-#![cfg(unix)]
 // Only the profile fixtures (a sealed pairing record), not the whole
 // sandbox, whose own tests run in the binaries that use it.
 #[path = "support/profile.rs"]

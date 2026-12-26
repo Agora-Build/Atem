@@ -26,9 +26,8 @@ pub struct Welcome {
     pub astation: bool,
     /// Why remote sessions are off in this runtime, if they are.
     pub host_error: Option<String>,
-    /// The worker protocol its workers speak (`None`: from before the
-    /// field, i.e. worker protocol 1).
-    pub worker_protocol: Option<u32>,
+    /// The worker protocol its workers speak.
+    pub worker_protocol: u32,
     /// Its r9 device list, when it has one.
     pub device_list: Option<super::protocol::DeviceListStatus>,
 }
@@ -324,7 +323,7 @@ impl RuntimeClient {
                 pid: 0,
                 astation: false,
                 host_error: None,
-                worker_protocol: None,
+                worker_protocol: 0,
                 device_list: None,
             },
         };
@@ -538,9 +537,6 @@ pub enum Kept {
     Flapping { build: String },
     /// An Astation operation runs in it.
     Busy,
-    /// It doesn't know `restart` and its process can't be confirmed for a
-    /// signal.
-    Unconfirmed,
 }
 
 /// What `kept` means for the user, about the runtime of build `theirs`.
@@ -560,9 +556,6 @@ pub fn kept_message(kept: &Kept, theirs: &str, own: &str) -> String {
         ),
         Kept::Busy => format!(
             "{head}; it is kept while it is busy (an Astation operation runs, or a session is starting). Run `atem runtime restart` when that ends."
-        ),
-        Kept::Unconfirmed => format!(
-            "{head} and can't be restarted from here. Stop it (`atem agent list` shows its pid), then retry; its sessions keep running."
         ),
     }
 }
@@ -593,7 +586,7 @@ async fn may_replace(
     locator: &Locator,
     flap_guard: bool,
 ) -> Result<(), Kept> {
-    let theirs = client.welcome.worker_protocol.unwrap_or(1);
+    let theirs = client.welcome.worker_protocol;
     if theirs != super::worker_protocol::WORKER_PROTOCOL {
         let sessions = super::commands::sessions(client)
             .await
@@ -616,10 +609,7 @@ async fn may_replace(
     Ok(())
 }
 
-/// Asks `client`'s runtime to exit for a restart (an older runtime that
-/// doesn't know `restart` gets SIGTERM, only when `runtime.lock` names its
-/// pid and that pid is confirmed as this user's `atem runtime`), then waits
-/// for it to go.
+/// Asks `client`'s runtime to exit for a restart, then waits for it to go.
 async fn stop_for_restart(
     mut client: RuntimeClient,
     locator: &Locator,
@@ -645,17 +635,7 @@ async fn stop_for_restart(
         Err(text) if text.starts_with(BUSY_RESTART) => return Ok(Err(Kept::Busy)),
         // Already on its way out (another client asked first): just wait for it.
         Err(text) if text == crate::runtime::server::RESTARTING_NOW => {}
-        Err(_) => {
-            // A runtime from before `restart`: a confirmed SIGTERM ends it
-            // as cleanly (workers survive; the journal is closed).
-            let pid = client.welcome.pid;
-            if crate::daemon::read_lock_pid(&locator.lock) != Some(pid)
-                || !crate::daemon::confirmed_atem_pid(pid, "runtime")
-            {
-                return Ok(Err(Kept::Unconfirmed));
-            }
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-        }
+        Err(text) => bail!("the atem runtime refused to restart: {text}"),
     }
     let old = client.welcome.pid;
     drop(client);
@@ -697,9 +677,7 @@ async fn old_runtime_gone(locator: &Locator, old: u32) -> bool {
 /// from the runtime's. Passive clients (`atem status`, `atem --version`, the
 /// menu's background look) never replace.
 ///
-/// How: `restart` (a runtime from before it gets SIGTERM, only when
-/// `runtime.lock` names its pid and that pid is confirmed as this user's
-/// `atem runtime`), wait until the old one is gone, `start` this build,
+/// How: `restart`, wait until the old one is gone, `start` this build,
 /// which adopts the workers; `note` gets "Atem's runtime updated to <new>
 /// (was <old>); sessions kept.". Only ever toward the client's own build.
 ///
@@ -822,8 +800,7 @@ pub enum Look {
     Unreachable(String),
     Running {
         welcome: Welcome,
-        /// `None`: a runtime from before `status`.
-        status: Option<RuntimeStatus>,
+        status: RuntimeStatus,
         /// Which session this process is in; `None`: it didn't say in time.
         caller: Option<crate::runtime::session_project::Caller>,
     },
@@ -833,10 +810,7 @@ impl Look {
     /// The sessions it reported.
     pub fn sessions(&self) -> &[SessionSummary] {
         match self {
-            Look::Running {
-                status: Some(status),
-                ..
-            } => &status.sessions,
+            Look::Running { status, .. } => &status.sessions,
             _ => &[],
         }
     }
@@ -891,9 +865,7 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
     #[allow(clippy::large_enum_variant)]
     enum Read {
         Message(RuntimeMsg),
-        /// Closed without a word.
-        Closed,
-        /// Reset (`gone`): the runtime went away with our bytes unread.
+        /// Closed, or reset (`gone`): the runtime went away.
         Gone,
     }
     let next = |reader: &mut BufReader<StdStream>| -> Result<Read, String> {
@@ -907,7 +879,7 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
             .map_err(|e| e.to_string())?;
         let mut line = String::new();
         match reader.read_line(&mut line) {
-            Ok(0) => Ok(Read::Closed),
+            Ok(0) => Ok(Read::Gone),
             Ok(_) => decode_runtime(&line)
                 .map(Read::Message)
                 .map_err(|e| e.to_string()),
@@ -951,8 +923,7 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
         Ok(Read::Message(other)) => {
             return Look::Unreachable(format!("unexpected reply {}", other_op(&other)));
         }
-        // Closed without a word, or reset: it was going away.
-        Ok(Read::Closed | Read::Gone) => return Look::NotRunning,
+        Ok(Read::Gone) => return Look::NotRunning,
         Err(error) => return Look::Unreachable(error),
     };
     if let Err(error) = writer.write_all(encode_client(&ClientMsg::Status).as_bytes()) {
@@ -966,16 +937,7 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
     let status = loop {
         match next(&mut reader) {
             Ok(Read::Message(RuntimeMsg::Status { status })) => break status,
-            // A runtime from before `status` refuses the unknown op.
-            Ok(Read::Message(RuntimeMsg::Error { .. }) | Read::Closed) => {
-                return Look::Running {
-                    welcome,
-                    status: None,
-                    caller: None,
-                };
-            }
-            // Reset after its welcome: it went away while we looked, no
-            // runtime of an older build.
+            Ok(Read::Message(RuntimeMsg::Error { text, .. })) => return Look::Unreachable(text),
             Ok(Read::Gone) => return Look::NotRunning,
             Ok(Read::Message(_)) => {}
             Err(error) => return Look::Unreachable(error),
@@ -999,7 +961,7 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
     }
     Look::Running {
         welcome,
-        status: Some(status),
+        status,
         caller,
     }
 }
@@ -1017,13 +979,10 @@ mod tests {
     use std::io::{Error, ErrorKind};
 
     /// A runtime that welcomes a passive look and then dies with its
-    /// `status` request unread resets the look: no runtime answers, not "a
-    /// runtime from before `status`" (cleanup review, minor 4).
-    // Linux only: a macOS AF_UNIX peer closing with unread data gives EOF,
-    // not a reset, so there a dying runtime reads as one from before `status`.
-    #[cfg(target_os = "linux")]
+    /// `status` request unread resets the look (on macOS it only closes):
+    /// no runtime answers.
     #[test]
-    fn a_runtime_reset_after_its_welcome_is_not_running() {
+    fn a_runtime_gone_after_its_welcome_is_not_running() {
         use super::super::protocol::{PROTOCOL, RuntimeMsg, encode_runtime};
         use super::{Locator, Look, look};
         use std::io::{BufRead, Write};
@@ -1045,7 +1004,7 @@ mod tests {
                 pid: 1,
                 astation: false,
                 host_error: None,
-                worker_protocol: None,
+                worker_protocol: 1,
                 device_list: None,
             };
             (&stream)
@@ -1061,13 +1020,7 @@ mod tests {
         });
         let seen = look(&locator, std::time::Duration::from_secs(5));
         runtime.join().unwrap();
-        let what = match seen {
-            Look::NotRunning => "not running",
-            Look::Unreachable(_) => "unreachable",
-            Look::Running { status: None, .. } => "running, from before status",
-            Look::Running { .. } => "running",
-        };
-        assert_eq!(what, "not running");
+        assert_eq!(seen, Look::NotRunning);
     }
 
     #[test]

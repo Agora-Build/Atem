@@ -125,7 +125,6 @@ pub type AgentProbe = Arc<dyn Fn() -> AgentState + Send + Sync>;
 
 /// This user's cred agent, as `atem cred get` in session `sid` finds it,
 /// never starting one and never asking one of another build to stop.
-#[cfg(unix)]
 #[cfg_attr(test, allow(dead_code))]
 pub fn host_agent_state(sid: &str) -> AgentState {
     use crate::memory::cred_agent::CredAgentApi;
@@ -153,7 +152,6 @@ impl WorkerCreds {
     /// The real worker's of session `sid`: the default windows (in debug builds
     /// `ATEM_TEST_CRED_REFRESH_MS` shortens the refresh and the answer
     /// wait, for the binary tests), this user's cred agent.
-    #[cfg(unix)]
     #[cfg_attr(test, allow(dead_code))]
     pub fn host(sid: String) -> Self {
         #[allow(unused_mut)]

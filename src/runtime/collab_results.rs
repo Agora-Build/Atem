@@ -466,7 +466,7 @@ mod tests {
     fn reply(text: &str, references: Vec<ContextSpec>) -> Reply {
         Reply {
             binding: Binding {
-                task_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"task").to_string(),
+                task_id: "6ba7b811-9dad-41d1-80b4-00c04fd430c8".into(),
                 session_id: "ses-bbbbbbbbbbbb".into(),
                 process_gen: "6ba7b810-9dad-41d1-80b4-00c04fd430c8".into(),
                 turn_id: "turn-1".into(),

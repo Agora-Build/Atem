@@ -82,19 +82,10 @@ Ids generated before 2026-10-01 have no separator, for example
 
 **An id outside the rule.** A stored `atem_id` that breaks the rule
 (`config.toml` is edited by hand too) reads as none (`AtemConfig::load`,
-`AtemConfig::stored_atem_id`) and is replaced at its next load by a fresh
-ASCII id, built as above (`identity::atem_id`; the runtime resolves it at
-its start). One line goes to `runtime.log`:
-
-```
-atem: this host's atem_id "<old>" isn't ASCII letters, digits and - only; replaced by "<new>". Its relay room changed: pair again (atem unpair, then atem pair)
-```
-
-Nothing of the old id is kept (no display name made from it, no note, no
-`atem status` line). The host's relay room changed, so Astation no longer
-reaches it until it pairs again, and memory facts recorded under the old id
-(`source_machine`, the harvest's origins, `host` scope) are no longer this
-host's.
+`AtemConfig::stored_atem_id`), and a fresh one, built as above, takes its
+place (`identity::atem_id`; the runtime resolves it at its start). Nothing of
+the old value is kept. The host's relay room is the new id's, so a paired
+host must be paired again.
 
 ### `display_name`: any script
 
@@ -262,7 +253,7 @@ All three are surfaced by `atem config show`.
 
 `src/identity.rs`: the id's shape and charset (non-ASCII dropped, filler
 only when nothing is left), stability, uniqueness, a stored id kept, a
-non-ASCII or `.`/`_`/`:` id replaced with one log line and nothing kept,
+non-ASCII or `.`/`_`/`:` id replaced and nothing of it kept,
 the display name's sources and the host line. `crates/atem-client`: the
 rules and `session/identity-v1.json`, the welcome's `display_name`; the
 FFI and the Swift, Kotlin and WASM suites run the same vectors;

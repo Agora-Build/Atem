@@ -31,7 +31,7 @@
 //! (`Effect::Chat`); removed forms get a session `error` without `re`.
 //!
 //! Approvals (r7): the runtime opens an agent permission prompt with
-//! `open_approval`, whoever holds the lease (delivery is independent of
+//! `open_approval_at`, whoever holds the lease (delivery is independent of
 //! control): subscribed attachments with `control` get `approval_request`
 //! (again after every `list`) and `Effect::PushApproval` asks the relay to
 //! push it to the account's devices. Any attachment with `control` answers
@@ -138,9 +138,9 @@ use super::journal::{self, ControlState, Journal, JournalError, Record, Refusal,
 use super::revision::{FEATURES, RECEIPT_RESULT};
 use super::wire::{
     self, Activity, AlwaysRule, ApprovalAnswer, ApprovalCloseReason, ApprovalDecision,
-    ApprovalRequest, Binding, ClientKind, Controller, Coverage, DecodeError, Descriptor, Envelope,
-    ErrorCode, FamilyMessage, LeaseChangeReason, MAX_IN_FLIGHT, MAX_PROMPT_BYTES, Op, Permission,
-    Receipt, ReceiptKind, ReceiptLease, ReceiptResult, ReceiptState, RuleRevoke, SessionMessage,
+    ApprovalRequest, Binding, Controller, Coverage, DecodeError, Descriptor, Envelope, ErrorCode,
+    FamilyMessage, LeaseChangeReason, MAX_IN_FLIGHT, MAX_PROMPT_BYTES, Op, Permission, Receipt,
+    ReceiptKind, ReceiptLease, ReceiptResult, ReceiptState, RuleRevoke, SessionMessage,
     SessionState, Target, TerminalRequest,
 };
 use crate::chat::history::valid_page_id;
@@ -165,7 +165,7 @@ pub const OBSERVE_MS: u64 = 10_000;
 pub const LEASE_EPOCH_BLOCK: u64 = 64;
 /// Default per-session receipt bound (`receipt_limit` beyond it).
 pub const DEFAULT_MAX_RECEIPTS: usize = 4096;
-/// Pending approvals per session; `open_approval` refuses beyond it.
+/// Pending approvals per session; `open_approval_at` refuses beyond it.
 pub const MAX_PENDING_APPROVALS: usize = 16;
 /// A handed-off answer the agent hasn't confirmed by then (above Claude
 /// Code's 600 s hook timeout) is `outcome_unknown`.
@@ -219,9 +219,6 @@ pub const DETAIL_APPROVAL_WAITING: &str = "an approval is waiting; answer it, th
 /// `request_user_input` or plan prompt): its Enter would pick an answer.
 pub const DETAIL_QUESTION_ON_SCREEN: &str =
     "the agent is asking a question in the terminal; answer it there, then send";
-/// A force send refused (`busy`) while the agent works, its worker from a
-/// build before force send (it can't hold one for a question).
-pub const DETAIL_RESTART_TO_FORCE_SEND: &str = "restart the agent to send while it works";
 pub const DETAIL_TURN_INTERRUPTED: &str = "interrupted";
 /// The detail of every `hello` the session host reads (session-v1 "No r8
 /// admission"): `unsupported_version`, `revision: 9`, nothing else happens.
@@ -292,7 +289,6 @@ pub struct Attach {
     pub principal: String,
     pub attachment_gen: String,
     pub permissions: Vec<Permission>,
-    pub client_kind: ClientKind,
     /// Remaining authorization of the authenticated link.
     pub authorization_ms: u64,
 }
@@ -713,6 +709,7 @@ pub enum HostInterrupt {
 impl Withdrawal {
     /// Its name in the drive hook's results and the fixtures
     /// (`host_work_withdraw`).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn as_str(self) -> &'static str {
         match self {
             Withdrawal::Rejected => "rejected",
@@ -728,6 +725,7 @@ impl Withdrawal {
 impl HostInterrupt {
     /// Its name in the drive hook's results and the fixtures
     /// (`host_work_interrupt`).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn as_str(&self) -> &'static str {
         match self {
             HostInterrupt::Written(_) => "written",
@@ -845,7 +843,6 @@ struct Attachment {
     principal: String,
     controller_session: Option<String>,
     permissions: Vec<Permission>,
-    client_kind: ClientKind,
     authorization_deadline: u64,
     /// Registry messages sent in this epoch, once subscribed by `list`.
     registry_seq: Option<u64>,
@@ -979,6 +976,7 @@ impl<J: Journal> SessionHost<J> {
     /// with `recover` once the surviving sessions are registered). The
     /// previous run's clean-close record is discarded (as after a run that
     /// didn't end cleanly); a runtime start uses `open`.
+    #[cfg(test)]
     pub fn new(
         ctx: HostContext,
         config: HostConfig,
@@ -1047,6 +1045,7 @@ impl<J: Journal> SessionHost<J> {
     }
 
     /// Whether the previous run ended with a clean close naming its epoch.
+    #[cfg(test)]
     pub fn previous_run_clean(&self) -> bool {
         self.previous_clean
     }
@@ -1205,10 +1204,12 @@ impl<J: Journal> SessionHost<J> {
         ))
     }
 
+    #[cfg(test)]
     pub fn journal(&self) -> &J {
         &self.journal
     }
 
+    #[cfg(test)]
     pub fn journal_mut(&mut self) -> &mut J {
         &mut self.journal
     }
@@ -1218,6 +1219,7 @@ impl<J: Journal> SessionHost<J> {
         self.lease_floors.get(session_id).copied().unwrap_or(0)
     }
 
+    #[cfg(test)]
     pub fn now(&self) -> u64 {
         self.now
     }
@@ -1228,6 +1230,7 @@ impl<J: Journal> SessionHost<J> {
 
     /// The session host's wall clock (ms): an offset plus its monotonic
     /// clock (r8 receipts and descriptors, `welcome.server_time`).
+    #[cfg(test)]
     pub fn wall_ms(&self) -> u64 {
         self.wall()
     }
@@ -1352,7 +1355,6 @@ impl<J: Journal> SessionHost<J> {
                 principal: a.principal,
                 controller_session: None,
                 permissions: a.permissions,
-                client_kind: a.client_kind,
                 authorization_deadline: deadline,
                 registry_seq: None,
                 streams: HashMap::new(),
@@ -1516,6 +1518,7 @@ impl<J: Journal> SessionHost<J> {
     // ── r9 membership fences (§R9.3, §R9.4) ──
 
     /// The newest membership entry that fenced `principal` (0: none).
+    #[cfg(test)]
     pub fn fence_seq(&self, principal: &str) -> u64 {
         self.principal(principal).fence_seq
     }
@@ -2132,6 +2135,7 @@ impl<J: Journal> SessionHost<J> {
     /// The session no longer accepts submissions; its receipts are kept for
     /// `RECEIPT_RETENTION_MS`. With `process_gone` its executing work is
     /// finished as after `process_exited`; otherwise it may still complete.
+    #[cfg(test)]
     pub fn close_session(&mut self, session_id: &str, process_gone: bool) -> Vec<Effect> {
         let Some(s) = self.sessions.get_mut(session_id) else {
             return Vec::new();
@@ -2193,6 +2197,7 @@ impl<J: Journal> SessionHost<J> {
     /// Leases end, the old process's executing work is `outcome_unknown`
     /// ("agent exited") and its accepted work rejected; terminal streams of
     /// the old process close.
+    #[cfg(test)]
     pub fn replace_process(
         &mut self,
         session_id: &str,
@@ -2790,6 +2795,7 @@ impl<J: Journal> SessionHost<J> {
     }
 
     /// Live attachments that were welcomed (r8 fixtures' `attachments`).
+    #[cfg(test)]
     pub fn welcomed_attachments(&self) -> usize {
         self.attachments.values().filter(|a| a.welcomed()).count()
     }
@@ -2899,6 +2905,7 @@ impl<J: Journal> SessionHost<J> {
 
     /// Receipts `attachment` could read with `receipt_query` (view
     /// permission, current trust generation, a visible session).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn receipts_visible(&self, attachment: &str) -> usize {
         let Some(a) = self.attachments.get(attachment) else {
             return 0;
@@ -4524,25 +4531,11 @@ impl<J: Journal> SessionHost<J> {
     /// `MAX_PENDING_APPROVALS` are pending — whoever holds the lease.
     /// Subscribed attachments with `control` get `approval_request`, and the
     /// relay is asked to push it (`Effect::PushApproval`). The effects are
-    /// returned either way.
-    pub fn open_approval(
-        &mut self,
-        session_id: &str,
-        process_gen: &str,
-        info: ApprovalInfo,
-        now: u64,
-    ) -> (Result<String, String>, Vec<Effect>) {
-        self.tick(now);
-        let wall = self.wall();
-        let opened = self.open_checked(session_id, process_gen, info, wall);
-        (opened, self.take())
-    }
-
-    /// [`SessionHost::open_approval`] with its `created_at` taken from the
-    /// caller's wall clock `wall` (the runtime's host clock, §R9.5: the
-    /// session host's own wall is an offset fixed at its start plus a
-    /// monotonic clock that stands still while the machine sleeps; the
-    /// approval's `created_at` is the card's and its push hints', §R9.9).
+    /// returned either way. Its `created_at` is the caller's wall clock
+    /// `wall` (the runtime's host clock, §R9.5: the session host's own wall
+    /// is an offset fixed at its start plus a monotonic clock that stands
+    /// still while the machine sleeps; the approval's `created_at` is the
+    /// card's and its push hints', §R9.9).
     pub fn open_approval_at(
         &mut self,
         session_id: &str,
@@ -4552,6 +4545,22 @@ impl<J: Journal> SessionHost<J> {
         wall: u64,
     ) -> (Result<String, String>, Vec<Effect>) {
         self.tick(now);
+        let opened = self.open_checked(session_id, process_gen, info, wall);
+        (opened, self.take())
+    }
+
+    /// [`SessionHost::open_approval_at`] at the session host's own wall
+    /// clock.
+    #[cfg(test)]
+    pub fn open_approval(
+        &mut self,
+        session_id: &str,
+        process_gen: &str,
+        info: ApprovalInfo,
+        now: u64,
+    ) -> (Result<String, String>, Vec<Effect>) {
+        self.tick(now);
+        let wall = self.wall();
         let opened = self.open_checked(session_id, process_gen, info, wall);
         (opened, self.take())
     }

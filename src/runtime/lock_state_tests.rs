@@ -54,8 +54,6 @@ impl CredAgentApi for Fake {
             custodian_held: false,
             older_build: false,
             build: String::new(),
-            creds: true,
-            custody: true,
         })
     }
 

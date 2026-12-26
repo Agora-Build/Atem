@@ -1878,13 +1878,13 @@ impl Runner {
                 pid: 0,
                 astation: true,
                 host_error: None,
-                worker_protocol: None,
+                worker_protocol: 1,
                 device_list: None,
             },
-            status: Some(crate::runtime::protocol::RuntimeStatus {
+            status: crate::runtime::protocol::RuntimeStatus {
                 device_list: Some(status.clone()),
                 ..Default::default()
-            }),
+            },
             caller: None,
         };
         let line = crate::status::device_list_line(&look, |ms| format!("@{ms}"))

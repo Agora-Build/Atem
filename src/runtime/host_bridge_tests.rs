@@ -180,7 +180,7 @@ fn profile(dir: &Path, verified: bool) {
     if verified {
         let entry = json!({
             "device_id": DEVICE, "data_account": ACCOUNT, "sign_gen": 1,
-            "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+            "astation_sign_pub": "", "recovery_sign_pub": "",
             "device_pub": "", "device_sign_pub": "", "unlock_auth_pub": "",
             "safety_code": "", "epoch_floor": 0, "account_state": null, "account_epoch": 0,
         });
@@ -2298,7 +2298,7 @@ fn a_re_authentication_under_another_host_identity_ends_the_links_channels() {
         // The device's verification now names another account.
         let entry = json!({
             "device_id": DEVICE, "data_account": "acct-other", "sign_gen": 1,
-            "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+            "astation_sign_pub": "", "recovery_sign_pub": "",
             "device_pub": "", "device_sign_pub": "", "unlock_auth_pub": "",
             "safety_code": "", "epoch_floor": 0, "account_state": null, "account_epoch": 0,
         });
@@ -5737,7 +5737,7 @@ fn host_work_renews_every_5s_while_its_turn_runs_and_releases_at_the_end() {
     use crate::session_protocol::host::{
         Attach, DispatchReport, LEASE_MS, Provenance, SessionSpec,
     };
-    use crate::session_protocol::wire::{ClientKind, Permission, ReceiptState};
+    use crate::session_protocol::wire::{Permission, ReceiptState};
     let _profile = crate::test_profile::temp();
     let dir = short_dir();
     // Moved only by the test: no margin against real time (PR 5 review I3).
@@ -5809,7 +5809,6 @@ fn host_work_renews_every_5s_while_its_turn_runs_and_releases_at_the_end() {
             principal: "c1".into(),
             attachment_gen: c1.clone(),
             permissions: vec![Permission::View, Permission::Control],
-            client_kind: ClientKind::Native,
             authorization_ms: 24 * 60 * 60 * 1000,
         })
         .unwrap();
@@ -6222,7 +6221,7 @@ async fn an_error_after_queueing_is_reported_once() {
 /// to it goes nowhere).
 fn native(bridge: &mut super::HostBridge) -> String {
     use crate::session_protocol::host::Attach;
-    use crate::session_protocol::wire::{ClientKind, Permission};
+    use crate::session_protocol::wire::Permission;
     let att = uuid::Uuid::new_v4().to_string();
     bridge
         .host
@@ -6231,7 +6230,6 @@ fn native(bridge: &mut super::HostBridge) -> String {
             principal: "c1".into(),
             attachment_gen: att.clone(),
             permissions: vec![Permission::View, Permission::Control],
-            client_kind: ClientKind::Native,
             authorization_ms: 24 * 60 * 60 * 1000,
         })
         .unwrap();

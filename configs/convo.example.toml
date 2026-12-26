@@ -63,9 +63,6 @@ env = "ga"
 # Hosts/prefixes still come from the built-in defaults unless overridden below.
 # envs = ["ga", "eap"]
 
-# The legacy `hipaa = true` still works — it's an alias for `env = "hipaa"`.
-# hipaa = false
-
 # Add or override environments here — no code change needed. Each entry
 # becomes a selectable radio in the web UI. Merged over the built-ins by
 # `name` (matching name overrides, new name adds). ATEM_CONVOAI_API_URL, if

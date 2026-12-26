@@ -14,9 +14,7 @@ use super::file_journal::FileJournal;
 use super::fixtures::{HostEvent, HostUnderTest};
 use super::host::*;
 use super::journal::{Journal, MemJournal, Record};
-use super::wire::{
-    self, ClientKind, HOST_WORK_PRINCIPAL, Permission, ReceiptKind, ReceiptState, Target,
-};
+use super::wire::{self, HOST_WORK_PRINCIPAL, Permission, ReceiptKind, ReceiptState, Target};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -290,7 +288,6 @@ fn host_work_principal_is_never_fenced_by_a_freeze_or_fault() {
         principal: HOST_WORK_PRINCIPAL.into(),
         attachment_gen: HW2.into(),
         permissions: vec![Permission::View],
-        client_kind: ClientKind::Native,
         authorization_ms: AUTHORIZATION_MS,
     });
     assert!(refused.is_err());

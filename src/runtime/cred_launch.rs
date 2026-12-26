@@ -392,8 +392,6 @@ pub async fn tell_runtime_locked() {
                 {
                     break;
                 }
-                // A runtime of a build before `cred_lock`.
-                super::protocol::RuntimeMsg::Error { .. } => break,
                 _ => {}
             }
         }

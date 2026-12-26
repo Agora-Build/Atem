@@ -272,8 +272,7 @@ pub enum Seen {
     Absent,
     /// It didn't answer: why.
     Failed(String),
-    /// It answers but doesn't serve custody (no `"custody": 1`: another
-    /// atem build's agent).
+    /// Another atem build's agent answers: its custody isn't used.
     NoCustody,
     /// Its status; with a full look, its custody status (or why not).
     Status {
@@ -529,7 +528,7 @@ pub fn alarm_text(code: &str) -> String {
 
 /// The status line's words for "no custodian" (the custody plan's row 9).
 pub const NO_CUSTODIAN: &str = "no custodian at the committed head: nothing is sealed, so the next restart needs the reset (atem unpair, then atem pair)";
-/// … for an agent that doesn't serve custody.
+/// … for another build's agent.
 pub const NO_CUSTODY_AGENT: &str = "the cred agent doesn't serve custody (another atem build started it): run `atem cred lock`, then `atem cred unlock`";
 /// … for an agent that doesn't run.
 pub const NO_AGENT: &str =

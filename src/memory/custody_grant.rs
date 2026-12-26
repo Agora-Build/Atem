@@ -916,8 +916,7 @@ fn unsupported(error: &std::io::Error) -> bool {
     matches!(
         error.raw_os_error(),
         Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
-    ) || error.kind() == std::io::ErrorKind::Unsupported
-        || error.raw_os_error() == Some(libc::EOPNOTSUPP)
+    ) || error.raw_os_error() == Some(libc::EOPNOTSUPP)
 }
 
 /// Exchanges the names `a` and `b` in one call, where the platform can.
@@ -963,11 +962,6 @@ fn exchange_names(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<(
     } else {
         Err(std::io::Error::last_os_error())
     }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn exchange_names(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 #[cfg(test)]

@@ -2,9 +2,9 @@
 //! (designs/atem-identity.md; owner decision 2026-12-16): `atem config set
 //! display_name` (any script, refused naming why), `atem status`'s `Host:`
 //! and `atem --version`'s `host` lines, and a stored non-ASCII `atem_id`,
-//! replaced by a fresh ASCII one at the runtime's start with one
-//! runtime.log line; a hand-edited display_name that
-//! fails the rule, ignored with one runtime.log line. Temp profile only.
+//! replaced by a fresh ASCII one at the runtime's start; a hand-edited
+//! display_name that fails the rule, ignored with one runtime.log line. Temp
+//! profile only.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -87,7 +87,7 @@ fn the_host_is_named_in_any_script_and_a_non_ascii_id_is_replaced() {
     );
     assert_eq!(stored_atem_id(&sandbox).as_deref(), Some(OLD_ID));
 
-    // The runtime's start replaces it: a fresh ASCII id, one log line.
+    // The runtime's start replaces it: a fresh ASCII id.
     let (out, err, ok) = sandbox.atem(&["agent", "list"]);
     assert!(ok, "{out}{err}");
     sandbox.track();
@@ -98,17 +98,6 @@ fn the_host_is_named_in_any_script_and_a_non_ascii_id_is_replaced() {
     let id = stored_atem_id(&sandbox).unwrap();
     assert!(atem_client::identity::atem_id_ok(&id), "{id}");
     assert!(id.ends_with("-550e8400"), "{id}");
-    within("the log line", || {
-        std::fs::read_to_string(&log)
-            .unwrap_or_default()
-            .contains("replaced by")
-    });
-    let logged = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(
-        logged.matches(&format!("atem: this host's atem_id \"{OLD_ID}\" isn't ASCII letters, digits and - only; replaced by \"{id}\". Its relay room changed: pair again (atem unpair, then atem pair)")).count(),
-        1,
-        "{logged}"
-    );
     assert!(
         !config_text(&sandbox).contains(OLD_ID),
         "nothing of it kept"

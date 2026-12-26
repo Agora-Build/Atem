@@ -55,7 +55,6 @@ mod files_server;
 // Local Agora webhook receiver + ngrok tunnel
 mod webhook_server;
 
-#[cfg(unix)]
 mod log_time;
 
 use anyhow::Result;
@@ -63,7 +62,6 @@ use anyhow::Result;
 fn main() -> Result<()> {
     let cli_args = cli::Cli::read();
     // A detached runtime's or worker's log, and the cred agent's, get a UTC time on every line.
-    #[cfg(unix)]
     if !cli_args.version
         && matches!(
             cli_args.command,
@@ -81,7 +79,6 @@ fn main() -> Result<()> {
     // The cred agent runs on its own one-thread runtime, built after it has
     // locked its memory: no worker threads to lock (designs/e2e-encryption.md,
     // "Performance", F5).
-    #[cfg(unix)]
     if !cli_args.version && matches!(cli_args.command, Some(cli::Commands::CredAgent)) {
         return memory::agent_socket::cred_agent_main();
     }

@@ -121,7 +121,6 @@ impl Rig {
                 principal: "c1".into(),
                 attachment_gen: controller.clone(),
                 permissions: vec![Permission::View, Permission::Control],
-                client_kind: ClientKind::Native,
                 authorization_ms: 24 * 60 * 60 * 1000,
             })
             .unwrap();
@@ -458,21 +457,17 @@ fn submit_reply(rig: &mut Rig, data: Value, cx: &mut Cx) -> Value {
     reply
 }
 
-/// A worker adopted from a build before force send never says why it holds
-/// prompts (`prompts_held`), nor holds a force send for a question: while
-/// its agent works a force send is refused `busy` ("restart the agent to
-/// send while it works"); to a ready agent it goes as today's prompt. A
-/// question held by a current worker refuses one only while the agent
-/// works (a prompt to a ready agent keeps today's holds).
+/// A question on the screen refuses a force send only while the agent
+/// works, at admission; to a ready agent it goes as today's prompt, with
+/// today's holds.
 #[tokio::test]
-async fn an_older_worker_takes_force_sends_only_while_its_agent_is_ready() {
+async fn a_question_refuses_a_force_send_only_while_the_agent_works() {
     use crate::chat::adapter::AgentEvent;
     use crate::runtime::worker_protocol::Held;
     let _profile = crate::test_profile::temp();
     let dir = short_dir();
     let dir = dir.path();
     let session = claude(dir, None, &[], &[]).await;
-    let session = adopted(dir, session).await;
     let id = session.id.clone();
     let sid = id.to_string();
     let mut app = idle_app();
@@ -485,10 +480,8 @@ async fn an_older_worker_takes_force_sends_only_while_its_agent_is_ready() {
     let lease = rig.serve(&id, &mut cx);
     {
         let session = cx.sessions.get_mut(&id).unwrap();
-        until(session, "its worker's word", |s| s.prompts_announced).await;
-        assert_eq!(force_send_block(session, false), None);
-        // As a worker from before force send leaves it: never announced.
-        session.prompts_announced = false;
+        until(session, "its worker's word", |s| s.chat_v1).await;
+        session.held = Some(Held::Question);
         assert_eq!(force_send_block(session, false), None, "ready");
         session.chat.on_event(
             AgentEvent::PromptSubmitted {
@@ -501,18 +494,9 @@ async fn an_older_worker_takes_force_sends_only_while_its_agent_is_ready() {
         );
         assert_eq!(
             force_send_block(session, false),
-            Some(DETAIL_RESTART_TO_FORCE_SEND)
-        );
-        // A current worker holding a question: refused only while busy.
-        session.prompts_announced = true;
-        session.held = Some(Held::Question);
-        assert_eq!(
-            force_send_block(session, false),
             Some(DETAIL_QUESTION_ON_SCREEN)
         );
         assert_eq!(force_send_block(session, true), Some(DETAIL_TASK_RUNNING));
-        session.held = None;
-        session.prompts_announced = false;
     }
     // Through the host: refused at admission while the agent works.
     rig.bridge.sync_state(&id, &mut cx);
@@ -526,7 +510,7 @@ async fn an_older_worker_takes_force_sends_only_while_its_agent_is_ready() {
     );
     assert_eq!(
         (&reply["code"], &reply["detail"]),
-        (&json!("busy"), &json!(DETAIL_RESTART_TO_FORCE_SEND)),
+        (&json!("busy"), &json!(DETAIL_QUESTION_ON_SCREEN)),
         "{reply}"
     );
     // Its agent ready again: today's prompt, run to its end.
@@ -537,15 +521,8 @@ async fn an_older_worker_takes_force_sends_only_while_its_agent_is_ready() {
             2,
             session.input_count,
         );
-        session.held = Some(Held::Question);
-        session.prompts_announced = true;
-        assert_eq!(
-            force_send_block(session, false),
-            None,
-            "ready: today's holds"
-        );
+        assert_eq!(force_send_block(session, false), None, "ready again");
         session.held = None;
-        session.prompts_announced = false;
     }
     rig.bridge.sync_state(&id, &mut cx);
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -588,7 +565,7 @@ async fn a_question_shown_while_ready_holds_every_prompt_and_model_switch() {
     let lease = rig.serve(&id, &mut cx);
     {
         let session = cx.sessions.get_mut(&id).unwrap();
-        until(session, "its worker's word", |s| s.prompts_announced).await;
+        until(session, "its worker's word", |s| s.chat_v1).await;
         session.held = Some(Held::Question);
         session.held_all = true;
         assert_eq!(

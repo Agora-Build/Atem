@@ -241,7 +241,7 @@ pub fn run(source: &dyn AgentSource, job: Job) -> Done {
         Job::Look { full } => {
             let seen = match agent.status() {
                 Err(error) => Seen::Failed(format!("{error:#}")),
-                Ok(status) if !status.custody => Seen::NoCustody,
+                Ok(status) if status.older_build => Seen::NoCustody,
                 Ok(status) => Seen::Status {
                     unlocked: status.unlocked,
                     pid: source.pid(),

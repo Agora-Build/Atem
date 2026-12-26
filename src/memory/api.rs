@@ -240,11 +240,9 @@ pub struct OpResult {
 /// (`sync::judge_mode_refusals`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ModeRefusal {
-    /// Not judged (its batch's wire wasn't at hand): for now.
-    #[default]
-    NotJudged,
     /// Sealed: the account's mode or key on the Station isn't the one Atem
     /// sealed under (a rotation, a migration racing the push). For now.
+    #[default]
     Changing,
     /// The op's own value can never pass while the state lasts (a repo
     /// kept under an earlier key's hash): refused for good, why given.

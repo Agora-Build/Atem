@@ -7,7 +7,6 @@
 //! fake one over HTTP. The service behind a connection is a fake too, by a
 //! debug hook (`ATEM_TEST_CRED_UPSTREAM`), so the one test that calls it is
 //! ignored in a release build.
-#![cfg(unix)]
 mod support;
 
 use std::io::{BufRead, BufReader, Read, Write};

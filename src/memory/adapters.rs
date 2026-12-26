@@ -672,7 +672,6 @@ mod tests {
         assert_eq!(read(f), broken);
     }
 
-    #[cfg(unix)]
     #[test]
     fn planted_temp_symlink_is_never_written_through() {
         // A malicious repo can commit `.AGENTS.md.atem-tmp` as a symlink to a
@@ -690,7 +689,6 @@ mod tests {
         assert!(read(agents).contains("TCP 8765"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinked_claude_md_is_updated_through_the_link() {
         let (_td, ctx) = setup();

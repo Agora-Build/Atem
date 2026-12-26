@@ -163,17 +163,13 @@ fn running_agent() -> Option<Arc<dyn CredAgentApi>> {
     {
         Some(crate::test_profile::agent())
     }
-    #[cfg(all(unix, not(test)))]
+    #[cfg(not(test))]
     {
         let client = crate::memory::agent_socket::shared(
             crate::memory::agent_socket::CredAgentClient::existing_checked(),
         );
         let answers = client.answers();
         answers.then_some(client as Arc<dyn CredAgentApi>)
-    }
-    #[cfg(all(not(unix), not(test)))]
-    {
-        None
     }
 }
 
@@ -182,7 +178,7 @@ fn locked(detail: &str) -> Failure {
 }
 
 /// The agent a read uses: running (else exit 4), answering (else exit 1),
-/// serving the credential ops (an older build: exit 1, with what to do) and
+/// of this build (another's: exit 1, with what to do) and
 /// open for `session`, the one the command is in (else exit 4).
 pub fn ready(
     agent: Option<Arc<dyn CredAgentApi>>,
@@ -211,7 +207,7 @@ pub fn ready(
     if !status.unlocked {
         return Err(locked("this device's keys are locked"));
     }
-    if !status.creds {
+    if status.older_build {
         return Err(Failure::unavailable(format!(
             "the running cred agent doesn't serve credentials. {}",
             crate::memory::cred_agent::OLDER_BUILD

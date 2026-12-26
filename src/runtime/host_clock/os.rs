@@ -143,7 +143,7 @@ impl RawClocks for LinuxClocks {
 
 /// One clock in ns. These clocks exist on every kernel Atem runs on (2.6.39
 /// and later), and a time namespace keeps them non-negative.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
 fn clock_ns(id: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -165,12 +165,6 @@ pub(crate) fn boot_ns() -> u64 {
 #[cfg(target_os = "macos")]
 pub(crate) fn boot_ns() -> u64 {
     continuous_ns()
-}
-
-/// Elsewhere no counter that counts suspend is known: `CLOCK_MONOTONIC`.
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) fn boot_ns() -> u64 {
-    clock_ns(libc::CLOCK_MONOTONIC)
 }
 
 #[cfg(target_os = "macos")]
@@ -261,11 +255,6 @@ fn os_boot_id() -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn os_boot_id() -> Option<String> {
-    None
-}
-
 // The machine identity (Decision 17).
 
 /// The label of the machine identity's hash.
@@ -328,11 +317,6 @@ fn machine_id() -> Option<String> {
             .to_string()
             .to_ascii_uppercase()
     })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn machine_id() -> Option<String> {
-    None
 }
 
 // The time namespace (Decision 17).
@@ -401,7 +385,7 @@ fn sync_report() -> Synced {
 }
 
 /// macOS: `Unknown` until the real-OS check confirms `ntp_gettime` as
-/// `timed`'s report (`macos_ntp_state`); elsewhere none is known.
+/// `timed`'s report (`macos_ntp_state`).
 #[cfg(not(target_os = "linux"))]
 fn sync_report() -> Synced {
     Synced::Unknown

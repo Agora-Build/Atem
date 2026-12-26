@@ -833,7 +833,7 @@ mod tests {
             pid: 42,
             astation: true,
             host_error: None,
-            worker_protocol: None,
+            worker_protocol: 1,
             device_list: Some(DeviceListStatus {
                 state: "failed".into(),
                 text: "failed (x is damaged; re-pair this host (atem unpair, then atem pair)); remote access is off".into(),
@@ -878,7 +878,7 @@ mod tests {
             pid: 42,
             astation: false,
             host_error: None,
-            worker_protocol: None,
+            worker_protocol: 1,
             device_list: None,
         };
         let text = format_list(&welcome, &[]);

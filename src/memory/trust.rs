@@ -20,7 +20,6 @@ pub struct AstationTrust {
     pub data_account: String,
     pub sign_gen: u64,
     pub astation_sign_pub: String,
-    pub astation_enc_pub: String,
     pub recovery_sign_pub: String,
     pub device_pub: String,
     pub device_sign_pub: String,
@@ -93,14 +92,12 @@ pub struct RevokedBy {
 
 /// Holds `cred/state.lock` (see `TrustStore::lock`) until dropped.
 pub struct TrustLock {
-    #[cfg(unix)]
     file: std::fs::File,
 }
 
 /// Let go at once: a process this one is starting has a copy of the file until
 /// its exec, and closing ours alone would leave it locked till then, for
 /// [`TrustStore::try_lock`] to find.
-#[cfg(unix)]
 impl Drop for TrustLock {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd;
@@ -154,47 +151,40 @@ impl TrustStore {
     }
 
     fn take_lock(path: &Path, wait: bool) -> Result<Option<TrustLock>> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            use std::os::unix::io::AsRawFd;
-            let lock_path = Self::lock_path(path);
-            if let Some(dir) = lock_path.parent() {
-                crate::paths::create_private_dir(dir)?;
-            }
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&lock_path)
-                .with_context(|| {
-                    format!(
-                        "could not open {} (a symlink there is refused)",
-                        lock_path.display()
-                    )
-                })?;
-            let op = if wait { 0 } else { libc::LOCK_NB };
-            loop {
-                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | op) } == 0 {
-                    return Ok(Some(TrustLock { file }));
-                }
-                let error = std::io::Error::last_os_error();
-                match error.kind() {
-                    std::io::ErrorKind::Interrupted => {}
-                    std::io::ErrorKind::WouldBlock => return Ok(None),
-                    _ => {
-                        return Err(anyhow!(error)
-                            .context(format!("could not lock {}", lock_path.display())));
-                    }
-                }
-            }
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let lock_path = Self::lock_path(path);
+        if let Some(dir) = lock_path.parent() {
+            crate::paths::create_private_dir(dir)?;
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (path, wait);
-            Ok(Some(TrustLock {}))
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .with_context(|| {
+                format!(
+                    "could not open {} (a symlink there is refused)",
+                    lock_path.display()
+                )
+            })?;
+        let op = if wait { 0 } else { libc::LOCK_NB };
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | op) } == 0 {
+                return Ok(Some(TrustLock { file }));
+            }
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock => return Ok(None),
+                _ => {
+                    return Err(
+                        anyhow!(error).context(format!("could not lock {}", lock_path.display()))
+                    );
+                }
+            }
         }
     }
 
@@ -349,7 +339,6 @@ impl TrustStore {
                 data_account: String::new(),
                 sign_gen: 0,
                 astation_sign_pub: STANDARD.encode(&astation.sign_pub),
-                astation_enc_pub: STANDARD.encode(astation.enc_pub),
                 recovery_sign_pub: STANDARD.encode(astation.recovery_sign_pub),
                 device_pub: STANDARD.encode(keys.device_pub()),
                 device_sign_pub: STANDARD.encode(keys.device_sign_pub()),
@@ -424,7 +413,6 @@ mod tests {
     /// Whether the lock is held is asked without waiting, and one let go is
     /// free at once, a copy of its file still open (a process being started
     /// has one).
-    #[cfg(unix)]
     #[test]
     fn a_lock_let_go_is_free_at_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -503,7 +491,6 @@ mod tests {
         assert!(!std::fs::read_to_string(&empty).unwrap().contains("custody"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn concurrent_updates_lose_nothing() {
         use std::os::unix::fs::PermissionsExt;

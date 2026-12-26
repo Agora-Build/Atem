@@ -1164,7 +1164,7 @@ impl Server {
                             pid: std::process::id(),
                             astation: self.astation,
                             host_error,
-                            worker_protocol: Some(super::worker_protocol::WORKER_PROTOCOL),
+                            worker_protocol: super::worker_protocol::WORKER_PROTOCOL,
                             device_list: self.device_list.clone(),
                         });
                     }

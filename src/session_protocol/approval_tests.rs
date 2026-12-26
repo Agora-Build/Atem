@@ -9,7 +9,7 @@ use super::fake_runtime::{FakeRuntime, connect_welcomed};
 use super::host::*;
 use super::journal::{MemJournal, Record};
 use super::wire::{
-    self, AlwaysRule, ApprovalCloseReason, ApprovalDecision, ClientKind, ErrorCode, Op, Permission,
+    self, AlwaysRule, ApprovalCloseReason, ApprovalDecision, ErrorCode, Op, Permission,
     ReceiptKind, ReceiptState, Target,
 };
 use serde_json::{Value, json};
@@ -877,7 +877,6 @@ fn unstarted_answer_after_restart(clean: bool) {
             principal: "c1".into(),
             attachment_gen: C1.into(),
             permissions: vec![Permission::View, Permission::Control],
-            client_kind: ClientKind::Native,
             authorization_ms: 60_000,
         };
         let (welcomed, refused) = connect_welcomed(&mut host, attach, 0).unwrap();

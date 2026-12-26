@@ -3381,7 +3381,6 @@ provider = "claude"
                     principal: "service:holder".into(),
                     attachment_gen: att.clone(),
                     permissions: vec![Permission::View, Permission::Control],
-                    client_kind: ClientKind::Native,
                     authorization_ms: 60_000,
                 })
                 .unwrap();
@@ -3639,7 +3638,6 @@ provider = "claude"
                 principal: "service:holder".into(),
                 attachment_gen: att.clone(),
                 permissions: vec![Permission::View, Permission::Control],
-                client_kind: ClientKind::Native,
                 authorization_ms: 60_000,
             })
             .unwrap();

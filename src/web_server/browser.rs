@@ -12,11 +12,5 @@ pub fn open_browser(url: &str) -> Result<()> {
     {
         std::process::Command::new("xdg-open").arg(url).spawn()?;
     }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", url])
-            .spawn()?;
-    }
     Ok(())
 }

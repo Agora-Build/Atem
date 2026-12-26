@@ -34,15 +34,11 @@ pub enum EncryptionMode {
 }
 
 
-#[cfg(unix)]
 fn set_mode_600(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
-
-#[cfg(not(unix))]
-fn set_mode_600(_path: &Path) -> Result<()> { Ok(()) }
 
 /// A temp name beside `path` that no other writer (thread or process) uses:
 /// `.<name>.<pid>.<counter>.<random>.tmp`.
@@ -61,7 +57,6 @@ fn unique_temp(path: &Path) -> PathBuf {
 /// A temp of `path` (see `unique_temp`) that its writer left behind: the
 /// writer's process is gone, or the temp is over an hour old (a write takes
 /// milliseconds; the pid may have been reused). Not followed if a symlink.
-#[cfg(unix)]
 fn is_stale_temp(path: &Path, entry: &fs::DirEntry) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else { return false };
@@ -103,24 +98,16 @@ pub(crate) fn sweep_stale_temps(path: &Path) {
 /// The temps of `path` that crashed writers left behind (`is_stale_temp`),
 /// for a caller that settles them itself.
 pub(crate) fn stale_temps(path: &Path) -> Vec<PathBuf> {
-    #[cfg(unix)]
-    {
-        let dir = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
-        entries
-            .flatten()
-            .filter(|entry| is_stale_temp(path, entry))
-            .map(|entry| entry.path())
-            .collect()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Vec::new()
-    }
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter(|entry| is_stale_temp(path, entry))
+        .map(|entry| entry.path())
+        .collect()
 }
 
 #[cfg(test)]
@@ -178,13 +165,9 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() { crate::paths::create_private_dir(parent)?; }
     sweep_stale_temps(path);
     let temp = unique_temp(path);
+    use std::os::unix::fs::OpenOptionsExt;
     let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
+    options.write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
     let mut file = options.open(&temp)?;
     if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
@@ -201,14 +184,11 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     if FAILING_AFTER_RENAME.with(|failing| failing.borrow().iter().any(|failing| failing == path)) {
         bail!("injected directory fsync failure for {}", path.display());
     }
-    #[cfg(unix)]
-    {
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        fs::File::open(parent)?.sync_all()?;
-    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -2194,7 +2174,6 @@ mod tests {
         assert_eq!(left, vec![std::ffi::OsString::from("store.json")], "no temp files left");
     }
 
-    #[cfg(unix)]
     #[test]
     fn write_private_replaces_a_stale_temp_without_following_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -2212,10 +2191,8 @@ mod tests {
     }
 
     /// A pid no process has (above Linux's and macOS's pid limits).
-    #[cfg(unix)]
     const DEAD_PID: u32 = 999_999_999;
 
-    #[cfg(unix)]
     #[test]
     fn write_private_sweeps_temps_left_by_a_crashed_writer() {
         let dir = tempfile::tempdir().unwrap();

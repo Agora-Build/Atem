@@ -673,7 +673,7 @@ struct Worker {
     capabilities: Capabilities,
     /// Chat read and not yet sent (no broker connected).
     chat_backlog: super::worker_chat::ChatBacklog,
-    activity: (Activity, Option<String>),
+    activity: Activity,
     exited: Option<String>,
     exit_deadline: Option<Instant>,
     conn: Option<Conn>,
@@ -894,7 +894,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         consume: None,
         chat: ChatSession::new(uuid::Uuid::new_v4().to_string(), now_ms()),
         chat_backlog: Default::default(),
-        activity: (Activity::Unknown, None),
+        activity: Activity::Unknown,
         exited: None,
         exit_deadline: None,
         conn: None,
@@ -1051,7 +1051,7 @@ impl Worker {
             dropped: self.dropped,
             exited: self.exited.clone(),
             chat: self.has_chat,
-            build: Some(crate::memory::cred_agent::build_id().to_string()),
+            build: crate::memory::cred_agent::build_id().to_string(),
             model: self.record.model.clone(),
             models: self.record.models.clone(),
             sign_in: self.record.sign_in,
@@ -1064,8 +1064,7 @@ impl Worker {
     fn connected(&mut self, conn: Conn) {
         conn.send(&self.hello());
         conn.send(&WorkerMsg::Activity {
-            state: self.activity.0,
-            detail: self.activity.1.clone(),
+            state: self.activity,
         });
         self.held = self.holds_now();
         let (why, all) = self.held;
@@ -1349,7 +1348,7 @@ impl Worker {
         // removes it.
         self.chat.on_process_exit(now_ms());
         self.adapter = None;
-        self.set_activity(Activity::Unknown, None);
+        self.set_activity(Activity::Unknown);
         if let Some(provider) = crate::session::Provider::from_alias(&self.spec.provider) {
             let notice = self.log.finish(
                 &self.options.logs,
@@ -1896,12 +1895,12 @@ impl Worker {
         self.send(&WorkerMsg::SignIn { needed });
     }
 
-    fn set_activity(&mut self, state: Activity, detail: Option<String>) {
-        if self.activity == (state, detail.clone()) {
+    fn set_activity(&mut self, state: Activity) {
+        if self.activity == state {
             return;
         }
-        self.activity = (state, detail.clone());
-        self.send(&WorkerMsg::Activity { state, detail });
+        self.activity = state;
+        self.send(&WorkerMsg::Activity { state });
     }
 
     /// Reads the chat adapter (in the App's order: events, the log, then turn
@@ -2008,19 +2007,17 @@ impl Worker {
         self.capabilities = capabilities;
         self.chat_backlog.push(events, log, input_count);
         self.flush_chat(changed);
-        let (state, detail) = if self.capabilities.chat_v1 {
-            let status = self.chat.status();
-            let state = match status.state {
+        let state = if self.capabilities.chat_v1 {
+            match self.chat.status().state {
                 State::Ready => Activity::Ready,
                 State::Working => Activity::Working,
                 State::Waiting => Activity::Waiting,
                 State::Unknown => Activity::Unknown,
-            };
-            (state, status.detail.clone())
+            }
         } else {
-            (Activity::Unknown, None)
+            Activity::Unknown
         };
-        self.set_activity(state, detail);
+        self.set_activity(state);
         // A dialog answered now lets prompts through again.
         self.hold_prompts();
     }

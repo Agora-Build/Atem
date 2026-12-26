@@ -8,7 +8,6 @@
 //! wizard. The Station is a fake one over HTTP, so all of it runs in every
 //! build. No test calls Agora: its hosts are behind a proxy that isn't
 //! there, and the App IDs and certificates are made up here.
-#![cfg(unix)]
 mod support;
 
 use atem_client::credentials::Scope;

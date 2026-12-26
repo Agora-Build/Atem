@@ -128,13 +128,9 @@ impl PairingRecord {
 /// The file at `path`, never through a symlink.
 fn read_no_follow(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
+    options.read(true).custom_flags(libc::O_NOFOLLOW);
     let mut raw = Vec::new();
     options.open(path)?.read_to_end(&mut raw)?;
     Ok(raw)
@@ -876,7 +872,6 @@ pub(crate) mod tests {
         let raw = std::fs::read(&paths.record).unwrap();
         assert!(!String::from_utf8_lossy(&raw).contains("astation-1"));
         assert_eq!(std::fs::read_to_string(&paths.trust_gen).unwrap(), "1\n");
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             for path in [&paths.record, &paths.trust_gen] {

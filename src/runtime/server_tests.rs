@@ -1476,7 +1476,7 @@ impl FakeWorker {
             dropped: 0,
             exited: None,
             chat: false,
-            build: None,
+            build: "b".into(),
             credentials: false,
         });
         let (lines, mut to_send) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -1775,7 +1775,6 @@ fn the_frontend_hears_the_astation_link_and_its_session_summary_changes() {
         // The worker's activity reaches the attached frontend as a summary.
         fake.send(&super::worker_protocol::WorkerMsg::Activity {
             state: super::worker_protocol::Activity::Working,
-            detail: None,
         });
         let session = expect(&mut client, |m| match m {
             RuntimeMsg::Session { session } => Some(session),
@@ -2112,7 +2111,7 @@ fn a_runtime_of_another_worker_protocol_is_kept() {
                         pid: 1,
                         astation: false,
                         host_error: None,
-                        worker_protocol: Some(9),
+                        worker_protocol: 9,
                         device_list: None,
                     },
                     ClientMsg::List => RuntimeMsg::Sessions {
@@ -2187,7 +2186,7 @@ fn fake_runtime(
                             pid: 1,
                             astation: false,
                             host_error: None,
-                            worker_protocol: Some(9),
+                            worker_protocol: 9,
                             device_list: None,
                         };
                         let text = super::protocol::encode_runtime(&welcome);
@@ -2354,7 +2353,7 @@ fn a_replacement_already_done_by_another_client_is_joined() {
                                     pid,
                                     astation: false,
                                     host_error: None,
-                                    worker_protocol: Some(1),
+                                    worker_protocol: 1,
                                     device_list: None,
                                 }
                             }
@@ -2482,9 +2481,9 @@ fn an_unverified_peer_is_refused_and_one_without_an_agent_is_the_owner() {
         caller_of(None, start, tree, &agents, &[]),
         Caller::Unverified
     );
-    // A live agent whose start time isn't known (a worker of an older build
-    // said none): a process under it is unverified, never the owner; a
-    // verified agent nearer the peer still names its session.
+    // A live agent whose start time isn't known: a process under it is
+    // unverified, never the owner; a verified agent nearer the peer still
+    // names its session.
     assert_eq!(
         caller_of(Some((100, 5)), start, tree, &[], &[200]),
         Caller::Unverified

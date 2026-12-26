@@ -91,8 +91,7 @@ pub(crate) struct Response {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     /// A refusal's code, when the agent names one (`cred_keys::Coded`:
-    /// `cred_locked`, `list_unavailable`, a credential refusal's class);
-    /// older clients ignore it, older agents send none.
+    /// `cred_locked`, `list_unavailable`, a credential refusal's class).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,11 +235,11 @@ pub(crate) struct AgentBuild {
 
 /// A `status` reply `line`: this build's read whole (`decode_response`),
 /// another build's for its build only (`decode_build`), its other fields
-/// unknown (none held by a custodian, no ops of this build's claimed), so
-/// a field change between builds never makes it unreadable; the caller
-/// sees another build and handles it by the build rules (a locked one is
-/// stopped and replaced, an unlocked one warned about; `atem pair` and
-/// `atem unpair` stop it as `atem cred lock` does).
+/// unknown (none held by a custodian), so a field change between builds
+/// never makes it unreadable; the caller sees another build and handles it
+/// by the build rules (a locked one is stopped and replaced, an unlocked
+/// one warned about; `atem pair` and `atem unpair` stop it as `atem cred
+/// lock` does).
 fn decode_status(line: &str) -> Result<Reply> {
     match decode_build(line) {
         Some(theirs) if theirs.build != crate::memory::cred_agent::build_id() => {
@@ -251,8 +250,6 @@ fn decode_status(line: &str) -> Result<Reply> {
                 custodian_held: false,
                 build: theirs.build,
                 frames: theirs.frames,
-                creds: None,
-                custody: None,
             })
         }
         _ => decode_response(line),
@@ -2166,9 +2163,9 @@ impl CredAgentClient {
 }
 
 impl CredAgentClient {
-    /// Why the agent hung up (or timed out). An agent of an older atem
-    /// closes the connection on a request it can't read (a step-2a agent
-    /// reads at most 1 MiB), so a short `status` asks for its version first.
+    /// Why the agent hung up (or timed out). An agent of another build may
+    /// close the connection on a request it can't read, so a short `status`
+    /// asks for its version first.
     fn closed(&self, error: Option<std::io::Error>) -> anyhow::Error {
         if let Some(version) = self.probe_version()
             && version != PROTOCOL_VERSION
@@ -2594,10 +2591,10 @@ mod tests {
         assert!(decode_request(r#"{"op":"status"}"#).is_err());
     }
 
-    /// Account Credentials' ops over the real socket (#236 question 6):
-    /// `status` says it serves them; a locked agent refuses them with the
-    /// code `cred_locked`; an unlocked one opens a value, read from the line
-    /// into a wiped buffer (`cred_value`).
+    /// Account Credentials' ops over the real socket (#236 question 6): a
+    /// locked agent refuses them with the code `cred_locked`; an unlocked
+    /// one opens a value, read from the line into a wiped buffer
+    /// (`cred_value`).
     #[test]
     fn the_credential_ops_cross_the_socket_with_their_codes() {
         use crate::creds::scenario;
@@ -2610,8 +2607,7 @@ mod tests {
         let dir = short_dir();
         let socket = start_agent(dir.path(), own_uid());
         let client = CredAgentClient::at(socket);
-        let status = client.status().unwrap();
-        assert!(status.creds && !status.unlocked);
+        assert!(!client.status().unwrap().unlocked);
         let v = scenario::vectors();
         let b64 = |hex: &Value| STANDARD.encode(scenario::unhex(hex.as_str().unwrap()));
         let signed = |x: &Value| crate::memory::statements::SignedWire {
@@ -3033,9 +3029,9 @@ mod tests {
                 ..
             }
         ));
-        // A previous release's status (`escrowed`, review R1 of the custody
-        // plan's row 13): the whole reply doesn't read here, its build does,
-        // and a status call reads it as another build's.
+        // Another build's status, a field of it renamed: the whole reply
+        // doesn't read here, its build does, and a status call reads it as
+        // another build's.
         let older = line(
             r#"{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"b"}"#,
         );
@@ -3051,7 +3047,7 @@ mod tests {
         );
         assert!(matches!(
             decode_status(&older).unwrap(),
-            Reply::Status { unlocked: true, custodian_held: false, creds: None, custody: None, ref build, .. }
+            Reply::Status { unlocked: true, custodian_held: false, ref build, .. }
                 if build == "b"
         ));
         // No reply carries K any more.
@@ -4095,9 +4091,8 @@ mod tests {
         socket
     }
 
-    /// A locked agent of another build that never stops when asked.
-    /// A previous release's locked agent, as it answers `status` (its
-    /// `escrowed`: this build's `custodian_held`).
+    /// A locked agent of another build, as it answers `status` (a field of
+    /// it renamed).
     const OTHER_LOCKED: &str = r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":false,"storage_kid":null,"escrowed":false,"build":"0.0.0+other"}}"#;
     pub(super) const OTHER_DONE: &str = r#"{"v":2,"ok":true,"reply":{"kind":"done"}}"#;
 

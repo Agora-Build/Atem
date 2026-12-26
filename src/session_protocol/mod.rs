@@ -16,22 +16,15 @@
 //! inside an unknown field rejects the whole message, as do duplicate keys or
 //! lone surrogates anywhere in it.
 
-// Parts are used only by tests (the client machines, journal helpers).
-#[allow(dead_code)]
 pub mod canonical;
-#[allow(dead_code)]
+#[cfg(test)]
 pub mod client;
-#[allow(dead_code)]
 pub mod file_journal;
-#[allow(dead_code)]
 pub mod host;
-#[allow(dead_code)]
 pub mod journal;
 pub mod membership;
 pub mod r9;
-#[allow(dead_code)]
 pub mod revision;
-#[allow(dead_code)]
 pub mod wire;
 
 #[cfg(test)]

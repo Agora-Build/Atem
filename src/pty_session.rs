@@ -442,7 +442,6 @@ impl Agent {
     /// reaped by that call (it could exit before `try_wait`, which would then
     /// reap it with its group left): only a look that saw it exited reaps it.
     fn reap(&mut self, stopping: &AtomicBool) -> std::io::Result<Option<ExitStatus>> {
-        #[cfg(unix)]
         if !self.reaped
             && stopping.load(Ordering::SeqCst)
             && let Some(pid) = self.child.process_id()
@@ -540,7 +539,6 @@ fn stop_child(child: Arc<Mutex<Agent>>, stopping: Arc<AtomicBool>) {
             if !matches!(child.reap(&stopping), Ok(None)) {
                 return;
             }
-            #[cfg(unix)]
             if let Some(pid) = child.process_id() {
                 // The PTY child owns a session/process group. Notify its tools too,
                 // and wake any stopped one (as the kernel does at a hangup), which
@@ -561,7 +559,6 @@ fn stop_child(child: Arc<Mutex<Agent>>, stopping: Arc<AtomicBool>) {
                 // The whole group, before the agent is reaped (its pid, and so
                 // the group id, can't be recycled until then): a tool that
                 // ignored the hangup would otherwise outlive the session.
-                #[cfg(unix)]
                 if let Some(pid) = child.process_id() {
                     signal_group(pid, libc::SIGKILL);
                 }

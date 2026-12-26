@@ -88,9 +88,6 @@ use crate::memory::trust::{AstationTrust, TrustStore};
 use crate::paths::{CredPaths, PairingPaths};
 use crate::session_protocol::membership::committed_head;
 
-/// The custody ops this agent serves: `"custody": 1` in its `status`.
-pub const CUSTODY_VERSION: u32 = 1;
-
 // The refusals' codes (`cred_keys::Coded`), stable for the runtime.
 /// The keys were opened from `.prev`: no rotation until an unlock opens the
 /// current file.
@@ -1413,7 +1410,7 @@ pub fn begin(
                 return Err(Coded::error(
                     NEXT_IN_THE_WAY,
                     format!(
-                        "device_keys.sealed.next (storage key {}) is left from a rotation custody didn't write (a build before unlock custody's): let running work finish, then `atem unpair`, then `atem pair`",
+                        "device_keys.sealed.next (storage key {}) is left from a rotation custody didn't write: let running work finish, then `atem unpair`, then `atem pair`",
                         next.storage_kid
                     ),
                 ));

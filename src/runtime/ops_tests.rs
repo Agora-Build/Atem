@@ -14,7 +14,7 @@ use crate::runtime::broker::{InProcess, Launcher};
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::ops::{BUSY, OpEnv};
 use crate::runtime::protocol::{
-    AnswerValue, AskKind, ClientMsg, LaunchEnv, OpKind, PrintLevel, RuntimeMsg, SessionSummary,
+    AnswerValue, ClientMsg, LaunchEnv, OpKind, PrintLevel, RuntimeMsg, SessionSummary,
 };
 use crate::runtime::server::{Options, serve};
 use crate::runtime::test_r9::{ChannelPeer, Link, Next, client_ms, mac_identity, pin_list};
@@ -825,7 +825,7 @@ impl Op {
     }
 
     /// The next `ask` (its question id), keeping prints.
-    async fn ask(&mut self) -> (u64, AskKind, String) {
+    async fn ask(&mut self) -> (u64, String) {
         let id = self.request_id.clone();
         let printed = &mut self.printed;
         expect(&mut self.client, |m| match m {
@@ -838,9 +838,8 @@ impl Op {
             RuntimeMsg::Ask {
                 request_id,
                 question_id,
-                kind,
                 text,
-            } if request_id == id => Some((question_id, kind, text)),
+            } if request_id == id => Some((question_id, text)),
             RuntimeMsg::Done { error, .. } => panic!("done before a question: {error:?}"),
             _ => None,
         })
@@ -936,8 +935,7 @@ async fn verify_until_the_question(
     let verifier = Verifier::keys(peer, account).await;
     let certificate = verifier.certificate(peer, trust_gen(&rt.profile)).await;
     let mut op = op;
-    let (question, kind, text) = op.ask().await;
-    assert_eq!(kind, AskKind::YesNo);
+    let (question, text) = op.ask().await;
     assert_eq!(text, crate::pair_verify::CODES_QUESTION);
     assert!(
         op.printed
@@ -1403,7 +1401,7 @@ fn the_reconnect_after_a_reverify_proves_its_route_with_the_new_key() {
         // The relay holds the grown list (Astation published the add_host).
         let new_head = verifier.log.borrow().log.head();
         *relay_log.borrow_mut() = Some(verifier.log.into_inner().log);
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -1904,7 +1902,7 @@ fn first_pairing(leftover: Option<&str>) {
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
         let certificate = verifier.certificate(&mut peer, generation).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -1982,7 +1980,7 @@ fn a_first_pairing_keeps_its_local_link_on_a_paired_host() {
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
         let certificate = verifier.certificate(&mut peer, generation).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -2023,7 +2021,7 @@ fn a_pairing_installs_the_grant_its_certificate_carries() {
         verifier.grant = Some([9u8; 32]);
         let generation = trust_gen(&rt.profile);
         let certificate = verifier.certificate(&mut peer, generation).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -2059,7 +2057,7 @@ fn a_pairing_without_the_key_says_the_host_asks_the_managers() {
         verifier.encryption_on = true;
         let generation = trust_gen(&rt.profile);
         let certificate = verifier.certificate(&mut peer, generation).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         let started = Instant::now();
@@ -2133,7 +2131,7 @@ fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
             "fresh keys, not the sealed ones"
         );
         let certificate = verifier.certificate_with(&reveal, generation);
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -2257,7 +2255,7 @@ fn a_cancelled_re_pair_then_pair_draws_fresh_keys() {
             reveal["data"]["device_sign_pub"],
             STANDARD.encode(old.device_sign_pub())
         );
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::No).await;
         assert!(op.done().await.is_err(), "cancelled");
         assert_eq!(op.custody_gen, None);
@@ -2286,7 +2284,7 @@ fn a_cancelled_re_pair_then_pair_draws_fresh_keys() {
         // certificate (K rotation v2: no `keyRequest`).
         verifier.grant = Some([9u8; 32]);
         let certificate = verifier.certificate_with(&reveal, generation);
-        let (question, _, text) = op.ask().await;
+        let (question, text) = op.ask().await;
         assert_eq!(
             text,
             crate::pair_verify::CODES_QUESTION,
@@ -2346,7 +2344,7 @@ fn verifying_an_existing_pairing_draws_fresh_keys() {
             STANDARD.encode(old.device_sign_pub())
         );
         let certificate = verifier.certificate_with(&reveal, generation);
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         peer.send(&certificate);
         op.done().await.unwrap();
@@ -2381,7 +2379,7 @@ fn a_crash_after_the_pin_leaves_no_old_key_pinned() {
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
         let certificate = verifier.certificate(&mut peer, generation).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         peer.send(&certificate);
         assert!(op.done().await.is_err(), "the crash ends it");
@@ -2664,7 +2662,7 @@ fn the_cli_side_renders_answers_and_ends_with_done() {
         fn print(&mut self, level: PrintLevel, text: &str) {
             self.printed.push((level, text.to_string()));
         }
-        async fn ask(&mut self, _: AskKind, text: &str) -> AnswerValue {
+        async fn ask(&mut self, text: &str) -> AnswerValue {
             self.asked.push(text.to_string());
             AnswerValue::NoTerminal("no tty".into())
         }
@@ -4510,7 +4508,7 @@ fn the_reveal_carries_a_new_encryption_key_recorded_before_it() {
                 "the key file only at the pin"
             );
             // The code refused: the ceremony aborts.
-            let (question, _, _) = op.ask().await;
+            let (question, _) = op.ask().await;
             op.answer(question, AnswerValue::No).await;
             let abort = peer.next("verifyAbort").await;
             assert_eq!(abort["data"]["reason"], "codes didn't match on atem");
@@ -4552,7 +4550,7 @@ fn a_verified_host_keeps_the_key_it_revealed_with_or_without_its_entry() {
                 .certificate(&mut peer, trust_gen(&rt.profile))
                 .await;
             let enc_pub = verifier.revealed.get().unwrap();
-            let (question, _, _) = op.ask().await;
+            let (question, _) = op.ask().await;
             op.answer(question, AnswerValue::Yes).await;
             op.printed("Waiting for your Astation device").await;
             peer.send(&certificate);
@@ -4652,7 +4650,7 @@ fn a_key_entry_for_another_key_fails_the_verification() {
             },
             _ => unreachable!(),
         };
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -4719,7 +4717,7 @@ fn the_reveal_waits_for_the_record() {
             Some(json!({"v": 2, "host_trust_gen": verifier.advertised,
                 "kids": [kid_of(&enc_pub)], "retired": [], "requests": []}))
         );
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::No).await;
         peer.next("verifyAbort").await;
         assert!(op.done().await.is_err());
@@ -4793,7 +4791,7 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
         let host = verifier.revealed_host(&reveal, verifier.advertised);
         verifier.log.borrow_mut().add_host_as(MAC, host);
         let certificate = verifier.certificate_for(&reveal);
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);
@@ -4956,7 +4954,7 @@ fn a_device_list_for_another_host_key_fails_the_verification() {
             trust_gen(&rt.profile),
             &[9; 32],
         );
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         let certificate = match verifier.certificate_for(&reveal) {
@@ -5040,7 +5038,7 @@ fn an_add_host_fails_the_verification(
         let mut host = verifier.revealed_host(&reveal, verifier.advertised);
         change(&mut host);
         verifier.log.borrow_mut().add_host_as(MAC, host);
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&verifier.certificate_for(&reveal));
@@ -5194,7 +5192,7 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         assert_eq!(verifier.advertised, start + 1, "the next trust generation");
         assert_eq!(trust_gen(&profile), start + 1, "durable first");
         let certificate = verifier.certificate(&mut peer, start + 1).await;
-        let (question, _, _) = op.ask().await;
+        let (question, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&certificate);

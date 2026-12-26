@@ -401,8 +401,6 @@ mod tests {
                 custodian_held: false,
                 older_build: true,
                 build: String::new(),
-                creds: false,
-                custody: false,
             })
         }
 

@@ -869,9 +869,8 @@ fn a_rotation_waits_for_what_it_needs() {
     assert!(lines(&outs)[0].contains("ahead of the wall clock"));
 }
 
-/// An agent that doesn't serve custody (another build's: no `"custody":
-/// 1`) gets the lock-then-unlock advice, in runtime.log once and as the
-/// status line.
+/// Another build's agent gets the lock-then-unlock advice, in runtime.log
+/// once and as the status line.
 #[test]
 fn an_agent_without_custody_is_told_to_lock_and_unlock() {
     let f = facts(0, 5, &[MAC]);

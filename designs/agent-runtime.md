@@ -236,9 +236,7 @@ status` or `atem --version`, which only look) whose build differs from the
 runtime's replaces it by its own (`client::replace_other_build`): `restart`,
 wait until the old process is gone (its socket stops answering and
 `runtime.lock` is free), start this build, which adopts the workers, and
-print `Atem's runtime updated to <build> (was <build>); sessions kept.` A
-runtime from before `restart` gets SIGTERM instead, only when `runtime.lock`
-names its pid and that pid is confirmed as this user's `atem runtime`. The
+print `Atem's runtime updated to <build> (was <build>); sessions kept.` The
 runtime is kept, with a message saying why, when its `worker_protocol`
 differs from this build's (the message names the running sessions that block
 it), while an Astation operation runs, within 60 s of the last replacement
@@ -284,8 +282,8 @@ JSON lines, `{"v":1,"op":…,"request_id"?:…}`. Terminal bytes are base64.
 | `caller` | client / runtime | which session the client runs in, by its verified process ancestry (every request judged by that waits while the client's agent is still being launched or adopted) → `caller {place?: {session, repo?, project?}, untold?}`: where its credentials are looked up from and what it saves goes, or `untold`, why its repo and project can't be told yet; nothing in no session |
 | `restart` / `restarting` | client / runtime | the runtime exits after this pass so the client can start its own build, which adopts the workers; refused (`error`, "An Astation operation is running…") while an operation runs |
 | `astation_op` | client | `request_id`, `kind` (`pair`, `cred_unlock`: from an agent session, by the client's verified process ancestry, the unlock is that session's; else the whole host's) |
-| `print` | runtime | `request_id`, `level` (info/warn/error), `text` |
-| `ask` / `answer` | runtime / client | `request_id`, `question_id`, `kind` (yes_no, text), `text` → `answer` `{request_id, question_id, value}`; `value` is `{"kind":"yes"}`, `{"kind":"no"}`, `{"kind":"text","text":…}`, or why there is none: `{"kind":"no_terminal","text":…}`, `{"kind":"unanswered","text":…}` |
+| `print` | runtime | `request_id`, `level` (info/warn), `text` |
+| `ask` / `answer` | runtime / client | `request_id`, `question_id`, `text` → `answer` `{request_id, question_id, value}`; `value` is `{"kind":"yes"}`, `{"kind":"no"}`, or why there is none: `{"kind":"no_terminal","text":…}`, `{"kind":"unanswered","text":…}` |
 | `done` | runtime | `request_id`, `ok`, `error?` |
 | `cred_lock` | client | `atem cred lock` locked the keys: the `credentials` sessions drop their credential and every open unlock ends → `notice` |
 | `host_lock` | client | `lock`: this host's newest lock statement, as a credential read got it from the Station → `notice` once it was judged (and the host locked, with `locked` set), or `error` |

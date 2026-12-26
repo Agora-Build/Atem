@@ -196,7 +196,6 @@ pub struct BrokerSession {
     /// never carries the marks).
     pub task_marks_due: bool,
     pub activity: Activity,
-    pub activity_detail: Option<String>,
     /// The worker's approval reports, not taken by the session host yet.
     approval_events: Vec<ApprovalEvent>,
     /// Older history from `chat_history_part`s, until the `chat_snapshot`
@@ -227,11 +226,6 @@ pub struct BrokerSession {
     /// ready agent too (`prompts_held`'s `all`: Codex's plan and rate-limit
     /// prompts): each is refused `busy` meanwhile.
     pub held_all: bool,
-    /// The worker said why it holds prompts (`prompts_held`) since it was
-    /// attached: one of a build from before force send never does, nor
-    /// holds a force send for a question, so none goes to it while the
-    /// agent works.
-    pub prompts_announced: bool,
     /// `model` switches sent and not answered yet: seq → model.
     model_writes: std::collections::BTreeMap<u64, String>,
     /// An interrupted session's worker and agent as last known, until both
@@ -323,7 +317,6 @@ impl BrokerSession {
             chat_unavailable: Vec::new(),
             task_marks_due: false,
             activity: Activity::Unknown,
-            activity_detail: None,
             approval_events: Vec::new(),
             history_parts: Vec::new(),
             history_requested: false,
@@ -338,7 +331,6 @@ impl BrokerSession {
             sign_in: false,
             held: None,
             held_all: false,
-            prompts_announced: false,
             model_writes: Default::default(),
         }
     }
@@ -403,16 +395,8 @@ impl BrokerSession {
             session
         };
         Some(match adoption {
-            Adoption::Adopted(mut handle, record) => {
+            Adoption::Adopted(handle, record) => {
                 let mut session = from_record(&record);
-                // A worker of an older build says no agent start time in its
-                // `hello`: its record's, for the same agent.
-                if handle.info.agent_start_time.is_none()
-                    && handle.info.agent_pid.is_some()
-                    && handle.info.agent_pid == record.agent_pid
-                {
-                    handle.info.agent_start_time = record.agent_start_time;
-                }
                 // A `credentials` session's worker holds its key proxy:
                 // this broker refreshes it with its agent's provider's key
                 // (a record naming no provider this build knows: none, its
@@ -481,10 +465,9 @@ impl BrokerSession {
         self.model = handle.info.model.clone();
         self.models = handle.info.models.clone();
         self.sign_in = handle.info.sign_in;
-        // A worker says on connecting (an older one never does).
+        // A worker says on connecting.
         self.held = None;
         self.held_all = false;
-        self.prompts_announced = false;
         let exited = handle.info.exited.clone();
         self.worker = Some(handle);
         if !synced {
@@ -529,7 +512,6 @@ impl BrokerSession {
         let outs = self.chat.on_process_exit(now_ms());
         self.chat_out.extend(outs);
         self.activity = Activity::Unknown;
-        self.activity_detail = None;
     }
 
     /// Records the agent's exit (once), then releases the worker.
@@ -608,9 +590,9 @@ impl BrokerSession {
             .then_some((info.agent_pid?, info.agent_start_time?))
     }
 
-    /// The live agent's pid when its start time isn't known (a worker of an
-    /// older build said none, nor did its record): a process under it can't
-    /// be told apart from one under another process with the same pid.
+    /// The live agent's pid when its start time isn't known (its worker
+    /// couldn't read it): a process under it can't be told apart from one
+    /// under another process with the same pid.
     pub fn unverified_agent_pid(&self) -> Option<u32> {
         let info = &self.worker.as_ref()?.info;
         (self.is_live() && info.agent_start_time.is_none())
@@ -980,7 +962,7 @@ impl BrokerSession {
             rows,
             cols,
             generation: self.process_gen.clone(),
-            worker_build: self.worker.as_ref().and_then(|w| w.info.build.clone()),
+            worker_build: self.worker.as_ref().map(|w| w.info.build.clone()),
         }
     }
 
@@ -1185,10 +1167,9 @@ impl BrokerSession {
                 let outs = self.chat.catch_up(&snapshot);
                 self.chat_out.extend(outs);
             }
-            WorkerMsg::Activity { state, detail } => {
+            WorkerMsg::Activity { state } => {
                 if self.state == SessionState::Running {
                     self.activity = state;
-                    self.activity_detail = detail;
                 }
             }
             WorkerMsg::Exited { status } => {
@@ -1263,7 +1244,6 @@ impl BrokerSession {
             WorkerMsg::PromptsHeld { why, all } => {
                 self.held = why;
                 self.held_all = all && why == Some(super::worker_protocol::Held::Question);
-                self.prompts_announced = true;
             }
             // For the session host (`take_approvals`).
             WorkerMsg::ApprovalRequest {

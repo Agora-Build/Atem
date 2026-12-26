@@ -1134,7 +1134,6 @@ fn welcome_principal<J: Journal>(
         principal: principal.into(),
         attachment_gen: att.into(),
         permissions: vec![Permission::View, Permission::Control],
-        client_kind: wire::ClientKind::Native,
         authorization_ms: AUTHORIZATION_MS,
     };
     let now = host.now();

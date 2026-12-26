@@ -60,6 +60,8 @@ pub struct ClientSetup {
     pub name: String,
     pub attachment_gen: String,
     pub permissions: Vec<Permission>,
+    /// Checked as the fixtures name it; the host keeps none.
+    #[allow(dead_code)]
     pub client_kind: ClientKind,
     #[serde(default)]
     pub holds_lease_epoch: Option<u64>,

@@ -141,7 +141,7 @@ pub fn default_environments() -> Vec<EnvDef> {
 
 /// atem-local control fields that DO NOT pass through to Agora's
 /// /join body. atem reads each and decides what to dispatch / build:
-/// e.g. `env`/`hipaa` switch the `/join` URL; `[atem.encryption]`
+/// e.g. `env` switches the `/join` URL; `[atem.encryption]`
 /// gates whether `properties.rtc.encryption_*` is emitted at all.
 #[derive(Debug, Deserialize, Default, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -164,7 +164,7 @@ pub struct AtemSection {
 
     /// Which ConvoAI REST environment to use — must match an entry `name`
     /// (built-in `ga`/`eap`/`hipaa`, or a custom `[[atem.environments]]`).
-    /// Default "ga". When unset, `hipaa = true` (below) still selects "hipaa".
+    /// Default "ga".
     pub env: Option<String>,
 
     /// Allowlist of environment names to show in the UI, in this order.
@@ -179,10 +179,6 @@ pub struct AtemSection {
     /// change needed. Each entry becomes a radio option in the web UI
     /// (subject to `envs` above).
     pub environments: Vec<EnvDef>,
-
-    /// Deprecated alias for `env = "hipaa"`. Route through Agora's
-    /// HIPAA-compliant `/hipaa/api/...` endpoint. Default false.
-    pub hipaa: Option<bool>,
 
     /// Geofence area: GLOBAL (default) | NORTH_AMERICA | EUROPE | ASIA |
     /// JAPAN | INDIA. None / "GLOBAL" → no geofence sent.
@@ -360,19 +356,13 @@ impl ConvoConfig {
         envs
     }
 
-    /// The selected environment name: `[atem].env`, else legacy
-    /// `[atem].hipaa = true` → "hipaa", else "ga".
+    /// The selected environment name: `[atem].env`, else "ga".
     pub fn env_name(&self) -> String {
-        let atem = self.atem.as_ref();
-        atem.and_then(|a| a.env.clone())
+        self.atem
+            .as_ref()
+            .and_then(|a| a.env.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if atem.and_then(|a| a.hipaa).unwrap_or(false) {
-                    "hipaa".into()
-                } else {
-                    "ga".into()
-                }
-            })
+            .unwrap_or_else(|| "ga".into())
     }
 }
 
@@ -883,8 +873,7 @@ pub struct ResolvedConfig {
     pub presets:           Vec<String>,
     /// ConvoAI environment (TOML default): "ga" | "eap" | "hipaa". The UI
     /// radio + background mode both honour this; the browser form can still
-    /// switch it. Resolved from `[atem].env`, falling back to the legacy
-    /// `[atem].hipaa = true` → "hipaa".
+    /// switch it. Resolved from `[atem].env`.
     pub env:               String,
     /// All available environments (built-ins merged with
     /// `[[atem.environments]]`). The web UI renders one radio per entry.
@@ -1135,17 +1124,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_atem_section_hipaa_and_geofence() {
+    fn parses_atem_section_env_and_geofence() {
         let cfg: ConvoConfig = toml::from_str(r#"
             [atem]
             channel  = "c"
-            hipaa    = true
+            env      = "hipaa"
             geofence = "NORTH_AMERICA"
             [agent]
             user_id = "1001"
         "#).unwrap();
         let a = cfg.atem.unwrap();
-        assert_eq!(a.hipaa, Some(true));
+        assert_eq!(a.env.as_deref(), Some("hipaa"));
         assert_eq!(a.geofence.as_deref(), Some("NORTH_AMERICA"));
     }
 
@@ -1172,7 +1161,7 @@ mod tests {
         let cfg: ConvoConfig = toml::from_str(r#"
             [atem]
             channel       = "c"
-            hipaa         = true
+            env           = "hipaa"
             geofence      = "ASIA"
             enable_avatar = true
             [atem.encryption]
@@ -1185,7 +1174,7 @@ mod tests {
         let r = cfg.resolve(&CliOverrides {
             channel: None, rtc_user_id: None, agent_user_id: None,
         }).unwrap();
-        assert_eq!(r.env, "hipaa"); // legacy hipaa = true → env "hipaa"
+        assert_eq!(r.env, "hipaa");
         assert_eq!(r.geofence, "ASIA");
         assert!(r.enable_avatar);
         assert_eq!(r.encryption_mode, 7);
@@ -1206,7 +1195,7 @@ mod tests {
         let r = cfg.resolve(&CliOverrides {
             channel: None, rtc_user_id: None, agent_user_id: None,
         }).unwrap();
-        assert_eq!(r.env, "ga"); // no env / no hipaa → default "ga"
+        assert_eq!(r.env, "ga"); // no env → default "ga"
         assert!(!r.enable_avatar);
         assert_eq!(r.geofence, "");
         assert_eq!(r.encryption_mode, 0);
@@ -1231,13 +1220,17 @@ mod tests {
     }
 
     #[test]
-    fn env_falls_back_to_ga_then_hipaa_alias() {
-        // Neither env nor hipaa → "ga".
+    fn env_falls_back_to_ga() {
         let none: ConvoConfig = toml::from_str("[agent]\nuser_id=\"1\"").unwrap();
         assert_eq!(none.env_name(), "ga");
-        // Legacy hipaa = true (no env) → "hipaa".
-        let legacy: ConvoConfig = toml::from_str("[atem]\nhipaa = true\n[agent]\nuser_id=\"1\"").unwrap();
-        assert_eq!(legacy.env_name(), "hipaa");
+    }
+
+    /// A key Atem doesn't know is refused by name, never ignored: a file
+    /// that asks for `hipaa = true` must not run without it.
+    #[test]
+    fn an_unknown_atem_key_is_refused_by_name() {
+        let error = format!("{:#}", ConvoConfig::parse("[atem]\nhipaa = true").unwrap_err());
+        assert!(error.contains("unknown field `hipaa`"), "{error}");
     }
 
     #[test]
@@ -1307,12 +1300,12 @@ mod tests {
 
     #[test]
     fn env_clamped_to_shown_when_allowlist_excludes_it() {
-        // Legacy hipaa=true would select "hipaa", but the allowlist hides it →
-        // clamp the default to the first shown env.
+        // `env` names "hipaa", but the allowlist hides it → clamp the default
+        // to the first shown env.
         let cfg: ConvoConfig = toml::from_str(r#"
             [atem]
             channel = "c"
-            hipaa = true
+            env = "hipaa"
             envs = ["ga", "eap"]
             [agent]
             user_id = "1"

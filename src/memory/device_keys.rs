@@ -339,7 +339,6 @@ mod tests {
         assert_eq!(loaded.device_pub(), keys.device_pub());
         assert_eq!(loaded.device_sign_pub(), keys.device_sign_pub());
         assert_eq!(loaded.unlock_auth_pub(), keys.unlock_auth_pub());
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
@@ -473,7 +472,6 @@ mod tests {
         keys.unlock_auth_key().save_to(&path).unwrap();
         let loaded = UnlockAuthKey::load_from(&path).unwrap().unwrap();
         assert_eq!(loaded.public(), keys.unlock_auth_pub());
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(

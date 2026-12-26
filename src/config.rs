@@ -171,32 +171,28 @@ impl AtemConfig {
 
     /// Persist `built` as the relay `atem_id` (generated once, then frozen)
     /// unless `config.toml` holds a valid one by now (another process
-    /// stored it), under the config lock. Returns the id in force and the
-    /// stored value it replaced, if one was there and wasn't an `atem_id`.
-    /// Best-effort: when the file can't be written, `built` and nothing
-    /// replaced.
-    pub fn store_atem_id_unless_valid(built: &str) -> (String, Option<String>) {
-        let mut outcome = (built.to_owned(), None);
+    /// stored it), under the config lock. Returns the id in force.
+    /// Best-effort: `built` when the file can't be written.
+    pub fn store_atem_id_unless_valid(built: &str) -> String {
+        let mut id = built.to_owned();
         let written = edit_config_file(&Self::config_path(), |text| {
             let mut value = toml::from_str::<toml::Value>(text)?;
             let table = value
                 .as_table_mut()
                 .ok_or_else(|| anyhow::anyhow!("not a TOML table"))?;
-            match table.get("atem_id").and_then(toml::Value::as_str) {
-                Some(id) if atem_client::identity::atem_id_ok(id) => {
-                    outcome = (id.to_owned(), None);
-                    return Ok(text.to_owned());
-                }
-                Some(old) if !old.is_empty() => outcome.1 = Some(old.to_owned()),
-                _ => {}
+            if let Some(stored) = table.get("atem_id").and_then(toml::Value::as_str)
+                && atem_client::identity::atem_id_ok(stored)
+            {
+                id = stored.to_owned();
+                return Ok(text.to_owned());
             }
             table.insert("atem_id".into(), toml::Value::String(built.to_owned()));
             Ok(toml::to_string_pretty(&value)?)
         });
         if written.is_err() {
-            return (built.to_owned(), None);
+            return built.to_owned();
         }
-        outcome
+        id
     }
 
     /// Set (`Some`) or remove (`None`) `config.toml`'s `display_name`,

@@ -121,7 +121,7 @@ fn pending_write(rig: &LocalRig, attempt: &str) -> Option<u64> {
 /// admission welcomes one (on no link: what is sent to it goes nowhere).
 fn native_controller(rig: &mut LocalRig) -> String {
     use crate::session_protocol::host::Attach;
-    use crate::session_protocol::wire::{ClientKind, Permission};
+    use crate::session_protocol::wire::Permission;
     let att = uuid::Uuid::new_v4().to_string();
     rig.bridge
         .host
@@ -130,7 +130,6 @@ fn native_controller(rig: &mut LocalRig) -> String {
             principal: "mac".into(),
             attachment_gen: att.clone(),
             permissions: vec![Permission::View, Permission::Control],
-            client_kind: ClientKind::Native,
             authorization_ms: 24 * HOUR,
         })
         .unwrap();

@@ -725,10 +725,8 @@ pub fn run_wizard(config_path: &Path, known: &[Entry]) -> Result<()> {
         rotate_backups(config_path, 5)
             .with_context(|| format!("Failed to back up {}", config_path.display()))?;
         std::fs::write(config_path, &toml).with_context(|| format!("Failed to write {}", config_path.display()))?;
-        #[cfg(unix)] {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o600));
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o600));
         println!("\nSaved to {}", config_path.display());
         println!("Run `atem serv convo` to launch the agent.");
     } else {
@@ -1533,7 +1531,6 @@ api_key = "sk-keep-me"
         let p = write_temp(r#"
             [atem]
             app_id   = "0123456789abcdef0123456789abcdef"
-            hipaa    = false
             geofence = "GLOBAL"
             [atem.encryption]
             mode = 0

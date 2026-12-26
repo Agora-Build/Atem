@@ -195,7 +195,6 @@ mod tests {
             None,
             "names are per account"
         );
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(

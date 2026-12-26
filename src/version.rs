@@ -91,25 +91,24 @@ pub fn render_with_host(
         }
     }
     // The running sessions' workers, grouped by build.
-    let mut builds: BTreeMap<Option<&str>, usize> = BTreeMap::new();
+    let mut builds: BTreeMap<&str, usize> = BTreeMap::new();
     for session in runtime.sessions().iter().filter(|s| s.state == "running") {
-        *builds.entry(session.worker_build.as_deref()).or_default() += 1;
+        if let Some(build) = &session.worker_build {
+            *builds.entry(build).or_default() += 1;
+        }
     }
     let groups: Vec<String> = builds
         .iter()
-        .map(|(build, n)| match build {
-            Some(build) => {
-                let tag = if *build == own {
-                    "same as CLI"
-                } else {
-                    "another build: kept until its session ends"
-                };
-                format!(
-                    "{n} running: {} (build {build})  [{tag}]",
-                    version_of(build)
-                )
-            }
-            None => format!("{n} running: build unknown (started by an older atem)"),
+        .map(|(build, n)| {
+            let tag = if *build == own {
+                "same as CLI"
+            } else {
+                "another build: kept until its session ends"
+            };
+            format!(
+                "{n} running: {} (build {build})  [{tag}]",
+                version_of(build)
+            )
         })
         .collect();
     if !groups.is_empty() {
@@ -154,18 +153,18 @@ mod tests {
                 pid: 42,
                 astation: true,
                 host_error: None,
-                worker_protocol: Some(1),
+                worker_protocol: 1,
                 device_list: None,
             },
-            status: Some(RuntimeStatus {
+            status: RuntimeStatus {
                 sessions,
                 ..Default::default()
-            }),
+            },
             caller: None,
         }
     }
 
-    fn session(state: &str, build: Option<&str>) -> SessionSummary {
+    fn session(state: &str, build: &str) -> SessionSummary {
         SessionSummary {
             id: "ses-aaaaaaaaaaaa".into(),
             provider: "claude".into(),
@@ -179,7 +178,7 @@ mod tests {
             rows: 24,
             cols: 80,
             generation: "g".into(),
-            worker_build: build.map(str::to_string),
+            worker_build: Some(build.into()),
         }
     }
 
@@ -192,8 +191,6 @@ mod tests {
                 custodian_held: true,
                 older_build: build != OWN,
                 build: build.into(),
-                creds: true,
-                custody: true,
             },
             pid,
         )))
@@ -258,11 +255,10 @@ mod tests {
         let runtime = running(
             OWN,
             vec![
-                session("running", Some(OWN)),
-                session("running", Some(OWN)),
-                session("running", Some(OLD)),
-                session("running", None),
-                session("exited", Some(OLD)),
+                session("running", OWN),
+                session("running", OWN),
+                session("running", OLD),
+                session("exited", OLD),
             ],
         );
         let text = render(OWN, &runtime, &agent(OLD, true, Some(7)));
@@ -285,7 +281,6 @@ mod tests {
             lines[3].contains("1 running: 0.7.1 (build 0.7.1+90.000000000-4)  [another build"),
             "{text}"
         );
-        assert!(lines[3].contains("1 running: build unknown"), "{text}");
     }
 
     #[test]

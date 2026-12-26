@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use atem_client::canonical::StrictValue;
-use atem_client::encoding::{Hash32, b64u};
+use atem_client::encoding::Hash32;
 use atem_client::membership::entry::{
     Action, HostRecord, Member, MemberKind, Role, RolesChange, Scope,
 };
@@ -903,11 +903,6 @@ pub fn reveal_host_enc_key(
     )
     .map_err(|e| format!("enc_sig doesn't verify ({e})"))?;
     Ok((enc_pub, enc_sig))
-}
-
-/// `b64u` of a host channel key's public half.
-pub fn host_pub_b64u(seed: &[u8; 32]) -> String {
-    b64u(&ed_pub(seed))
 }
 
 /// The device-list entries about projects and a host's encryption key,

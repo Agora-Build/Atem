@@ -2055,10 +2055,6 @@ impl R9Host {
             principal: authority.name(),
             attachment_gen: attachment.clone(),
             permissions,
-            client_kind: match authority.client_kind {
-                ClientKind::Browser => r8::ClientKind::Browser,
-                ClientKind::Native | ClientKind::Service => r8::ClientKind::Native,
-            },
             authorization_ms: ms_left,
         };
         if let Err(why) = parts.host.connect(attach) {

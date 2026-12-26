@@ -1,6 +1,5 @@
 //! Runs the real `atem cred-agent` binary on a temp HOME and runtime dir and
 //! talks to it over its socket.
-#![cfg(unix)]
 mod support;
 
 use std::io::{Read, Write};
@@ -297,9 +296,9 @@ fn the_real_agent_reads_crypt_frames_on_a_connection_whose_status_offered_them()
     assert_eq!(status_at(&socket).unwrap()["ok"], true);
 }
 
-/// Unlock custody over the real socket: the status says `"custody": 1`; a
-/// locked agent refuses a rotation with the locked code, and answers
-/// `custody_status` (an unverified profile: no list to read).
+/// Unlock custody over the real socket: a locked agent refuses a rotation
+/// with the locked code, and answers `custody_status` (an unverified
+/// profile: no list to read).
 #[test]
 fn the_real_agent_serves_custody_and_refuses_it_while_locked() {
     use std::io::BufRead;
@@ -321,7 +320,6 @@ fn the_real_agent_serves_custody_and_refuses_it_while_locked() {
         within(5, || status_at(&socket).is_some()),
         "the agent didn't start"
     );
-    assert_eq!(status_at(&socket).unwrap()["reply"]["custody"], 1);
     let stream = UnixStream::connect(&socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -408,7 +406,7 @@ impl KbHost {
             "home_astation": "astation-kb",
             "astations": {"astation-kb": {
                 "device_id": "host-kb", "data_account": "acct-kb", "sign_gen": 1,
-                "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+                "astation_sign_pub": "", "recovery_sign_pub": "",
                 "device_pub": STANDARD.encode(device_pub),
                 "device_sign_pub": STANDARD.encode(ed(&sign)),
                 "unlock_auth_pub": STANDARD.encode(ed(&unlock)),

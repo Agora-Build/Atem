@@ -12,7 +12,7 @@
 //! never replayed. See designs/agent-runtime.md "Astation operations
 //! through the runtime".
 
-use super::protocol::{AnswerValue, AskKind, OpKind, PrintLevel, RuntimeMsg};
+use super::protocol::{AnswerValue, OpKind, PrintLevel, RuntimeMsg};
 use crate::memory::cred_agent::{CredAgentApi, Opening, blocking, default_agent};
 use crate::memory::custody_unlock::OwnerDenied;
 use crate::memory::unlock::shown;
@@ -81,7 +81,7 @@ pub(crate) trait OpUi: Send + Sync {
     /// `print` at info level, as a closure (pairing lines from the client).
     fn printer(&self) -> Arc<dyn Fn(&str) + Send + Sync>;
     /// The answer; `None` once the CLI went away.
-    fn ask(&self, kind: AskKind, text: &str) -> impl Future<Output = Option<AnswerValue>> + Send;
+    fn ask(&self, text: &str) -> impl Future<Output = Option<AnswerValue>> + Send;
     /// Completes once the CLI went away.
     fn gone(&self) -> impl Future<Output = ()> + Send;
     /// The operation verified this host (unlock custody) in
@@ -255,12 +255,11 @@ impl OpUi for ClientUi {
         Arc::new(move |text: &str| waiters.print(PrintLevel::Info, text))
     }
 
-    async fn ask(&self, kind: AskKind, text: &str) -> Option<AnswerValue> {
+    async fn ask(&self, text: &str) -> Option<AnswerValue> {
         let question_id = self.next_question.fetch_add(1, Ordering::SeqCst) + 1;
         self.waiters.tell(|request_id| RuntimeMsg::Ask {
             request_id: request_id.to_string(),
             question_id,
-            kind,
             text: text.to_string(),
         });
         let mut answers = self.answers.lock().await;
@@ -662,7 +661,6 @@ fn code_answer(answer: Option<AnswerValue>) -> CodeAnswer {
         Some(AnswerValue::No) => CodeAnswer::Refused,
         Some(AnswerValue::NoTerminal(detail)) => CodeAnswer::NoTerminal(detail),
         Some(AnswerValue::Unanswered(detail)) => CodeAnswer::Unanswered(detail),
-        Some(AnswerValue::Text(_)) => CodeAnswer::Unanswered("the answer wasn't y or n".into()),
         None => CodeAnswer::Interrupted,
     }
 }
@@ -915,9 +913,7 @@ pub(crate) async fn verify_device<U: OpUi>(
         "Confirm on both, in either order: type y here, and approve on that device.",
     );
     // The CLI reads it from its terminal (/dev/tty), never stdin.
-    let answer = ui
-        .ask(AskKind::YesNo, crate::pair_verify::CODES_QUESTION)
-        .await;
+    let answer = ui.ask(crate::pair_verify::CODES_QUESTION).await;
     if let Some(failure) = code_failure(code_answer(answer)) {
         return Err(abandon_verification(client, &paths.trust, astation_id, failure).await);
     }

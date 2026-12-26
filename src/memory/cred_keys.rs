@@ -45,10 +45,6 @@ use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 use crate::token::TokenSpec;
 
-/// What the agent's `status` says it serves (`"creds": 4`): the ops of this
-/// module, each naming the session its caller runs in.
-pub const CREDS_VERSION: u32 = 4;
-
 /// `Response.code` of a credential op refused because the keys are locked
 /// (or were never unlocked): `atem cred get` exit 4, the launch mode's
 /// `cred_locked`.

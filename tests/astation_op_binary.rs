@@ -405,7 +405,7 @@ fn verified_before_lists(config: &std::path::Path, code: &str, keys: Option<&Key
     });
     let entry = json!({
         "device_id": "atem-bin", "data_account": "acct-bin", "sign_gen": 1,
-        "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+        "astation_sign_pub": "", "recovery_sign_pub": "",
         "device_pub": device_pub, "device_sign_pub": device_sign_pub,
         "unlock_auth_pub": unlock_auth_pub,
         "safety_code": code,

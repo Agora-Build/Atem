@@ -214,7 +214,6 @@ impl Store {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             // Create the file with 0600 up front so there's no window where a
@@ -229,7 +228,6 @@ impl Store {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         // Another atem (e.g. a background sync) may hold the write lock.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -1431,7 +1429,6 @@ mod tests {
         assert!(s.harvest_get("m:/d/a.md").unwrap().is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn db_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
@@ -1441,7 +1438,6 @@ mod tests {
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
-    #[cfg(unix)]
     #[test]
     fn db_file_created_private_even_with_permissive_umask() {
         use std::os::unix::fs::PermissionsExt;

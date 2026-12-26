@@ -323,7 +323,7 @@ pub enum BrokerMsg {
         release_approvals: bool,
         /// A force send written while the agent works (`chat.force_send`):
         /// the worker's chat pairs the agent's records of it
-        /// (`ChatSession::delivered_write`). An older worker ignores it.
+        /// (`ChatSession::delivered_write`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         force_send: bool,
         /// A force send's request: the worker's chat names it on the
@@ -591,12 +591,10 @@ pub enum WorkerMsg {
         /// The session has a chat adapter (Claude's; Codex's with Atem's
         /// Codex hooks on): it offers chat-v1.
         chat: bool,
-        /// The worker's atem build (`cred_agent::build_id`); absent from a
-        /// worker started by an atem from before the field.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        build: Option<String>,
+        /// The worker's atem build (`cred_agent::build_id`).
+        build: String,
         /// The record's model, offered models and sign-in state
-        /// (designs/agent-auth.md §4, §5); absent from older workers.
+        /// (designs/agent-auth.md §4, §5).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -604,8 +602,7 @@ pub enum WorkerMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sign_in: bool,
         /// It runs the session's key proxy (the `credentials` launch
-        /// mode): it asks for `credential_refresh`es. Absent from older
-        /// workers.
+        /// mode): it asks for `credential_refresh`es.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         credentials: bool,
     },
@@ -670,7 +667,6 @@ pub enum WorkerMsg {
     },
     Activity {
         state: Activity,
-        detail: Option<String>,
     },
     Exited {
         status: String,
@@ -716,9 +712,7 @@ pub enum WorkerMsg {
         /// a ready agent too (Codex's plan and rate-limit prompts, shown
         /// after a turn ended), which the broker refuses too; else a
         /// question holds force sends only (an approval always holds every
-        /// one). Written only when on: a worker from before it never says
-        /// it, and a broker from before it ignores it (the worker still
-        /// holds every prompt at the write boundary).
+        /// one). Written only when on.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         all: bool,
     },
@@ -1150,7 +1144,7 @@ mod tests {
                 dropped: 1,
                 exited: None,
                 chat: true,
-                build: Some("0.7.1+1".into()),
+                build: "0.7.1+1".into(),
                 model: Some("opus[1m]".into()),
                 models: vec!["sonnet".into(), "opus[1m]".into()],
                 sign_in: true,
@@ -1217,7 +1211,6 @@ mod tests {
             },
             WorkerMsg::Activity {
                 state: Activity::Working,
-                detail: None,
             },
             WorkerMsg::Exited { status: "0".into() },
             WorkerMsg::WriteResult {
@@ -1253,49 +1246,6 @@ mod tests {
             let line = encode_worker(&message);
             assert_eq!(decode_worker(&line).unwrap(), message, "{line}");
         }
-    }
-
-    /// `prompts_held` across builds: a worker from before `all` (a
-    /// question holding force sends only) decodes with it off; a question
-    /// holding every prompt decodes in a broker from before `all` (its
-    /// unknown field ignored: it refuses force sends, and the worker still
-    /// holds every prompt at the write boundary); `all` is written only when
-    /// on, so the line is otherwise unchanged.
-    #[test]
-    fn prompts_held_reads_across_builds() {
-        let older = r#"{"v":1,"op":"prompts_held","why":"question"}"#;
-        assert_eq!(
-            decode_worker(older).unwrap(),
-            WorkerMsg::PromptsHeld {
-                why: Some(Held::Question),
-                all: false,
-            }
-        );
-        assert_eq!(
-            encode_worker(&WorkerMsg::PromptsHeld {
-                why: Some(Held::Question),
-                all: false,
-            })
-            .trim_end(),
-            older
-        );
-        #[derive(Deserialize, Debug, PartialEq)]
-        #[serde(tag = "op", rename_all = "snake_case")]
-        enum Before {
-            PromptsHeld { why: Option<Held> },
-        }
-        let line = encode_worker(&WorkerMsg::PromptsHeld {
-            why: Some(Held::Question),
-            all: true,
-        });
-        assert!(line.contains(r#""all":true"#), "{line}");
-        let value = parse_line(&line).unwrap();
-        assert_eq!(
-            serde_json::from_value::<Before>(value).unwrap(),
-            Before::PromptsHeld {
-                why: Some(Held::Question)
-            }
-        );
     }
 
     #[test]

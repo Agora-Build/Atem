@@ -37,9 +37,7 @@ pub mod repo_directory;
 pub mod unlock;
 pub mod migration;
 pub mod skill_wire;
-#[cfg(unix)]
 pub mod agent_socket;
-#[cfg(unix)]
 pub(crate) mod agent_frame;
 
 #[cfg(test)]

@@ -556,19 +556,13 @@ strings: "Yes, implement this plan" and "stay in Plan mode"; "Approaching
 rate limits", "Switch to another model now" and "Keep current model";
 from the binary, not a captured screen; Atem's reading, for Astation's
 agreement). The worker holds them at the write boundary
-(`PtyInput::hold_prompts`) and says so with `prompts_held`'s `all` flag
-(a flag, not a new `why`, so a broker that knows `prompts_held` but not
-`all` still reads the line; one from before force send logs it as an
-unknown message and keeps the session, as with any new worker message);
+(`PtyInput::hold_prompts`) and says so with `prompts_held`'s `all` flag;
 the broker refuses every prompt, chat-v1 text and `model` switch `busy` at
 admission with "the agent is asking a question in the terminal; answer
 it there, then send" (`prompt_block`, `SessionHost::set_prompt_block`),
 and host work waits ("waiting for the question in the terminal to be
 answered"), since a task prompt refused at admission would leave its
-outcome unknown. No `WORKER_PROTOCOL` bump: absent, `all` is off. A worker from a build before
-force send never says it (`prompts_announced`): a force send to its
-working agent is refused ("restart the agent to send while it works"), to
-its ready one is today's prompt. A task's turn refuses it as well ("a task
+outcome unknown. A task's turn refuses a force send as well ("a task
 is running; send when it ends"), while the task prompt's terminal pause
 holds (durable across a restart) or its prompt executes. Known limits,
 pending a capture: Esc in Claude's terminal with a force send queued, and

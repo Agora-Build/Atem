@@ -1031,9 +1031,7 @@ fn the_swap_trades_the_two_files_byte_for_byte() {
     let swapped = custody_grant::swap_files(&paths, &mut moved).unwrap();
     assert!(moved);
     eprintln!("this filesystem's swap: {swapped:?}");
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
-        assert_eq!(swapped, custody_grant::Swapped::Exchanged);
-    }
+    assert_eq!(swapped, custody_grant::Swapped::Exchanged);
     assert_eq!(std::fs::read(&paths.device_keys_sealed).unwrap(), b"prev");
     assert_eq!(std::fs::read(&paths.device_keys_prev).unwrap(), b"current");
 }

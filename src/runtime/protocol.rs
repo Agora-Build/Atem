@@ -208,24 +208,16 @@ impl OpKind {
     }
 }
 
-/// What a client answered: `yes`/`no` (yes_no), `text`, or why it couldn't
-/// (`no_terminal`: nothing to ask on; `unanswered`: the terminal closed).
+/// What a client answered to an `ask` (a yes-or-no question): `yes`, `no`, or
+/// why it couldn't (`no_terminal`: nothing to ask on; `unanswered`: the
+/// terminal closed).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "text", rename_all = "snake_case")]
 pub enum AnswerValue {
     Yes,
     No,
-    Text(String),
     NoTerminal(String),
     Unanswered(String),
-}
-
-/// How an `ask` is answered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AskKind {
-    YesNo,
-    Text,
 }
 
 /// How a `print` is shown.
@@ -234,7 +226,6 @@ pub enum AskKind {
 pub enum PrintLevel {
     Info,
     Warn,
-    Error,
 }
 
 impl ClientMsg {
@@ -313,7 +304,8 @@ pub struct SessionSummary {
     /// The process generation: changes with every process (terminal-v1's
     /// generation).
     pub generation: String,
-    /// The atem build of the session's worker (its `hello`), when it says.
+    /// The atem build of the session's worker (its `hello`), while it has
+    /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_build: Option<String>,
 }
@@ -567,10 +559,8 @@ pub enum RuntimeMsg {
         /// could not start), if they are.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_error: Option<String>,
-        /// The worker protocol its workers speak (`None`: a runtime from
-        /// before the field, which speaks worker protocol 1).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        worker_protocol: Option<u32>,
+        /// The worker protocol its workers speak.
+        worker_protocol: u32,
         /// Its r9 device list (`device_list` follows on every change).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_list: Option<DeviceListStatus>,
@@ -681,11 +671,11 @@ pub enum RuntimeMsg {
         level: PrintLevel,
         text: String,
     },
-    /// A question of the operation `request_id`, answered with `answer`.
+    /// A yes-or-no question of the operation `request_id`, answered with
+    /// `answer`.
     Ask {
         request_id: String,
         question_id: u64,
-        kind: AskKind,
         text: String,
     },
     /// The operation `request_id` ended.
@@ -977,7 +967,7 @@ mod tests {
                 pid: 7,
                 astation: true,
                 host_error: Some("remote sessions disabled: x".into()),
-                worker_protocol: Some(1),
+                worker_protocol: 1,
                 device_list: None,
             },
             RuntimeMsg::Launched { session: summary() },
@@ -1039,7 +1029,6 @@ mod tests {
             RuntimeMsg::Ask {
                 request_id: "r".into(),
                 question_id: 1,
-                kind: AskKind::YesNo,
                 text: "q".into(),
             },
             RuntimeMsg::Done {

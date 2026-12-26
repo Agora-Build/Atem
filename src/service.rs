@@ -125,18 +125,16 @@ pub enum Lookup {
 }
 
 /// This process's [`Lookup`]; `None` where there is no service (another
-/// profile, another system).
+/// profile).
 pub fn find() -> Option<Lookup> {
     // Unit tests never reach the real service.
     if cfg!(test) {
         return None;
     }
-    let platform = if cfg!(target_os = "linux") {
-        Platform::Linux
-    } else if cfg!(target_os = "macos") {
+    let platform = if cfg!(target_os = "macos") {
         Platform::Macos
     } else {
-        return None;
+        Platform::Linux
     };
     let exe = std::env::current_exe().ok()?;
     let account = account(unsafe { libc::getuid() });

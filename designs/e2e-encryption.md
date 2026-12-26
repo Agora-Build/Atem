@@ -661,8 +661,7 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   Astation again. `atem cred lock` stops the agent too: it wipes its keys
   at once, stops listening, removes its socket and `agent.socket`, gives
   requests already in flight up to a second to finish, clears its pid and
-  exits (`Lock` with `stop: true`; an agent from before the field only
-  wipes). `loginctl enable-linger <user>` keeps the runtime dir,
+  exits (`Lock` with `stop: true`). `loginctl enable-linger <user>` keeps the runtime dir,
   and so the agent, across logouts. Nothing is lost when the agent stops:
   the keys stay sealed on disk (or in the plain file before the first
   escrow).
@@ -690,12 +689,9 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
 - **An agent from another build.** An agent keeps running the code it
   started with, across rebuilds and upgrades. Its status reply carries a
   `build` (the version plus the executable's mtime and size when it
-  started; absent from an older agent, which counts as older). A command
-  that may start the agent compares it with its own build once: a locked
-  agent of another build holds no keys, so it is stopped (asked to, or, if
-  too old for that, sent SIGTERM only when its pid is confirmed as this
-  user's `atem cred-agent` as above) and this build's agent started. An
-  unlocked one is never restarted silently: the command warns that `atem
+  started). A command that may start the agent compares it with its own
+  build once: a locked agent of another build holds no keys, so it is asked
+  to stop and this build's agent started. An unlocked one is never restarted silently: the command warns that `atem
   cred lock`, then `atem cred unlock` switches to the new agent, keeps
   using the old one, and turns its rejection of a request it doesn't know
   into the same hint. `atem status` marks it "(started by another atem
@@ -1913,9 +1909,8 @@ them and whose grants count. Its caller, the runtime, doesn't.
   shared core's reader, the one hosts and apps already run.
 
 Built in the cred agent (plan row 8, `src/memory/custody.rs`; protocol
-v2, no bump; `"custody": 1` in the agent's `status`, every build since the
-cutover, row 13, which removed `custody_off`; a locked agent refuses all
-but `custody_status`, `cred_locked`):
+v2, no bump; a locked agent refuses all but `custody_status`,
+`cred_locked`):
 - **The list.** `membership::committed_head`: `membership.json`, its
   freeze marker and fault record (never the carriage or the intent), at the
   last committed head whatever its state, with why it isn't reconciled
@@ -4447,8 +4442,7 @@ text above leaves a case open, for Astation's confirmation):
   they check a running one against this build per connection as every
   command that may start one does (a locked agent of another build is
   asked to stop, then counts as not running: exit 4; an unlocked one is
-  used with the warning when it says `"creds": 4`, else exit 1 with
-  `OLDER_BUILD`).
+  exit 1 with `OLDER_BUILD`).
 
 ### The Station's credentials read API (agreed with Astation, #236 7727695169)
 
@@ -5316,9 +5310,7 @@ forces a re-unlock on every host after the upgrade, or add ops to v2?
   v1 to v2 step had, "Accepted costs"). An older unlocked agent answers an
   unknown op as malformed, which the client already turns into "run `atem
   cred lock`, then `atem cred unlock`" (`cred_agent::OLDER_BUILD`), on the
-  hosts that read credentials only. The agent says it has the ops in its
-  `status` reply (`"creds"`, beside `"frames"`), at `4` since its keys can be
-  open for some sessions only.
+  hosts that read credentials only.
 - No change to `device_keys.sealed`: credential keys stay in their grants,
   sealed to the device key. Each op names the grant it uses (the caller
   passes the grant this read verified), and the agent opens it with the

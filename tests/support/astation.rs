@@ -649,7 +649,7 @@ pub fn write_verified_pairing(config: &Path, account: &str, device: &str, trust_
 pub fn write_verified_trust(config: &Path, account: &str, device: &str) {
     let entry = json!({
         "device_id": device, "data_account": account, "sign_gen": 1,
-        "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+        "astation_sign_pub": "", "recovery_sign_pub": "",
         "device_pub": "", "device_sign_pub": "", "unlock_auth_pub": "",
         "safety_code": "",
     });

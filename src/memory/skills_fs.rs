@@ -165,7 +165,6 @@ pub fn write_skill_dir(dir: &Path, skill: &Skill) -> Result<()> {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&p, bytes)?;
-            #[cfg(unix)]
             if bytes.starts_with(b"#!") {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
@@ -266,7 +265,6 @@ mod tests {
         assert!(read_skill_dir(td.path()).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_symlinks() {
         let td = tempfile::tempdir().unwrap();
@@ -293,7 +291,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn shebang_files_are_executable() {
         use std::os::unix::fs::PermissionsExt;

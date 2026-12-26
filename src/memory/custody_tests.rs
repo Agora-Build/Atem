@@ -361,12 +361,11 @@ fn the_committed_head_names_a_frozen_or_held_list() {
 
 // --------------------------------------------------------------- the gate
 
-/// Every build serves custody and says so (`"custody": 1`); a locked
-/// agent refuses every request but `custody_status`, which reads the list.
+/// A locked agent refuses every request but `custody_status`, which reads
+/// the list.
 #[test]
 fn a_locked_agent_refuses_custody_but_its_status() {
     let mut host = Host::new("host-a", 7);
-    assert!(host.agent.status().unwrap().custody);
     host.restart();
     assert!(!host.agent.status().unwrap().unlocked);
     assert_eq!(

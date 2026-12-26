@@ -7,9 +7,7 @@
 //!   hostname's ASCII letters, digits and `-` (everything else dropped,
 //!   never transliterated) and the instance id, then frozen in
 //!   `config.toml`. A stored id that isn't one (`config.toml` is edited by
-//!   hand too) is replaced at its next load by a fresh one, with one
-//!   runtime.log line: its relay room changed, so the host pairs again.
-//!   Nothing of the old id is kept.
+//!   hand too) reads as none, and a fresh one takes its place.
 //! - **`display_name`**: `config.toml`'s, set with `atem config set
 //!   display_name`; unset, the machine's hostname as the OS gives it, else
 //!   the `atem_id`'s host part. It travels in the pairing `auth`, the relay
@@ -76,45 +74,13 @@ pub fn build_atem_id(hostname: &str, instance_id: &str) -> String {
 /// This host's `atem_id`: `config.toml`'s when it is one, else built from
 /// `hostname` and the instance id and stored (best-effort: a fresh one is
 /// still returned when the file can't be written). A stored value that
-/// isn't an `atem_id` is replaced, with one runtime.log line.
+/// isn't an `atem_id` is replaced.
 pub fn atem_id(hostname: &str) -> String {
     if let Some(id) = AtemConfig::stored_atem_id() {
         return id;
     }
     let built = build_atem_id(hostname, &AtemConfig::ensure_instance_id());
-    let (id, replaced) = AtemConfig::store_atem_id_unless_valid(&built);
-    if let Some(old) = replaced {
-        note_replaced(&old, &id);
-    }
-    id
-}
-
-/// The runtime.log line for a replaced id (appended by whichever process
-/// replaced it; the runtime's own output goes to the same file).
-fn note_replaced(old: &str, new: &str) {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let line = replaced_line(old, new);
-    let log = crate::runtime::client::Locator::default_paths().log;
-    let written = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&log)
-        .and_then(|mut file| file.write_all(line.as_bytes()));
-    if written.is_err() {
-        eprint!("{line}");
-    }
-}
-
-/// The line itself. Pairing again is all it takes: every pairing draws
-/// fresh device keys.
-pub(crate) fn replaced_line(old: &str, new: &str) -> String {
-    format!(
-        "atem: this host's atem_id \"{}\" isn't ASCII letters, digits and - only; replaced by \"{new}\". Its relay room changed: pair again (atem unpair, then atem pair)\n",
-        old.escape_debug()
-    )
+    AtemConfig::store_atem_id_unless_valid(&built)
 }
 
 /// Where this host's display name came from.
@@ -346,75 +312,43 @@ mod tests {
         assert!(config_text().contains("atem_id = \"Genie-e29b41d-550e8400\""));
         // Frozen: another hostname later keeps it.
         assert_eq!(atem_id("Other"), "Genie-e29b41d-550e8400");
-        let log = crate::runtime::client::Locator::default_paths().log;
-        assert!(!log.exists(), "no line for a new id");
     }
 
-    /// A stored id that isn't ASCII is replaced at its next load by a fresh
-    /// one, with one runtime.log line; nothing of it is kept.
+    /// A stored value outside the rule (another script, or a dot, an
+    /// underscore or a colon, which name another relay room) reads as none
+    /// and is replaced by a fresh id; the file's other keys stay.
     #[test]
-    fn a_non_ascii_stored_id_is_replaced_with_one_log_line() {
-        let (_dir, _scope) = crate::test_profile::temp();
-        crate::paths::write_test_file(
-            &AtemConfig::config_path(),
-            "instance_id = \"550e8400-e29b-41d4-a716-446655440000\"\n\
-             atem_id = \"私のパソコン端末-e29b-550e8400\"\n\
-             astation_ws = \"ws://127.0.0.1:8080/ws\"\n",
-        );
-        assert_eq!(
-            AtemConfig::stored_atem_id(),
-            None,
-            "an invalid id reads as none"
-        );
-        assert_eq!(AtemConfig::load().unwrap().atem_id, None);
-        let id = atem_id("私のパソコン端末");
-        assert_eq!(id, "e29b41d4a716-550e8400");
-        let text = config_text();
-        assert!(
-            text.contains("atem_id = \"e29b41d4a716-550e8400\""),
-            "{text}"
-        );
-        assert!(!text.contains("私"), "nothing of the old id kept: {text}");
-        assert!(
-            !text.contains("display_name"),
-            "no display name made: {text}"
-        );
-        assert!(text.contains("astation_ws"), "other keys kept: {text}");
-        let log = crate::runtime::client::Locator::default_paths().log;
-        let logged = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(
-            logged,
-            "atem: this host's atem_id \"私のパソコン端末-e29b-550e8400\" isn't ASCII letters, digits and - only; replaced by \"e29b41d4a716-550e8400\". Its relay room changed: pair again (atem unpair, then atem pair)\n"
-        );
-        // Once: the next load finds a valid id.
-        assert_eq!(atem_id("私のパソコン端末"), id);
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), logged);
-    }
-
-    /// Any stored value outside the rule is replaced the same way: a dot,
-    /// an underscore or a colon names another relay room.
-    #[test]
-    fn a_stored_id_outside_the_relay_charset_is_replaced() {
-        for old in ["host.lan-550e8400", "host_1-550e8400", "a:b"] {
+    fn a_stored_value_that_is_no_id_is_replaced() {
+        for old in [
+            "私のパソコン端末-e29b-550e8400",
+            "host.lan-550e8400",
+            "host_1-550e8400",
+            "a:b",
+        ] {
             let (_dir, _scope) = crate::test_profile::temp();
             crate::paths::write_test_file(
                 &AtemConfig::config_path(),
                 format!(
-                    "instance_id = \"550e8400-e29b-41d4-a716-446655440000\"\natem_id = \"{old}\"\n"
+                    "instance_id = \"550e8400-e29b-41d4-a716-446655440000\"\n\
+                     atem_id = \"{old}\"\n\
+                     astation_ws = \"ws://127.0.0.1:8080/ws\"\n"
                 ),
             );
+            assert_eq!(AtemConfig::stored_atem_id(), None, "{old}");
+            assert_eq!(AtemConfig::load().unwrap().atem_id, None, "{old}");
             assert_eq!(atem_id("mbp"), "mbp-e29b41d4a-550e8400", "{old}");
-            let log = crate::runtime::client::Locator::default_paths().log;
-            assert!(std::fs::read_to_string(&log).unwrap().contains(old));
+            let text = config_text();
+            assert!(
+                text.contains("atem_id = \"mbp-e29b41d4a-550e8400\""),
+                "{text}"
+            );
+            assert!(!text.contains(old), "nothing of the old id kept: {text}");
+            assert!(
+                !text.contains("display_name"),
+                "no display name made: {text}"
+            );
+            assert!(text.contains("astation_ws"), "other keys kept: {text}");
         }
-    }
-
-    #[test]
-    fn the_line_escapes_what_a_terminal_would_run() {
-        assert_eq!(
-            replaced_line("a\u{1b}[31m\nb", "x"),
-            "atem: this host's atem_id \"a\\u{1b}[31m\\nb\" isn't ASCII letters, digits and - only; replaced by \"x\". Its relay room changed: pair again (atem unpair, then atem pair)\n"
-        );
     }
 
     fn config(display_name: Option<&str>, atem_id: Option<&str>) -> AtemConfig {

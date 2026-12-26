@@ -848,13 +848,9 @@ pub(crate) fn wipe_file(path: &std::path::Path) -> Result<()> {
     use std::io::Write;
     let length = std::fs::symlink_metadata(path)?.len();
     {
+        use std::os::unix::fs::OpenOptionsExt;
         let mut options = std::fs::OpenOptions::new();
-        options.write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
+        options.write(true).custom_flags(libc::O_NOFOLLOW);
         let mut file = options.open(path)?;
         file.write_all(&vec![0u8; length as usize])?;
         file.sync_all()?;
@@ -1747,7 +1743,6 @@ mod ceremony_tests {
                 certificate.unlock_auth_pub
             )
         );
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
@@ -2510,8 +2505,6 @@ mod ceremony_tests {
                         custodian_held: false,
                         build: "0.0.0+older".into(),
                         frames: None,
-                        creds: None,
-                        custody: None,
                     })
                 }
                 Request::Lock { stop } => {

@@ -264,10 +264,7 @@ const REMOVED: &str = atem_client::session::creds::CredCause::Removed.as_str();
 /// The lock as the running runtime holds it.
 fn told_locked(runtime: &Look) -> Option<LockedStatus> {
     match runtime {
-        Look::Running {
-            status: Some(status),
-            ..
-        } => status.locked.clone(),
+        Look::Running { status, .. } => status.locked.clone(),
         _ => None,
     }
 }
@@ -559,45 +556,27 @@ fn gather_report(
         _ => passive_device_list_line(&src.paths.pairing, local_datetime),
     };
     let clock = match runtime {
-        Look::Running {
-            status: Some(status),
-            ..
-        } => status.clock.clone().map(Line::new),
+        Look::Running { status, .. } => status.clock.clone().map(Line::new),
         _ => None,
     };
     let feeds = match runtime {
-        Look::Running {
-            status: Some(status),
-            ..
-        } => status.feeds.clone().map(Line::new),
+        Look::Running { status, .. } => status.feeds.clone().map(Line::new),
         _ => None,
     };
     let tasks = match runtime {
-        Look::Running {
-            status: Some(status),
-            ..
-        } => status.tasks.as_ref().map(tasks_line),
+        Look::Running { status, .. } => status.tasks.as_ref().map(tasks_line),
         _ => None,
     };
     let workspaces = match runtime {
-        Look::Running {
-            status: Some(status),
-            ..
-        } => status.workspaces.as_ref().and_then(workspaces_line),
+        Look::Running { status, .. } => status.workspaces.as_ref().and_then(workspaces_line),
         _ => None,
     };
     let projects = match runtime {
-        Look::Running {
-            status: Some(status),
-            ..
-        } => status.projects.clone().map(Line::new),
+        Look::Running { status, .. } => status.projects.clone().map(Line::new),
         _ => None,
     };
     let custody = match runtime {
-        Look::Running {
-            status: Some(status),
-            ..
-        } => status.custody.clone().map(Line::new),
+        Look::Running { status, .. } => status.custody.clone().map(Line::new),
         _ => None,
     };
     // With no line from the runtime (none runs, or custody doesn't run
@@ -612,10 +591,7 @@ fn gather_report(
     let memory_key = memory_key_line(src, paired.as_ref(), agent, agent_keys, runtime);
     let running = matches!(
         runtime,
-        Look::Running {
-            status: Some(status),
-            ..
-        } if status.list_pinned
+        Look::Running { status, .. } if status.list_pinned
     );
     let (folders, config_problems) = host_config_lines(src, runtime);
     StatusReport {
@@ -669,10 +645,7 @@ fn memory_key_line(
     agent_keys: Option<Result<crate::memory::cred_agent::KeyReport, String>>,
     runtime: &Look,
 ) -> Option<Line> {
-    if let Look::Running {
-        status: Some(status),
-        ..
-    } = runtime
+    if let Look::Running { status, .. } = runtime
         && let Some(line) = &status.keys
     {
         return Some(Line::new(line.clone()));
@@ -717,10 +690,7 @@ pub const NO_FOLDERS: &str =
 /// Read only.
 fn host_config_lines(src: &Sources, runtime: &Look) -> (Line, Vec<Line>) {
     let told = match runtime {
-        Look::Running {
-            status: Some(status),
-            ..
-        } => status.host_config.clone(),
+        Look::Running { status, .. } => status.host_config.clone(),
         _ => None,
     };
     let (folders, problems) = match (told, src.paths.config.parent()) {
@@ -833,11 +803,7 @@ pub fn passive_device_list_line(
 /// recovery with when it takes effect, and the push hints and seens the
 /// relay hasn't acknowledged yet (§R9.9).
 pub fn device_list_line(look: &Look, hhmm: impl Fn(u64) -> String) -> Option<Line> {
-    let Look::Running {
-        status: Some(status),
-        ..
-    } = look
-    else {
+    let Look::Running { status, .. } = look else {
         return None;
     };
     let list = status.device_list.as_ref()?;
@@ -886,10 +852,9 @@ pub fn gather(src: &Sources) -> StatusReport {
     let runtime = look(src);
     // The running agent's own custody status, when the runtime gives no
     // Custody line (`passive_custody_line`).
-    let runtime_line = matches!(&runtime, Look::Running { status: Some(status), .. }
-        if status.custody.is_some());
+    let runtime_line = matches!(&runtime, Look::Running { status, .. } if status.custody.is_some());
     let agent_custody = match &agent {
-        Some(Ok(status)) if status.custody && !runtime_line => {
+        Some(Ok(status)) if !status.older_build && !runtime_line => {
             crate::memory::cred_agent::look_custody(
                 &src.paths.cred,
                 crate::runtime::client::LOOK_TIMEOUT,
@@ -899,8 +864,7 @@ pub fn gather(src: &Sources) -> StatusReport {
     };
     // The running agent's own key status, when the runtime gives no
     // `Memory key:` line (none runs, or no list is pinned there).
-    let runtime_keys = matches!(&runtime, Look::Running { status: Some(status), .. }
-        if status.keys.is_some());
+    let runtime_keys = matches!(&runtime, Look::Running { status, .. } if status.keys.is_some());
     let agent_keys = match &agent {
         Some(Ok(_)) if !runtime_keys => crate::memory::cred_agent::look_keys(
             &src.paths.cred,
@@ -998,21 +962,6 @@ const RECOVERY_WAIT_RELAY: &str = "no r9 route yet: waiting for the account's re
 /// The same once the held entries never apply.
 const RECOVERY_UNUSABLE_RELAY: &str = "no r9 route: this host must be paired again";
 
-/// Whether a device list is pinned, as `HostBridge::list_pinned` says (a list
-/// that is there and opened: `open`, `held`, `frozen` or `paused`; `failed`
-/// and no `device_list` at all are not). A reply from a runtime of an older
-/// build has no `list_pinned` (it reads as false), so the same reply's
-/// `device_list` decides too: otherwise right after an upgrade this line
-/// would say "no device list pinned" beside a `Device list:` line that shows
-/// one.
-fn list_is_pinned(status: &crate::runtime::protocol::RuntimeStatus) -> bool {
-    status.list_pinned
-        || status
-            .device_list
-            .as_ref()
-            .is_some_and(|list| list.state != "failed")
-}
-
 /// Why the device list's own state stops remote access, from its `state`
 /// (`device_list_status_of`'s): frozen, held, paused by a write fault, or
 /// held at an action this build doesn't know.
@@ -1046,25 +995,7 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
                 Line::new(line),
             );
         }
-        Look::Running {
-            status: None,
-            welcome,
-            ..
-        } => {
-            let line = format!(
-                "unknown (Atem's runtime is build {}, which doesn't report it; run atem runtime restart)",
-                welcome.build
-            );
-            return (
-                Line::new(line.clone()),
-                Line::new(line.clone()),
-                Line::new(line),
-            );
-        }
-        Look::Running {
-            status: Some(status),
-            ..
-        } => status,
+        Look::Running { status, .. } => status,
     };
     // Removed from its own device list (a `remove_host` of this host
     // committed): no r9 client is ever authorized, whatever the link.
@@ -1108,7 +1039,7 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
         .is_some_and(|list| list.state == "failed")
     {
         LIST_FAILED_LINE.into()
-    } else if !list_is_pinned(status) {
+    } else if !status.list_pinned {
         NO_PIN_LINE.into()
     } else {
         "r9 only (each client's channel is authorized by the device list)".into()
@@ -1365,8 +1296,6 @@ pub(crate) mod tests {
                     custodian_held: self.custodian_held,
                     build: self.build.clone(),
                     frames: None,
-                    creds: None,
-                    custody: None,
                 }),
                 _ => Err(anyhow!("not in this test")),
             }
@@ -1379,7 +1308,6 @@ pub(crate) mod tests {
             data_account: "account".into(),
             sign_gen: 1,
             astation_sign_pub: "s".into(),
-            astation_enc_pub: "e".into(),
             recovery_sign_pub: "r".into(),
             device_pub: "d".into(),
             device_sign_pub: "ds".into(),
@@ -1437,17 +1365,17 @@ pub(crate) mod tests {
         use crate::runtime::protocol::{DeviceListStatus, PendingRecoveryStatus, RuntimeStatus};
         let look = |list: Option<DeviceListStatus>| Look::Running {
             caller: None,
-            status: Some(RuntimeStatus {
+            status: RuntimeStatus {
                 device_list: list,
                 ..Default::default()
-            }),
+            },
             welcome: crate::runtime::client::Welcome {
                 protocol: 1,
                 build: "b".into(),
                 pid: 1,
                 astation: false,
                 host_error: None,
-                worker_protocol: None,
+                worker_protocol: 1,
                 device_list: None,
             },
         };
@@ -1518,17 +1446,17 @@ pub(crate) mod tests {
         use crate::runtime::protocol::{DeviceListStatus, PendingRecoveryStatus, RuntimeStatus};
         let look = |list: DeviceListStatus| Look::Running {
             caller: None,
-            status: Some(RuntimeStatus {
+            status: RuntimeStatus {
                 device_list: Some(list),
                 ..Default::default()
-            }),
+            },
             welcome: crate::runtime::client::Welcome {
                 protocol: 1,
                 build: "b".into(),
                 pid: 1,
                 astation: false,
                 host_error: None,
-                worker_protocol: None,
+                worker_protocol: 1,
                 device_list: None,
             },
         };
@@ -2785,7 +2713,7 @@ pub(crate) mod tests {
 
     // ── The runtime's lines ──
 
-    use crate::runtime::client::{Locator, Welcome, look};
+    use crate::runtime::client::{Locator, Welcome};
     use crate::runtime::protocol::{RuntimeMsg, RuntimeStatus, SessionSummary, Transport};
 
     fn welcome(build: &str) -> Welcome {
@@ -2795,7 +2723,7 @@ pub(crate) mod tests {
             pid: 42,
             astation: true,
             host_error: None,
-            worker_protocol: Some(1),
+            worker_protocol: 1,
             device_list: None,
         }
     }
@@ -2803,7 +2731,7 @@ pub(crate) mod tests {
     fn running(status: RuntimeStatus) -> Look {
         Look::Running {
             welcome: welcome(crate::memory::cred_agent::build_id()),
-            status: Some(status),
+            status,
             caller: None,
         }
     }
@@ -2879,29 +2807,25 @@ pub(crate) mod tests {
         assert_eq!(agents, "none running");
     }
 
-    /// A reply from an older runtime has no `list_pinned`: its `device_list`
-    /// decides, as `HostBridge::list_pinned` would.
+    /// A list whose own state stops remote access is pinned: never
+    /// `NO_PIN`, its state named (#296's review, finding 7).
     #[test]
-    fn an_older_runtimes_reply_still_shows_a_pinned_list_as_r9_only() {
+    fn a_pinned_list_that_stops_remote_access_names_its_state() {
         use crate::runtime::protocol::DeviceListStatus;
-        let with = |state: &str| RuntimeStatus {
-            device_list: Some(DeviceListStatus {
-                state: state.into(),
-                ..Default::default()
-            }),
-            ..connected(Transport::Local)
-        };
-        assert_eq!(lines(&running(with("open")))[0], PINNED);
-        // A list whose own state stops remote access is pinned too: never
-        // `NO_PIN`, its state named (#296's review, finding 7).
         for state in ["held", "frozen", "paused"] {
+            let status = RuntimeStatus {
+                list_pinned: true,
+                device_list: Some(DeviceListStatus {
+                    state: state.into(),
+                    ..Default::default()
+                }),
+                ..connected(Transport::Local)
+            };
             assert_eq!(
-                lines(&running(with(state)))[0],
+                lines(&running(status))[0],
                 format!("not authorized (the device list is {state}; see Device list)"),
             );
         }
-        assert_eq!(lines(&running(with("failed")))[0], LIST_FAILED);
-        assert_eq!(lines(&running(connected(Transport::Local)))[0], NO_PIN);
     }
 
     /// A device list that failed to open is no missing pin: the runtime
@@ -3273,27 +3197,15 @@ pub(crate) mod tests {
     #[test]
     fn without_a_runtime_every_line_says_so() {
         assert_eq!(lines(&Look::NotRunning), [NO_RUNTIME; 3].map(String::from));
-        let old = Look::Running {
-            welcome: welcome("0.7.1+1"),
-            status: None,
-            caller: None,
-        };
-        assert!(
-            lines(&old)[0].contains("run atem runtime restart"),
-            "{:?}",
-            lines(&old)
-        );
         assert!(lines(&Look::Unreachable("x".into()))[1].contains("didn't answer: x"));
     }
 
     /// A fake runtime on `socket`: answers one client's `hello` with a
-    /// welcome of `build`, then its `status` with `status` (`None`: an
-    /// unknown-op error, as a runtime from before `status`).
-    fn fake_runtime(socket: &Path, build: &str, status: Option<RuntimeStatus>) {
+    /// welcome of this build, then its `status` with `status`.
+    fn fake_runtime(socket: &Path, status: RuntimeStatus) {
         use crate::runtime::protocol::{ClientMsg, decode_client, encode_runtime};
         use std::io::{BufRead, BufReader, Write};
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
-        let build = build.to_string();
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -3305,17 +3217,16 @@ pub(crate) mod tests {
                         assert!(passive, "status is a passive client");
                         RuntimeMsg::Welcome {
                             protocol: crate::runtime::protocol::PROTOCOL,
-                            build: build.clone(),
+                            build: crate::memory::cred_agent::build_id().into(),
                             pid: 42,
                             astation: true,
                             host_error: None,
-                            worker_protocol: Some(1),
+                            worker_protocol: 1,
                             device_list: None,
                         }
                     }
-                    Ok(ClientMsg::Status) => match status.clone() {
-                        Some(status) => RuntimeMsg::Status { status },
-                        None => RuntimeMsg::error("unknown variant `status`", None),
+                    Ok(ClientMsg::Status) => RuntimeMsg::Status {
+                        status: status.clone(),
                     },
                     other => panic!("status sent {other:?}"),
                 };
@@ -3333,30 +3244,13 @@ pub(crate) mod tests {
             sessions: vec![session("claude", "running", "ready")],
             ..connected(Transport::Local)
         };
-        fake_runtime(
-            &locator.socket,
-            crate::memory::cred_agent::build_id(),
-            Some(status),
-        );
+        fake_runtime(&locator.socket, status);
         let mut src = Sources::in_dir(dir.path());
         src.runtime = Some(locator);
         let report = gather(&src);
         assert_eq!(report.authorization.value, NO_PIN);
         assert_eq!(report.relay.value, "connected locally");
         assert_eq!(report.local_agents.value, "1 running (claude ready)");
-    }
-
-    #[test]
-    fn a_runtime_from_before_status_is_named_with_its_fix() {
-        let dir = tempfile::tempdir().unwrap();
-        let locator = Locator::in_dir(dir.path());
-        fake_runtime(&locator.socket, "0.7.1+1", None);
-        let found = look(&locator, crate::runtime::client::LOOK_TIMEOUT);
-        assert!(
-            matches!(&found, Look::Running { welcome, status: None, .. } if welcome.build == "0.7.1+1"),
-            "{found:?}"
-        );
-        assert!(lines(&found)[0].contains("Atem's runtime is build 0.7.1+1"));
     }
 
     #[test]
@@ -3402,7 +3296,7 @@ pub(crate) mod tests {
         let agent = older.status().map_err(|e| e.to_string());
         let runtime = Look::Running {
             welcome: welcome("other"),
-            status: Some(RuntimeStatus::default()),
+            status: RuntimeStatus::default(),
             caller: None,
         };
         assert_eq!(
@@ -3514,8 +3408,7 @@ pub(crate) mod tests {
         let got = gather_full(&src, None, &running(RuntimeStatus::default()));
         assert_eq!(got.folders.value, NO_FOLDERS);
         assert_eq!(got.config_problems.len(), 9);
-        // The status round-trips the local protocol; an older runtime's
-        // status (no `host_config`) still reads.
+        // The status round-trips the local protocol.
         let status = RuntimeStatus {
             host_config: Some(told),
             ..Default::default()
@@ -3525,7 +3418,5 @@ pub(crate) mod tests {
             serde_json::from_str::<RuntimeStatus>(&json).unwrap(),
             status
         );
-        let old: RuntimeStatus = serde_json::from_str(r#"{"astation":false}"#).unwrap();
-        assert_eq!(old.host_config, None);
     }
 }

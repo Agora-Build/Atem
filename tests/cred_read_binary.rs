@@ -17,7 +17,6 @@
 //! Station over HTTP), so every test that needs it is ignored there and run
 //! in a debug build (CI's "Run the debug-hook tests" step); the tests over
 //! HTTP run in every build.
-#![cfg(unix)]
 mod support;
 
 use atem_client::credentials::Scope;
@@ -566,7 +565,6 @@ fn the_steps_before_a_read_give_their_exit_codes() {
     assert_eq!(sandbox.cred_agent_pid(), None);
     // Locked: exit 4.
     let _agent = start_agent(&sandbox);
-    assert_eq!(cs::agent_status(&sandbox)["creds"], 4);
     let ran = get(&sandbox, Some(&doc));
     assert_eq!(ran.code, 4, "{ran:?}");
     cs::unlock_agent(&sandbox);
@@ -717,8 +715,8 @@ fn a_value_goes_out_exactly() {
     );
 }
 
-/// An unlocked cred agent of a build whose credential ops aren't this one's
-/// (no `"creds": 4`) is exit 1 with what to do, never exit 4.
+/// An unlocked cred agent of another build is exit 1 with what to do,
+/// never exit 4.
 #[test]
 #[cfg_attr(
     not(debug_assertions),

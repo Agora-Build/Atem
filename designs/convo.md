@@ -57,7 +57,7 @@ text around it.
 | `channel` | RTC channel. Omitted: `atem-convo-<app_id[..12]>-<unix_ts>-<4 hex>`. `--channel` wins. `{appid}` (first 12 chars of the app id) and `{ts}` expand, so one template works in a shell loop. Sent as `properties.channel`. |
 | `rtc_user_id` | The human's RTC uid; `"0"` or omitted means server-assigned. Sent as `properties.remote_rtc_uids[0]`. All digits is an int uid, anything else a string account, `s/` forces a string. |
 | `pipeline` | `"cascaded"` or `"mllm"`: which provider blocks go to `/join` (see Pipelines). |
-| `env`, `envs`, `[[environments]]`, `hipaa` | REST environment, the page's allowlist, custom environments, and the legacy alias for `env = "hipaa"` (see Environments). |
+| `env`, `envs`, `[[environments]]` | REST environment, the page's allowlist and custom environments (see Environments). |
 | `geofence` | `GLOBAL` (default, nothing sent), `NORTH_AMERICA`, `EUROPE`, `ASIA`, `JAPAN`, `INDIA`. Sent as `properties.geofence.area`. |
 | `[encryption]` | `mode` 0..=8 (0 off), `key`, `salt` (base64 of 32 bytes, required for modes 7 and 8). |
 | `enable_avatar` | Default of the page's Enable Avatar box, and the only switch in `--background`. Default `false` even when `[agent.avatar]` exists, so fleet launches do not use avatar minutes by accident. |

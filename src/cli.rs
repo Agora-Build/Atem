@@ -1191,21 +1191,13 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         Commands::Skill { command } => crate::memory::cmd::handle_skill(command).await,
         Commands::Cred { command } => crate::memory::unlock::handle_cred(command).await,
         // `main` runs the cred agent itself, on its own one-thread runtime
-        // (agent_socket::cred_agent_main), so it never gets here on Unix.
+        // (agent_socket::cred_agent_main), so it never gets here.
+        Commands::CredAgent => {
+            anyhow::bail!("the cred agent runs only from `main` (atem cred-agent)")
+        }
         Commands::LogPrefix => {
-            #[cfg(unix)]
             crate::log_time::run_prefixer();
             Ok(())
-        }
-        Commands::CredAgent => {
-            #[cfg(unix)]
-            {
-                anyhow::bail!("the cred agent runs only from `main` (atem cred-agent)")
-            }
-            #[cfg(not(unix))]
-            {
-                anyhow::bail!("the cred agent needs a Unix system")
-            }
         }
         // Bare `atem runtime` is the runtime itself (started detached by the
         // commands that need it).
@@ -2468,7 +2460,6 @@ mod tests {
             data_account: "account".into(),
             sign_gen: 1,
             astation_sign_pub: "s".into(),
-            astation_enc_pub: "e".into(),
             recovery_sign_pub: "r".into(),
             device_pub: "d".into(),
             device_sign_pub: "ds".into(),
@@ -2725,8 +2716,6 @@ mod tests {
                         custodian_held: true,
                         build: crate::memory::cred_agent::build_id().to_string(),
                         frames: None,
-                        creds: None,
-                        custody: None,
                     }),
                     _ => anyhow::bail!("not in this test"),
                 }

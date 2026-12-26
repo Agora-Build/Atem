@@ -454,8 +454,7 @@ fn format_timestamp_impl(secs: u64) -> String {
 }
 
 /// Format a unix timestamp in the system's local timezone.
-/// Returns `None` if libc's localtime_r fails (shouldn't happen on Unix).
-#[cfg(unix)]
+/// Returns `None` if libc's localtime_r fails (shouldn't happen).
 fn format_local_timestamp(secs: u64) -> Option<String> {
     use std::ffi::CStr;
     let t: libc::time_t = secs as libc::time_t;
@@ -484,11 +483,6 @@ fn format_local_timestamp(secs: u64) -> Option<String> {
         tm.tm_sec,
         tz
     ))
-}
-
-#[cfg(not(unix))]
-fn format_local_timestamp(_secs: u64) -> Option<String> {
-    None
 }
 
 /// Return `"<UTC time>  (<local time>)"` if local-time conversion works; else

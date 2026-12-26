@@ -49,7 +49,7 @@ pub fn write_trust(config: &Path, floor: Option<&Value>) {
     ));
     let entry = json!({
         "device_id": "dev-1", "data_account": "acct-1", "sign_gen": 1,
-        "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+        "astation_sign_pub": "", "recovery_sign_pub": "",
         "device_pub": device_pub, "device_sign_pub": "", "unlock_auth_pub": "",
         "safety_code": "",
     });

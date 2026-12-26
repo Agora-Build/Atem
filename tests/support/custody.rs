@@ -953,7 +953,7 @@ fn write_custody_keys(sandbox: &Sandbox) {
         "version": 1,
         "astations": {ASTATION: {
             "device_id": HOST, "data_account": ACCOUNT, "sign_gen": 1,
-            "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+            "astation_sign_pub": "", "recovery_sign_pub": "",
             "device_pub": STANDARD.encode(device_pub),
             "device_sign_pub": STANDARD.encode(ed(&DEVICE_SIGN)),
             "unlock_auth_pub": STANDARD.encode(ed(&unlock_seed())),

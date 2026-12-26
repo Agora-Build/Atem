@@ -34,8 +34,8 @@ use super::host::{
 };
 use super::journal::{Journal, MemJournal, TurnIds};
 use super::wire::{
-    self, ApprovalCloseReason, ApprovalDecision, Binding, ClientKind, DecodeError, Envelope,
-    ErrorCode, Op, Permission, ReceiptKind, SessionMessage, Target,
+    self, ApprovalCloseReason, ApprovalDecision, Binding, DecodeError, Envelope, ErrorCode, Op,
+    Permission, ReceiptKind, SessionMessage, Target,
 };
 use crate::chat::adapter::{ApprovalCard, ApprovalCardState, Outcome, Part};
 use crate::chat::history::{self, Conversations, HistoryCall, HistoryKey, Opening, is_card};
@@ -132,7 +132,6 @@ impl Pty {
 struct Client {
     attachment_gen: String,
     permissions: Vec<Permission>,
-    client_kind: ClientKind,
 }
 
 /// Fixture failure injection on a journal (r8 schema: `fail_next_fsync`
@@ -488,7 +487,6 @@ impl<J: Journal> FakeRuntime<J> {
                 Client {
                     attachment_gen: c.attachment_gen.clone(),
                     permissions: c.permissions.clone(),
-                    client_kind: c.client_kind,
                 },
             );
             if c.welcome == Some(false) {
@@ -555,7 +553,6 @@ impl<J: Journal> FakeRuntime<J> {
         let c = Client {
             attachment_gen: attachment_gen.to_string(),
             permissions: permissions.clone(),
-            client_kind: ClientKind::Native,
         };
         self.clients.insert(client.to_string(), c);
         Attach {
@@ -563,7 +560,6 @@ impl<J: Journal> FakeRuntime<J> {
             principal: client.to_string(),
             attachment_gen: attachment_gen.to_string(),
             permissions,
-            client_kind: ClientKind::Native,
             authorization_ms,
         }
     }
@@ -594,7 +590,6 @@ impl<J: Journal> FakeRuntime<J> {
             principal: client.to_string(),
             attachment_gen: attachment_gen.to_string(),
             permissions: c.permissions.clone(),
-            client_kind: c.client_kind,
             authorization_ms: AUTHORIZATION_MS,
         })
     }

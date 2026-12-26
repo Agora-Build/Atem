@@ -41,7 +41,6 @@ pub(crate) trait Terminal: Read + Write {
     fn discard_pending(&mut self);
 }
 
-#[cfg(unix)]
 impl Terminal for std::fs::File {
     fn discard_pending(&mut self) {
         use std::os::unix::io::AsRawFd;
@@ -127,7 +126,6 @@ pub(crate) fn confirm_with<T: Terminal>(
 /// Asks `prompt` on the controlling terminal (`/dev/tty`), never stdin: an
 /// answer piped in (`yes | atem pair`) or typed ahead is not a person
 /// comparing the codes.
-#[cfg(unix)]
 pub(crate) fn prompt_yes_no(prompt: &str) -> CodeAnswer {
     confirm_with(
         || {
@@ -141,7 +139,6 @@ pub(crate) fn prompt_yes_no(prompt: &str) -> CodeAnswer {
 }
 
 /// Reads one line of text from the controlling terminal (`/dev/tty`).
-#[cfg(unix)]
 pub(crate) fn prompt_text(prompt: &str) -> Result<String, CodeAnswer> {
     let mut terminal = std::fs::OpenOptions::new()
         .read(true)
@@ -164,41 +161,6 @@ pub(crate) fn prompt_text(prompt: &str) -> Result<String, CodeAnswer> {
             "couldn't read your answer from the terminal ({error})"
         ))),
     }
-}
-
-/// atem ships for Linux and macOS only; elsewhere the answer comes from stdin.
-#[cfg(not(unix))]
-pub(crate) fn prompt_text(prompt: &str) -> Result<String, CodeAnswer> {
-    print!("{prompt}");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .map_err(|error| CodeAnswer::Unanswered(error.to_string()))?;
-    Ok(line.trim().to_string())
-}
-
-/// atem ships for Linux and macOS only; elsewhere the answer comes from stdin.
-#[cfg(not(unix))]
-pub(crate) fn prompt_yes_no(prompt: &str) -> CodeAnswer {
-    struct Console;
-    impl Read for Console {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            io::stdin().read(buf)
-        }
-    }
-    impl Write for Console {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            io::stdout().write(buf)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            io::stdout().flush()
-        }
-    }
-    impl Terminal for Console {
-        fn discard_pending(&mut self) {}
-    }
-    confirm_with(|| Ok(Console), prompt)
 }
 
 /// A device verification that failed after Astation was shown the code.
@@ -843,7 +805,6 @@ mod tests {
 
     /// A real pseudo-terminal: a `y` typed before the prompt is flushed from
     /// the kernel's input queue; the `n` typed after the prompt answers.
-    #[cfg(unix)]
     #[test]
     fn a_real_terminal_discards_keys_typed_before_the_prompt() {
         let pair = crate::pty_open::open(24, 80).expect("openpty");

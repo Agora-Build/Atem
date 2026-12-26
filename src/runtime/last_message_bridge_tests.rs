@@ -91,7 +91,6 @@ impl Rig {
                     principal: name.into(),
                     attachment_gen: gen_.clone(),
                     permissions,
-                    client_kind: ClientKind::Native,
                     authorization_ms: 24 * 60 * 60 * 1000,
                 })
                 .unwrap();
