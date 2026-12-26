@@ -7503,9 +7503,10 @@ fn account_keys(keys: JsValue) -> JsResult<Vec<crate::types::AccountKey>> {
 }
 
 /// Seals the stored fact `row` (`{id, scope, content, contentHash}`) again
-/// under the account key `kid` names, one of `keys` (`[{kid, k}]`):
-/// `{type: "unchanged"}`, `{type: "rewrite", body}` or
-/// `{type: "unnamed_repo"}`.
+/// under the account key `kid` names: `{type: "unchanged"}`, `{type:
+/// "rewrite", body}` or `{type: "unnamed_repo"}`. `keys` (`[{kid, k}]`) is that
+/// key and each older one that no `on` has retired, never a retired one: a
+/// removed device may have forged the row under it.
 #[wasm_bindgen(js_name = factReseal)]
 pub fn fact_reseal(
     keys: JsValue,

@@ -335,7 +335,7 @@ fn a_stored_row_is_sealed_again_under_a_new_key() {
                         content: s(&row["content"]),
                         content_hash,
                     };
-                    reseal::fact(key_of, &kid, &key, &repo_keys, &row)
+                    reseal::fact(key_of, &kid, &repo_keys, &row)
                 }
                 "skills" => {
                     let row = SkillRow {
@@ -345,7 +345,7 @@ fn a_stored_row_is_sealed_again_under_a_new_key() {
                         files: &read_files(&row["files"]).unwrap(),
                         content_hash,
                     };
-                    reseal::skill(key_of, &kid, &key, &repo_keys, &row)
+                    reseal::skill(key_of, &kid, &repo_keys, &row)
                 }
                 _ => {
                     let number = |v: &Value| v.as_u64().unwrap() as u32;
@@ -363,7 +363,7 @@ fn a_stored_row_is_sealed_again_under_a_new_key() {
                         summary: s(&row["summary"]),
                         entries: &entries,
                     };
-                    reseal::vault(key_of, &kid, &key, &repo_keys, &row)
+                    reseal::vault(key_of, &kid, &repo_keys, &row)
                 }
             };
             let gives = s(&c["gives"]);
@@ -392,7 +392,7 @@ fn a_stored_row_is_sealed_again_under_a_new_key() {
     let counts = ["rewrite", "unchanged", "unnamed_repo", "refused"].map(count);
     assert_eq!(counts, [14, 5, 3, 6]);
 
-    // The new kid is one a sealed text can name.
+    // The new kid is one a sealed text can name, and its key is given.
     let row = &list(&cases["facts"])[1]["row"];
     let row = FactRow {
         id: s(&row["id"]),
@@ -400,8 +400,11 @@ fn a_stored_row_is_sealed_again_under_a_new_key() {
         content: s(&row["content"]),
         content_hash: "",
     };
-    let got = reseal::fact(key_of, "K1", &key, &repo_keys, &row);
+    let with_k1 = |kid: &str| (kid == "K1").then_some(&key).or(held.get(kid));
+    let got = reseal::fact(with_k1, "K1", &repo_keys, &row);
     assert_refused(got, "bad_kid", &"bad_kid".into());
+    let got = reseal::fact(key_of, "0123abcd", &repo_keys, &row);
+    assert_refused(got, "unavailable_kid", &"no new key".into());
 }
 
 fn skills_wire(name: &str) -> Value {

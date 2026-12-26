@@ -134,17 +134,18 @@ fn rescoped<'a>(
         .transpose()
 }
 
-/// The fact `row` sealed again under `key`, the `K` generation `kid`.
-/// `key_of` gives the key of each kid the row may name, the new one too, and
-/// `repo_keys` are the names in the directory of repo names
-/// ([`super::directory::read`]).
+/// The fact `row` sealed again under the key `kid` names. `key_of` gives that
+/// key and each older one that no `on` has retired. It never gives a retired
+/// one: a removed device may have forged the row under it, and every host would
+/// trust the row under the new key. `repo_keys` are the names in the directory
+/// of repo names ([`super::directory::read`]).
 pub fn fact<'a>(
     key_of: impl Fn(&str) -> Option<&'a [u8; 32]>,
     kid: &str,
-    key: &[u8; 32],
     repo_keys: &[impl AsRef<str>],
     row: &FactRow,
 ) -> Result<Resealed, RowRefusal> {
+    let key = key_of(kid).ok_or(FieldRefusal::UnavailableKid)?;
     if hash_under(kid, row.scope.repo())
         && hash_under(kid, row.content_hash)
         && text_under(kid, row.content)
@@ -173,10 +174,10 @@ pub fn fact<'a>(
 pub fn skill<'a>(
     key_of: impl Fn(&str) -> Option<&'a [u8; 32]>,
     kid: &str,
-    key: &[u8; 32],
     repo_keys: &[impl AsRef<str>],
     row: &SkillRow,
 ) -> Result<Resealed, RowRefusal> {
+    let key = key_of(kid).ok_or(FieldRefusal::UnavailableKid)?;
     let mut files = row.files.iter();
     if hash_under(kid, row.scope.repo())
         && hash_under(kid, row.content_hash)
@@ -203,10 +204,10 @@ pub fn skill<'a>(
 pub fn vault<'a>(
     key_of: impl Fn(&str) -> Option<&'a [u8; 32]>,
     kid: &str,
-    key: &[u8; 32],
     repo_keys: &[impl AsRef<str>],
     row: &VaultRow,
 ) -> Result<Resealed, RowRefusal> {
+    let key = key_of(kid).ok_or(FieldRefusal::UnavailableKid)?;
     let entries = row.entries.iter();
     let older: Vec<&EntryRow> = entries.filter(|e| !text_under(kid, e.content)).collect();
     if hash_under(kid, row.scope.repo()) && text_under(kid, row.summary) && older.is_empty() {

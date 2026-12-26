@@ -2045,10 +2045,14 @@ account key"). It hands in each stored row and sends what it gets back:
 | `skill_reseal(…, row)`, `row` a `StoredSkillData{scope, name, version, files, content_hash}` (a deleted version has no files) | one op for `POST /api/skills/batch` |
 | `vault_reseal(…, row)`, `row` a `StoredVaultData{id, scope, summary, entries}`, `entries` of `StoredVaultEntryData{entry_no, version, content}` from the vault's history | the whole body of `POST /api/vault/<id>/encryption` |
 
-- `keys` is every account key the app holds, a list of `AccountKey{kid, k}`
-  (JS `[{kid, k}]`), and `kid` the one of them to seal under. A row may name
-  several older keys: a host may have sealed only a part of a vault again when
-  the key changed once more.
+- `keys` is a list of `AccountKey{kid, k}` (JS `[{kid, k}]`): the key to seal
+  under, which `kid` names, and each older one that no `on` has retired. There
+  can be two older ones, when the key changed once more before its `on`.
+  **Never hand in a retired key,** also when a `k_backup` still lists it. A
+  removed device may hold it, and a row it forged under it would be sealed
+  again under the new key, which every host trusts. Without the key, such a
+  row is refused `unavailable_kid`. No other row is lost: the Station refused
+  that `on` while one was under the key.
 - Each gives a `ResealedRowData`: `Unchanged` (the row is under the new key:
   nothing to send), `Rewrite{body}` (`body` is JSON text) or `UnnamedRepo`:
   no repo key has the row's repo hash, so it can't be hashed again. The app
@@ -2060,12 +2064,19 @@ account key"). It hands in each stored row and sends what it gets back:
 - `vault_reseal` seals the summary and only the entry versions that aren't
   under the new key. The Station keeps the versions a body doesn't list, so a
   vault too large for one call is handed in with some of its `entries` at a
-  time. A text sealed again is as long as before.
+  time. Each part carries the vault's stored `summary`, read again just before
+  the part: the Station replaces the summary with each body's, so an empty one
+  would erase it. The entries go in the history's order and the parts one after
+  the other, since the Station orders the history as they arrive. A text sealed
+  again is as long as before.
+- The Station answers a skill's op `ok: false` when no version is left under
+  its `old_repo`: a host sealed it again meanwhile, or the call was sent twice.
+  The app reads the row again, and `Unchanged` means that it was done already.
 - A row that doesn't open is refused as `fact_open`, `skill_open` and
   `vault_entry_open` refuse it: `unavailable_kid` when it names a kid that
-  isn't in `keys`. The keys are refused before the row is read: `bad_key` (one
-  isn't 32 bytes), `key_conflict` (a kid is listed twice with different keys)
-  or `unavailable_kid` (`kid` isn't in the list).
+  isn't in `keys`. The keys themselves are refused with `bad_key` (one isn't 32
+  bytes), `key_conflict` (a kid is listed twice with different keys) or
+  `unavailable_kid` (`kid` isn't in the list).
 
 Tests: `rows/rows-v1.json` (written by `scripts/gen-row-vectors.py`) runs in
 the core's and the FFI's `tests/rows.rs` and in five checks of each

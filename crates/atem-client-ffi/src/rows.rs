@@ -367,8 +367,10 @@ io_record! {
 }
 
 io_record! {
-    /// A stored vault with versions of its entries: its whole history, or a
-    /// part of it when all would make a call too large.
+    /// A stored vault with versions of its entries, in the history's order:
+    /// all of them, or a part when all would make a call too large. Each part
+    /// has the vault's stored summary, read again just before the part, and
+    /// the parts are sent one after the other.
     pub struct StoredVaultData {
         pub id: String,
         pub scope: RowScopeData,
@@ -402,35 +404,29 @@ impl From<Resealed> for ResealedRowData {
     }
 }
 
-/// The account keys an app holds. Each stays in the `Vec` it came in, which is
-/// wiped when this is dropped.
-struct HeldKeys(Vec<(String, Zeroizing<Vec<u8>>)>);
+/// The account keys a reseal is given. Each stays in the `Vec` it came in,
+/// which is wiped when this is dropped.
+struct ResealKeys(Vec<(String, Zeroizing<Vec<u8>>)>);
 
-impl HeldKeys {
+impl ResealKeys {
     fn read(keys: Vec<AccountKey>) -> Result<Self> {
         // All are taken, and so wiped, before one is refused.
         let keys = keys.into_iter().map(|key| (key.kid, Zeroizing::new(key.k)));
-        let held = HeldKeys(keys.collect());
-        if held.0.iter().any(|(_, key)| key.len() != 32) {
+        let given = ResealKeys(keys.collect());
+        if given.0.iter().any(|(_, key)| key.len() != 32) {
             return Err(refused("bad_key", "an account key is 32 bytes"));
         }
-        for (kid, key) in &held.0 {
-            if held.key_of(kid).is_some_and(|first| first[..] != key[..]) {
+        for (kid, key) in &given.0 {
+            if given.key_of(kid).is_some_and(|first| first[..] != key[..]) {
                 return Err(refused("key_conflict", "one kid names two account keys"));
             }
         }
-        Ok(held)
+        Ok(given)
     }
 
     fn key_of(&self, kid: &str) -> Option<&[u8; 32]> {
-        let (_, key) = self.0.iter().find(|(held, _)| held == kid)?;
+        let (_, key) = self.0.iter().find(|(given, _)| given == kid)?;
         key.as_slice().try_into().ok()
-    }
-
-    /// The key to seal under.
-    fn new_key(&self, kid: &str) -> Result<&[u8; 32]> {
-        let none = || refused("unavailable_kid", "`kid` names none of the account keys");
-        self.key_of(kid).ok_or_else(none)
     }
 }
 
@@ -441,8 +437,10 @@ fn refused(code: &str, detail: &str) -> AtemError {
     }
 }
 
-/// Seals the stored fact `row` again under the account key `kid` names, one of
-/// `keys`: every account key the app holds. `body` is an op of
+/// Seals the stored fact `row` again under the account key `kid` names. `keys`
+/// is that key and each older one that no `on` has retired. Never give a
+/// retired one: a removed device may have forged the row under it, and every
+/// host would trust the row under the new key. `body` is an op of
 /// `POST /api/memory/batch` (`{"ops": […]}`). `repo_keys` are the names of the
 /// directory of repo names (`repo_directory_read` under each of `keys`).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -453,8 +451,7 @@ pub fn fact_reseal(
     row: StoredFactData,
 ) -> Result<ResealedRowData> {
     let repo_keys = Zeroizing::new(repo_keys);
-    let keys = HeldKeys::read(keys)?;
-    let key = keys.new_key(&kid)?;
+    let keys = ResealKeys::read(keys)?;
     let row = FactRow {
         id: &row.id,
         scope: &row.scope.read()?,
@@ -462,11 +459,12 @@ pub fn fact_reseal(
         content_hash: &row.content_hash,
     };
     let key_of = |kid: &str| keys.key_of(kid);
-    Ok(reseal::fact(key_of, &kid, key, &repo_keys, &row)?.into())
+    Ok(reseal::fact(key_of, &kid, &repo_keys, &row)?.into())
 }
 
 /// Seals the stored skill version `row` again, as `fact_reseal`. `body` is an
-/// op of `POST /api/skills/batch`.
+/// op of `POST /api/skills/batch`. When the Station answers it `ok: false`, read
+/// the row again: `Unchanged` means that it was done already.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn skill_reseal(
     keys: Vec<AccountKey>,
@@ -475,8 +473,7 @@ pub fn skill_reseal(
     row: StoredSkillData,
 ) -> Result<ResealedRowData> {
     let repo_keys = Zeroizing::new(repo_keys);
-    let keys = HeldKeys::read(keys)?;
-    let key = keys.new_key(&kid)?;
+    let keys = ResealKeys::read(keys)?;
     let row = SkillRow {
         scope: &row.scope.read()?,
         name: &row.name,
@@ -485,7 +482,7 @@ pub fn skill_reseal(
         content_hash: &row.content_hash,
     };
     let key_of = |kid: &str| keys.key_of(kid);
-    Ok(reseal::skill(key_of, &kid, key, &repo_keys, &row)?.into())
+    Ok(reseal::skill(key_of, &kid, &repo_keys, &row)?.into())
 }
 
 /// Seals the stored vault `row` again, as `fact_reseal`: its summary, and
@@ -500,8 +497,7 @@ pub fn vault_reseal(
     row: StoredVaultData,
 ) -> Result<ResealedRowData> {
     let repo_keys = Zeroizing::new(repo_keys);
-    let keys = HeldKeys::read(keys)?;
-    let key = keys.new_key(&kid)?;
+    let keys = ResealKeys::read(keys)?;
     let entries: Vec<EntryRow> = row
         .entries
         .iter()
@@ -518,5 +514,5 @@ pub fn vault_reseal(
         entries: &entries,
     };
     let key_of = |kid: &str| keys.key_of(kid);
-    Ok(reseal::vault(key_of, &kid, key, &repo_keys, &row)?.into())
+    Ok(reseal::vault(key_of, &kid, &repo_keys, &row)?.into())
 }
