@@ -2,6 +2,7 @@
 //! from this folder (`creds::cmd::listing`), and asking for one that can't be
 //! used here as `atem cred request` does (`creds::cmd::ask`). Both run on a
 //! task of their own, one at a time: the screen never waits for them.
+use atem_client::credentials::request::why_ok;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use futures_util::FutureExt;
 use ratatui::{
@@ -55,7 +56,8 @@ pub struct Page {
     first: usize,
     credentials: Vec<(String, bool)>,
     selected: usize,
-    /// The credential to ask for and the reason as typed so far.
+    /// The credential to ask for and the reason as typed so far: none yet, or
+    /// one a request takes ([`add`]).
     asking: Option<(String, String)>,
     /// The credentials with a request that went out since the page opened.
     asked: Vec<String>,
@@ -88,9 +90,13 @@ impl Page {
         self.asking.is_some()
     }
 
+    /// Adds `text` to the reason as one line: split at every character
+    /// `why_ok` refuses alone (a space is one), the pieces joined with a space.
     pub fn paste(&mut self, text: &str) {
         if let Some((_, why)) = &mut self.asking {
-            why.push_str(text);
+            let pieces = text.split(|c: char| !why_ok(c.encode_utf8(&mut [0; 4])));
+            let pieces: Vec<&str> = pieces.filter(|piece| !piece.is_empty()).collect();
+            add(why, &pieces.join(" "));
         }
     }
 
@@ -100,7 +106,7 @@ impl Page {
         if let Some((reference, mut why)) = self.asking.take() {
             match key.code {
                 KeyCode::Esc => return true,
-                KeyCode::Enter => {
+                KeyCode::Enter if why_ok(&why) => {
                     self.said = Some(format!("{reference}: asking\u{2026}"));
                     self.next = Some(Work::Ask { reference, why });
                     return true;
@@ -108,7 +114,7 @@ impl Page {
                 KeyCode::Backspace => {
                     why.pop();
                 }
-                KeyCode::Char(c) if !ctrl => why.push(c),
+                KeyCode::Char(c) if !ctrl => add(&mut why, c.encode_utf8(&mut [0; 4])),
                 _ => {}
             }
             self.asking = Some((reference, why));
@@ -209,6 +215,17 @@ impl Page {
         let below = height(&lines[..end]).saturating_sub(area.height.into());
         let scroll = below.min(height(&lines[..row]).saturating_sub(2));
         (lines, scroll)
+    }
+}
+
+/// Adds `text` to the reason `why`, up to where a request wouldn't take it.
+fn add(why: &mut String, text: &str) {
+    for c in text.chars() {
+        why.push(c);
+        if !why_ok(why) {
+            why.pop();
+            return;
+        }
     }
 }
 
@@ -351,6 +368,34 @@ mod tests {
         assert!(marked[0].contains("The repo's"), "{marked:?}");
         app.credentials.open();
         assert!(!shows(&mut app, asked));
+    }
+
+    /// The reason is one a request takes, whatever is typed or pasted: a paste
+    /// is one line with no control character, what would make it too long
+    /// isn't added, and Enter sends no blank one.
+    #[test]
+    fn the_reason_is_always_one_a_request_takes() {
+        let _profile = crate::test_profile::temp();
+        let mut app = page(&[], Ok(a_listing()));
+        press(&mut app, KeyCode::Enter);
+        type_in(&mut app, " ");
+        app.credentials.paste("\r\n \u{200b}");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.credentials.typing() && !app.credentials.busy());
+
+        app.credentials.paste("a\r\nb\x1b[2J\r");
+        let why = |app: &App| app.credentials.asking.as_ref().unwrap().1.clone();
+        assert_eq!(why(&app), "a b [2J");
+        let drawn = screen(&mut app, 80, 24).concat();
+        assert!(drawn.contains("a b [2J") && !drawn.contains(char::is_control));
+
+        // 7 bytes, and 3 for each of these.
+        app.credentials.paste(&"\u{8bed}".repeat(90));
+        assert_eq!(why(&app).chars().count(), 7 + 83);
+        type_in(&mut app, "\u{8bed}x");
+        assert!(why(&app).ends_with("\u{8bed}") && why_ok(&why(&app)));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.credentials.next, Some(Work::Ask { .. })));
     }
 
     /// Why a request wasn't made, and why there is no list, in the command's

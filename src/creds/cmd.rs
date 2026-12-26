@@ -721,14 +721,15 @@ pub async fn listing(
     }?;
     let (note, listed) = off_runtime(move || {
         let (list, usable, note) = names_from(&src, &local, &lookup, true)?;
-        let defaults = held_defaults(&local)?;
         let here = Here {
             words: local.words(&lookup.place),
             order: &lookup.order,
             usable: usable.as_ref(),
             denied: &caller.denied,
         };
-        Ok((note, listed(&list, &defaults, word.as_deref(), &here)))
+        let listed = held_defaults(&local)
+            .and_then(|defaults| listed(&list, &defaults, word.as_deref(), &here));
+        Ok((note, listed))
     })
     .await?;
     notes.extend(note);
@@ -1014,11 +1015,13 @@ pub async fn ask(word: String, why: String, notes: &mut Vec<String>) -> Result<S
     let (note, reference) = off_runtime(move || {
         let (list, _, note) = names_from(&src, &local, &lookup, false)?;
         let place = &lookup.place;
-        let reference = asked_as(&list, &held_defaults(&local)?, &word, place, || {
+        let connection = || {
             let of_app_id = |reader: &Reader<'_>| reader.of_app_id(None, &word);
             let found = read_now(&src, &local, place, of_app_id);
             found.ok().map(|found| found.reference)
-        });
+        };
+        let reference = held_defaults(&local)
+            .and_then(|defaults| asked_as(&list, &defaults, &word, place, connection));
         Ok((note, reference))
     })
     .await?;

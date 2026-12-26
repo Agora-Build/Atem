@@ -84,8 +84,15 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let screen = !cli_args.version && cli_args.command.is_none();
     let result = runtime.block_on(run(cli_args));
-    drop(runtime);
+    if screen {
+        // A read of the screen's that still waits for its answer isn't waited
+        // for.
+        runtime.shutdown_background();
+    } else {
+        drop(runtime);
+    }
     // A command with exit codes of its own (`atem cred get`): its message
     // on stderr, then its code, once every handle above is dropped.
     if let Err(error) = &result
