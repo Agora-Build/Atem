@@ -3775,7 +3775,7 @@ final class ConformanceTests: XCTestCase {
         check("framing: rendered prompts byte for byte, tags from their bits (vectors only)") {
             let tag = s(framing["tag"])
             let bits = tagBitsOf(tag)
-            try eq(framingPrompts.count, 9)
+            try eq(framingPrompts.count, 11)
             for p in framingPrompts {
                 let name = s(p["name"])
                 let rendered = try framingRenderForVectors(inputJson: js(p["input"]!), tagBits: bits)
