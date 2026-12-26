@@ -60,10 +60,20 @@ fn enclave() {
     let target = format!("{arch}-apple-macosx11.0");
     let library = out.join("libatem_enclave.a");
     let library = library.to_str().expect("a UTF-8 OUT_DIR");
-    let mut swiftc = vec!["swiftc", "-O", "-parse-as-library", "-static", "-emit-library"];
-    swiftc.extend(["-module-name", "atem_enclave", "-target", &target]);
-    swiftc.extend(["-o", library, ENCLAVE]);
-    xcrun(&swiftc);
+    xcrun(&[
+        "swiftc",
+        "-O",
+        "-parse-as-library",
+        "-static",
+        "-emit-library",
+        "-module-name",
+        "atem_enclave",
+        "-target",
+        &target,
+        "-o",
+        library,
+        ENCLAVE,
+    ]);
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=atem_enclave");
     println!(
@@ -87,5 +97,6 @@ fn xcrun(args: &[&str]) -> String {
         .output()
         .expect("xcrun (Xcode's command line tools) runs");
     assert!(output.status.success(), "xcrun {args:?} failed");
-    String::from_utf8(output.stdout).expect("a UTF-8 path").trim().to_owned()
+    let printed = String::from_utf8(output.stdout).expect("a UTF-8 path");
+    printed.trim().to_owned()
 }

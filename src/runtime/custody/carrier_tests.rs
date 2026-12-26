@@ -137,10 +137,7 @@ impl Rig {
     /// A run of one request: its signed wire.
     fn start(&mut self, unlock_id: &str) -> (RunId, SignedWire) {
         let (wire, request) = self.request(unlock_id);
-        let id = self
-            .carrier
-            .unlocks
-            .start(self.gate.clone(), request);
+        let id = self.carrier.unlocks.start(self.gate.clone(), request);
         (id, wire)
     }
 

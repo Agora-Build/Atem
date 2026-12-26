@@ -157,7 +157,17 @@ fn the_ceremonys_list_is_verified_then_pinned_with_its_host_key() {
     for file in LEFTOVERS {
         std::fs::write(store.path(file), b"old").unwrap();
     }
-    pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc, None).unwrap();
+    pin_at_pairing_locked(
+        &case.pairing,
+        &m,
+        None,
+        HOST,
+        2,
+        &case.host_seed,
+        &case.enc,
+        None,
+    )
+    .unwrap();
     for file in [
         DlFile::Carriage,
         DlFile::Intent,
@@ -315,7 +325,17 @@ fn the_list_may_end_at_the_ceremonys_own_host_enc_key() {
     assert_eq!(listed.key.as_32(), Some(case.enc.enc_pub()));
     assert_eq!(listed.seq, 4);
     store::private_dir(&journal_of(&case.pairing)).unwrap();
-    pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc, None).unwrap();
+    pin_at_pairing_locked(
+        &case.pairing,
+        &m,
+        None,
+        HOST,
+        2,
+        &case.host_seed,
+        &case.enc,
+        None,
+    )
+    .unwrap();
     assert_eq!(kept_key(&case.pairing), Some((2, *case.enc.enc_pub())));
     assert_eq!(recorded(&case.pairing), Some((2, vec![case.enc.enc_kid()])));
     let (host, _) = MembershipHost::open(
@@ -404,8 +424,17 @@ fn a_key_that_cant_be_kept_fails_the_pin() {
                 step: store::Step::TempFsync,
             }))
         });
-        let e = pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc, None)
-            .unwrap_err();
+        let e = pin_at_pairing_locked(
+            &case.pairing,
+            &m,
+            None,
+            HOST,
+            2,
+            &case.host_seed,
+            &case.enc,
+            None,
+        )
+        .unwrap_err();
         assert!(e.contains(file.name()), "{file:?}: {e}");
         assert!(!case.pairing.membership.exists(), "{file:?}: not pinned");
         assert!(!case.pairing.host_enc_key.exists(), "{file:?}");
@@ -523,8 +552,17 @@ fn an_interrupted_pin_fails_closed() {
         }))
     });
     assert!(
-        pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc, None)
-            .is_err()
+        pin_at_pairing_locked(
+            &case.pairing,
+            &m,
+            None,
+            HOST,
+            2,
+            &case.host_seed,
+            &case.enc,
+            None
+        )
+        .is_err()
     );
     let opened = MembershipHost::open(
         &case.pairing,
@@ -800,8 +838,7 @@ fn a_managers_approval_behind_the_held_entries_ends_the_wait() {
     let now = case.log.now.clone();
     let mut host = pin_held(&case, &now);
     let target = case.log.entries[2].hash();
-    case.log
-        .append(MAC, Action::RecoveryApprove { target });
+    case.log.append(MAC, Action::RecoveryApprove { target });
     let carried = strict_of(&case.log.wire()[3..]);
     let mut fences = super::tests::RecFences::default();
     let result = host.apply_carriage(&carried, &hours_later(&now, 1), &mut fences);
@@ -827,8 +864,7 @@ fn a_managers_veto_behind_the_held_entries_leaves_the_host_unusable() {
     let now = case.log.now.clone();
     let mut host = pin_held(&case, &now);
     let target = case.log.entries[2].hash();
-    case.log
-        .append(MAC, Action::RecoveryVeto { target });
+    case.log.append(MAC, Action::RecoveryVeto { target });
     let carried = strict_of(&case.log.wire()[3..]);
     let mut fences = super::tests::RecFences::default();
     let result = host.apply_carriage(&carried, &now, &mut fences);
@@ -1023,9 +1059,7 @@ fn a_recovery_cancelled_by_a_kit_replacement_is_said_so() {
         recovery_key: atem_client::KeyProvider::public_key(&keys, &kit2).unwrap(),
         kit: atem_client::membership::KitMode::Current,
     };
-    let body = host
-        .membership()
-        .draft(MAC, now.wall_ms, &action);
+    let body = host.membership().draft(MAC, now.wall_ms, &action);
     let entry = atem_client::membership::sign_entry_cosigned(
         &case.log.keys,
         &super::r9log::auth(super::r9log::MAC),

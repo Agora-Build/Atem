@@ -1458,13 +1458,7 @@ async fn cred_unlock_custody<U: OpUi>(
 /// The answer of an unlock: `what`, and for whom the agent's keys are `open`
 /// when that isn't the whole host, which another unlock's grant may have
 /// opened meanwhile.
-fn print_open<U: OpUi>(
-    ui: &U,
-    what: &str,
-    by: &AskedBy,
-    open: Option<&Opening>,
-    detail: &str,
-) {
+fn print_open<U: OpUi>(ui: &U, what: &str, by: &AskedBy, open: Option<&Opening>, detail: &str) {
     let only = session_of(by).filter(|_| !open.is_some_and(|open| open.serves(None)));
     let Some(session) = only else {
         return ui.print(PrintLevel::Info, &format!("{what} ({detail})."));

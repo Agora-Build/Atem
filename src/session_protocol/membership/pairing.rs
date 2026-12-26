@@ -183,7 +183,9 @@ pub fn verify_pairing_log(
         other => format!("the device list can't be pinned ({})", other.as_str()),
     })?;
     ends_at_this_ceremony(&m, inputs)?;
-    let listed = m.host(inputs.host_id).and_then(|host| host.machine.as_ref());
+    let listed = m
+        .host(inputs.host_id)
+        .and_then(|host| host.machine.as_ref());
     if listed != Some(inputs.machine) {
         return Err(
             "the device list's add_host for this host doesn't carry the machine this ceremony revealed"
