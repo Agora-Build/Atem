@@ -848,9 +848,11 @@ pub(super) fn astation_read(store: &Store, id: &str, now: u64) -> Result<Option<
 /// expiry end, `expired`.
 pub(super) fn expire_astation(db: &rusqlite::Connection, now: u64) -> Result<()> {
     db.execute(
-        "UPDATE outbox_hosts SET status='cancelled',reason=?2,at_ms=?1
-        WHERE host='' AND status='sent' AND id IN (SELECT id FROM outbox
-        WHERE publishing=0 AND json_extract(record,'$.expires_at')<=?1)",
+        "UPDATE outbox_hosts INDEXED BY outbox_hosts_status
+        SET status='cancelled',reason=?2,at_ms=?1
+        WHERE status='sent' AND host='' AND EXISTS(SELECT 1 FROM outbox o
+        WHERE o.id=outbox_hosts.id AND o.publishing=0
+        AND json_extract(o.record,'$.expires_at')<=?1)",
         params![now, Reason::Expired.as_text()],
     )?;
     Ok(())

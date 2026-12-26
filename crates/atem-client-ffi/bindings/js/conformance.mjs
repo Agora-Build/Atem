@@ -3039,9 +3039,9 @@ check("host work: rollback refusals", () => {
 // its eight statuses and their reasons, an item's status and an activity
 // entry as an app reads them, addresses, a channel request's target, and
 // the eight requests (work_resume, work_done, work_cancel, work_query,
-// message_query, work_interrupt and activity_list) with their results and
-// activity_changed. No host serves them yet. A refused value is
-// `malformed` with the core's reason (the vectors' `why`) as its detail.
+// message_publish, message_query, work_interrupt and activity_list) with
+// their results and activity_changed. A refused value is `malformed` with
+// the core's reason (the vectors' `why`) as its detail.
 const items = loadWork("items-v1");
 const refusedFor = (f, why, what) => {
   try {

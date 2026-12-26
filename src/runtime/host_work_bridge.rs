@@ -5285,7 +5285,7 @@ provider = "claude"
             assert!(!rig.bridge.work.error, "hosting goes on");
             for id in [&waiting, &queued] {
                 let state = rig.bridge.work.store.as_ref().unwrap().db.query_row(
-                    "SELECT status,reason,n,at_ms FROM work WHERE id=?1",
+                    "SELECT kind,status,reason,n,at_ms FROM work WHERE id=?1",
                     [id],
                     |r| host_work::State::read(r, 0),
                 );
