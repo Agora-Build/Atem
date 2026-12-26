@@ -322,8 +322,9 @@ fn the_menu_launches_and_attaches_through_the_runtime() {
         &[("CODEX_CLI_BIN", agent.to_str().unwrap())],
     );
     menu.shows("Launch Codex");
-    // Claude, Codex: the second entry launches Codex in the runtime.
-    menu.send(b"\x1b[B\r");
+    // Credentials, Claude, Codex: the third entry launches Codex in the
+    // runtime.
+    menu.send(b"\x1b[B\x1b[B\r");
     menu.shows("MENU_READY");
     menu.shows("Atem | Codex | Local");
     menu.send(b"hi\r");
