@@ -4650,7 +4650,7 @@ mod tests {
         let dump = format!("{:?}", s.history(None, 10, usize::MAX));
         assert!(!dump.contains("abcdef1234567890"), "{dump}");
         assert!(dump.contains("[redacted]"));
-        assert_eq!(redact("vault get dialf/openai"), "vault get dialf/openai");
+        assert_eq!(redact("cred get OpenAI:dialf"), "cred get OpenAI:dialf");
     }
 
     fn restart(source: &str, same_log: bool) -> AgentEvent {

@@ -7,7 +7,7 @@ list of the account's devices.
 
 This document says why, and what each side keeps. The exact rules and formats
 are the r9 appendix of
-[protocol/atem-session-v1.md](protocol/atem-session-v1.md) (R9.1 to R9.13) and,
+[protocol/atem-session-v1.md](protocol/atem-session-v1.md) (R9.1 to R9.17) and,
 for the list's actions and projects, [projects.md](projects.md). Diagrams:
 [account-trust-diagrams.html](account-trust-diagrams.html) (open it in a
 browser, for example with `atem serv files`).

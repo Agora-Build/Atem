@@ -25,9 +25,9 @@ the r9 test keys (r9-vectors-keys.json: secret = SHA-256(enc(["atem-r9-test-
 key", label]))), log L's entry hashes and its managers' RFC 6979 signatures
 (r9-vectors-membership-log.json), a push hint's host signature and seal
 (r9-vectors-push-hint.json: the same JSON signed object, host key and HPKE
-suite a custody object uses), and step 2a's unlock request signature and
-fixed unlock grant (src/memory/kat_tests.rs, e2e-encryption.md "Test vectors
-(step 2a)"). So its primitives are the ones the shared core uses, and a
+suite a custody object uses), an unlock request's signature (e2e-encryption.md
+"Test vectors (step 2a)") and a fixed seal of a storage key, both also in
+src/memory/kat_tests.rs. So its primitives are the ones the shared core uses, and a
 mismatch there is a format question, not a primitive one.
 
 Every expectation is derived, not hand-typed: a device-list replay written

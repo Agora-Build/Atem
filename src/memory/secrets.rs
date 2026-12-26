@@ -1,5 +1,5 @@
-//! Detects credential VALUES, never names: `dialf/openai` or
-//! `atem vault get dialf/openai` pass, a pasted `sk-…` key does not.
+//! Detects credential VALUES, never names: `OpenAI:dialf` or
+//! `atem cred get OpenAI:dialf` pass, a pasted `sk-…` key does not.
 //! Fail-closed: input that can't be checked counts as a finding.
 use std::collections::HashMap;
 
@@ -233,9 +233,9 @@ mod tests {
     }
 
     #[test]
-    fn vault_references_pass() {
+    fn credential_names_pass() {
         assert!(find_secrets(
-            "DialF's OpenAI key is the vault credential dialf/openai; fetch with `atem vault get dialf/openai`"
+            "DialF's OpenAI key is the credential OpenAI:dialf; fetch with `atem cred get OpenAI:dialf`"
         ).is_empty());
     }
 
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(redact_secrets("key is sk-proj-abcdef1234567890ABCDEF ok"), "key is [redacted] ok");
         assert_eq!(redact_secrets("a AKIAIOSFODNN7EXAMPLE\nb xoxb-1234567890-abcdefghij"), "a [redacted]\nb [redacted]");
         assert_eq!(redact_secrets("https://alice:hunter2pass@example.com/x"), "https://alice:[redacted]@example.com/x");
-        assert_eq!(redact_secrets("run `atem vault get dialf/openai`"), "run `atem vault get dialf/openai`");
+        assert_eq!(redact_secrets("run `atem cred get OpenAI:dialf`"), "run `atem cred get OpenAI:dialf`");
         let url = format!("https://hooks.slack.com/services/{}/{}/{}", "T00000000", "B00000000", "X".repeat(24));
         assert!(!redact_secrets(&url).contains("XXXX"));
         let seg = redact_secrets("https://example.com/cb/Q4mTLy5h9qtD46vrdMgotPH9WrZxDsLxThPD9vtlf+o");

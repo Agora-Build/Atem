@@ -2726,7 +2726,7 @@ fn carried_line(rig: &Rig) -> String {
 }
 
 /// VII.A test 21 (design I.5.5 "A task with a live attempt", I.5.6;
-/// host-work-v1 §11.1, "The effects on tasks, as built in step 4"): the
+/// host-work-v1 §11.1, "The effects on tasks"): the
 /// service's attempt waits `accepted` behind the Mac's turn; host-work's
 /// scheduling is held, and the Mac's turn ends, so the session host starts
 /// the attempt (its start check passes): `executing`, its turn running,

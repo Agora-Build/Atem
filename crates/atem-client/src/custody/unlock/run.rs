@@ -52,9 +52,10 @@
 //!
 //! **`revoked`** (plan ruling O16): the owner's "Deny and revoke" is
 //! `owner_denied` with `revoked`; [`Ended::OwnerDenied`] keeps it with the
-//! custodian that sent it, so the host records a hint naming that device
-//! (shown in `atem status`). Only the Astation-link path keeps today's
-//! `revoked` recording, which blocks a new verification. Beside an automatic
+//! custodian that sent it, so the host can name it in the command's error.
+//! It isn't recorded (that custodian's `remove_host` entry is the
+//! revocation); only a `revoked` over the Astation link is, and it blocks a
+//! new verification. Beside an automatic
 //! refusal `revoked` means nothing and is dropped (Atem's reading, for
 //! Astation's agreement: "Deny and revoke" is the owner's).
 use super::check::{DeniedCode, HeldKid};

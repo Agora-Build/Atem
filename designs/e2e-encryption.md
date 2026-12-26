@@ -113,7 +113,7 @@ holding `K` never opens a credential.
 | Scope key | 256-bit random, one per credential scope, short id `kid` (8 lowercase hex) | Encrypts the rows of one scope: `global`, a host, a project or a repo | The custodian manager's keystore; granted devices, sealed |
 | Index key | 256-bit random, short id `index_kid` (8 lowercase hex) | HMACs credential names and scopes, so the relay can look up rows without learning names | The custodian manager's keystore; every verified device, sealed |
 | Signing key | P-256, Secure Enclave: a manager's device-list `auth_key` | Signs the device certificate (with its generation, `sign_gen`), `K`'s states and grants, unlock grants and every credential statement. All but the certificate name their `signer` and are verified with that manager's device-list `auth_key`, which must hold `manage` at the host's committed head | Astation only; atems pin the public half |
-| Astation encryption key | X25519 | Covered by the safety code. Nothing is sealed to it | Astation Keychain, sealed by the Secure Enclave |
+| Astation encryption key | X25519 | Covered by the safety code. The manager's device-list `enc_key` is the same key: custody copies, reports and push hints are sealed to it as the committed list gives it, never to the ceremony's copy | Astation Keychain, sealed by the Secure Enclave |
 | Device key | X25519, generated on the device | Opens keys sealed to this device | The device only, inside `device_keys.sealed` |
 | Device signing key | Ed25519, generated on the device | For this device's memory, skill and vault writes (**not implemented**, build step 3). It signs nothing else | The device only, inside `device_keys.sealed`; public half certified by Astation |
 | Unlock-auth key | Ed25519, generated on the device | Signs unlock requests while the device key is still locked | The device, **unsealed** on disk (0600); public half pinned by Astation |
@@ -629,8 +629,8 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   fresh storage key (never the kid of the sealed file it overwrites, nor one
   custody records), except while a custody completion is unfinished or the
   host is locked by hand. So an agent that stops before the first rotation
-  completes (a reboot, a crash, `atem cred lock`, which is always allowed)
-  loses nothing. `atem status` flags an unlocked agent whose storage key the
+  completes (a reboot, a crash) loses nothing. `atem cred lock` is allowed
+  then too, but only a new pairing opens the host again. `atem status` flags an unlocked agent whose storage key the
   custodians don't hold yet ("storage key not yet held by custodians").
 - **The custodians' rotation** keeps its state in `cred/state.json`'s
   `custody` object (the write log, the running rotation, who holds the
@@ -709,8 +709,10 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
 
 Any custodian answers an unlock request ("Unlock custody (#234)"). "Deny and
 revoke" from one of N custodians denies that request only, and its unsigned
-`revoked: true` is a hint the host records. Revoking the host is a
-`remove_host` entry, which every custodian and the Station act on.
+`revoked: true` is only a hint: the host records one that came over the
+Astation link, and names an r9 custodian's in the command's error ("Unlock
+requests: the carrier"). Revoking the host is a `remove_host` entry, which
+every custodian and the Station act on.
 
 The unlock request is signed by the unlock-auth key and bound to its reply:
 
@@ -1317,7 +1319,8 @@ committed head at once; the first valid grant wins.
   is recorded in `cred/state.json` before the run judges the denial, whatever
   its code: `atem status` shows it, and `atem pair` refuses until `atem
   unpair`. An r9 custodian's "Deny and revoke" is named in the command's error
-  only (its `remove_host` entry is the revocation).
+  only and isn't recorded: its `remove_host` entry is the revocation (Atem's
+  reading, for Astation's agreement).
 
   The agent is bound to the pairing as the command started (a grant after
   `atem unpair` is dropped), not to a link. With no custodian at the committed
@@ -1542,8 +1545,9 @@ decides who receives them and whose grants count. Its caller, the runtime,
 doesn't.
 - It reads `pairing/membership.json` only, never `membership.carriage` or
   `membership.intent`.
-- It reads the list with the shared core's strict reader, from the genesis
-  `membership.json` carries ("The list", below).
+- It verifies the list from the genesis pinned at the verification (the pin
+  wrote it into `membership.json`), with the shared core's strict reader ("The
+  list", below).
 - When the list is frozen, held, faulted, or stopped at a deferred entry,
   the agent accepts grants by the last committed head. It writes no new
   copies until the list is reconciled.
@@ -3025,18 +3029,16 @@ budget, and so does the rest of the pass; one row it refuses alone fails the
 pass naming it (`memory row <id>`, `skill <name> version <n>`).
 
 A vault is rewritten in calls of at most 768 KiB of JSON (`POST
-/api/vault/{id}/encryption`; under the 1 MiB the Station's proxy takes on the
-route today, 16 MiB after Astation #402), its entry versions in history order
-and one larger than that alone; the vault is opened and sealed whole in
+/api/vault/{id}/encryption`; the Station takes 16 MiB), its entry versions in
+history order and one larger than that alone; the vault is opened and sealed whole in
 batches, not per call. A call (Astation's semantics, #120
 7964147663) re-seals exactly the versions it lists, in one
 transaction, and keeps every other version as it is; a version the relay
 doesn't have refuses the whole call (`404`), changing nothing. Every call
-carries the vault's sealed summary, which keeps it: before #402 a call without
-one blanks it, after it a summary present replaces it and an absent one keeps
-it. A summary another device sets between two calls of a vault is put back to
-the pass's snapshot (taken at the pass's start); once #402 is live only a
-vault's first call needs it. The calls go in order, so a pass that fails at
+carries the vault's sealed summary, which replaces the stored one (a call
+without one keeps it), so a summary another device sets between two calls of a
+vault is put back to the pass's snapshot (taken at the pass's start). The
+calls go in order, so a pass that fails at
 one leaves the calls before it re-sealed and sends nothing more of that vault;
 the next pass leaves out what is already under the counting kid and goes on
 from there. A call the relay refuses as too large (`413`) ends only its vault:

@@ -3104,7 +3104,7 @@ fn resume_host_work(rig: &Rig) {
 }
 
 /// VII.A test 3, its first half (design I.3.3 "Revocation", I.5.5 steps 1
-/// and 2; host-work-v1 §11.1, "The effects on tasks, as built in step 4"):
+/// and 2; host-work-v1 §11.1, "The effects on tasks"):
 /// the Station revokes the covered service without `interrupt_running`
 /// while its task's turn runs, a second of its tasks and the phone's task
 /// queued behind it. The service's queued task is cancelled (`sender
