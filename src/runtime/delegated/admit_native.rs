@@ -487,7 +487,8 @@ impl HostBridge {
         // The record it becomes, its admission with the object it came in.
         let admission = Admission::for_native(&at.list, &row.device_id, provenance(row))
             .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?;
-        let record = self.new_work_record(&a, admission, digest, &task);
+        let mut record = self.new_work_record(&a, admission, digest, &task);
+        record.created_at = row.created_at;
         // 4. The target.
         if self.project_unread(&record, cx.sessions) {
             return Ok(Decision::Waits);
@@ -560,6 +561,7 @@ impl HostBridge {
             .ok_or_else(|| anyhow::anyhow!("no native member {}", row.device_id))?;
         let mut record = self.new_work_record(a, admission, digest, &task);
         (record.agent, record.project, record.named) = (None, String::new(), None);
+        record.created_at = row.created_at;
         record.state.set(reason);
         Ok(record)
     }

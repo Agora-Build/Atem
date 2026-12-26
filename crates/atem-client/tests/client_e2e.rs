@@ -4714,6 +4714,33 @@ mod item_ops {
         );
     }
 
+    /// An answer and a change are known by their op as it decodes, however
+    /// the host's JSON writes it.
+    #[test]
+    fn an_op_written_with_escapes_is_the_op() {
+        let escaped: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            honest(data, gen_, channel)
+                .iter()
+                .map(|m| {
+                    let text = m.to_string();
+                    let text = text.replace("\"host_work_result\"", r#""host\u005fwork_result""#);
+                    json!(text.replace("\"activity_changed\"", r#""activity\u005fchanged""#))
+                })
+                .collect()
+        };
+        let world = World::new(&L);
+        serve(&world, escaped);
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_activity_list(None, 0, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            family(e, "activity_changed").is_some()
+        });
+        assert!(family(&events, "host_work_result").is_some());
+    }
+
     /// Before a list was answered on the attachment no `activity_changed`
     /// is read: it is a message the client doesn't know. After one, a
     /// change that doesn't read fails the record with why.

@@ -238,7 +238,11 @@ impl WorkspaceDb {
         let db = Connection::open(&path)?;
         db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
         db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch(TABLES)?;
+        // In one commit: a job that opens the new file meanwhile waits for
+        // one, not for one per table.
+        let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+        tx.execute_batch(TABLES)?;
+        tx.commit()?;
         std::fs::File::open(state)?.sync_all()?;
         Ok(WorkspaceDb {
             db,

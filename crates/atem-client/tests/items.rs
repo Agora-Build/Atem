@@ -2555,8 +2555,7 @@ fn an_activity_entry_reads_as_it_was_built() {
     assert_eq!(first.n(), 4);
     assert_eq!((first.created_at(), first.changed_at()), (AT, AT + 1_000));
 
-    // What the file can't hold (a number beyond 2^53-1) and what only a
-    // builder is asked: a reason outside the table.
+    // What the file can't hold: a number beyond 2^53-1.
     let large = 1u64 << 53;
     for (key, why) in [
         ("seq", "seq"),
@@ -2584,11 +2583,6 @@ fn an_activity_entry_reads_as_it_was_built() {
         .err()
     };
     let host = || to_host("host-a", &[SES_A]);
-    let unknown = Reason::Unknown { text: s("later") };
-    assert_eq!(
-        build(Kind::Task, host(), Status::Delivered, Some(unknown), 1),
-        Some("reason")
-    );
     assert_eq!(
         build(Kind::Task, EntryTo::Astation, Status::Delivered, None, 1),
         Some("to")

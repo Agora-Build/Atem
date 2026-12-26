@@ -967,6 +967,9 @@ impl R9Host {
                 atem_client::session::host_work::WORK_FEATURE.to_owned(),
                 atem_client::session::host_work::REPLY_FEATURE.to_owned(),
                 atem_client::session::items::MESSAGES_FEATURE.to_owned(),
+                // For a native member holding `manage`, asked on each request
+                // (designs/messages-and-tasks.md §12).
+                atem_client::session::items::ACTIVITY_FEATURE.to_owned(),
                 atem_client::session::attachments::FEATURE.to_owned(),
                 // `host_launch`'s required `workspace`
                 // (designs/agent-workspaces.md §4): a client sends a launch
@@ -1079,6 +1082,22 @@ impl R9Host {
             Err(e) => error(e.code, Some(request.id()), e.detail.as_deref()).to_bytes(),
         };
         self.seal_to(attachment, &bytes, now);
+    }
+
+    /// `activity_changed` on `attachment` (designs/messages-and-tasks.md
+    /// §12): what the runtime sends there after an answered `activity_list`.
+    /// Nothing when the attachment is gone.
+    pub fn activity_changed(
+        &mut self,
+        attachment: &str,
+        entry: atem_client::session::items::Entry,
+        now: u64,
+    ) {
+        let changed = atem_client::session::items::ActivityChanged {
+            id: new_id(),
+            entry,
+        };
+        self.seal_to(attachment, changed.to_json().to_string().as_bytes(), now);
     }
 
     /// An engine with these bounds; revoked grants are journaled in
@@ -2568,6 +2587,7 @@ impl R9Host {
                         | "work_interrupt"
                         | "work_resume"
                         | "work_done"
+                        | "activity_list"
                         | "attachment_put"
                         | "workspace_list"
                         | "workspace_browse"

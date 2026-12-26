@@ -324,8 +324,9 @@ impl HostBridge {
         let digest = hw::digest(&serde_json::to_vec(&(&reply.result_id, &reply.digest))?);
         let record = self.new_work_record(&Sender::Local, admission, digest, &task);
         let tx = store.immediate()?;
-        store.enqueue(&record)?;
+        // Named first: the task is known for a delivery as it is inserted.
         results_back::delivered(&tx, d, &task.task_id)?;
+        store.enqueue(&record)?;
         Ok(tx.commit()?)
     }
 }

@@ -1990,6 +1990,138 @@ fn a_device_publishes_a_message_and_reads_the_one_to_astation() {
     assert_eq!(item["from_session"], launch["session_id"], "{read}");
 }
 
+/// Answers `dev`'s `activity_list` after `after`, sent as the shared core
+/// sends it.
+fn activity(dev: &mut Dev, r: &mut Router, after: u64) -> Value {
+    let (id, frame) = dev.a.send_activity_list(None, after, client_ms()).unwrap();
+    r.frame(&dev.handle, &frame);
+    dev.wait(r, |v| v["re"] == id.as_str())
+}
+
+/// The next `activity_changed` on `dev`'s channel that says the item `id` is
+/// `status`; the ones before it were read too.
+fn changed(dev: &mut Dev, r: &mut Router, id: &str, status: &str) -> Value {
+    let mut last = 0;
+    loop {
+        let message = dev.wait(r, |v| v["op"] == "activity_changed");
+        let entry = message["entry"].clone();
+        assert!(entry["seq"].as_u64().unwrap() > last, "in order: {entry}");
+        last = entry["seq"].as_u64().unwrap();
+        if entry["id"] == id && entry["status"] == status {
+            return entry;
+        }
+    }
+}
+
+/// The activity list on real channels (designs/messages-and-tasks.md §12;
+/// feature `host.activity`): a device holding `manage` reads it and is told
+/// each later change; one without it, or a service, is `forbidden` and told
+/// nothing. A message to the people in Astation is found by its entry and
+/// read with its id. `atem message list` shows the same items, and a restart
+/// keeps the numbers.
+#[test]
+fn a_manager_reads_the_activity_list_and_is_told_what_changes() {
+    let mut rig = Rig::new("claude");
+    let mut r = Router::new(&rig.astation);
+    let mut mac = Dev::new(&mut r, &rig.log, MAC, false);
+    let mut phone = Dev::new(&mut r, &rig.log, "unapproved", false);
+    for dev in [&mac, &phone] {
+        let features = &dev.a.welcome().features;
+        assert!(features.iter().any(|f| f == "host.activity"));
+    }
+    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
+    for dev in [&mut phone, &mut service] {
+        let refused = activity(dev, &mut r, 0);
+        assert_eq!(refused["code"], "forbidden", "{refused}");
+    }
+    let empty = activity(&mut mac, &mut r, 0);
+    assert_eq!(
+        empty["result"],
+        json!({"kind":"activity","entries":[],"next":0,"more":false}),
+        "{empty}"
+    );
+    let rid = uuid();
+    mac.launch(&mut r, &rid, &rig.sandbox.home);
+    let launch = mac.launched(&mut r, &rid);
+    let sid = launch["session_id"].as_str().unwrap();
+    let task = task(&launch, "Tell the people when it is done");
+    let id = task["task_id"].as_str().unwrap();
+    enqueue(&mut phone, &mut r, &task);
+    let working = changed(&mut mac, &mut r, id, "working");
+    assert_eq!(
+        (&working["from"], &working["to"]),
+        (
+            &json!({"sender":"member:unapproved"}),
+            &json!({"host_id":HOST,"sessions":[sid]})
+        ),
+        "{working}"
+    );
+    let told = ["message", "send", "--to", "astation", "The build is green"];
+    let run = agent_run(&rig.fake, 1, &told);
+    assert_eq!(run["code"], 0, "{run}");
+    let message = run["stdout"].as_str().unwrap().trim();
+    let sent = changed(&mut mac, &mut r, message, "sent");
+    assert_eq!(
+        (&sent["from"], &sent["to"], &sent["n"]),
+        (
+            &json!({"sender":format!("host:{HOST}"),"session":sid}),
+            &json!({"astation":true}),
+            &json!(0)
+        ),
+        "{sent}"
+    );
+    let read = mac.request(
+        &mut r,
+        json!({"op":"message_query","host":host(),"message_id":message}),
+    );
+    let item = &read["result"]["item"];
+    assert_eq!(item["text"], "The build is green", "{read}");
+    changed(&mut mac, &mut r, message, "consumed");
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    let completed = changed(&mut mac, &mut r, id, "completed");
+    let page = activity(&mut mac, &mut r, 0)["result"].clone();
+    let entries = page["entries"].as_array().unwrap();
+    let items: Vec<&Value> = entries.iter().map(|e| &e["id"]).collect();
+    assert_eq!(items, [message, id], "by their latest changes: {page}");
+    assert_eq!(entries[1], completed);
+    assert_eq!(page["next"], completed["seq"], "{page}");
+    assert!(
+        phone
+            .gather(&mut r, Duration::from_millis(300))
+            .iter()
+            .all(|v| v["op"] != "activity_changed"),
+        "the phone is told nothing"
+    );
+    // On the machine: the host's from its terminal, the session's in it.
+    let listed = format!(
+        "{message}  message sent\n  astation: consumed\n\
+        {id}  task received\n  host {HOST}: completed\n    {sid}\n"
+    );
+    let (out, err, ok) = rig.sandbox.atem(&["message", "list"]);
+    assert!(ok && out == listed, "{out}{err}");
+    let run = agent_run(&rig.fake, 2, &["message", "list"]);
+    assert_eq!(run["stdout"], listed, "{run}");
+
+    rig.restart();
+    let mut r = Router::new(&rig.astation);
+    let mut mac = Dev::new(&mut r, &rig.log, MAC, false);
+    let next = page["next"].as_u64().unwrap();
+    assert_eq!(activity(&mut mac, &mut r, 0)["result"], page);
+    let read_on = activity(&mut mac, &mut r, next);
+    assert_eq!(
+        read_on["result"],
+        json!({"kind":"activity","entries":[],"next":next,"more":false})
+    );
+    let beyond = activity(&mut mac, &mut r, next + 1);
+    assert_eq!(beyond["code"], "stale_target", "{beyond}");
+    let (told, err, ok) = rig
+        .sandbox
+        .atem(&["message", "send", "--to", "astation", "Back again"]);
+    assert!(ok, "{err}");
+    let sent = changed(&mut mac, &mut r, told.trim(), "sent");
+    assert_eq!(sent["seq"], next + 1, "{sent}");
+}
+
 /// The sender of a task reads the reply its agent submitted with
 /// `reply_query` (feature `host.reply`), with the authority `work_query`
 /// needs, and so does the owner; reading it changes nothing. The reply is the

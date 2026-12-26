@@ -191,9 +191,9 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
 `atem message send --to astation "…"` makes a message that stays on the
 sending host: Sent when recorded (`n` 0), Consumed when a member device
 holding `manage` first reads it: that read's answer already says Consumed,
-`n` 1. The device finds it in the activity list (section 12) and reads it
-with `message_query`, whose `item` then also carries `text`, `context` and
-`from_session`.
+`n` 1. The device finds it in the activity list (section 12), an entry whose
+`to` is `{"astation": true}`, and reads it by its `id` with `message_query`,
+whose `item` then also carries `text`, `context` and `from_session`.
 
 **The hint.** When the message is recorded, the host sends one sealed push
 hint of kind `astation_message` to each native member holding `manage` at
@@ -410,24 +410,29 @@ the whole picture of an item. Station keeps nothing.
   last entry read, 0 at first; `project_id` limits it to one project.
 - Answer: `{"kind":"activity","entries":[…],"next":<seq>,"more":true|false}`,
   at most 64 entries in ascending `seq`; `next` is the next page's cursor.
+  Until a page comes with `more` false, the cursor is the last page's `next`,
+  never the `seq` of an `activity_changed`, which passes the pages not read.
 
 | Entry field | Rule |
 |---|---|
 | `seq` | The host's own sequence, 1, 2, …: each change of any entry takes the next number, and an entry carries that of its latest change, so a changed item shows again after the cursor |
 | `id`, `kind` | The item's |
-| `project_id` | Absent for an item with no project |
+| `project_id` | The project the item is sent under, or, for one sent to a session itself or to `astation`, the project of its session as the host takes it. Absent for an item with no project, and for one whose session's project can't be told then: it is in the host's whole list only |
 | `from` | `{sender, session?}`: the sender as a principal (`host:<host_id>`, `member:<device_id>`, `service:<id>`, `browser:<grant_id>`), and the sending session's id when a session sent it |
 | `to` | `{host_id, sessions?}`: the target host and, on that host, the agents the item reached; or `{"astation": true}` |
 | `status`, `reason`, `n` | The newest this host has; `n` is 0 before the target's first receipt (Sent, Relayed, or a Cancelled this host recorded itself) |
 | `created_at`, `changed_at` | The item's created time and the time of its latest change on this host, in ms |
 
 - An entry holds no text, context or answer. An item sent to several hosts
-  is one entry for each.
+  is one entry for each; a message's agents are in its entry's `to`, and
+  have none of their own.
 - **While attached:** after an `activity_list`, the host sends that channel
   `activity_changed {entry}` for every later change the request's
   `project_id` admits. It is a `session` message
   `{"v":1,"op":"activity_changed","id":<UUID v4>,"entry":{…}}`. The
-  channel's latest answered `activity_list` decides which changes follow. A
+  channel's latest answered `activity_list` decides which changes follow. An
+  entry that changed several times in one pass of the host comes once, as it
+  is. Nothing follows once the device no longer holds `manage`. A
   device that attaches again reads on from its cursor; an `after` beyond the
   host's last `seq` is `stale_target` (read from 0).
 - A finished item (Completed, Cancelled, a Consumed message) stays listed
@@ -456,7 +461,7 @@ member device, a service or a browser grant.
 | Command | What it does |
 |---|---|
 | `atem message send [--task] --to ADDRESS TEXT` | Sends a message, or with `--task` a task. `--to astation` writes to the people in Astation |
-| `atem message list` | The items this session sent and received, with their status; from the owner's terminal, the host's |
+| `atem message list` | The activity list (section 12), the latest change last: the items this session sent and received; from the owner's terminal, the host's |
 | `atem message status ID` | One item's status and reason on each target host, and a task's answer |
 | `atem message reply ID` | From the agent that got the item: a task's answer, or a message back |
 | `atem message cancel ID` | Cancels an item |

@@ -109,7 +109,8 @@ pub struct InboxRow {
     pub mail: Option<Mail>,
     /// The digest of those bytes: a request's.
     pub digest: String,
-    /// Its object's expiry and `signed_at_head.seq`.
+    /// Its object's created time, its expiry and `signed_at_head.seq`.
+    pub created_at: u64,
     pub expires_at: u64,
     pub signed_seq: u64,
     /// Held (ruling R47): one that couldn't be decided yet (a stop waits for
@@ -122,7 +123,8 @@ pub struct InboxRow {
 pub fn inbox(db: &Connection, limit: usize) -> Result<Vec<InboxRow>> {
     let mut q = db.prepare(
         "SELECT n, sender_host, object_id, plain, coalesce(expires_at, 0),
-            coalesce(signed_seq, 0), held, object_hash FROM mailbox_inbox ORDER BY n LIMIT ?1",
+            coalesce(signed_seq, 0), held, object_hash, coalesce(created_at, 0)
+        FROM mailbox_inbox ORDER BY n LIMIT ?1",
     )?;
     let rows = q.query_map([limit as i64], |r| {
         let bytes: Vec<u8> = r.get(3)?;
@@ -136,6 +138,7 @@ pub fn inbox(db: &Connection, limit: usize) -> Result<Vec<InboxRow>> {
             signed_seq: r.get(5)?,
             held: r.get(6)?,
             object_hash: r.get(7)?,
+            created_at: r.get(8)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

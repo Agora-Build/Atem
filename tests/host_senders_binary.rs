@@ -770,8 +770,14 @@ fn a_message_reaches_the_other_host_and_its_reply_comes_back() {
     assert!(!input(&pair.a).contains("HS_NOTE"), "its own message");
     let list = pair.a.agent(2, &["message", "list"]);
     let shown = list["stdout"].as_str().unwrap();
-    assert!(shown.contains("  message received\n"), "{list}");
-    assert!(shown.contains(&format!("\n  reply to {id}\n")), "{list}");
+    let received = shown
+        .lines()
+        .find_map(|l| l.strip_suffix("  message received"));
+    let status = pair
+        .a
+        .agent(3, &["message", "status", received.expect("the reply")]);
+    let shown = status["stdout"].as_str().unwrap();
+    assert!(shown.contains(&format!("\n  reply to {id}\n")), "{status}");
     for host in [&pair.a, &pair.b] {
         std::fs::write(host.fake_dir().join("complete"), "").unwrap();
     }

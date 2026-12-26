@@ -298,7 +298,7 @@ pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mailbox_inbox (
         n INTEGER PRIMARY KEY, sender_host TEXT NOT NULL, object_id TEXT NOT NULL,
         kind TEXT NOT NULL, plain BLOB NOT NULL, object_hash TEXT NOT NULL,
-        at_ms INTEGER NOT NULL, expires_at INTEGER, signed_seq INTEGER,
+        at_ms INTEGER NOT NULL, created_at INTEGER, expires_at INTEGER, signed_seq INTEGER,
         held INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS mailbox_refused (
         n INTEGER PRIMARY KEY, evidence TEXT NOT NULL UNIQUE, reason TEXT NOT NULL,
@@ -1182,6 +1182,7 @@ fn record(
         id: &body.sender.host_id,
         object_id: &body.id,
         sealed_hash: &body.sealed_hash,
+        created_at: body.created_at,
         expires_at: body.expires_at,
     };
     Ok(Some(match verdict {
@@ -1264,11 +1265,12 @@ fn record(
 
 /// A sender's verified copy, as its claim and rows record it: the sender
 /// (a host sender's `host_id`, or a native's `device_id`), the object's
-/// `id`, its `sealed_hash` and expiry.
+/// `id`, its `sealed_hash`, its created time and its expiry.
 pub(super) struct Sender<'a> {
     pub(super) id: &'a str,
     pub(super) object_id: &'a str,
     pub(super) sealed_hash: &'a Hash32,
+    pub(super) created_at: u64,
     pub(super) expires_at: u64,
 }
 
@@ -1281,8 +1283,8 @@ pub(super) enum Claimed<'a> {
 }
 
 /// An inbox row waiting for admission: the sender's opened object (its
-/// `kind` and plaintext `plain`), its `object_hash`, expiry and
-/// `signed_at_head.seq`.
+/// `kind` and plaintext `plain`), its `object_hash`, created time, expiry
+/// and `signed_at_head.seq`.
 pub(super) fn inbox_row(
     tx: &Transaction,
     book: &Book,
@@ -1295,7 +1297,8 @@ pub(super) fn inbox_row(
     tx.execute(
         &book.sql(
             "INSERT INTO {p}inbox({s}, object_id, kind, plain, object_hash, at_ms,
-            expires_at, signed_seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            created_at, expires_at, signed_seq)
+            VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         ),
         params![
             sender.id,
@@ -1304,6 +1307,7 @@ pub(super) fn inbox_row(
             plain,
             hash.to_hex(),
             now_ms(),
+            sender.created_at,
             sender.expires_at,
             signed_seq
         ],

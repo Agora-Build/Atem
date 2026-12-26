@@ -343,6 +343,7 @@ fn a_request_is_admitted_with_its_receipt_owed_in_one_commit() {
         let mut host = sp_host(&mut rig, root, &os);
         let item = ad_item(&rig);
         let object = ad_request(&rig, &host, &item);
+        let created_at = object["body"]["created_at"].as_u64();
         ad_deliver(&mut rig, &mut host, &[object]);
         assert_eq!(ad_inbox_rows(&rig), 1, "opened, waiting for admission");
         assert!(!mb_gate(&rig), "B's row holds B's starts");
@@ -390,6 +391,7 @@ fn a_request_is_admitted_with_its_receipt_owed_in_one_commit() {
         assert_eq!((tasks, inbox, owed), (1, 0, 1));
         let task = ad_work(&rig, &item).unwrap();
         assert_eq!(task.principal, "host:host-b");
+        assert_eq!(Some(task.created_at), created_at);
         assert_eq!(task.task, item);
         assert_eq!(
             (task.agent, task.state.to_string()),

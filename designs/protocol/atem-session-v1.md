@@ -5809,7 +5809,7 @@ task's `task_status` push hints to its sender (R9.9) come with
        - **Who may ask**, as for `host_enc_key_get`: native members
          holding `manage` at the host's head, checked on every request and
          retry; the channel refuses services and browsers before decoding
-         (`Need::HostEncKey`).
+         (`Need::Manage`).
        - **A retry under the same `request_id` gets the same key**, before
          or after an entry set it (the host records the last 64 requests it
          answered, written with the key before the answer; a request past

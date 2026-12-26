@@ -906,6 +906,8 @@ pub enum ResultBody {
     Item {
         item: items::Item,
     },
+    /// `activity_list`: a page of the host's activity list (§12).
+    Activity(items::Activity),
     /// The task's reply, or none yet.
     Reply {
         reply: Option<ResultReply>,
@@ -975,7 +977,7 @@ impl Response {
             ResultBody::AgentOptions { options } => agent_options::options_valid(options),
             ResultBody::LaunchReport { report } => report.valid(),
             // Read by its own reader, every field within its rule.
-            ResultBody::Item { .. } => true,
+            ResultBody::Item { .. } | ResultBody::Activity(_) => true,
             ResultBody::Reply { reply } => reply.as_ref().is_none_or(ResultReply::valid),
         };
         if !valid {

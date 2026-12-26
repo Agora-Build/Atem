@@ -62,7 +62,7 @@ impl HostBridge {
         let id = &row.sent.task_id;
         let store = self.work.store.as_ref().unwrap();
         let cancel = decision == Decision::Cancel;
-        if cancel && (row.publishing || row.sent.to == To::Astation) {
+        if cancel && (row.publishing || matches!(row.sent.to, To::Astation { .. })) {
             let tx = store.immediate()?;
             if row.publishing {
                 collab::never_sent(&tx, id, reason)?;

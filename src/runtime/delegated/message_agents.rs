@@ -11,8 +11,8 @@
 //! - **The message's status** follows from theirs ([`Store::follow_agents`]):
 //!   Consumed once each took it; until then Delivered, with how many took it,
 //!   or, while none did, what the first of them waits for. An agent whose
-//!   process ended before it took the message is no longer one of them; with
-//!   none left and none that took it, the rows go and the set is open again.
+//!   process ended before it took the message is no longer one of them, and
+//!   its row goes; with no row left the set is open again.
 //! - **What ends a message** ends it on each agent that hasn't taken it
 //!   ([`Store::stop_task`]): those rows go once the message is finished.
 use super::effects::Followup;
@@ -137,17 +137,20 @@ impl Store {
 
     /// The message `r` as its agents have it now, written when that is
     /// another status or reason. `gone`: whether the process of an agent's
-    /// session ended.
+    /// session ended, whose row goes.
     pub fn follow_agents(
         &self,
         r: &mut WorkRecord,
-        mut agents: Vec<WorkRecord>,
+        agents: Vec<WorkRecord>,
         gone: impl Fn(&WorkRecord) -> bool,
     ) -> Result<()> {
         let live = self.live_tasks()?;
-        agents.retain(|a| a.state.finished() || live.contains(&a.task.task_id) || !gone(a));
-        if agents.is_empty() {
-            self.drop_agents(r)?;
+        let (agents, gone): (Vec<_>, Vec<_>) = agents
+            .into_iter()
+            .partition(|a| a.state.finished() || live.contains(&a.task.task_id) || !gone(a));
+        for agent in &gone {
+            self.db
+                .execute("DELETE FROM work WHERE id=?1", [&agent.task.task_id])?;
         }
         let before = r.state.clone();
         r.follow(&agents);
@@ -177,8 +180,8 @@ impl Store {
         Ok(out)
     }
 
-    /// The message `r`'s agents that haven't taken it go, once it is finished
-    /// or none of them is left; nothing for any other row.
+    /// The message `r`'s agents that haven't taken it go, once it is
+    /// finished; nothing for any other row.
     pub(in crate::runtime) fn drop_agents(&self, r: &WorkRecord) -> Result<()> {
         if r.state.kind == Kind::Message && r.message.is_none() {
             self.db.execute(

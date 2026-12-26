@@ -549,6 +549,7 @@ impl HostBridge {
         )
         .of_kind(kind);
         record.reply_to = from.1.map(str::to_owned);
+        record.created_at = row.created_at;
         // No item past its deadline (a long pause, an outage); not judged
         // under a clock anchor.
         let host = self.work_host();

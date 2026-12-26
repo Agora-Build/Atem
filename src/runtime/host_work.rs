@@ -1180,6 +1180,13 @@ pub struct WorkRecord {
     /// `local`'s, which no scope bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named: Option<String>,
+    /// The project the activity list has it under, by id, fixed as it is
+    /// taken: its address's, else the one its session belongs to then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// When its sender created it, by the sender's clock: as it says, or,
+    /// for one asked on a channel without a time, when it came.
+    pub created_at: u64,
     pub digest: String,
     /// What it asks. A message's `task_id` is the message's id, its `prompt`
     /// the message's text.
@@ -1295,6 +1302,11 @@ impl WorkRecord {
         task: WorkTask,
         digest: String,
     ) -> Self {
+        let state = State::default();
+        let project_id = match task.target.aim() {
+            Aim::Project { project_id, .. } => Some(project_id.clone()),
+            Aim::Session { .. } => None,
+        };
         Self {
             principal: admission.principal.clone(),
             attachment_owner,
@@ -1302,10 +1314,12 @@ impl WorkRecord {
             agent: named_session(&task.target),
             project: String::new(),
             named: None,
+            project_id,
+            created_at: state.at,
             digest,
             message: None,
             reply_to: None,
-            state: State::default(),
+            state,
             attempt_id: None,
             task,
             turn_id: None,
@@ -1679,7 +1693,8 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS launches (id TEXT PRIMARY KEY, record TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, record TEXT NOT NULL,
         kind TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, n INTEGER NOT NULL,
-        at_ms INTEGER NOT NULL, message TEXT, hint_id TEXT);
+        at_ms INTEGER NOT NULL, message TEXT, hint_id TEXT, session TEXT, project_id TEXT,
+        seq INTEGER, changed_ms INTEGER);
     CREATE INDEX IF NOT EXISTS work_status ON work(kind, status, reason);
     CREATE INDEX IF NOT EXISTS work_message ON work(message) WHERE message IS NOT NULL;
     CREATE TABLE IF NOT EXISTS outbox (
@@ -1689,7 +1704,7 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS outbox_hosts (
         id TEXT NOT NULL, host TEXT NOT NULL, host_gen INTEGER NOT NULL, kind TEXT NOT NULL,
         status TEXT NOT NULL, reason TEXT, n INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL,
-        PRIMARY KEY(id, host)) WITHOUT ROWID;
+        project_id TEXT, seq INTEGER, changed_ms INTEGER, PRIMARY KEY(id, host)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS outbox_hosts_status ON outbox_hosts(status);
     CREATE INDEX IF NOT EXISTS outbox_hosts_host ON outbox_hosts(host, host_gen);
     CREATE INDEX IF NOT EXISTS outbox_publishing ON outbox(publishing, created_ms);
@@ -1741,6 +1756,7 @@ fn make_tables(db: &Connection) -> Result<()> {
     tx.execute_batch(TABLES)?;
     tx.execute_batch(KEPT_REPLIES)?;
     track_open_records(&tx)?;
+    d::activity::make_tables(&tx)?;
     d::feeds::make_tables(&tx)?;
     for tables in [
         d::acks::TABLES,
@@ -2274,12 +2290,16 @@ impl Store {
     }
 
     /// A row: its status at `n` 1, and a native's task's `hint_id`, drawn
-    /// here (designs/offline-tasks.md §4.4).
+    /// here (designs/offline-tasks.md §4.4). An item is an entry of the
+    /// activity list from here on (`delegated::activity`); a message's agent
+    /// and a delivery are none.
     pub(super) fn insert(&self, record: &WorkRecord) -> Result<()> {
         let id = &record.task.task_id;
+        let item = record.message.is_none() && !record.atem_line && !self.delivers(id)?;
         self.db.execute(
-            "INSERT INTO work(id,record,kind,status,reason,n,at_ms,message,hint_id)
-            VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8)",
+            "INSERT INTO work(id,record,kind,status,reason,n,at_ms,message,hint_id,session,
+                project_id,seq)
+            VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8,?9,?10,?11)",
             params![
                 id,
                 serde_json::to_string(record)?,
@@ -2288,7 +2308,10 @@ impl Store {
                 record.state.reason.as_ref().map(Reason::as_text),
                 record.state.at,
                 record.message,
-                crate::runtime::delegated::task_hints::hint_id_for(record)
+                crate::runtime::delegated::task_hints::hint_id_for(record),
+                record.agent.as_ref().map(|agent| &agent.session_id),
+                record.project_id,
+                item.then_some(0)
             ],
         )?;
         self.owe_admission_hint(record);
@@ -2589,11 +2612,17 @@ impl Store {
         self.write_work(record)
     }
 
-    /// The one write of a task's row after its insert: its record (none: its
-    /// bytes stay), its status and its reason in one statement, which alone
-    /// raises `n`: by one, and moves `at_ms`, when the status or the reason
-    /// is another. `state` gets the row's `n` and `at`. Whether it changed.
-    fn write_row(&self, id: &str, record: Option<&str>, state: &mut State) -> Result<bool> {
+    /// The one write of a task's row after its insert: its record and its
+    /// agent's session (none: they stay), its status and its reason in one
+    /// statement, which alone raises `n`: by one, and moves `at_ms`, when the
+    /// status or the reason is another. `state` gets the row's `n` and `at`.
+    /// Whether it changed.
+    fn write_row(
+        &self,
+        id: &str,
+        record: Option<(&str, Option<&str>)>,
+        state: &mut State,
+    ) -> Result<bool> {
         let before: u64 = self
             .db
             .query_row("SELECT n FROM work WHERE id=?1", [id], |r| r.get(0))
@@ -2602,14 +2631,16 @@ impl Store {
         (state.n, state.at) = self.db.query_row(
             "UPDATE work SET record=coalesce(?2,record), status=?3, reason=?4,
                 n=n+(status IS NOT ?3 OR reason IS NOT ?4),
-                at_ms=CASE WHEN status IS NOT ?3 OR reason IS NOT ?4 THEN ?5 ELSE at_ms END
+                at_ms=CASE WHEN status IS NOT ?3 OR reason IS NOT ?4 THEN ?5 ELSE at_ms END,
+                session=coalesce(?6,session)
             WHERE id=?1 RETURNING n,at_ms",
             params![
                 id,
-                record,
+                record.map(|(text, _)| text),
                 state.status.as_str(),
                 state.reason.as_ref().map(Reason::as_text),
-                crate::session_protocol::membership::host_now().wall_ms
+                crate::session_protocol::membership::host_now().wall_ms,
+                record.and_then(|(_, session)| session)
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -2619,7 +2650,8 @@ impl Store {
     fn write_work(&self, record: &mut WorkRecord) -> Result<()> {
         let text = serde_json::to_string(record)?;
         let id = record.task.task_id.clone();
-        if self.write_row(&id, Some(&text), &mut record.state)? {
+        let session = record.agent.as_ref().map(|agent| agent.session_id.as_str());
+        if self.write_row(&id, Some((&text, session)), &mut record.state)? {
             self.owe_settling_hint(record);
             self.owe_receipt(record)?;
         }
