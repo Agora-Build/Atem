@@ -5,7 +5,7 @@
 //!
 //! | Field | Rule |
 //! |---|---|
-//! | `by` | `auto`: the host asks by itself after it starts. `person`: `atem cred unlock` in a terminal, or a manager's `unlock_begin`. `session`: a session needs a credential |
+//! | `by` | `auto`: the host asks by itself after it starts. `person`: `atem cred unlock` in a terminal outside a session, or a manager's `unlock_begin`. `session`: a session needs a credential |
 //! | `session_id` | Exactly with `session`: the session the unlock is for |
 //! | `why` | Optional, by the rule of a request's `why` ([`why_ok`]) |
 //! | `machine` | The machine proof ([`MachineProof`]) |
@@ -35,7 +35,8 @@ use crate::session::wire::is_session_id;
 pub enum AskedBy {
     /// The host, by itself after it starts.
     Auto,
-    /// A person: `atem cred unlock`, or a manager's `unlock_begin`.
+    /// A person: `atem cred unlock` in a terminal outside a session, or a
+    /// manager's `unlock_begin`.
     Person,
     /// A session that needs a credential: the unlock is for it.
     Session { session_id: String },

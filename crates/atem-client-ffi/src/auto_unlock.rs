@@ -34,7 +34,8 @@ io_data_enum! {
     pub enum UnlockAskedBy {
         /// The host, by itself after it started.
         Auto,
-        /// A person: `atem cred unlock`, or a manager's `send_unlock_begin`.
+        /// A person: `atem cred unlock` in a terminal outside a session, or a
+        /// manager's `send_unlock_begin`.
         Person,
         /// A session that needs a credential: the unlock is for it.
         Session { session_id: String },
