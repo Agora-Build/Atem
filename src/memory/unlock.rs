@@ -3,11 +3,10 @@
 //! `custody_unlock.rs`'s): the Astation link it runs on, the key files'
 //! problems, `atem cred lock`. The link's `K` messages (`encryptionMode`,
 //! `keyGrant`, `keyRequest`) are retired with K rotation v2: a manager
-//! delivers `K` over the host's channel (`host.keys`). v1's unlock through the home Astation and its storage-key
-//! escrow (`storageKey*`) are retired at unlock custody's cutover (owner
-//! decision 2026-12-16). The storage key never passes through here in plain
-//! form. Every agent call runs on a blocking thread (`cred_agent::blocking`):
-//! the client's socket I/O must not stall the runtime.
+//! delivers `K` over the host's channel (`host.keys`). The storage key never
+//! passes through here in plain form. Every agent call runs on a blocking
+//! thread (`cred_agent::blocking`): the client's socket I/O must not stall
+//! the runtime.
 use anyhow::{Result, anyhow, bail};
 use std::time::Duration;
 

@@ -1960,9 +1960,9 @@ fn the_runtime_says_why_once_at_start() {
         })
         .await
         .expect("the list went away unsaid");
-        // Unlock custody's Station link (every build since the cutover)
-        // loses its identity with the list: the link reconnects (§11.4 "An
-        // identity change"), which this sandbox never does.
+        // The Station link loses its identity with the list: the link
+        // reconnects (§11.4 "An identity change"), which this sandbox never
+        // does.
         until_link_closed(&mut rt.peer).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(said(), 1, "once when the list went away");
@@ -2197,10 +2197,10 @@ fn a_re_authentication_under_another_host_identity_ends_the_links_channels() {
             other => panic!("the channel outlived the identity change: {other:?}"),
         }
         drop(link);
-        // Then the socket itself goes (§11.4 "An identity change": unlock
-        // custody's Station link, in every build since the cutover), so the
-        // next link is authenticated under the new identity; nothing more
-        // of the channel came before it.
+        // Then the socket itself goes (§11.4 "An identity change": the
+        // Station link of a host with a pinned list), so the next link is
+        // authenticated under the new identity; nothing more of the channel
+        // came before it.
         let from = rt.peer.seen.len();
         until_link_closed(&mut rt.peer).await;
         assert!(
@@ -4781,12 +4781,12 @@ fn the_host_route_is_answered_only_with_a_pinned_list_that_can_serve() {
     drop(bridge);
 }
 
-/// Astation's 6a (the cutover's follow-up): Astation's "Deny and revoke"
-/// commits `remove_host` of this host. The pinned list still opens, but it
-/// no longer holds this host: the route signs no proof the relay would
-/// refuse (`unknown_host`), so nothing reconnects for one, and the device
-/// list's status is `removed`, with the entry and how to re-pair, from the
-/// runtime and from the files alike.
+/// Astation's 6a: Astation's "Deny and revoke" commits `remove_host` of
+/// this host. The pinned list still opens, but it no longer holds this
+/// host: the route signs no proof the relay would refuse (`unknown_host`),
+/// so nothing reconnects for one, and the device list's status is
+/// `removed`, with the entry and how to re-pair, from the runtime and from
+/// the files alike.
 #[test]
 fn a_host_its_list_removed_answers_no_host_challenge_and_says_so() {
     use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};

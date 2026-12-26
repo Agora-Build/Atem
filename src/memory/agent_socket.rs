@@ -183,9 +183,9 @@ struct ReplyHead {
     kind: Option<String>,
 }
 
-/// A `status` reply read for its build only (review R1 of the custody
-/// plan's row 13): what the build check needs, `unlocked`, `build` and the
-/// frames offered, and nothing a field change of another build could break.
+/// A `status` reply read for its build only: what the build check needs,
+/// `unlocked`, `build` and the frames offered, and nothing a field change of
+/// another build could break.
 #[derive(Deserialize)]
 struct BuildResponse {
     v: u64,
@@ -2679,8 +2679,7 @@ mod tests {
         // A step-2a agent (v1) left running after an upgrade.
         let older_agent = decode_response(r#"{"v":1,"ok":true,"reply":{"kind":"done"}}"#);
         let hint = format!("{:#}", older_agent.err().unwrap());
-        // Stop it: its keys stay on disk (no escrow to check first since
-        // unlock custody's cutover).
+        // Stop it: its keys stay on disk.
         assert!(hint.contains("pkill"), "{hint}");
         assert!(hint.contains("keys stay on disk"), "{hint}");
         let refused = decode_response(

@@ -306,9 +306,9 @@ fn a_verification_keeps_the_encryption_key_it_revealed() {
         cli.shows("Does the code on your Astation device match? Type y or n:");
         cli.send(b"y\r");
         astation.send(link, certificate.to_string());
-        // No escrow (unlock custody's cutover): the verification is done
-        // and the CLI waits for the runtime's first custody rotation, which
-        // this sandbox's Station never lets complete.
+        // The verification is done and the CLI waits for the runtime's
+        // first custody rotation, which this sandbox's Station never lets
+        // complete.
         cli.shows("for the first custody rotation");
         assert!(
             cli.written().contains("Device verified"),
@@ -419,12 +419,11 @@ fn verified_before_lists(config: &std::path::Path, code: &str, keys: Option<&Key
     std::fs::write(&trust.trust, store.to_string()).unwrap();
 }
 
-/// Owner decision 2026-11-08 (#128), as unlock custody's cutover left it
-/// (the custody plan's rows 12 and 13): `atem pair` on a verified pairing
-/// with no device-list file runs the ceremony again in the next trust
-/// generation like any verification: no note or question first, and fresh
-/// device keys, never the ones Astation pinned. Refused at the code here,
-/// it keeps the earlier verification and pins nothing.
+/// Owner decision 2026-11-08 (#128): `atem pair` on a verified pairing with
+/// no device-list file runs the ceremony again in the next trust generation
+/// like any verification: no note or question first, and fresh device keys,
+/// never the ones Astation pinned. Refused at the code here, it keeps the
+/// earlier verification and pins nothing.
 #[test]
 fn a_verification_with_no_device_list_verifies_again_with_fresh_keys() {
     let sandbox = Sandbox::new();

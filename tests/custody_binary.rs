@@ -1,8 +1,7 @@
-//! Unlock custody's rotation driver in the real runtime (#234, the custody
-//! plan's row 9; in every build since the cutover, row 13), with the real
-//! cred agent (row 8) unlocked on a verified host with a pinned device
-//! list, against the fake Station's custody slots (the shared core's
-//! reference store):
+//! Unlock custody's rotation driver in the real runtime (#234), with the
+//! real cred agent unlocked on a verified host with a pinned device list,
+//! against the fake Station's custody slots (the shared core's reference
+//! store):
 //! the first rotation through the relay link with Astation in the room
 //! and the route proof required (a paired host's only link since the
 //! owner's decision of 2026-12-20), and on a routed relay link; a lost answer, then
@@ -14,12 +13,11 @@
 //! clock (the Station's `not_a_custodian`, excused after a fresh fetch);
 //! the runtime killed at each crash point (the agent's live rotation taken
 //! up and finished); a frozen list (no copies). `atem status`'s `Custody:`
-//! line at each step. And `atem pair` itself (row 12) through the real
-//! binary on an unpaired profile, the fake Astation running the ceremony:
-//! fresh device keys (an earlier pairing's key files retired, its custody
-//! alarm cleared), no escrow, and the CLI's wait for the first rotation,
-//! complete or custody pending. The host's clocks are the debug host
-//! clock, moved by the tests.
+//! line at each step. And `atem pair` itself through the real binary on an
+//! unpaired profile, the fake Astation running the ceremony: fresh device
+//! keys (an earlier pairing's key files retired, its custody alarm
+//! cleared), and the CLI's wait for the first rotation, complete or custody
+//! pending. The host's clocks are the debug host clock, moved by the tests.
 #![cfg(target_os = "linux")]
 mod support;
 

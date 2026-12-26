@@ -1,7 +1,5 @@
-//! Unlock custody's r9 carrier in the real runtime (#234, the custody
-//! plan's row 11; in every build since the cutover, row 13): a verified
-//! host with a pinned
-//! device list whose first custody rotation completed (row 9's rig,
+//! Unlock custody's r9 carrier in the real runtime (#234): a verified host
+//! with a pinned device list whose first custody rotation completed (the rig,
 //! tests/support/custody.rs: the real cred agent, the fake Station's
 //! custody slots, the relay identity room with Astation in it), its agent
 //! then locked, and `atem

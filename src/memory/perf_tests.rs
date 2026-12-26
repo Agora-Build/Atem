@@ -2152,9 +2152,8 @@ fn perf_5_cold_start_unlock_and_memory() {
     );
 
     // (d) Unlock custody's unlock, agent side only (the custodian's prompt
-    // and the network are not measured; v1's unlock and storage-key
-    // rotation are retired at the cutover: custody's rotation runs in the
-    // runtime's driver).
+    // and the network are not measured, nor the rotation after it, which
+    // runs in the runtime's driver).
     println!("\n### 5'. Unlock, agent side (in-process), median of 10");
     let mut phases: BTreeMap<&str, Vec<Duration>> = BTreeMap::new();
     for _ in 0..10 {

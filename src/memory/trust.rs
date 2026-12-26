@@ -37,9 +37,8 @@ pub struct TrustStore {
     version: u8,
     /// The home Astation: the one this device's current keys were verified
     /// with (every pairing's verification draws fresh keys and makes the
-    /// Astation it pairs with the home: the custody plan's row 12). Kept at
-    /// unlock custody's cutover (plan ruling O13): `atem cred unlock` and
-    /// the plain-file seal name it.
+    /// Astation it pairs with the home). `atem cred unlock` and the
+    /// plain-file seal name it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home_astation: Option<String>,
     /// The paired Astation answered an unlock with "denied and revoked":

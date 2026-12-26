@@ -134,9 +134,8 @@ pub fn transcript_for(commitment: &[u8; 32], nonce_a: &[u8; 32], nonce_s: &[u8; 
 }
 
 /// One verification's ceremony: this device's fresh keys (every
-/// verification draws them since unlock custody's cutover, the custody
-/// plan's rows 12 and 13: the ruling of 2026-12-17; the key files this
-/// device had are retired at the pin), the nonce and the host channel key.
+/// verification draws them; the key files this device had are retired at
+/// the pin), the nonce and the host channel key.
 pub struct Handshake {
     keys: DeviceKeys,
     nonce_a: [u8; 32],
@@ -242,15 +241,14 @@ pub struct VerificationOutcome {
 ///
 /// The certificate is checked in memory first, and must name `list`'s
 /// account (the device list it pins). The keys are fresh (every
-/// verification draws them since unlock custody's cutover, the custody
-/// plan's rows 12 and 13: the ruling of 2026-12-17) and replace whatever key
-/// files this device has: they are sealed under a new storage key, the
-/// agent drops the keys it holds and takes the new ones before anything is
-/// written (if it can't, nothing is saved), the old files are set aside as
+/// verification draws them) and replace whatever key files this device has:
+/// they are sealed under a new storage key, the agent drops the keys it
+/// holds and takes the new ones before anything is written (if it can't,
+/// nothing is saved), the old files are set aside as
 /// `<name>.retired-<stamp>` in the same write as the new ones and the pins
 /// (renamed back if any of it fails, so a verification that fails keeps
-/// them), every verification of the retired keys is forgotten, this
-/// Astation becomes the home, and the custody state is started
+/// them), every verification of the retired keys is forgotten, this Astation
+/// becomes the home, and the custody state is started
 /// (`custody::start_state`: this device's keys are custody's from its first
 /// rotation on). The plain `device_keys` is kept until that rotation
 /// completes (ruling O15). No storage key goes to any Astation: the
@@ -612,8 +610,7 @@ pub(crate) fn has_device_keys(paths: &CredPaths) -> bool {
 }
 
 /// When an Astation revoked this device (recorded by `atem cred unlock`;
-/// any one: since unlock custody the keys have no other home than the
-/// Astation they were verified with, review M9) and the cred agent
+/// any one, the home or another, review M9) and the cred agent
 /// (`agent`, the running one; `None` when none runs) is locked, its keys
 /// are done with (`atem unpair` calls this): renames every key file to
 /// `<name>.revoked-<stamp>` (never deletes) and forgets every pin of them
@@ -1256,10 +1253,9 @@ mod ceremony_tests {
         assert!(holds_k(&agent, ASTATION_ID), "K must survive");
     }
 
-    /// A re-verification draws fresh keys (unlock custody, the custody
-    /// plan's rows 12 and 13): the applied state is kept (the key book is
-    /// the account's), and the `K` the old keys held is granted again (the
-    /// agent holds the new keys only): the host needs a grant.
+    /// A re-verification draws fresh keys: the applied state is kept (the
+    /// key book is the account's), and the `K` the old keys held is granted
+    /// again (the agent holds the new keys only): the host needs a grant.
     #[test]
     fn a_re_verification_keeps_the_state_and_needs_k_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -1701,9 +1697,9 @@ mod ceremony_tests {
         );
         let trust = TrustStore::load_from(&paths.trust).unwrap();
         assert_eq!(trust.home(), Some(ASTATION_ID));
-        // No escrow: the plain file stays until the runtime's first custody
-        // rotation completes (ruling O15), and the custody state is started
-        // at the pin.
+        // The plain file stays until the runtime's first custody rotation
+        // completes (ruling O15), and the custody state is started at the
+        // pin.
         assert!(outcome.warning.is_none(), "{:?}", outcome.warning);
         assert!(paths.device_keys.exists());
         assert!(trust.custody().is_some());
@@ -1901,9 +1897,8 @@ mod ceremony_tests {
     /// its agent unlocked: at the pin the old key files are set aside as
     /// `<name>.retired-<stamp>` (renamed, not rewritten), the new keys are
     /// sealed under a new storage key, the plain `device_keys` kept as for a
-    /// fresh device (until the first custody rotation), the agent holds the
-    /// new keys unlocked, and no escrow is prepared. The retired keys'
-    /// verifications are forgotten,
+    /// fresh device (until the first custody rotation), and the agent holds
+    /// the new keys unlocked. The retired keys' verifications are forgotten,
     /// so the only pins custody checks the agent's keys against are the new
     /// ones (no `keys_not_pinned`).
     #[test]
@@ -2514,10 +2509,9 @@ mod ceremony_tests {
         }
     }
 
-    /// Review R1 of the custody plan's row 13: the pin's forget stops a
-    /// running agent of another build as `atem cred lock` does (a previous
-    /// release's agent at the cutover: its keys are the ones this pairing
-    /// retires), then forgets the old pins as for any agent.
+    /// The pin's forget stops a running agent of another build as `atem cred
+    /// lock` does (its keys are the ones this pairing retires), then forgets
+    /// the old pins as for any agent.
     #[test]
     fn the_forget_before_the_pin_stops_an_agent_of_another_build() {
         let dir = tempfile::tempdir().unwrap();
@@ -2574,8 +2568,8 @@ mod ceremony_tests {
             set_aside_revoked_keys(&paths, Some(&rebooted)).unwrap(),
             None
         );
-        // Revoked by an Astation that isn't the home (no home rule since
-        // unlock custody, review M9): an unlocked agent keeps its keys...
+        // Revoked by an Astation that isn't the home (review M9): an
+        // unlocked agent keeps its keys...
         TrustStore::update(&paths.trust, |store| {
             store.record_revoked("astation-2", 1_700_000_000);
             Ok(())

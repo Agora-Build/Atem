@@ -429,7 +429,7 @@ async fn grants_that_dont_unlock_are_skipped_and_the_wait_goes_on() {
     );
     let v1 = AstationMessage::UnlockGrant {
         grant: SignedWire {
-            // v1's `atem-unlock-grant-v1` (retired at the cutover).
+            // Another statement than a custodian's grant.
             statement: b64(&crate::memory::encoding::enc(&[
                 b"atem-unlock-grant-v1",
                 crate::memory::fake_astation::ACCOUNT.as_bytes(),
@@ -734,8 +734,7 @@ async fn a_failed_send_ends_only_the_links_path() {
 
 /// The custodians at the committed head, and the paired Astation among
 /// them only when its pinned key is a custodian's `auth_key` there. No
-/// list, or no custodian, gives the reset steps (no home's branch, owner
-/// decision 2026-12-16).
+/// list, or no custodian, gives the reset steps.
 #[test]
 fn the_custodians_and_the_link_path() {
     let rig = Rig::new();

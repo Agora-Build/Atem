@@ -40,9 +40,7 @@
 //! head (or no list) it stops at once with the reset steps ("No custodian
 //! left").
 //!
-//! **`revoked`** on the link: today's recording stays (plan ruling O16, and
-//! Astation's item 8: "If the Mac-link record still guards something now
-//! that `--again` is gone, keep it"): the `revoked` flag is recorded in
+//! **`revoked`** on the link: the `revoked` flag is recorded in
 //! `cred/state.json` before the run judges the denial (plan-fixes row 10,
 //! row 3's review R25), whatever its code: the run itself keeps `revoked`
 //! only beside `owner_denied`. `atem status` shows it, and `atem pair`
@@ -300,10 +298,9 @@ impl Drop for RunGuard<'_> {
 
 /// The run ended otherwise than by a grant (denied, expired, cancelled, or
 /// the keys unlocked meanwhile): its `E`s go in the agent before the end is
-/// reported (`custody_unlock_end`; the custody plan's row 13, row 11's
-/// review I1), so a grant for one of its requests after it finds no unlock
-/// in flight. One the agent can't take is said, and the next unlock drops
-/// them anyway.
+/// reported (`custody_unlock_end`), so a grant for one of its requests
+/// after it finds no unlock in flight. One the agent can't take is said, and
+/// the next unlock drops them anyway.
 async fn end_in_agent(
     unlocks: &Unlocks,
     run: RunId,

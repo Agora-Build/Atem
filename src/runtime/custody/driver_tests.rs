@@ -1508,12 +1508,12 @@ fn gone_is_retried_unsent_copies_are_taken_back_and_a_repair_is_pairing() {
     ));
 }
 
-/// Astation's 6a (the cutover's follow-up): a committed `remove_host` of
-/// this host (the list at the head no longer holds it,
-/// `ListFacts::removed`) stops custody. No rotation begins however much is
-/// due (pending, an unlock owed, the keep-alive past), a running one's
-/// unsent copies are taken back and none goes, and the `Custody:` line
-/// says it stopped and to pair again, whatever it sealed last.
+/// Astation's 6a: a committed `remove_host` of this host (the list at the
+/// head no longer holds it, `ListFacts::removed`) stops custody. No
+/// rotation begins however much is due (pending, an unlock owed, the
+/// keep-alive past), a running one's unsent copies are taken back and none
+/// goes, and the `Custody:` line says it stopped and to pair again,
+/// whatever it sealed last.
 #[test]
 fn a_host_removed_from_its_list_begins_nothing_and_says_to_pair_again() {
     use crate::session_protocol::membership::HOST_REMOVED_CUSTODY;

@@ -4826,11 +4826,9 @@ fn custody_answers_go_to_the_station_link() {
     assert_eq!(rig.engine.take_station_messages(), answers);
 }
 
-/// Ruling T33c, N1, since unlock custody's cutover (#234): the host's
-/// Station link runs in every build, so relay messages are always peeked
-/// by their `op`: a Station page with a
-/// duplicate `op` whose first is the Station's, or that no parse takes (a
-/// lone surrogate), goes to the Station link.
+/// Ruling T33c, N1: relay messages are always peeked by their `op`: a
+/// Station page with a duplicate `op` whose first is the Station's, or that
+/// no parse takes (a lone surrogate), goes to the Station link.
 #[test]
 fn relay_messages_are_peeked_by_their_op() {
     let mut rig = Rig::new();

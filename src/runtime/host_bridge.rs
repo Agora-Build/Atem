@@ -2885,12 +2885,11 @@ impl HostBridge {
         ))
     }
 
-    /// Unlock custody's plumbing runs (#234, the custody plan's row 7; in
-    /// every build since the cutover, row 13) on a host with a pinned
-    /// device list ([`HostBridge::custody_list`]), hosting on or off: the
-    /// Station link's device-list part and custody puts (`sync_station_link`)
-    /// and the delegated clock (`ensure_clock`); the host is paired, so it
-    /// connects only through the relay.
+    /// Unlock custody's plumbing runs (#234) on a host with a pinned device
+    /// list ([`HostBridge::custody_list`]), hosting on or off: the Station
+    /// link's device-list part and custody puts (`sync_station_link`) and the
+    /// delegated clock (`ensure_clock`); the host is paired, so it connects
+    /// only through the relay.
     pub(super) fn custody_runs(&self) -> bool {
         self.custody_list()
     }

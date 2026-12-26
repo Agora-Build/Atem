@@ -1028,7 +1028,7 @@ impl<'a> Host<'a> {
                 hw::TASK_HINTS_FEATURE,
                 hw::SENDERS_FEATURE,
             ])
-            // Unlock custody's carrier: every pinned host since its cutover.
+            // Unlock custody's carrier: every pinned host.
             .chain([atem_client::session::unlock::UNLOCK_FEATURE])
             // K rotation v2's carrier: every pinned host (#234).
             .chain([atem_client::session::keys::KEYS_FEATURE])

@@ -8,9 +8,8 @@
 //! The runtime (row 9) only signs the bodies with `host_channel_key`, puts
 //! them, and hands the answers back; no request takes an `enc_key` from it.
 //!
-//! The requests (`cred_agent::Request`), served by every build since the
-//! cutover (the custody plan's row 13), refused, but for `custody_status`,
-//! while locked (`cred_locked`):
+//! The requests (`cred_agent::Request`), refused, but for
+//! `custody_status`, while locked (`cred_locked`):
 //! - `custody_begin{created_at, reason}`: a rotation. `created_at` is a
 //!   reading of the delegated clock `D` the runtime passes in, since it is
 //!   in the seal's `info` (plan ruling O2). Refused unless the list is
@@ -112,8 +111,7 @@ pub const ROTATION_RUNNING: &str = "rotation_running";
 /// whose key a custodian at the committed head may hold and isn't done in
 /// the running rotation (row 9's re-review, N1).
 pub const PREV_HELD: &str = "prev_held";
-/// A `.next` file no custody rotation wrote (an earlier rotation's, which
-/// its own flow settles), or a storage-key rotation of that flow pending.
+/// A `.next` file no custody rotation of this host wrote.
 pub const NEXT_IN_THE_WAY: &str = "next_in_the_way";
 /// An alarm in this generation stops new copies until the host is paired
 /// again (`atem unpair`, then `atem pair`: plan ruling O24, owner decision
@@ -1470,9 +1468,8 @@ pub fn begin(
     let key = new_storage_key();
     // The copies name the current file's kid only when it is a recorded
     // custody file (its custodians may hold its key); a host's first sealing,
-    // after a fresh pairing, names none (owner decision 2026-12-16: custody
-    // always starts from a fresh pairing's first rotation, so there is no
-    // home-held legacy key to name).
+    // after a fresh pairing, names none (custody always starts from a fresh
+    // pairing's first rotation).
     let held_outside = current_file.is_some();
     let rotation = Rotation {
         account_id: list.account_id().to_string(),

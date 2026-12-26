@@ -1,10 +1,9 @@
 //! The cred agent: this device's unlocked keys, in memory only, like
 //! ssh-agent. It never talks to the network: the runtime carries its
 //! requests to the custodians and the Station, and their answers back (unlock
-//! custody, `custody.rs`, `custody_grant.rs`; v1's unlock through the home
-//! Astation and its storage-key escrow are retired at the cutover). Keys are
-//! wiped on `Lock` and when the process exits. See designs/e2e-encryption.md
-//! "Keys on disk (atem)" and "Unlock custody (#234)".
+//! custody, `custody.rs`, `custody_grant.rs`). Keys are wiped on `Lock` and
+//! when the process exits. See designs/e2e-encryption.md "Keys on disk
+//! (atem)" and "Unlock custody (#234)".
 use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -266,8 +265,7 @@ pub enum Request {
     /// The unlock these requests (the host's own statements, base64) belong
     /// to ended otherwise (denied, expired, cancelled): their `E`s are
     /// dropped before the end is reported, so a grant for one of them after
-    /// it finds no unlock in flight (custody_grant.rs; the custody plan's
-    /// row 13).
+    /// it finds no unlock in flight (custody_grant.rs).
     CustodyUnlockEnd {
         requests: Vec<String>,
     },
@@ -1773,8 +1771,7 @@ impl CredAgent {
                             storage_kid: opened.unlocked.storage_kid.clone(),
                             storage_key: opened.storage_key,
                             // A custodian holds the key it was opened with
-                            // (R42: "held outside the host"; no escrow field
-                            // is written).
+                            // (R42: "held outside the host").
                             custodian_held: true,
                             via_prev: opened.unlocked.via_prev,
                             open,
@@ -3158,10 +3155,10 @@ mod tests {
         );
     }
 
-    /// `custody_unlock_end` (the custody plan's row 13; row 11's review,
-    /// I1): the run's `E`s go, so a grant for one of its requests after
-    /// the end finds no unlock in flight and the keys stay locked; a
-    /// request not in flight (said again, or another) is no error.
+    /// `custody_unlock_end`: the run's `E`s go, so a grant for one of its
+    /// requests after the end finds no unlock in flight and the keys stay
+    /// locked; a request not in flight (said again, or another) is no
+    /// error.
     #[test]
     fn an_unlock_ended_otherwise_drops_its_single_use_keys() {
         let dir = tempfile::tempdir().unwrap();
@@ -3199,9 +3196,8 @@ mod tests {
         assert!(agent.status().unwrap().unlocked);
     }
 
-    /// Every request but `status` and `custody_status` that v1's unlock and
-    /// escrow had is gone (the custody plan's row 13): an agent reads one as
-    /// a request it doesn't know.
+    /// The agent unlocks and rotates only by custody's requests: any other
+    /// unlock, rotation or grant check request is one it doesn't know.
     #[test]
     fn v1s_unlock_and_escrow_requests_are_gone() {
         for op in [

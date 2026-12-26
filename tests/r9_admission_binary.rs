@@ -657,9 +657,9 @@ fn a_pin_while_the_runtime_runs_is_picked_up() {
             panic!("a record instead of the close: {events:?}");
         }
     }
-    // Then the socket goes (§11.4 "An identity change": unlock custody's
-    // Station link, every pinned host since its cutover): the next link is
-    // authenticated under the new list.
+    // Then the socket goes (§11.4 "An identity change": every pinned host
+    // runs a Station link): the next link is authenticated under the new
+    // list.
     drop(router);
     let mut router = Router::new(&rig.astation);
     next_init();

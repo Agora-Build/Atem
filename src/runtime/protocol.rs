@@ -439,11 +439,10 @@ pub struct RuntimeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspaces: Option<WorkspacesStatus>,
     /// Unlock custody's line (e2e-encryption.md "Unlock custody (#234)";
-    /// the custody plan's row 9, `HostBridge::custody_status`): only while
-    /// custody runs (a pinned list; every build since the cutover):
-    /// custody pending until the first rotation completes (Astation's item
-    /// 7, #234 7777373284), who holds the key, a rotation under way, what
-    /// one waits for, an alarm, no custodian.
+    /// `HostBridge::custody_status`): only while custody runs (on a host
+    /// with a pinned list): custody pending until the first rotation
+    /// completes (Astation's item 7, #234 7777373284), who holds the key, a
+    /// rotation under way, what one waits for, an alarm, no custodian.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody: Option<String>,
     /// Unlock custody's progress as the rotation driver last read the cred
