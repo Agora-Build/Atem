@@ -49,7 +49,7 @@
 //! §4.4, feature `host.task_hints`, listed while the host takes work): for
 //! a native's task the runtime hands over once its record is
 //! committed, at its admission and at each settling
-//! ([`HostPush::task_status`], with [`TaskStatusFact`]), one hint to the
+//! ([`HostPush::task_status`], with [`HintFact`]), one hint to the
 //! task's sender device alone (while it is a native member holding `control`
 //! at the head), the task, its status and its reason sealed to its `enc_key`,
 //! its window [`TASK_HINT_LIFETIME_MS`]. A task's later hint replaces what its
@@ -88,16 +88,22 @@
 //!
 //! The same suppression and message bounds; a broker restart ends them (a
 //! task's next hint is then signed afresh).
+//!
+//! **`astation_message` hints** (designs/messages-and-tasks.md §4.3): for a
+//! message to the people in Astation, one hint to each native member holding
+//! `manage` at the head, all of the same `hint_id`, the message's id, its
+//! sending session and the start of its text sealed to each. They are carried
+//! as `task_status` hints are, by the same code and within the same bounds,
+//! each device's as a task's only hint ([`HintFact::slot`]).
 use super::HostKey;
 use atem_client::PublicKey;
 use atem_client::credentials::CredRequest;
 use atem_client::membership::Membership;
 use atem_client::push::{
-    self, ApprovalKey, EndReason as _, Episode, EpisodeKey, GUARD_MARGIN_MS, Hint, HintPlain,
-    HostApproval, Identity, KeyPlain, Outbox, SeenOutcome, TaskHint, TaskHintKey, TaskPlain,
-    UnlockPlain, Verifier,
+    self, ApprovalKey, AstationMessageHint, AstationMessagePlain, EndReason as _, Episode,
+    EpisodeKey, GUARD_MARGIN_MS, Hint, HintPlain, HostApproval, Identity, KeyPlain, Outbox,
+    SeenOutcome, TaskHint, TaskHintKey, TaskPlain, UnlockPlain, Verifier,
 };
-use atem_client::session::items::{Reason, Status};
 use std::collections::{BTreeMap, VecDeque};
 
 pub mod episodes;
@@ -131,17 +137,61 @@ pub const MAX_PENDING_TASKS: usize = 1024;
 /// whose window ends first dropped).
 pub const MAX_TASK_FLOORS: usize = 4096;
 
-/// What a `task_status` hint tells, as the runtime hands it over
-/// (designs/offline-tasks.md §4.4): a native's task's `hint_id`
-/// (drawn at its admission, kept on its record), its sender device, and its
-/// committed status and reason.
+/// What a hint tells: sealed to its device.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskStatusFact {
+pub enum Told {
+    /// `task_status` (designs/offline-tasks.md §4.4): a native's task's
+    /// committed status and reason, to its sender device.
+    Task(TaskPlain),
+    /// `astation_message`: a message to the people in Astation, to a device
+    /// holding `manage`.
+    Message(AstationMessagePlain),
+}
+
+impl From<TaskPlain> for Told {
+    fn from(plain: TaskPlain) -> Self {
+        Told::Task(plain)
+    }
+}
+
+impl Told {
+    /// The one hint line of `hint_id` to `device_id` that this belongs to: a
+    /// task's hints all go to its sender, a message's one to each device.
+    fn slot(&self, hint_id: &str, device_id: &str) -> String {
+        match self {
+            Told::Task(_) => hint_id.to_owned(),
+            Told::Message(_) => message_slot(hint_id, device_id),
+        }
+    }
+
+    /// What runtime.log calls it.
+    fn what(&self) -> &'static str {
+        match self {
+            Told::Task(plain) => plain.status.as_str(),
+            Told::Message(_) => "message",
+        }
+    }
+}
+
+fn message_slot(hint_id: &str, device_id: &str) -> String {
+    format!("{hint_id} {device_id}")
+}
+
+/// A hint as the runtime hands it over: its `hint_id` (a native's task's,
+/// drawn at its admission and kept on its record; a message's, drawn for its
+/// hints), its device, and what it tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HintFact {
     pub hint_id: String,
     pub device_id: String,
-    pub task_id: String,
-    pub status: Status,
-    pub reason: Option<Reason>,
+    pub told: Told,
+}
+
+impl HintFact {
+    /// [`Told::slot`].
+    pub fn slot(&self) -> String {
+        self.told.slot(&self.hint_id, &self.device_id)
+    }
 }
 
 fn log(line: &str) {
@@ -175,14 +225,15 @@ impl Tracked {
     }
 }
 
-/// One task's `task_status` hints on the host (by its `hint_id`).
+/// One task's `task_status` hints on the host, or a message's hint to one
+/// device ([`HintFact::slot`]).
 struct TrackedTask {
     key: TaskHintKey,
-    /// The task's sender, the hints' one recipient.
+    /// The hints' one recipient: the task's sender.
     device_id: String,
     /// The latest hint's facts (the same again sign nothing) and times (a
     /// later hint's `created_at` comes after it).
-    plain: TaskPlain,
+    told: Told,
     created_at: u64,
     expires_at: u64,
     /// Each unacknowledged hint and when it was first queued.
@@ -190,6 +241,31 @@ struct TrackedTask {
     /// Its hints were handed to the link (or acknowledged): the relay may
     /// hold them, so the task is never forgotten to make room.
     published: bool,
+}
+
+/// A hint that passed its own check, of either kind.
+enum Verified {
+    Task(TaskHint),
+    Message(AstationMessageHint),
+}
+
+impl Verified {
+    fn identity(&self) -> Identity {
+        match self {
+            Verified::Task(hint) => hint.identity(),
+            Verified::Message(hint) => hint.identity(),
+        }
+    }
+
+    /// Queued in `outbox`, resent until acknowledged: the message to send now.
+    fn send(&self, outbox: &mut Outbox, now: u64) -> serde_json::Value {
+        match self {
+            Verified::Task(hint) => outbox.send_task_hints(std::slice::from_ref(hint), now),
+            Verified::Message(hint) => {
+                outbox.send_astation_message_hints(std::slice::from_ref(hint), now)
+            }
+        }
+    }
 }
 
 /// What `atem status` shows of the relay delivery.
@@ -219,14 +295,15 @@ pub struct HostPush {
     unlocks: Episodes<UnlockPlain>,
     key_needs: Episodes<KeyPlain>,
     cred_requests: Episodes<CredRequest>,
-    /// The tasks' `task_status` hints, by `hint_id`.
+    /// The tasks' `task_status` hints and the messages' `astation_message`
+    /// hints, by slot ([`HintFact::slot`]).
     tasks: BTreeMap<String, TrackedTask>,
     task_order: VecDeque<String>,
     /// New tasks that got no hint because every tracked one still had a
     /// hint to finish.
     unhinted_tasks: u64,
     /// The last `created_at` and `expires_at` of tasks forgotten for room
-    /// once their hints were all acknowledged, by `hint_id`, until that
+    /// once their hints were all acknowledged, by slot, until that
     /// window passes: a later hint of the task still comes after it.
     task_floor: BTreeMap<String, (u64, u64)>,
     /// The tasks' latest facts waiting: handed over while the link was
@@ -234,7 +311,7 @@ pub struct HostPush {
     /// a hint signed long before the link came back would be refused `skew`
     /// by the relay), or a new task's finding no room, signed as room
     /// frees. In the order each task first waited.
-    task_pending: VecDeque<TaskStatusFact>,
+    task_pending: VecDeque<HintFact>,
 }
 
 /// What signing needs: the verified log, the host's key.
@@ -468,17 +545,18 @@ impl HostPush {
     /// `created_at`, after the task's earlier hint's if it had one, which
     /// the new one replaces (its resends end; a resend queued for the link
     /// is taken back). The same facts as the task's latest hint sign
-    /// nothing.
+    /// nothing. A message's hint to one device goes the same way.
     pub fn task_status(
         &mut self,
         key: TaskHintKey,
         device_id: &str,
         enc_key: &PublicKey,
-        plain: TaskPlain,
+        told: impl Into<Told>,
         signer: Option<Signer<'_>>,
         now: u64,
     ) {
-        let hint_id = key.hint_id.clone();
+        let told = told.into();
+        let hint_id = told.slot(&key.hint_id, device_id);
         let Some(signer) = self.usable(signer) else {
             log(&format!(
                 "task hint {hint_id}: no hint ({})",
@@ -487,7 +565,7 @@ impl HostPush {
             return;
         };
         let previous = self.tasks.get(&hint_id);
-        if previous.is_some_and(|t| t.plain == plain && t.device_id == device_id && t.key == key) {
+        if previous.is_some_and(|t| t.told == told && t.device_id == device_id && t.key == key) {
             return;
         }
         // After the task's previous hint: the one tracked, else the floor a
@@ -511,23 +589,32 @@ impl HostPush {
             }
             return;
         }
-        let object = match push::task_hint(
-            &signer.key.keys,
-            &signer.key.id,
-            &key,
-            created_at,
-            expires_at,
-            device_id,
-            enc_key,
-            &plain,
-        ) {
+        let (keys, id) = (&signer.key.keys, &signer.key.id);
+        let (window, to) = ((created_at, expires_at), (device_id, enc_key));
+        let signed = match &told {
+            Told::Task(plain) => {
+                push::task_hint(keys, id, &key, window.0, window.1, to.0, to.1, plain)
+            }
+            Told::Message(plain) => {
+                push::astation_message_hint(keys, id, &key, window.0, window.1, to.0, to.1, plain)
+            }
+        };
+        let object = match signed {
             Ok(object) => object,
             Err(e) => {
                 log(&format!("task hint {hint_id}: no hint ({e})"));
                 return;
             }
         };
-        let hint = match TaskHint::verify(&object, signer.log, created_at, Verifier::Client) {
+        let (log_of, client) = (signer.log, Verifier::Client);
+        let verified = match &told {
+            Told::Task(_) => {
+                TaskHint::verify(&object, log_of, created_at, client).map(Verified::Task)
+            }
+            Told::Message(_) => AstationMessageHint::verify(&object, log_of, created_at, client)
+                .map(Verified::Message),
+        };
+        let hint = match verified {
             Ok(hint) => hint,
             Err(r) => {
                 log(&format!(
@@ -546,28 +633,26 @@ impl HostPush {
         } else {
             self.task_order.push_back(hint_id.clone());
         }
-        let status = plain.status.as_str();
+        let what = told.what();
         let tracked = TrackedTask {
             key,
             device_id: device_id.to_owned(),
-            plain,
+            told,
             created_at,
             expires_at,
             unacked: BTreeMap::from([(hint.identity(), now)]),
             published: self.link || was_published,
         };
-        let message = self
-            .outbox
-            .send_task_hints(std::slice::from_ref(&hint), now);
+        let message = hint.send(&mut self.outbox, now);
         self.queue(message);
-        log(&format!("task hint {hint_id}: a sealed hint ({status})"));
+        log(&format!("task hint {hint_id}: a sealed hint ({what})"));
         self.task_floor.remove(&hint_id);
         // A fact of it still waiting is older than this one: done.
-        self.task_pending.retain(|f| f.hint_id != hint_id);
+        self.task_pending.retain(|f| f.slot() != hint_id);
         self.tasks.insert(hint_id, tracked);
     }
 
-    /// Whether a fact of the task `hint_id` can be signed now: the link is
+    /// Whether a fact of the slot `hint_id` can be signed now: the link is
     /// up, and the task is tracked (its later hint replaces its earlier
     /// one), or it is new, no other fact waits ahead of it, and there is
     /// room ([`HostPush::task_room`]). Otherwise it waits
@@ -595,7 +680,7 @@ impl HostPush {
     /// its hint's `created_at` is when it can go. Nothing is kept while
     /// push is suppressed. At most [`MAX_PENDING_TASKS`] (the oldest
     /// dropped, counted).
-    pub fn defer_task(&mut self, fact: TaskStatusFact) {
+    pub fn defer_task(&mut self, fact: HintFact) {
         if let Some(why) = self.suppressed {
             log(&format!("task hint {}: no hint ({why})", fact.hint_id));
             return;
@@ -603,7 +688,7 @@ impl HostPush {
         if let Some(kept) = self
             .task_pending
             .iter_mut()
-            .find(|f| f.hint_id == fact.hint_id)
+            .find(|f| f.slot() == fact.slot())
         {
             *kept = fact;
             return;
@@ -625,14 +710,14 @@ impl HostPush {
     /// oldest waiting while there is room ([`HostPush::task_room`]); `None`
     /// when none can. The caller signs each it takes (`R9Host`, which reads
     /// the rules again, the recipient among them).
-    pub fn next_pending_task(&mut self) -> Option<TaskStatusFact> {
+    pub fn next_pending_task(&mut self) -> Option<HintFact> {
         if !self.link || self.task_pending.is_empty() {
             return None;
         }
         let tracked = self
             .task_pending
             .iter()
-            .position(|f| self.tasks.contains_key(&f.hint_id));
+            .position(|f| self.tasks.contains_key(&f.slot()));
         match tracked {
             Some(at) => self.task_pending.remove(at),
             None if self.task_room() => self.task_pending.pop_front(),
@@ -654,10 +739,10 @@ impl HostPush {
         }
     }
 
-    /// Drops the task `hint_id`'s waiting fact (its sender is no recipient
+    /// Drops the waiting fact of `fact`'s slot (its device is no recipient
     /// any more: a newer fact of it found so).
-    pub fn drop_pending_task(&mut self, hint_id: &str) {
-        self.task_pending.retain(|f| f.hint_id != hint_id);
+    pub fn drop_pending_task(&mut self, fact: &HintFact) {
+        self.task_pending.retain(|f| f.slot() != fact.slot());
     }
 
     /// The relay's `push_ack` (any other relay message is ignored): each
@@ -690,8 +775,14 @@ impl HostPush {
             matched += episodes.ack(&acks, outbox);
         }
         for ack in &acks {
-            if let Identity::Task { key, .. } = ack
-                && let Some(t) = self.tasks.get_mut(&key.hint_id)
+            let (key, slot) = match ack {
+                Identity::Task { key, .. } => (key, key.hint_id.clone()),
+                Identity::AstationMessage { key, device_id, .. } => {
+                    (key, message_slot(&key.hint_id, device_id))
+                }
+                _ => continue,
+            };
+            if let Some(t) = self.tasks.get_mut(&slot)
                 && t.key == *key
                 && t.unacked.remove(ack).is_some()
             {
@@ -747,11 +838,24 @@ impl HostPush {
                 gone.extend(episodes.sync(&custodians));
             }
         }
-        // A task's hints go to its sender while it is a recipient: one
-        // removed or demoted is never sent its hint again, and its tasks'
-        // facts still waiting are dropped.
+        // A task's hints go to its sender while it is a recipient, a
+        // message's to a manager while it is one: a device removed or demoted
+        // is never sent its hint again, and its facts still waiting are
+        // dropped (read only while there is one).
+        let managers: std::collections::BTreeSet<String> =
+            match self.tasks.is_empty() && self.task_pending.is_empty() {
+                true => Default::default(),
+                false => push::astation_message_recipients(membership)
+                    .into_iter()
+                    .map(|(device, _)| device)
+                    .collect(),
+            };
+        let takes = |told: &Told, device: &str| match told {
+            Told::Task(_) => current.contains(device),
+            Told::Message(_) => managers.contains(device),
+        };
         self.task_pending.retain(|f| {
-            let keep = current.contains(&f.device_id);
+            let keep = takes(&f.told, &f.device_id);
             if !keep {
                 log(&format!(
                     "task hint {}: {} is no longer a recipient; its waiting fact is dropped",
@@ -761,13 +865,10 @@ impl HostPush {
             keep
         });
         for (id, t) in self.tasks.iter_mut() {
-            let stale: Vec<Identity> = t
-                .unacked
-                .keys()
-                .filter(|i| matches!(i, Identity::Task { device_id, .. } if !current.contains(device_id)))
-                .cloned()
-                .collect();
-            for i in stale {
+            if takes(&t.told, &t.device_id) {
+                continue;
+            }
+            for i in t.unacked.keys().cloned().collect::<Vec<_>>() {
                 log(&format!(
                     "task hint {id}: {} is no longer a recipient; its hint is not sent again",
                     t.device_id

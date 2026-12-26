@@ -189,7 +189,7 @@ fn several_agents_end_a_task_that_would_wait() {
         let mut s = host_senders_host(&mut rig, root, &os);
         let phone = s.phone.clone();
         let one = rig.sid.clone();
-        let other = start_session(&mut rig, root, &root.join("project")).await;
+        let other = start_session(&mut rig, &root.join("project")).await;
         for sid in [&one, &other] {
             rig.joins(sid).await;
         }
@@ -230,7 +230,7 @@ fn a_restart_before_the_start_keeps_the_agent() {
         as_phone(&mut rig, &s.phone, &req).unwrap();
         let task = enqueued(&req);
         waits(&mut rig, &task, "host not ready").await;
-        let other = start_session(&mut rig, root, &root.join("project")).await;
+        let other = start_session(&mut rig, &root.join("project")).await;
         rig.joins(&other).await;
         restart(&mut rig, root, &os, false, false);
         for sid in [&one, &other] {
@@ -385,7 +385,7 @@ fn messaging_off_stops_this_hosts_own_tasks() {
                 ..send_request("build/host")
             };
             let sent = rig.bridge.collab_send(None, request, &rig.sessions);
-            sent.unwrap()
+            sent.unwrap().0
         });
         turn_journaled(&mut rig, &running, "OWN_RUNNING").await;
         waits(&mut rig, &queued, "agent working").await;

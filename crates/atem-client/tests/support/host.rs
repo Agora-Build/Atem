@@ -738,6 +738,7 @@ impl HostConn {
                         | "activity_list"
                         | "work_cancel"
                         | "work_query"
+                        | "message_publish"
                         | "message_query"
                         | "work_interrupt"
                 )

@@ -69,15 +69,34 @@ fn list() -> (TestLog, ProjectRepos) {
     (log, [build].into_iter().collect())
 }
 
-/// Where `to` leads: (project, host, repo, session).
-type Led = (String, String, Option<String>, Option<String>);
-fn led(log: &TestLog, repos: &ProjectRepos, me: Me, to: &str) -> Result<Led, String> {
+/// Where an item of `kind` to `to` leads.
+fn planned(
+    log: &TestLog,
+    repos: &ProjectRepos,
+    me: Me,
+    to: &str,
+    kind: Kind,
+) -> Result<Plan, String> {
     let Ok(Address::Project(address)) = Address::parse(to) else {
         panic!("not a project's address: {to}");
     };
-    let plan = plan(&log.log, repos, me, &address)?;
-    assert_eq!(plan.host.host_trust_gen, 1);
-    Ok((plan.project_id, plan.host.host_id, plan.repo, plan.session))
+    plan(&log.log, repos, me, &address, kind)
+}
+
+/// Where a task to `to` leads: (project, host, repo, session).
+type Led = (String, String, Option<String>, Option<String>);
+fn led(log: &TestLog, repos: &ProjectRepos, me: Me, to: &str) -> Result<Led, String> {
+    let plan = planned(log, repos, me, to, Kind::Task)?;
+    let [host] = plan.hosts.as_slice() else {
+        panic!("one host: {:?}", plan.hosts);
+    };
+    assert_eq!((host.host_trust_gen, plan.left_out.len()), (1, 0));
+    Ok((
+        plan.project_id,
+        host.host_id.clone(),
+        plan.repo,
+        plan.session,
+    ))
 }
 
 /// The project by its address in any case, a host by its id or by a start
@@ -143,7 +162,7 @@ fn what_leads_nowhere_or_to_several_is_refused_with_the_choices() {
         ),
         (
             "docs",
-            "host d has no encryption key in the device list yet; nothing can be sent to it".into(),
+            "host d has no encryption key in the device list yet; nothing can be sent there".into(),
         ),
         (
             "build/cli/web",
@@ -166,6 +185,37 @@ fn what_leads_nowhere_or_to_several_is_refused_with_the_choices() {
                 .into()
         )
     );
+}
+
+/// designs/messages-and-tasks.md §3: with no host part a message goes to
+/// every host of the project but the sender's own, one with no key left out
+/// and named; else to the one its host part names, as a task does. With no
+/// host that has a key nothing goes.
+#[test]
+fn a_message_goes_to_every_other_host_that_has_a_key() {
+    let (mut log, repos) = list();
+    let goes = |log: &TestLog, to: &str| {
+        planned(log, &repos, ME, to, Kind::Message).map(|plan| {
+            let hosts: Vec<String> = plan.hosts.into_iter().map(|h| h.host_id).collect();
+            (hosts.join(" "), plan.left_out.join(" "))
+        })
+    };
+    let to = |hosts: &str, left_out: &str| Ok((hosts.to_owned(), left_out.to_owned()));
+    assert_eq!(goes(&log, "build"), to("box-1 box-2 cli", ""));
+    assert_eq!(
+        goes(&log, "build/api"),
+        Err("no host api in project build; its hosts: a, box-1, box-2, cli".into())
+    );
+    assert_eq!(goes(&log, "build/cli"), to("cli", ""));
+    assert_eq!(goes(&log, "build/a"), to("a", ""));
+    assert!(goes(&log, "build/box").is_err());
+    assert!(goes(&log, "solo").is_err());
+    log.set_project("mixed", &["a", "cli", "d"], true);
+    assert_eq!(goes(&log, "mixed"), to("cli", "d"));
+    let none = "host d has no encryption key in the device list yet; nothing can be sent there";
+    for address in ["mixed/d", "docs"] {
+        assert_eq!(goes(&log, address), Err(none.into()));
+    }
 }
 
 /// This host signs envelopes only as a current host at its own generation;

@@ -185,11 +185,16 @@
         "M11_project"
       ],
       "expect": {
-        "sender": "host:host-a",
-        "verdict": "open"
+        "object_id": "95c590e0-7d72-41c0-9a26-ab61f550bf6d",
+        "reason": "invalid_item",
+        "sender": {
+          "host_id": "host-a",
+          "host_trust_gen": 1
+        },
+        "verdict": "refused_authenticated"
       },
-      "label": "request_max_opens",
-      "note": "checks 1 to 6 pass",
+      "label": "request_max_reads",
+      "note": "the plaintext at its bound reads, but no prompt holds the item",
       "now": 1793620801000,
       "object": "request_max",
       "receiver": {

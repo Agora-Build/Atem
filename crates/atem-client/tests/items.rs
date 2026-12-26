@@ -10,8 +10,8 @@ use atem_client::session::host_work::{
 use atem_client::session::items::{
     ACTIVITY_FEATURE, Activity, ActivityChanged, Address, Aim, Content, Entry, EntryFrom, EntryTo,
     Item, Kind, MAX_ACTIVITY_ENTRIES, MAX_ADDRESS_BYTES, MAX_REASON_BYTES, MAX_RECEIPT_BYTES,
-    MESSAGES_FEATURE, ProjectAddress, Reason, Receipt, Request, Response, ResultBody, Status,
-    Target, project_address_ok, replaces, repo_part_ok,
+    MESSAGES_FEATURE, Message, ProjectAddress, Reason, Receipt, Request, Response, ResultBody,
+    Status, Target, project_address_ok, replaces, repo_part_ok,
 };
 use serde_json::{Map, Value, json};
 use support::*;
@@ -1653,6 +1653,43 @@ fn interrupt(rollback: Option<&str>) -> Request {
     Request::work_interrupt(MSG, &host_triple(), TASK, rollback)
 }
 
+/// A message from a member device to one session named directly.
+fn message() -> Message {
+    let content = content(None);
+    Message {
+        message_id: s(MESSAGE),
+        workflow_id: s(DECISION),
+        sender: s("member:phone-1"),
+        created_at: AT,
+        expires_at: AT + 24 * 60 * 60 * 1000,
+        target: targets()[0].1.clone(),
+        text: content.text,
+        context: content.context,
+    }
+}
+
+fn publish(message: Message) -> Request {
+    Request::message_publish(MSG, &host_triple(), message)
+}
+
+/// A service's message to an address, its text blank beside a snapshot.
+fn service_message() -> Message {
+    Message {
+        sender: s("service:ci"),
+        target: Target::new(
+            host_triple(),
+            Aim::Project {
+                project_id: s(PROJECT),
+                repo: None,
+                session: None,
+            },
+        )
+        .unwrap(),
+        text: String::new(),
+        ..message()
+    }
+}
+
 fn requests() -> Vec<(&'static str, Request)> {
     vec![
         ("resume a task paused with its turn over", resume()),
@@ -1670,6 +1707,14 @@ fn requests() -> Vec<(&'static str, Request)> {
         ("cancel a message", cancel(MESSAGE)),
         ("a task's status", query()),
         ("a message's status", message_query()),
+        (
+            "a member device's message to one session",
+            publish(message()),
+        ),
+        (
+            "a service's message to a project, a snapshot its only content",
+            publish(service_message()),
+        ),
         ("interrupt a task's running turn", interrupt(None)),
         (
             "interrupt a task's turn and queue its rollback task",
@@ -1678,7 +1723,7 @@ fn requests() -> Vec<(&'static str, Request)> {
     ]
 }
 
-/// Messages whose `data` no reader takes as one of the seven requests, each
+/// Messages whose `data` no reader takes as one of the eight requests, each
 /// with why.
 fn requests_refused() -> Vec<(&'static str, Value, &'static str)> {
     let resume = || resume().to_json()["data"].clone();
@@ -1688,6 +1733,12 @@ fn requests_refused() -> Vec<(&'static str, Value, &'static str)> {
     let message_query = || message_query().to_json()["data"].clone();
     let interrupt = || interrupt(None).to_json()["data"].clone();
     let rollback = |value: Value| set(interrupt(), "rollback", value);
+    let publish = |edit: &dyn Fn(&mut Value)| {
+        let mut data = publish(message()).to_json()["data"].clone();
+        edit(&mut data["message"]);
+        data
+    };
+    let long = snapshot("mem_release", &"c".repeat(17 * 1024));
     let mut no_gen = resume();
     no_gen["host"]
         .as_object_mut()
@@ -1727,7 +1778,7 @@ fn requests_refused() -> Vec<(&'static str, Value, &'static str)> {
         ),
         ("a host triple without its generation", no_gen, "host"),
         (
-            "an op that is none of the seven",
+            "an op that is none of the eight",
             set(resume(), "op", json!("work_retry")),
             "op",
         ),
@@ -1816,6 +1867,77 @@ fn requests_refused() -> Vec<(&'static str, Value, &'static str)> {
             "a message_id that is no UUID v4",
             set(message_query(), "message_id", json!("message-1")),
             "message_id",
+        ),
+        (
+            "a message without its message",
+            unset(publish(&|_| {}), "message"),
+            "members",
+        ),
+        (
+            "a message with recipients",
+            publish(&|m| m["recipients"] = json!([])),
+            "message",
+        ),
+        (
+            "a message with a mark",
+            publish(&|m| m["mark"] = json!({"mark_id": "mark-1"})),
+            "message",
+        ),
+        (
+            "a message naming the message it answers",
+            publish(&|m| m["reply_to"] = json!(TASK)),
+            "message",
+        ),
+        (
+            "a message whose id is no UUID v4",
+            publish(&|m| m["message_id"] = json!(result_id(TASK))),
+            "message",
+        ),
+        (
+            "a message from a browser grant",
+            publish(&|m| m["sender"] = json!("browser:grant-1")),
+            "message",
+        ),
+        (
+            "a message from a host",
+            publish(&|m| m["sender"] = json!("host:host-a")),
+            "message",
+        ),
+        (
+            "a message that expires when it was created",
+            publish(&|m| m["expires_at"] = json!(AT)),
+            "message",
+        ),
+        (
+            "a message that lives longer than a day",
+            publish(&|m| m["expires_at"] = json!(AT + 24 * 60 * 60 * 1000 + 1)),
+            "message",
+        ),
+        (
+            "a message to another host",
+            publish(&|m| m["target"]["atem_device_id"] = json!("host-z")),
+            "message",
+        ),
+        (
+            "a blank message with no snapshot",
+            publish(&|m| {
+                m["text"] = json!(" \n");
+                m["context"] = json!([]);
+            }),
+            "message",
+        ),
+        (
+            "a message's text over 16 KiB",
+            publish(&|m| m["text"] = json!("t".repeat(16 * 1024 + 1))),
+            "message",
+        ),
+        (
+            "a message whose prompt is over 32 KiB",
+            publish(&|m| {
+                m["text"] = json!("t".repeat(16 * 1024));
+                m["context"] = json!([long]);
+            }),
+            "message",
         ),
         ("a null rollback", rollback(Value::Null), "members"),
         (
@@ -1917,8 +2039,8 @@ fn the_requests_read_as_they_were_built() {
     );
     assert_eq!(Request::from_data(&large), Err("too large"));
     // A decision is host work's; the list has its own feature. A cancel, a
-    // query and an interrupt are host work's too, a message's query host
-    // messages': the features hosting lists for them already.
+    // query and an interrupt are host work's too, a message and its query
+    // host messages'.
     assert_eq!(WORK_FEATURE, "host.work");
     assert_eq!(ACTIVITY_FEATURE, "host.activity");
     assert_eq!(MESSAGES_FEATURE, "host.messages");
@@ -1930,6 +2052,7 @@ fn the_requests_read_as_they_were_built() {
         (cancel(TASK), WORK_FEATURE),
         (cancel(MESSAGE), WORK_FEATURE),
         (query(), WORK_FEATURE),
+        (publish(message()), MESSAGES_FEATURE),
         (message_query(), MESSAGES_FEATURE),
         (interrupt(None), WORK_FEATURE),
     ] {
@@ -1969,6 +2092,8 @@ fn gates() -> Value {
         (cancel(TASK), vec![MESSAGES_FEATURE, ACTIVITY_FEATURE]),
         (query(), vec![WORK_FEATURE]),
         (query(), vec![]),
+        (publish(message()), vec![MESSAGES_FEATURE]),
+        (publish(message()), vec![WORK_FEATURE]),
         (message_query(), vec![MESSAGES_FEATURE]),
         (message_query(), vec![WORK_FEATURE]),
         (interrupt(None), vec![WORK_FEATURE]),
@@ -2927,6 +3052,30 @@ fn answers() -> Vec<(&'static str, Request, Response, bool)> {
             false,
         ),
         (
+            "a message's first status",
+            publish(message()),
+            response(&publish(message()), item(MESSAGE, Kind::Message)),
+            true,
+        ),
+        (
+            "another message's status for a message sent",
+            publish(message()),
+            response(&publish(message()), item(&item_id(4), Kind::Message)),
+            false,
+        ),
+        (
+            "a task's status for a message sent",
+            publish(message()),
+            response(&publish(message()), item(MESSAGE, Kind::Task)),
+            false,
+        ),
+        (
+            "a message's content for a message sent",
+            publish(message()),
+            response(&publish(message()), message_read()),
+            false,
+        ),
+        (
             "a page for a message's query",
             message_query(),
             response(&message_query(), pages(0..4, 4, true)),
@@ -3147,7 +3296,7 @@ fn calls() -> Map<String, Value> {
 
 // ------------------------------------------------------------ the file
 
-const NOTE: &str = "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `finished_message` and `finished_task` (whether an item of that kind with the status is finished: Completed or Cancelled, or, for a message, Consumed), `receipt` (a receipt may carry it; the others are a sending host's own) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads), a sending host's own status among them, the one it has of an item it sent before the target's first receipt: `sent` and `relayed` only with `n` 0, and `n` 0 only with `sent`, `relayed` or `cancelled`; items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7), its `answer` a reply in state `submitted` that isn't dropped, its status never `sent` or `relayed` and its `n` from 1; receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `project`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `project_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more), `activity_list` (§12), and `work_cancel` (its `task_id` the id of a task or of a message), `work_query`, `message_query` and `work_interrupt` with its optional `rollback` (§4.2, §10; host-work-v1 §11.2), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request` (its op; `rollback: true` for a `work_interrupt` that carries a `rollback`, which needs `host.interrupt_rollback` too). entries: activity entries that read (§12: no text, context or answer; `n` 0 before the target host's first receipt, always with `sent` and `relayed` and with a `cancelled` the sending host recorded itself, every other status with `n` from 1; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the seven requests, `{kind: item, item}` for every one but the list and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the status of the item the request names (a task's for a decision, a `work_query` and a `work_interrupt`, never its rollback task's; a task's or a message's for a `work_cancel`; a message's for a `message_query`, which alone may come with the message's content), or a page whose entries all come after the cursor and belong to the project asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.";
+const NOTE: &str = "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `finished_message` and `finished_task` (whether an item of that kind with the status is finished: Completed or Cancelled, or, for a message, Consumed), `receipt` (a receipt may carry it; the others are a sending host's own) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads), a sending host's own status among them, the one it has of an item it sent before the target's first receipt: `sent` and `relayed` only with `n` 0, and `n` 0 only with `sent`, `relayed` or `cancelled`; items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7), its `answer` a reply in state `submitted` that isn't dropped, its status never `sent` or `relayed` and its `n` from 1; receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `project`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `project_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more), `activity_list` (§12), `message_publish` with its `message` (§4.2: its text and context within a prompt's 32,768 bytes, as a task's are checked), and `work_cancel` (its `task_id` the id of a task or of a message), `work_query`, `message_query` and `work_interrupt` with its optional `rollback` (§4.2, §10; host-work-v1 §11.2), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request` (its op; `rollback: true` for a `work_interrupt` that carries a `rollback`, which needs `host.interrupt_rollback` too). entries: activity entries that read (§12: no text, context or answer; `n` 0 before the target host's first receipt, always with `sent` and `relayed` and with a `cancelled` the sending host recorded itself, every other status with `n` from 1; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the eight requests, `{kind: item, item}` for every one but the list and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the status of the item the request names (a task's for a decision, a `work_query` and a `work_interrupt`, never its rollback task's; a task's or a message's for a `work_cancel`; a message's for a `message_publish` and a `message_query`, which alone may come with the message's content), or a page whose entries all come after the cursor and belong to the project asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.";
 
 fn vectors() -> Value {
     let mut file = Map::new();

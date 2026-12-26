@@ -13663,7 +13663,6 @@ fn host_envelope_vectors(book: &Book) -> Value {
         ("done_opens", "done"),
         ("request_to_a_session_opens", "request_to_a_session"),
         ("message_opens", "message"),
-        ("request_max_opens", "request_max"),
     ] {
         at(
             &mut g,
@@ -13674,6 +13673,15 @@ fn host_envelope_vectors(book: &Book) -> Value {
             "checks 1 to 6 pass",
         );
     }
+    let e = g.refused_authenticated("request_max", "invalid_item");
+    at(
+        &mut g,
+        "request_max_reads",
+        "request_max",
+        &b,
+        e,
+        "the plaintext at its bound reads, but no prompt holds the item",
+    );
     let e = g.refused_authenticated("request_over", "plaintext_too_large");
     at(
         &mut g,

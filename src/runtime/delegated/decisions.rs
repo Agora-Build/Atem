@@ -58,8 +58,9 @@ impl Decision {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decided {
     /// It holds, now or since before; what must wait for the commit.
-    Taken(Option<Followup>),
-    /// A Resume or a Done of a task that isn't Paused with its turn over.
+    Taken(Vec<Followup>),
+    /// A Resume or a Done of an item that isn't a task Paused with its turn
+    /// over.
     NotPaused,
     /// Nothing changed, and it can hold in a moment: no room among the
     /// unfinished tasks for a Resume; for a Done, the agent's reply is still
@@ -84,7 +85,7 @@ impl Store {
             return Ok(Decided::Taken(self.stop_task(tx, r, by)?));
         }
         if r.decided.iter().any(|id| id == request_id) {
-            return Ok(Decided::Taken(None));
+            return Ok(Decided::Taken(vec![]));
         }
         if !r.state.undecided() {
             return Ok(Decided::NotPaused);
@@ -97,7 +98,7 @@ impl Store {
             r.decided.push(request_id.to_owned());
             r.state.enter(Status::Completed);
             self.write_completed(tx, r, None)?;
-            return Ok(Decided::Taken(None));
+            return Ok(Decided::Taken(vec![]));
         }
         if !self.queue_room()? {
             return Ok(Decided::NotYet);
@@ -120,7 +121,7 @@ impl Store {
         tx.execute("DELETE FROM results WHERE task_id=?1", [&r.task.task_id])?;
         self.save_work(r)?;
         self.owe_admission_hint(r);
-        Ok(Decided::Taken(None))
+        Ok(Decided::Taken(vec![]))
     }
 
     /// The tasks no one decided by `now_ms` (the delegated clock's `D`):
@@ -129,7 +130,7 @@ impl Store {
     pub fn never_decided(&self, now_ms: u64) -> Result<Vec<WorkRecord>> {
         self.tasks(
             &format!(
-                "SELECT id,record,status,reason,n,at_ms FROM work
+                "SELECT id,record,kind,status,reason,n,at_ms FROM work
                 WHERE {UNDECIDED} AND at_ms<=?1"
             ),
             [now_ms.saturating_sub(NO_DECISION_MS)],

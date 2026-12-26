@@ -507,6 +507,7 @@ fn needs_sessions(incoming: &Incoming) -> bool {
                 | ClientMsg::Stop { .. }
                 | ClientMsg::MessageSend { .. }
                 | ClientMsg::MessageReply { .. }
+                | ClientMsg::MessageList
                 | ClientMsg::MessageStatus { .. }
                 | ClientMsg::MessageDecide { .. }
                 | ClientMsg::MessageDirectory
@@ -1505,7 +1506,9 @@ impl Server {
                     .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
                     .and_then(|b| b.collab_send(caller.as_ref(), request, &self.sessions));
                 match result {
-                    Ok(task_id) => self.send(id, &RuntimeMsg::MessageSent { task_id }),
+                    Ok((item, left_out)) => {
+                        self.send(id, &RuntimeMsg::MessageSent { id: item, left_out })
+                    }
                     Err(e) => self.error(id, e.to_string(), "message_send"),
                 }
             }
@@ -1519,7 +1522,11 @@ impl Server {
                     .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
                     .and_then(|b| b.collab_reply(&sid, request, &self.sessions));
                 match result {
-                    Ok(row) => self.send(
+                    Ok(super::collab::Replied::Message(item)) => {
+                        let left_out = vec![];
+                        self.send(id, &RuntimeMsg::MessageSent { id: item, left_out })
+                    }
+                    Ok(super::collab::Replied::Reply(row)) => self.send(
                         id,
                         &RuntimeMsg::MessageReplied {
                             task_id: row.task_id().to_string(),
@@ -1529,6 +1536,21 @@ impl Server {
                         },
                     ),
                     Err(e) => self.error(id, e.to_string(), "message_reply"),
+                }
+            }
+            ClientMsg::MessageList => {
+                // Inside a session: what it sent and what was sent to it.
+                let Ok(caller) = self.session_or_owner(id, "message_list") else {
+                    return;
+                };
+                let result = self
+                    .bridge
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
+                    .and_then(|b| b.collab_list(caller.as_ref()));
+                match result {
+                    Ok(items) => self.send(id, &RuntimeMsg::MessageItems { items }),
+                    Err(e) => self.error(id, e.to_string(), "message_list"),
                 }
             }
             ClientMsg::MessageStatus { id: item } => {

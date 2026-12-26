@@ -851,7 +851,7 @@ impl HostBridge {
         else {
             return Ok(());
         };
-        let receipt = self.host.attempt_receipt(attempt_id, task_id);
+        let receipt = self.host.attempt_receipt(attempt_id, r.item_id());
         match AttemptEnd::of(receipt.map(|rc| rc.state)) {
             Some(AttemptEnd::Started) => Ok(()),
             Some(end) => self.end_attempt(&mut r, &attempt, end, Some(then)),

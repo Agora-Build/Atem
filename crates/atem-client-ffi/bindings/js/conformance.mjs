@@ -2719,7 +2719,7 @@ check("framing: Unicode version, escape cases, marker check (III.2)", () => {
 });
 check("framing: rendered prompts byte for byte, tags from their bits (vectors only)", () => {
   const bits = tagBitsOf(framing.tag);
-  eq(framing.prompts.length, 10);
+  eq(framing.prompts.length, 12);
   for (const p of framing.prompts) {
     const rendered = m.framingRenderForVectors(str(p.input), bits);
     eq(rendered, p.rendered, p.name);
@@ -3037,10 +3037,10 @@ check("host work: rollback refusals", () => {
 // designs/protocol/fixtures/host-work/items-v1.json: a message or a task,
 // its eight statuses and their reasons, an item's status and an activity
 // entry as an app reads them, addresses, a channel request's target, and
-// the seven requests (work_resume, work_done, work_cancel, work_query,
-// message_query, work_interrupt and activity_list) with their results and
-// activity_changed. No host serves them yet. A refused value is
-// `malformed` with the core's reason (the vectors' `why`) as its detail.
+// the eight requests (work_resume, work_done, work_cancel, work_query,
+// message_publish, message_query, work_interrupt and activity_list) with
+// their results and activity_changed. A refused value is `malformed` with
+// the core's reason (the vectors' `why`) as its detail.
 const items = loadWork("items-v1");
 const refusedFor = (f, why, what) => {
   try {
@@ -3181,21 +3181,21 @@ check("items: items, entries and addresses read as the vectors say; targets are 
 // `host.interrupt_rollback` beside its feature, and a gate names it with
 // `rollback: true`.
 const asksRollback = (c) => "rollback" in c.message.data;
-check("items: the seven requests, their results and activity_changed (§4.2, §9, §12)", () => {
+check("items: the eight requests, their results and activity_changed (§4.2, §9, §12)", () => {
   const session = (data) => str({ type: "session", data });
-  eq(items.requests.length, 11);
+  eq(items.requests.length, 13);
   for (const c of items.requests) {
     m.itemRequestCheck(str(c.message));
     eq(m.itemRequestAvailable(str(c.message), [c.feature]), !asksRollback(c), `${c.name}: its feature`);
     eq(m.itemRequestAvailable(str(c.message), [c.feature, "host.interrupt_rollback"]), true, `${c.name}: its feature and a rollback's`);
     eq(m.itemRequestAvailable(str(c.message), []), false, `${c.name}: no feature`);
   }
-  eq(items.requests_refused.length, 34);
+  eq(items.requests_refused.length, 47);
   for (const c of items.requests_refused) {
     refusedFor(() => m.itemRequestCheck(str(c.message)), c.why, c.name);
     eq(m.itemRequestAvailable(str(c.message), ["host.work", "host.activity"]), false, c.name);
   }
-  eq(items.gates.length, 18);
+  eq(items.gates.length, 20);
   for (const g of items.gates) {
     const request = items.requests.find((c) => c.message.data.op === g.request && asksRollback(c) === (g.rollback === true));
     eq(m.itemRequestAvailable(str(request.message), g.features), g.available, str(g));
@@ -3216,7 +3216,7 @@ check("items: the seven requests, their results and activity_changed (§4.2, §9
   }
   eq(items.results_refused.length, 19);
   for (const c of items.results_refused) refusedFor(() => m.itemResultRead(session(c.result)), c.why, c.name);
-  eq(items.answers.length, 44);
+  eq(items.answers.length, 48);
   for (const c of items.answers) eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
   eq(items.activity_changed.length, 3);
   for (const c of items.activity_changed) {

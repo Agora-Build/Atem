@@ -234,6 +234,16 @@ fn sender_authority(
 /// A native member holding `control` at the head, under its own key: the
 /// owner's voice (design I.4.5).
 pub fn owner(caller_principal: &str, caller_key: &[u8], list: &Membership) -> bool {
+    holds(Role::Control, caller_principal, caller_key, list)
+}
+
+/// A native member holding `manage` at the head, under its own key: one of
+/// the people in Astation (designs/messages-and-tasks.md §4.3).
+pub fn manager(caller_principal: &str, caller_key: &[u8], list: &Membership) -> bool {
+    holds(Role::Manage, caller_principal, caller_key, list)
+}
+
+fn holds(role: Role, caller_principal: &str, caller_key: &[u8], list: &Membership) -> bool {
     let Some(device_id) = caller_principal.strip_prefix("member:") else {
         return false;
     };
@@ -241,7 +251,7 @@ pub fn owner(caller_principal: &str, caller_key: &[u8], list: &Membership) -> bo
         m.status == MemberStatus::Active
             && m.member.auth_key.as_bytes() == caller_key
             && matches!(&m.member.kind,
-                MemberKind::Native { roles, .. } if roles.contains(&Role::Control))
+                MemberKind::Native { roles, .. } if roles.contains(&role))
     })
 }
 

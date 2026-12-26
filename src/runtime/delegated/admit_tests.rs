@@ -186,11 +186,19 @@ fn ad_inbox_from(
         .unwrap();
 }
 
-/// B's request of `item`, written into the inbox.
+/// B's request of `item`, a task, written into the inbox.
 fn ad_inbox_request(rig: &LocalRig, item: &WorkTask) {
+    ad_inbox_item(rig, Kind::Task, item, None);
+}
+
+/// B's request of `item`, of `kind`, as `from` made it (the session that sent
+/// it, and the message it answers), written into the inbox.
+fn ad_inbox_item(rig: &LocalRig, kind: Kind, item: &WorkTask, from: Option<(&str, Option<&str>)>) {
     let mail = admit::Mail::Request {
+        kind,
         task: Box::new(item.clone()),
-        from_session: None,
+        from_session: from.map(|(session, _)| session.to_owned()),
+        reply_to: from.and_then(|(_, message)| message.map(str::to_owned)),
     };
     ad_inbox(rig, &item.task_id, item.expires_at, None, &mail);
 }
@@ -273,6 +281,7 @@ fn ad_told(rig: &LocalRig, id: &str) -> Vec<String> {
                 reason: receipt.reason().cloned(),
                 n: receipt.n(),
                 at: receipt.at(),
+                ..Default::default()
             };
             format!("{state} n {}", state.n)
         })
@@ -510,34 +519,19 @@ fn duplicates_are_judged_against_the_task_records() {
     });
 }
 
-/// An envelope whose body's `kind` is `message`, which this host takes none
-/// of (`kind_not_accepted`), and one whose lifetime is too long
-/// (`lifetime_too_long`) are refused authenticated when they open: each is
-/// answered once with a Cancelled receipt, `not accepted`, its mark cleared
-/// in that commit. Nothing is queued.
+/// An envelope whose lifetime is too long (`lifetime_too_long`) is refused
+/// authenticated when it opens: it is answered once with a Cancelled receipt,
+/// `not accepted`, its mark cleared in that commit. Nothing is queued.
 #[test]
 fn an_envelope_refused_unread_gets_one_cancelled_receipt() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let note = ad_item(&rig);
-        let message = ad_seal(
-            &rig,
-            &host,
-            &note.task_id,
-            host_now().wall_ms - 1_000,
-            note.expires_at,
-            atem_client::host_mail::MailItem {
-                kind: atem_client::session::items::Kind::Message,
-                ..mb_item()
-            },
-            &ad_plain(&note),
-        );
         let mut long = ad_item(&rig);
         long.expires_at += 2 * hw::MAX_LIFETIME_MS;
         let too_long = ad_request(&rig, &host, &long);
-        ad_deliver(&mut rig, &mut host, &[message, too_long]);
+        ad_deliver(&mut rig, &mut host, &[too_long]);
         assert_eq!(ad_inbox_rows(&rig), 0);
         let reasons: Vec<String> = rig
             .bridge
@@ -552,13 +546,12 @@ fn an_envelope_refused_unread_gets_one_cancelled_receipt() {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(reasons, ["kind_not_accepted", "lifetime_too_long"]);
+        assert_eq!(reasons, ["lifetime_too_long"]);
         ad_admit(&mut rig);
         ad_admit(&mut rig);
-        for id in [&note.task_id, &long.task_id] {
-            assert_eq!(ad_told(&rig, id), ["cancelled (not accepted) n 1"]);
-        }
-        assert!(ad_work(&rig, &note).is_none());
+        let id = &long.task_id;
+        assert_eq!(ad_told(&rig, id), ["cancelled (not accepted) n 1"]);
+        assert!(ad_work(&rig, &long).is_none());
     });
 }
 
@@ -596,8 +589,8 @@ fn a_workflow_past_its_limit_is_cancelled_and_a_full_host_makes_a_request_wait()
             ad_sql(
                 &rig,
                 &format!(
-                    "INSERT INTO work(id,record,status,n,at_ms)
-                    VALUES('ad-filler-{i}','{{}}','delivered',1,0)"
+                    "INSERT INTO work(id,record,kind,status,n,at_ms)
+                    VALUES('ad-filler-{i}','{{}}','task','delivered',1,0)"
                 ),
             );
         }

@@ -1288,9 +1288,9 @@ marks a task turn:
  "task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}}}
 ```
 
-- `task_id`: the task's id (a `work_enqueue` task's `task_id`, a message's
-  agent recipient's `recipient_id`, a host sender's task id, a local
-  collaboration task's). A result delivery (a reply delivered as data to the
+- `task_id`: the item's id (a `work_enqueue` task's `task_id`, a message's
+  id, the same for each agent that took it, a host sender's item's, a local
+  one's). A result delivery (a reply delivered as data to the
   session that sent its task, local or another host's) is no task turn and
   carries none (the coordinator's ruling on the task-6 review; outside what
   was agreed with Astation). `prompt`: the sender's own text as the host
@@ -2232,7 +2232,7 @@ What it does now:
 | `atem-membership-entry` | `atem-membership-entry-v1` | a manager at `seq-1`, or the current recovery key (R9.5) |
 | (`kit_sig` beside a `set_recovery_key` entry with `kit: "current"`) | `atem-recovery-cosign-v1` over the same `jcs(body)` | the current recovery key (R9.5) |
 | `atem-browser-grant` | `atem-browser-grant-v1` | a native member with `control` (R9.6) |
-| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent by every host listing `host.task_hints`, R9.9; and, agreed for Atem #234 (K rotation v2), the `key_needed` kind, open and resolved: e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.16; and the `cred_requested` kind, open and resolved: designs/credentials.md "Requests"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list, R9.17) |
+| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent by every host listing `host.task_hints`, R9.9; and the `astation_message` kind, designs/messages-and-tasks.md §4.3, sent by the same hosts, R9.9; and, agreed for Atem #234 (K rotation v2), the `key_needed` kind, open and resolved: e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.16; and the `cred_requested` kind, open and resolved: designs/credentials.md "Requests"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list, R9.17) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
 | (retired) `atem-host-route-proxy` | `atem-host-route-proxy-v1` | none: the local route proof through Astation's `:8080` proxy is removed (owner decision 2026-12-20, R9.7b); the label is never used again |
@@ -4781,6 +4781,15 @@ an unlock's ids:
 
   The same suppression and message bounds.
 
+**`astation_message` hint** (designs/messages-and-tasks.md §4.3, which
+fixes its recipients and its sealed part; `R9Host::astation_message`). A
+message a session sends to the people in Astation is hinted to every native
+member holding `manage` at the committed head, once, when it is recorded.
+It is built, signed, verified and carried as the `task_status` hint above
+is, on the same feature and within the same bounds, each recipient's hint
+tracked as one task is there; a fact waits only for a device that still
+holds `manage`. No later hint follows for the same message.
+
 **`key_needed` hint** (K rotation v2, e2e-encryption.md "K rotation v2
 (#234)", "The `key_needed` push hint"; **agreed with Astation on #234**
 (Atem 7891606941, Astation 7891927757; owner decision 2026-12-20: the host
@@ -5531,8 +5540,8 @@ task's `task_status` push hints to its sender (R9.9) come with
 
    | Field | Value |
    |---|---|
-   | `task_id` | the task this attempt runs (host-work-v1 §11.6): a UUID v4 |
-   | `sender` | the principal that sent the task: `member:<device_id>`, `service:<device_id>`, `browser:<grant_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]`. A task of the host's own (its agents, its terminal) is from `host:<its own host_id>` |
+   | `task_id` | the item this attempt runs (host-work-v1 §11.6): a task's id, or a message's, the same on each of its agents; a UUID v4 |
+   | `sender` | the principal that sent the item: `member:<device_id>`, `service:<device_id>`, `browser:<grant_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]`. An item of the host's own (its agents, its terminal) is from `host:<its own host_id>` |
 
    - **Both or neither, and only on a `prompt` receipt**, the one kind the
      host-work principal submits. They are omitted otherwise, never `null`.

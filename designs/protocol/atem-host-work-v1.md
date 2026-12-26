@@ -36,6 +36,7 @@ shapes and the host's side.
 | `host.launch` | `host_profiles`, `host_launch_query`, and `host_launch`, which also needs `host.workspaces` (its `workspace` is required: the client core gates it on that feature) |
 | `host.work` | `work_enqueue`, `work_query`, `work_cancel`, `work_resume` and `work_done` (§4 "Paused"), and `work_interrupt` (§11.2), whose `rollback` needs `host.interrupt_rollback` too |
 | `host.reply` | `reply_query` |
+| `host.messages` | `message_publish`, `message_query` ([../messages-and-tasks.md](../messages-and-tasks.md) §4.2) |
 | `host.attachments` | `attachment_put` |
 | `host.workspaces` | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch`'s required `workspace` (§3, "Workspaces") |
 | `host.agent_options` | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (§3, "Sign-in modes and models") |
@@ -76,10 +77,11 @@ R9.6 gains three ops for service `scope.ops` and browser grant `ops`:
 |---|---|---|
 | `launch` | `host_profiles`, `host_launch`, `host_launch_query`, `workspace_list`, `workspace_browse`, `host_agent_options`, `host_launch_report`, `host_launch_sign_in` (the last three: `host.agent_options`, §3) | yes |
 | `notify` | `work_enqueue`, `work_query`, `reply_query`, `work_cancel`, `work_resume`, `work_done`, `work_interrupt` (§11.2) | yes |
-| `message` | `attachment_put` | no |
+| `message` | `message_publish`, `message_query`, `attachment_put` | no |
 
 A native member needs the `control` role for the `launch` and `notify`
-requests; `attachment_put` is open to every native member.
+requests; the channel opens the `message` requests to every native member,
+and the host checks who may send or read a message ("Work", below).
 `workspace_delete` is under the existing `view` op (an owner decision,
 [../agent-workspaces.md](../agent-workspaces.md) §4). The channel
 checks the op before decoding (`forbidden`). Existing grants don't gain these
@@ -98,7 +100,7 @@ channel, a browser quarantine, or a key that differs from the channel's is
   restriction, and a `projects` restriction lists the project a session in
   the workspace belongs to ([../projects.md](../projects.md) §4, §7; a
   profile names no project: §3, "Workspaces").
-- **Work.** Who may send a task to a session:
+- **Work.** Who may send a task or a message to a session:
   [../messages-and-tasks.md](../messages-and-tasks.md) §2. A member device
   holds `control`; a service or a browser grant holds `notify` and `prompt`
   and its scope covers the target: the session, or, for an address, its
@@ -809,9 +811,11 @@ and a tag an agent copies into another session's output aren't hidden.
 - **Atem's lines** each start with `[atem T] ` and hold only verified fields:
   ids, the sender principal (the channel's), context kinds, ids,
   versions and digests, attachment ids and the paths of verified screenshots.
-  A task with a mark adds its mark's lines (§6). One sent on this host
+  A task with a mark adds its mark's lines (§6). An item sent on this host
   names the session that sent it, if one did (`from local session <session
-  id>`), and ends with `Answer with: atem message reply <task_id> <text>`.
+  id>`). A task sent on this host ends with `Answer with: atem message reply
+  <id> <text>`, and so does a message whose sender can read a reply
+  ([../messages-and-tasks.md](../messages-and-tasks.md) §8).
 - **Counted blocks.** Sender text (the prompt, a context's text, a mark) is
   only inside `begin`/`end` lines. `n` is the length in bytes of the text as
   rendered (escaped); when it doesn't end with a newline, one is added before
@@ -970,7 +974,9 @@ good), the turn's final answer, read then, replaces it.
 ### Dispatch
 
 Tasks of one session run in the order they arrived, one turn at a time, with
-one exception: a rollback task (§11.2, "`rollback`") runs next on its session,
+two exceptions: a message goes ahead of every task that waits there
+([../messages-and-tasks.md](../messages-and-tasks.md) §11), and a rollback
+task (§11.2, "`rollback`") runs next on its session,
 after the turn it follows and ahead of the tasks that wait there (**owner
 decision 2026-12-15, agreed with Astation, #120 7808168877**). A task holds
 the later tasks of its session while it waits there or its turn is alive.
@@ -998,11 +1004,13 @@ read (§11.1).
   status it has then; again on a finished task it is the same status. The
   reason is `by sender`, or `by owner` from a member device that isn't its
   sender.
-- **A task this host sent to another host** is asked about here too, by a
-  member device holding `control`: `work_query` answers the status this host
-  has of it (`n` 0 before the target's first receipt), and `work_cancel`,
-  `work_resume` and `work_done` do what its owner's terminal would (§11.5, "A
-  decision across hosts").
+- **An item this host sent to another host** is asked about here too, by a
+  member device holding `control`: `work_query` (a message's:
+  `message_query`) answers the status this host has of it (`n` 0 before the
+  target's first receipt), and `work_cancel`, `work_resume` and `work_done` do
+  what its owner's terminal would (§11.5, "A decision across hosts"). Of a
+  message sent to several hosts it is the status on the first, by host id,
+  where it isn't finished, else on the first.
 
 ### Paused
 
@@ -1022,6 +1030,7 @@ one of these ([../messages-and-tasks.md](../messages-and-tasks.md) §9):
 
 Each is `busy` for a task in any other state; `work_resume` while there is no
 room for it, and `work_done` while the agent's reply is being published, too.
+A message has no such state: its id is `forbidden`, as in `work_query`.
 `request_id` is a UUID v4, fresh for every decision: each one that held is
 kept with the task, and any of them again answers the task's status and does
 nothing more. Undecided for 7 days, the task is Cancelled, `no decision`: the
@@ -1080,6 +1089,21 @@ can complete with no reply (a silent turn): poll `reply_query` for the reply
 and `work_query` for the task. The reply is kept 30 days from the task's
 settling (§11.6, "On the host"). After the task completed, `atem message
 reply` for it is refused.
+
+### Messages
+
+A message is one record, as a task is, with its text, its context and its
+status. Once the host found its agents ([../messages-and-tasks.md](../messages-and-tasks.md)
+§3) each has a record of its own that follows a task's way to its prompt: the
+start check, an attempt, its receipt (§11.6). It ends Consumed when that
+attempt's prompt was written to its agent: nothing follows from the turn it
+became, so no answer is captured. The message's status is made from theirs
+after each pass, `n` one higher when it is another status or reason. Until one
+of them took it, its reason is what the first of them waits for.
+
+What ends the message (its cancel, its expiry, what ended its sender) ends it
+on each agent that hasn't taken it: at once, or, for an attempt that may be
+writing its prompt then, once that is settled.
 
 ### Records
 
@@ -4262,8 +4286,7 @@ names its reason; the reasons are stable and snake_case.
    with the `info` rebuilt from the body (`open_failed`); the plaintext
    reads strictly (`plaintext_null`, `plaintext_too_large`,
    `plaintext_malformed`). A request is an item of the body's kind a host
-   may take (`invalid_item`). This host takes tasks only: a `message` is
-   refused (`kind_not_accepted`).
+   may take (`invalid_item`).
 
 Step 7 (the sender's messaging again, the task's agent), its
 storage and its receipts are the host's.
@@ -5054,15 +5077,16 @@ choice, a Station that answers otherwise doesn't match the vectors):
 **On the sending host** (built; `runtime/delegated/send_plan.rs`,
 `remote_send.rs`, `outbox.rs`, `puts.rs`, `send_pass.rs`):
 
-- `atem message send --task` finds the task's one host from this host's
-  committed device list and the repos documents it holds
+- `atem message send` finds a task's one host, or each of a message's, from
+  this host's committed device list and the repos documents it holds
   ([../messages-and-tasks.md](../messages-and-tasks.md) §3). Another host is
   a current one with a current `host_enc_key`, and this host sends only while
   its own list shows it a current
   host at its trust generation, and not while it is held at an unknown
   action ([../projects.md](../projects.md) §8). A send counts once at the
   sender (30 in an hour from a session, 8 of a workflow).
-- The item is recorded Sent with its envelope in the transaction that
+- The item is recorded Sent, on each of its hosts, with an envelope to each
+  under the one id, in the transaction that
   accepts it (after its context is frozen, for a send with
   context): the envelope sealed once to the
   host's current key, signed at the committed head, its exact bytes kept,
@@ -5155,22 +5179,23 @@ choice, a Station that answers otherwise doesn't match the vectors):
     and JS conformance suites (`framing_render_for_vectors`, vectors-only,
     header kind `host_result`). A reply's text and context are dropped a day
     after those 24 hours; its ids and digest stay.
-  - **`atem message status <id>`** shows an item sent to another host: its
-    status with its reason and, once Completed, its answer. Text another
+  - **`atem message status <id>`** shows an item sent to other hosts: its
+    status with its reason on each and, once Completed, its answer. Text another
     host sent is printed with its control characters escaped.
 - **A decision across hosts** (`runtime/delegated/remote_stops.rs`).
-  `atem message cancel|resume|done` of a task sent to another host, and a
-  member device's `work_cancel`, `work_resume` or `work_done` of it here (§4,
-  "Query, cancel, resume, done"), seals an envelope of its own (`cancel`,
+  `atem message cancel` of an item sent to another host, `atem message
+  resume|done` of a task, and a member device's `work_cancel`, `work_resume`
+  or `work_done` of it here (§4, "Query, cancel, resume, done"), seals an
+  envelope of its own (`cancel`,
   `resume` or `done`: a fresh `id`, made on `D`, alive 24 h, signed at the
   committed head, sealed to the host's current key at the generation the
-  task went to) and enqueues its exact bytes in one transaction, before any
-  put. One of the same kind still on its way isn't sent again. The task's
-  status here doesn't change: the next receipt says what became of it. A
-  resume or a done goes only for a task whose status here is Paused with its
-  turn over (else `busy`), and the same `request_id` sends nothing more. A
-  task whose context is still being published went nowhere yet, and a cancel
-  ends it here.
+  item went to) and enqueues its exact bytes in one transaction, before any
+  put; a cancel's, one for each host where the item isn't finished. One of the
+  same kind still on its way isn't sent again. The item's status here doesn't
+  change: the next receipt says what became of it. A resume or a done goes
+  only for a task whose status here is Paused with its turn over (else
+  `busy`), and the same `request_id` sends nothing more. An item whose context
+  is still being published went nowhere yet, and a cancel ends it here.
 
 The receiving host's mailbox on the Station (design II.4.3): a sending host
 puts objects over its own link, and the receiving host syncs its own mailbox
@@ -7257,7 +7282,8 @@ actual sync flags, suspend, reboot and repairs still need step 4 tests.
   turn over, each waiting for a decision (`1 paused task waits for a
   decision`). It also shows the clock state above when it holds expiries
   back.
-- `atem message status <id>` shows one item's status, reason and answer, and
+- `atem message list` shows the items a session sent and received, or this
+  host's, `atem message status <id>` one item's status, reason and answer, and
   `atem message cancel|resume|done <id>` decides about it
   ([../messages-and-tasks.md](../messages-and-tasks.md) §9, §14), from the
   session that sent it or the owner's terminal: refused inside another agent

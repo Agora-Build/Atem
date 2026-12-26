@@ -740,7 +740,7 @@ mod tests {
         store
             .db
             .execute(
-                "INSERT INTO work(id,record,status,n,at_ms) VALUES(?1,?2,'working',1,0)",
+                "INSERT INTO work(id,record,kind,status,n,at_ms) VALUES(?1,?2,'task','working',1,0)",
                 params![
                     row.task_id(),
                     serde_json::json!({ "principal": principal }).to_string()

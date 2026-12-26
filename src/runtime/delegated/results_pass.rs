@@ -7,7 +7,7 @@
 //!   `accept_result_among` against the items this host sent to its sender,
 //!   before anything reads it; then, in one `BEGIN IMMEDIATE` transaction, its
 //!   effect and its removal from the mailbox's results. The one with the
-//!   highest `n` is the item's status (`collab::received`), and a Completed
+//!   highest `n` is the item's status there (`collab::received`), and a Completed
 //!   one's answer is recorded (kept as data when its sender is removed, or
 //!   may no longer message this host). One signed beyond this host's list and
 //!   one a local fault left undecided wait; what `accept_result` refuses for
@@ -186,13 +186,15 @@ impl HostBridge {
         };
         let id = receipt.id();
         let tx = store.immediate()?;
-        if collab::received(&tx, &receipt)? {
-            let finished = receipt.status().finished(Kind::Task);
-            remote_send::settle(&tx, id, finished)?;
+        let sender = &c.recipient;
+        if let Some(row) = collab::sent(&tx, id)?
+            && collab::received(&tx, &sender.host_id, &receipt)?
+        {
+            let finished = receipt.status().finished(row.sent.kind);
+            remote_send::settle(&tx, id, &sender.host_id, finished)?;
             if let Some(reply) = receipt.answer() {
                 // The sender's `add_host` generation (the row's, which the
                 // check held it to) and membership epoch now (review M1).
-                let sender = &c.recipient;
                 let epoch = list.membership.host_membership_epoch(&sender.host_id);
                 let standing = (sender.host_trust_gen, epoch.unwrap_or(0));
                 let until = now_d.saturating_add(hw::MAX_LIFETIME_MS);

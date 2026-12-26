@@ -30,6 +30,7 @@ use crate::runtime::host_work::{Store, WorkRecord};
 use anyhow::Result;
 use atem_client::host_mail::{EnvelopePlain, MailBody};
 use atem_client::session::host_work::{WorkTask, digest};
+use atem_client::session::items::Kind;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
@@ -48,14 +49,19 @@ pub(crate) const TABLES: &str = "
         task_id TEXT PRIMARY KEY, outbox_n INTEGER NOT NULL) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS mailbox_refused_report ON mailbox_refused(n) WHERE report=1;";
 
-/// What an inbox row holds of an opened envelope: the task its item is, or
-/// its sender's decision about the item `id`.
+/// What an inbox row holds of an opened envelope: its item, or its sender's
+/// decision about the item `id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mail {
     Request {
+        kind: Kind,
+        /// What it asks: a message's id and text are its `task_id` and
+        /// `prompt`.
         task: Box<WorkTask>,
         from_session: Option<String>,
+        /// The message it answers.
+        reply_to: Option<String>,
     },
     Decision {
         decision: Decision,
@@ -64,13 +70,15 @@ pub enum Mail {
 }
 
 impl Mail {
-    /// What `plain`, opened under `body`, asks; none when it names no task.
+    /// What `plain`, opened under `body`, asks; none when it names no item.
     pub fn of(plain: EnvelopePlain, body: &MailBody) -> Option<Mail> {
         let (decision, id) = match plain {
             EnvelopePlain::Request(request) => {
                 return Some(Mail::Request {
+                    kind: body.item.as_ref()?.kind,
                     task: Box::new(request.task(body)?),
                     from_session: request.from_session,
+                    reply_to: request.reply_to,
                 });
             }
             EnvelopePlain::Cancel { id } => (Decision::Cancel, id),
@@ -221,10 +229,11 @@ pub fn stops(db: &Connection) -> Result<Vec<(String, String)>> {
 
 impl Store {
     /// `record`'s status was just written (its row made, or its status or
-    /// reason changed): a host sender's task owes it a receipt, in the
-    /// caller's transaction.
+    /// reason changed): a host sender's item owes it a receipt, in the
+    /// caller's transaction. None for one agent of a message: the message's
+    /// receipt tells of them all.
     pub(crate) fn owe_receipt(&self, record: &WorkRecord) -> Result<()> {
-        if record.delegated.host_admitted().is_some() {
+        if record.delegated.host_admitted().is_some() && record.message.is_none() {
             self.db.execute(
                 "INSERT OR IGNORE INTO receipts_owed(task_id) VALUES(?1)",
                 [&record.task.task_id],

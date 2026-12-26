@@ -151,7 +151,7 @@ pub struct StartTask {
 impl StartTask {
     pub fn of(r: &WorkRecord) -> StartTask {
         StartTask {
-            task_id: r.task.task_id.clone(),
+            task_id: r.item_id().to_owned(),
             admission: r.delegated.clone(),
             deadline: r.task.expires_at,
             address: match r.task.target.aim() {

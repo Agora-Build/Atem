@@ -2724,7 +2724,6 @@ fn a_reply_from_another_host_is_delivered_and_shown() {
     rig.online();
     let _sid = rig.launch();
     let id = rig.send_to_other("HM_TO_OTHER");
-    rig.message_status(&id, &[format!("  host {SENDER}")]);
     rig.answer_back(&id, "HM_FROM_OTHER");
     let mut delivery = None;
     rig.within("its delivery", || {
@@ -2744,7 +2743,7 @@ fn a_reply_from_another_host_is_delivered_and_shown() {
     rig.message_status(
         &id,
         &[
-            format!("{id}  completed"),
+            format!("  host {SENDER}: completed"),
             format!("  reply {result_id} (submitted): HM_FROM_OTHER"),
         ],
     );
@@ -2771,13 +2770,16 @@ fn a_reply_from_a_host_it_may_no_longer_message_is_kept_as_data() {
     rig.within("messaging off applied", || {
         rig.dump()["membership"]["head"]["seq"].as_u64() == Some(head)
     });
-    rig.message_status(&id, &[format!("{id}  cancelled (messaging off)")]);
+    rig.message_status(
+        &id,
+        &[format!("  host {SENDER}: cancelled (messaging off)")],
+    );
     rig.answer_back(&id, "HM_KEPT");
     let result_id = atem_client::session::host_work::result_id(&id);
     rig.message_status(
         &id,
         &[
-            format!("{id}  completed"),
+            format!("  host {SENDER}: completed"),
             format!("  reply {result_id} (submitted): HM_KEPT"),
         ],
     );

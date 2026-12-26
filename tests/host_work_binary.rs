@@ -1922,6 +1922,74 @@ fn result_id_of(run: &Value) -> String {
         .to_string()
 }
 
+/// Messages over a channel (designs/messages-and-tasks.md §4.2, §4.3, §8;
+/// feature `host.messages`): a member device publishes one to an agent,
+/// follows it with `message_query` until it is Consumed, and reads the
+/// agent's reply with `reply_query`. The agent's message to the people in
+/// Astation is `forbidden` to a device without `manage`, and Consumed at the
+/// first read by one that holds it: that read carries its text.
+#[test]
+fn a_device_publishes_a_message_and_reads_the_one_to_astation() {
+    let rig = Rig::new("claude");
+    let mut r = Router::new(&rig.astation);
+    let mut mac = Dev::new(&mut r, &rig.log, MAC, false);
+    let features = &mac.a.welcome().features;
+    assert!(features.iter().any(|f| f == "host.messages"));
+    let rid = uuid();
+    mac.launch(&mut r, &rid, &rig.sandbox.home);
+    let launch = mac.launched(&mut r, &rid);
+    let mut target = host();
+    target["session_id"] = launch["session_id"].clone();
+    target["process_gen"] = launch["process_gen"].clone();
+    let now = r9log::host_now().wall_ms;
+    let message = json!({"message_id":uuid(),"workflow_id":uuid(),"sender":format!("member:{MAC}"),
+        "created_at":now,"expires_at":now+60_000,"target":target,"text":"The API moved","context":[]});
+    let publish = json!({"op":"message_publish","host":host(),"message":message});
+    let id = message["message_id"].as_str().unwrap();
+    let query = |dev: &mut Dev, r: &mut Router, id: &str| {
+        dev.request(
+            r,
+            json!({"op":"message_query","host":host(),"message_id":id}),
+        )
+    };
+    let first = mac.request(&mut r, publish.clone());
+    let item = &first["result"]["item"];
+    assert_eq!(
+        (&item["id"], &item["n"]),
+        (&json!(id), &json!(1)),
+        "{first}"
+    );
+    assert_eq!(item["kind"], "message", "{first}");
+    assert_eq!(item["status"], "delivered", "{first}");
+    within("the message taken", || {
+        let state = query(&mut mac, &mut r, id);
+        state["result"]["item"]["status"] == "consumed"
+    });
+    let again = mac.request(&mut r, publish);
+    assert_eq!(again["result"]["item"]["status"], "consumed", "{again}");
+    let input = std::fs::read_to_string(rig.fake.join("input")).unwrap();
+    assert_eq!(input.matches("The API moved").count(), 1, "{input}");
+    let run = agent_run(&rig.fake, 1, &["message", "reply", id, "Seen"]);
+    assert_eq!(run["code"], 0, "{run}");
+    let reply = reply_query(&mut mac, &mut r, &json!(id));
+    assert_eq!(reply["result"]["reply"]["text"], "Seen", "{reply}");
+
+    let to_people = ["message", "send", "--to", "astation", "The build is green"];
+    let run = agent_run(&rig.fake, 2, &to_people);
+    assert_eq!(run["code"], 0, "{run}");
+    let id = run["stdout"].as_str().unwrap().trim();
+    let mut phone = Dev::new(&mut r, &rig.log, "unapproved", false);
+    let refused = query(&mut phone, &mut r, id);
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    let read = query(&mut mac, &mut r, id);
+    let item = &read["result"]["item"];
+    assert_eq!(item["status"], "consumed", "{read}");
+    assert_eq!(item["n"], 1, "{read}");
+    assert_eq!(item["text"], "The build is green", "{read}");
+    assert_eq!(item["context"], json!([]), "{read}");
+    assert_eq!(item["from_session"], launch["session_id"], "{read}");
+}
+
 /// The sender of a task reads the reply its agent submitted with
 /// `reply_query` (feature `host.reply`), with the authority `work_query`
 /// needs, and so does the owner; reading it changes nothing. The reply is the

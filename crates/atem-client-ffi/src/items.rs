@@ -2,7 +2,6 @@
 //! `atem_client::session::items`: a message or a task, its eight statuses
 //! and their reasons, as an app reads them. Every reader is the shared
 //! core's, so an app, a host and the Station read one item the same way.
-//! A task's target is an item's; no host serves the statuses yet.
 //!
 //! - [`item_status_read`] and [`item_status_info`]: a status by its wire
 //!   name, and what holds of it (in a receipt, a message's or a task's);
@@ -18,9 +17,9 @@
 //!   request's `target` (§4.2);
 //! - `ClientConnection::send_work_resume`, `send_work_done`,
 //!   `send_work_cancel`, `send_work_query`, `send_message_query`,
-//!   `send_work_interrupt` and `send_activity_list` send the seven requests
-//!   (§4.2, §9, §12); their answers
-//!   arrive as `session` `Family` events with `op` `host_work_result`, read
+//!   `send_work_interrupt` and `send_activity_list`, and
+//!   `ClientConnection::send_json` for a `message_publish`, send the eight
+//!   requests (§4.2, §9, §12); their answers arrive as `session` `Family` events with `op` `host_work_result`, read
 //!   by [`item_result_read`], and after an answered `activity_list` each
 //!   `activity_changed` arrives the same way, read by
 //!   [`activity_changed_read`]. [`item_request_check`],
@@ -245,7 +244,7 @@ record! {
 }
 
 data_enum! {
-    /// What a `host_work_result` answers one of the seven requests with.
+    /// What a `host_work_result` answers one of the eight requests with.
     pub enum ItemResult {
         /// Every request but `activity_list`: the status of the item it
         /// named. A `message_query`'s may carry the message's content.
@@ -257,8 +256,8 @@ data_enum! {
 
 record! {
     /// A `host_work_result` answering `work_resume`, `work_done`,
-    /// `work_cancel`, `work_query`, `message_query`, `work_interrupt` or
-    /// `activity_list`.
+    /// `message_publish`, `work_cancel`, `work_query`, `message_query`,
+    /// `work_interrupt` or `activity_list`.
     pub struct ItemResultMessage {
         pub id: String,
         /// The request's `id`.
@@ -503,10 +502,10 @@ pub fn item_replaces(n: u64, held_n: u64) -> bool {
 }
 
 /// Checks `message_json`, a whole `work_resume`, `work_done`,
-/// `work_cancel`, `work_query`, `message_query`, `work_interrupt` or
-/// `activity_list` request (`{"type":"session","data":{…}}`), by the shared
-/// core's strict reader: what the connection's typed sends build. One the
-/// reader refuses is `Invalid{malformed}` with why as its `detail` (a host
+/// `message_publish`, `work_cancel`, `work_query`, `message_query`,
+/// `work_interrupt` or `activity_list` request
+/// (`{"type":"session","data":{…}}`), by the shared core's strict reader:
+/// what the connection sends. One the reader refuses is `Invalid{malformed}` with why as its `detail` (a host
 /// answers every such request `invalid_request`).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn item_request_check(message_json: String) -> Result<()> {
@@ -516,13 +515,13 @@ pub fn item_request_check(message_json: String) -> Result<()> {
 }
 
 /// Whether a host whose welcome lists `features` is sent `message_json`,
-/// one of the seven requests: false when the reader refuses it
+/// one of the eight requests: false when the reader refuses it
 /// ([`item_request_check`]), else whether its feature is listed:
 /// `host.work` for `work_resume`, `work_done`, `work_cancel`, `work_query`
-/// and `work_interrupt`, `host.messages` for `message_query`,
-/// `host.activity` for `activity_list`; a `work_interrupt` with `rollback`
-/// needs `host.interrupt_rollback` too. The connection's typed sends
-/// refuse it otherwise (`Request` "host feature not available").
+/// and `work_interrupt`, `host.messages` for `message_publish` and
+/// `message_query`, `host.activity` for `activity_list`; a `work_interrupt`
+/// with `rollback` needs `host.interrupt_rollback` too. The connection
+/// refuses it otherwise (`Request` "host feature not available").
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn item_request_available(message_json: String, features: Vec<String>) -> bool {
     request_of(&message_json).is_some_and(|request| request.available_in(&features))
@@ -533,7 +532,7 @@ fn request_of(message_json: &str) -> Option<Request> {
     Request::from_data(&data).ok()
 }
 
-/// Reads the answer to one of the seven requests from
+/// Reads the answer to one of the eight requests from
 /// the message a `ClientEvent::Family` carries (`op` `host_work_result`):
 /// the named item's status, or a page of the activity list (at most 64
 /// entries in ascending `seq`). The connection already took it only as
@@ -562,14 +561,14 @@ fn response_of(message_json: &str) -> Result<Response> {
 }
 
 /// Whether `result_json`, a `host_work_result` message, reads and answers
-/// `request_json`, one of the seven requests (both whole messages). What
+/// `request_json`, one of the eight requests (both whole messages). What
 /// it checks beyond [`item_result_read`]: the result's `re` is the
 /// request's `id` and its `host` the request's; a decision, a `work_query`
 /// and a `work_interrupt` are answered by the status of the task they
 /// named (never an interrupt's rollback task's), a `work_cancel` by the
-/// status of the task or the message it named, a `message_query` by the
-/// status of the message it named, which alone may carry the message's
-/// content; an `activity_list` by a page whose
+/// status of the task or the message it named, a `message_publish` and a
+/// `message_query` by the status of the message they named, the second
+/// alone perhaps with the message's content; an `activity_list` by a page whose
 /// entries all come after the cursor asked with and belong to the project
 /// asked for, its `next` never behind that cursor and ahead of it when
 /// `more`. Not checked: the channel binding, which only the connection

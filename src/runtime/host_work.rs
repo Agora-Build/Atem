@@ -5,7 +5,7 @@ use atem_client::session::agent_options;
 use atem_client::session::host_work::{
     ContextSnapshot, HostTarget, LaunchState, LaunchStatus, ProfileInfo, WorkTask,
 };
-use atem_client::session::items::{Aim, Reason, Status, Target};
+use atem_client::session::items::{Aim, Kind, Reason, Status, Target};
 use atem_client::session::wire;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -23,19 +23,24 @@ pub const CONFIG_FILE: &str = "runtime.toml";
 /// record closed a day after it settled past its deadline
 /// (`Store::drop_payloads`) is kept but no longer counts.
 pub const MAX_RECORDS: usize = 4096;
-/// Unfinished tasks (`UNFINISHED`): Delivered, Consumed or Working
-/// (designs/messages-and-tasks.md §13).
+/// Unfinished items (`UNFINISHED`): a task Delivered, Consumed or Working, a
+/// message Delivered (designs/messages-and-tasks.md §13).
 pub const MAX_QUEUED: usize = 256;
-const UNFINISHED: &str =
-    "SELECT count(*) FROM work WHERE status IN ('delivered','consumed','working')";
+const UNFINISHED: &str = "SELECT count(*) FROM work
+    WHERE (kind='task' AND status IN ('delivered','consumed','working'))
+    OR (kind='message' AND status='delivered' AND message IS NULL)";
 /// The tasks Paused with their turn over ([`State::undecided`]).
-pub(super) const UNDECIDED: &str =
-    "status='paused' AND reason NOT IN ('waiting for approval','waiting for an answer')";
-/// The tasks that hold, or wait for, their agent (`Store::active_tasks`):
-/// not finished, and not Paused with the turn over ([`Reason::turn_over`]).
-const ACTIVE: &str = "SELECT id,record,status,reason,n,at_ms FROM work
-    WHERE status IN ('delivered','consumed','working')
-    OR (status='paused' AND reason IN ('waiting for approval','waiting for an answer'))
+pub(super) const UNDECIDED: &str = "kind='task' AND status='paused'
+    AND reason NOT IN ('waiting for approval','waiting for an answer')";
+/// What holds, or waits for, its agent (`Store::active_tasks`): the tasks not
+/// finished, and not Paused with the turn over ([`Reason::turn_over`]), and
+/// the messages' agents that haven't taken theirs
+/// (`delegated::message_agents`).
+const ACTIVE: &str = "SELECT id,record,kind,status,reason,n,at_ms FROM work
+    WHERE (kind='task' AND status IN ('delivered','consumed','working'))
+    OR (kind='task' AND status='paused'
+        AND reason IN ('waiting for approval','waiting for an answer'))
+    OR (kind='message' AND status='delivered' AND message IS NOT NULL)
     ORDER BY rowid";
 /// The detail of a launch found `starting` at a start whose workspace (one
 /// it was creating) never got ready: nothing was spawned.
@@ -1037,12 +1042,13 @@ impl LaunchRecord {
     }
 }
 
-/// A task's status on this host (designs/messages-and-tasks.md §5 to §7):
-/// the status, its reason, the host's counter `n` and when they last
+/// An item's status on this host (designs/messages-and-tasks.md §5 to §7):
+/// its kind, the status, its reason, the host's counter `n` and when they last
 /// changed, wall ms. A row of `work` holds them in columns of their own;
 /// `n` and `at` are the store's ([`Store::save_work`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
+    pub kind: Kind,
     pub status: Status,
     pub reason: Option<Reason>,
     pub n: u64,
@@ -1050,34 +1056,43 @@ pub struct State {
 }
 
 impl Default for State {
-    /// A task just taken: Delivered, `n` 1.
+    /// A task just taken.
     fn default() -> Self {
+        Self::new(Kind::Task)
+    }
+}
+
+impl State {
+    /// An item just taken: Delivered, `n` 1.
+    pub fn new(kind: Kind) -> Self {
         Self {
+            kind,
             status: Status::Delivered,
             reason: None,
             n: 1,
             at: crate::session_protocol::membership::host_now().wall_ms,
         }
     }
-}
 
-impl State {
-    /// Columns `status`, `reason`, `n` and `at_ms` of a row, from column
-    /// `i` on.
+    /// Columns `kind`, `status`, `reason`, `n` and `at_ms` of a row, from
+    /// column `i` on.
     pub(super) fn read(row: &rusqlite::Row, i: usize) -> rusqlite::Result<Self> {
         let unreadable = |i: usize| {
             rusqlite::Error::InvalidColumnType(i, "status".into(), rusqlite::types::Type::Text)
         };
-        let status = Status::parse(&row.get::<_, String>(i)?).ok_or_else(|| unreadable(i))?;
-        let reason = match row.get::<_, Option<String>>(i + 1)? {
+        let kind = Kind::parse(&row.get::<_, String>(i)?).ok_or_else(|| unreadable(i))?;
+        let status =
+            Status::parse(&row.get::<_, String>(i + 1)?).ok_or_else(|| unreadable(i + 1))?;
+        let reason = match row.get::<_, Option<String>>(i + 2)? {
             None => None,
-            Some(text) => Some(Reason::parse(status, &text).ok_or_else(|| unreadable(i + 1))?),
+            Some(text) => Some(Reason::parse(status, &text).ok_or_else(|| unreadable(i + 2))?),
         };
         Ok(Self {
+            kind,
             status,
             reason,
-            n: row.get(i + 2)?,
-            at: row.get(i + 3)?,
+            n: row.get(i + 3)?,
+            at: row.get(i + 4)?,
         })
     }
 
@@ -1095,10 +1110,9 @@ impl State {
         self.reason = None;
     }
 
-    /// Completed or Cancelled: final.
+    /// Completed or Cancelled, or a message Consumed: final.
     pub fn finished(&self) -> bool {
-        self.status
-            .finished(atem_client::session::items::Kind::Task)
+        self.status.finished(self.kind)
     }
 
     /// Paused with its turn over: a person decides (§9).
@@ -1106,11 +1120,11 @@ impl State {
         self.reason.as_ref().and_then(Reason::turn_over) == Some(true)
     }
 
-    /// An agent took it and its turn isn't over: Consumed, Working, or
+    /// A task an agent took whose turn isn't over: Consumed, Working, or
     /// Paused with its turn alive.
     pub fn in_turn(&self) -> bool {
         match self.status {
-            Status::Consumed | Status::Working => true,
+            Status::Consumed | Status::Working => self.kind == Kind::Task,
             Status::Paused => !self.undecided(),
             _ => false,
         }
@@ -1145,6 +1159,8 @@ mod ending {
     }
 }
 
+/// An item this host runs, or one agent of a message
+/// ([`WorkRecord::message`]).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkRecord {
     pub principal: String,
@@ -1170,7 +1186,17 @@ pub struct WorkRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named: Option<String>,
     pub digest: String,
+    /// What it asks. A message's `task_id` is the message's id, its `prompt`
+    /// the message's text.
     pub task: WorkTask,
+    /// Set on one agent of a message: the message's id
+    /// (`delegated::message_agents`). Its `task_id` is its own, seen nowhere
+    /// but in this store, and it has no text or context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The message this one answers (designs/messages-and-tasks.md §8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
     /// Its status: the row's columns, never part of the record's text.
     #[serde(skip)]
     pub state: State,
@@ -1282,6 +1308,8 @@ impl WorkRecord {
             project: String::new(),
             named: None,
             digest,
+            message: None,
+            reply_to: None,
             state: State::default(),
             attempt_id: None,
             task,
@@ -1322,6 +1350,19 @@ impl WorkRecord {
             project: "local:project".into(),
             ..Self::new(admission, String::new(), None, task, digest)
         }
+    }
+
+    /// The same, of `kind`: a message, or a task as [`WorkRecord::new`] has
+    /// it.
+    pub fn of_kind(mut self, kind: Kind) -> Self {
+        self.state.kind = kind;
+        self
+    }
+
+    /// The item's id, as its sender and its agents know it: a message's own
+    /// for each of its agents.
+    pub fn item_id(&self) -> &str {
+        self.message.as_deref().unwrap_or(&self.task.task_id)
     }
 
     /// The agent an attempt of it was made at.
@@ -1450,13 +1491,14 @@ const OPEN_COUNT: &str = "SELECT count(*) FROM open_records WHERE kind=?1";
 // (`CROSS JOIN` keeps that order) and the record tables only by their
 // primary key, so what is closed is never read again.
 
-/// Finished tasks past the cutoff whose reply is no longer publishing and
+/// Finished items past the cutoff whose reply is no longer publishing and
 /// whose reply's carrier (the task delivering it to its local sender), if
 /// any, finished too. A record that isn't JSON is due at once (it is closed
 /// as it is, `Store::fail_unreadable`). A Paused task is never due: its
 /// request is what it is decided on.
 const DUE_TASKS: &str = "SELECT w.id FROM open_records o CROSS JOIN work w ON w.id=o.id
-    WHERE o.kind='work' AND w.status IN ('completed','cancelled')
+    WHERE o.kind='work' AND (w.status IN ('completed','cancelled')
+        OR (w.kind='message' AND w.status='consumed'))
     AND CASE WHEN json_valid(w.record) THEN json_extract(w.record,'$.task.expires_at')
         ELSE 0 END<=?1
     AND NOT EXISTS(SELECT 1 FROM results r LEFT JOIN work c ON c.id=r.work_id
@@ -1492,7 +1534,8 @@ const KEPT_OLDEST: &str = "SELECT task_id,kept_bytes FROM results
 /// The open launches and tasks (`Store::open_launches`, `open_tasks`).
 const OPEN_LAUNCHES: &str = "SELECT l.record FROM open_records o
     CROSS JOIN launches l ON l.id=o.id WHERE o.kind='launches' ORDER BY l.rowid";
-const OPEN_TASKS: &str = "SELECT w.id,w.record,w.status,w.reason,w.n,w.at_ms FROM open_records o
+const OPEN_TASKS: &str = "SELECT w.id,w.record,w.kind,w.status,w.reason,w.n,w.at_ms
+    FROM open_records o
     CROSS JOIN work w ON w.id=o.id WHERE o.kind='work' ORDER BY w.rowid";
 
 /// An open task names upload `?2` of owner `?1`, among its attachments or as
@@ -1507,7 +1550,14 @@ const NAMED_UPLOAD: &str = "SELECT EXISTS(SELECT 1 FROM open_records o
 /// The tables whose rows are kept for good (the records and what belongs
 /// to them): no recurring or per-request query may scan one.
 #[cfg(test)]
-const KEPT: [&str; 5] = ["work", "outbox", "launches", "results", "return_grants"];
+const KEPT: [&str; 6] = [
+    "work",
+    "outbox",
+    "outbox_hosts",
+    "launches",
+    "results",
+    "return_grants",
+];
 
 /// The query plan of `sql` on `db` (any parameter bound to `'x'`), and
 /// those of its steps that scan a `KEPT` table, by its name or an alias.
@@ -1596,16 +1646,21 @@ const KEPT_REPLIES: &str = "
 /// `open_records` holds one row per record of a `TRACKED` table not closed
 /// yet: what the record caps count and what the payload pass reads, so
 /// neither steps over a closed record. An insert trigger on each table
-/// adds every record, and a delete trigger takes out a record deleted (none
-/// is today).
+/// adds every record, but for a message's agents (the message's own record
+/// counts and has the payload), and a delete trigger takes out a record
+/// deleted.
 fn track_open_records(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS open_records (kind TEXT NOT NULL, id TEXT NOT NULL,
         PRIMARY KEY(kind,id)) WITHOUT ROWID;",
     )?;
     for table in TRACKED {
+        let when = match table {
+            "work" => "WHEN NEW.message IS NULL ",
+            _ => "",
+        };
         db.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS {table}_opened AFTER INSERT ON {table} BEGIN
+            "CREATE TRIGGER IF NOT EXISTS {table}_opened AFTER INSERT ON {table} {when}BEGIN
                 INSERT OR IGNORE INTO open_records(kind,id) VALUES('{table}',NEW.id);
             END;
             CREATE TRIGGER IF NOT EXISTS {table}_deleted AFTER DELETE ON {table} BEGIN
@@ -1628,15 +1683,20 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), host TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS launches (id TEXT PRIMARY KEY, record TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, record TEXT NOT NULL,
-        status TEXT NOT NULL, reason TEXT, n INTEGER NOT NULL, at_ms INTEGER NOT NULL,
-        hint_id TEXT);
-    CREATE INDEX IF NOT EXISTS work_status ON work(status, reason);
+        kind TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, n INTEGER NOT NULL,
+        at_ms INTEGER NOT NULL, message TEXT, hint_id TEXT);
+    CREATE INDEX IF NOT EXISTS work_status ON work(kind, status, reason);
+    CREATE INDEX IF NOT EXISTS work_message ON work(message) WHERE message IS NOT NULL;
     CREATE TABLE IF NOT EXISTS outbox (
         id TEXT PRIMARY KEY, record TEXT NOT NULL,
-        status TEXT, reason TEXT, n INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL,
         publishing INTEGER NOT NULL, next_try_ms INTEGER NOT NULL DEFAULT 0,
         attempts INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS outbox_status ON outbox(status);
+    CREATE TABLE IF NOT EXISTS outbox_hosts (
+        id TEXT NOT NULL, host TEXT NOT NULL, host_gen INTEGER NOT NULL, kind TEXT NOT NULL,
+        status TEXT NOT NULL, reason TEXT, n INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL,
+        PRIMARY KEY(id, host)) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS outbox_hosts_status ON outbox_hosts(status);
+    CREATE INDEX IF NOT EXISTS outbox_hosts_host ON outbox_hosts(host, host_gen);
     CREATE INDEX IF NOT EXISTS outbox_publishing ON outbox(publishing, created_ms);
     CREATE INDEX IF NOT EXISTS outbox_created ON outbox(created_ms);
     CREATE TABLE IF NOT EXISTS return_grants (task_id TEXT PRIMARY KEY, record TEXT NOT NULL,
@@ -1971,14 +2031,14 @@ impl Store {
             .transpose()
     }
 
-    /// Task `id`'s record; none when there is no such task, or its record
+    /// Row `id`'s record; none when there is no such row, or its record
     /// can't be read (damage, say: `fail_unreadable` settles it when a pass
     /// reads the tasks), so one such record stops nothing else.
     pub fn work(&self, id: &str) -> Result<Option<WorkRecord>> {
         let row = self
             .db
             .query_row(
-                "SELECT record,status,reason,n,at_ms FROM work WHERE id=?1",
+                "SELECT record,kind,status,reason,n,at_ms FROM work WHERE id=?1",
                 [id],
                 |r| Ok((record_text(r, 0)?, State::read(r, 1)?)),
             )
@@ -2029,9 +2089,9 @@ impl Store {
         self.records(OPEN_LAUNCHES, [])
     }
 
-    /// The tasks `sql` reads (columns `id`, `record`, `status`, `reason`,
-    /// `n` and `at_ms`; `params`), in its order. One whose record can't be
-    /// read is left out (`fail_unreadable`).
+    /// The rows `sql` reads (columns `id`, `record`, `kind`, `status`,
+    /// `reason`, `n` and `at_ms`; `params`), in its order. One whose record
+    /// can't be read is left out (`fail_unreadable`).
     pub(super) fn tasks(
         &self,
         sql: &str,
@@ -2068,7 +2128,7 @@ impl Store {
         let mut state = self
             .db
             .query_row(
-                "SELECT status,reason,n,at_ms FROM work WHERE id=?1",
+                "SELECT kind,status,reason,n,at_ms FROM work WHERE id=?1",
                 [id],
                 |r| State::read(r, 0),
             )
@@ -2105,28 +2165,29 @@ impl Store {
         Ok(())
     }
 
-    /// The tasks still open (`open_records`), oldest first: every one not
+    /// The items still open (`open_records`), oldest first: every one not
     /// finished, and those finished less than a day past their deadline.
     pub fn open_tasks(&self) -> Result<Vec<WorkRecord>> {
         self.tasks(OPEN_TASKS, [])
     }
 
-    /// The tasks that hold, or wait for, their agent (`ACTIVE`), oldest
-    /// first.
+    /// The tasks, and the messages' agents, that hold their agent or wait for
+    /// it (`ACTIVE`), oldest first.
     pub fn active_tasks(&self) -> Result<Vec<WorkRecord>> {
         self.tasks(ACTIVE, [])
     }
 
-    /// The unfinished tasks, `principal`'s or everyone's, oldest first: what
+    /// The unfinished items, `principal`'s or everyone's, oldest first: what
     /// a control record's and a device-list entry's effects act on, the
     /// principal filtered in SQL so no other sender's record is parsed. A row
     /// whose record isn't JSON is left out here (the passes that read every
     /// task settle it, `fail_unreadable`).
     pub fn unfinished(&self, principal: Option<&str>) -> Result<Vec<WorkRecord>> {
         self.tasks(
-            "SELECT id,record,status,reason,n,at_ms FROM work
-            WHERE status IN ('delivered','consumed','working','paused') AND json_valid(record)
-            AND (?1 IS NULL
+            "SELECT id,record,kind,status,reason,n,at_ms FROM work
+            WHERE ((kind='task' AND status IN ('delivered','consumed','working','paused'))
+                OR (kind='message' AND status='delivered' AND message IS NULL))
+            AND json_valid(record) AND (?1 IS NULL
                 OR CASE WHEN json_valid(record) THEN json_extract(record,'$.principal') END=?1)
             ORDER BY rowid",
             [principal],
@@ -2224,19 +2285,21 @@ impl Store {
         self.insert(record)
     }
 
-    /// A task's row: its status at `n` 1, and a native's `hint_id`, drawn
+    /// A row: its status at `n` 1, and a native's task's `hint_id`, drawn
     /// here (designs/offline-tasks.md §4.4).
-    fn insert(&self, record: &WorkRecord) -> Result<()> {
+    pub(super) fn insert(&self, record: &WorkRecord) -> Result<()> {
         let id = &record.task.task_id;
         self.db.execute(
-            "INSERT INTO work(id,record,status,reason,n,at_ms,hint_id)
-            VALUES(?1,?2,?3,?4,1,?5,?6)",
+            "INSERT INTO work(id,record,kind,status,reason,n,at_ms,message,hint_id)
+            VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8)",
             params![
                 id,
                 serde_json::to_string(record)?,
+                record.state.kind.as_str(),
                 record.state.status.as_str(),
                 record.state.reason.as_ref().map(Reason::as_text),
                 record.state.at,
+                record.message,
                 crate::runtime::delegated::task_hints::hint_id_for(record)
             ],
         )?;
@@ -2352,8 +2415,9 @@ impl Store {
                 self.fail_unreadable(id)?;
                 continue;
             };
-            if let Some(agent) = &record.agent {
-                task_sessions.insert(agent.session_id.clone());
+            let agents = self.agents_of(id)?;
+            for r in agents.iter().chain([&record]) {
+                task_sessions.extend(r.agent.as_ref().map(|agent| agent.session_id.clone()));
             }
             for a in record.task.screenshots() {
                 uploads.insert((record.attachment_owner.clone(), a.attachment_id.clone()));
@@ -2588,7 +2652,7 @@ impl Store {
                     agent.session_id,
                     agent.process_gen,
                     message,
-                    record.task.task_id
+                    record.item_id()
                 ],
             )?;
         }
@@ -2598,8 +2662,9 @@ impl Store {
             [&record.task.task_id],
         )?;
         // Finished: its reply, if it has one, is kept 30 days from now
-        // (design I.4.7). Once only.
+        // (design I.4.7), once only; a message's agents that never took it go.
         if record.state.finished() {
+            self.drop_agents(record)?;
             self.db.execute(
                 "UPDATE results SET retain_until_ms=?2 WHERE task_id=?1 AND retain_until_ms IS NULL",
                 params![
@@ -3689,7 +3754,7 @@ mod tests {
             store
                 .db
                 .query_row(
-                    "SELECT status,reason,n,at_ms FROM work WHERE id=?1",
+                    "SELECT kind,status,reason,n,at_ms FROM work WHERE id=?1",
                     [id],
                     |r| State::read(r, 0),
                 )
@@ -3774,13 +3839,15 @@ mod tests {
     fn sent(expires_at: u64) -> Sent {
         let origin = task().agent.unwrap();
         Sent {
+            kind: Kind::Task,
             task_id: uuid::Uuid::new_v4().to_string(),
             workflow_id: uuid::Uuid::new_v4().to_string(),
-            project_id: "ab".repeat(16),
-            host_id: "host".into(),
-            host_trust_gen: 1,
-            repo: None,
-            session: None,
+            to: collab::To::Agents {
+                project_id: "ab".repeat(16),
+                repo: None,
+                session: None,
+            },
+            reply_to: None,
             origin: Some(crate::runtime::collab::results::Origin {
                 target: origin,
                 control_gen: 1,
@@ -3795,17 +3862,30 @@ mod tests {
         }
     }
 
-    /// `sent`'s row in the outbox, `status`, its context `publishing` or not.
+    /// The host items of these tests go to.
+    fn there() -> atem_client::host_mail::HostRef {
+        atem_client::host_mail::HostRef {
+            host_id: "host".into(),
+            host_trust_gen: 1,
+        }
+    }
+
+    /// `sent`'s rows in the outbox, `status` on its one host, its context
+    /// `publishing` or not.
     fn put_sent(db: &Connection, sent: &Sent, status: Status, publishing: bool) {
         db.execute(
-            "INSERT INTO outbox(id,record,status,at_ms,publishing,created_ms)
-            VALUES(?1,?2,?3,0,?4,0)",
+            "INSERT INTO outbox(id,record,publishing,created_ms) VALUES(?1,?2,?3,0)",
             params![
                 sent.task_id,
                 serde_json::to_string(sent).unwrap(),
-                status.as_str(),
                 publishing
             ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO outbox_hosts(id,host,host_gen,kind,status,at_ms)
+            VALUES(?1,'host',1,'task',?2,0)",
+            params![sent.task_id, status.as_str()],
         )
         .unwrap();
     }
@@ -4025,7 +4105,10 @@ mod tests {
         }
         // `atem message status` says so, and still lists the context.
         let id = &finished[0].task.task_id;
-        let reply = collab::view(&store, id, "host", None).unwrap().reply;
+        let reply = collab::view(&store, id, "host", None)
+            .unwrap()
+            .unwrap()
+            .reply;
         let reply = reply.unwrap();
         assert!(reply.dropped && reply.text.is_empty());
         assert_eq!(reply.context[0].digest, digest(b"the reply's context"));
@@ -4113,7 +4196,7 @@ mod tests {
             l.status.state = LaunchState::Failed;
             for (sql, id, record) in [
                 (
-                    "INSERT INTO work(id,record,status,n,at_ms) VALUES(?1,?2,'completed',2,0)",
+                    "INSERT INTO work(id,record,kind,status,n,at_ms) VALUES(?1,?2,'task','completed',2,0)",
                     &t.task.task_id,
                     serde_json::to_string(&t).unwrap(),
                 ),
@@ -4135,7 +4218,7 @@ mod tests {
         };
         let take = || -> Vec<Result<()>> {
             let tx = store.db.unchecked_transaction().unwrap();
-            let sent = collab::record(&tx, &sent(now + 60_000), true);
+            let sent = collab::record(&tx, &sent(now + 60_000), &[there()], true);
             tx.commit().unwrap();
             vec![
                 store.enqueue(&task()).map(drop),
@@ -4241,8 +4324,8 @@ mod tests {
         store
             .db
             .execute(
-                "INSERT INTO work(id,record,status,reason,n,at_ms)
-                VALUES(?1,?2,'cancelled','by sender',2,0)",
+                "INSERT INTO work(id,record,kind,status,reason,n,at_ms)
+                VALUES(?1,?2,'task','cancelled','by sender',2,0)",
                 params![r.task.task_id, serde_json::to_string(&r).unwrap()],
             )
             .unwrap();
@@ -4279,11 +4362,11 @@ mod tests {
         for (table, sql) in [
             (
                 "work",
-                "INSERT INTO work(id,record,status,n,at_ms) VALUES('x','{}','delivered',1,0)",
+                "INSERT INTO work(id,record,kind,status,n,at_ms) VALUES('x','{}','task','delivered',1,0)",
             ),
             (
                 "outbox",
-                "INSERT INTO outbox(id,record,at_ms,publishing,created_ms) VALUES('x','{}',0,1,0)",
+                "INSERT INTO outbox(id,record,publishing,created_ms) VALUES('x','{}',1,0)",
             ),
             (
                 "launches",

@@ -3,7 +3,7 @@
 //! status and what holds of it, every reason beside its status (the table's,
 //! unknown ones kept, texts that are none refused), every item and activity
 //! entry read or refused with the vectors' `why`, every address parsed and
-//! formatted back, every target the builders make, the seven requests (read,
+//! formatted back, every target the builders make, the eight requests (read,
 //! and gated by their features), their results read and correlated, and
 //! `activity_changed`. The Swift, Kotlin and JS suites run the same vectors
 //! against the same exports.
@@ -457,7 +457,7 @@ fn every_target_is_built_as_the_vectors_say() {
 #[test]
 fn every_request_reads_as_the_vectors_say() {
     let file = vectors();
-    let requests = cases(&file, "requests", 11);
+    let requests = cases(&file, "requests", 13);
     // A `work_interrupt` that carries a `rollback`: it needs
     // `host.interrupt_rollback` beside its feature.
     let asks_rollback = |case: &Value| case["message"]["data"].get("rollback").is_some();
@@ -486,7 +486,7 @@ fn every_request_reads_as_the_vectors_say() {
         assert!(!item_request_available(message, vec![]), "{}", case["name"]);
     }
     assert_eq!(requests.iter().filter(|c| asks_rollback(c)).count(), 1);
-    for case in cases(&file, "requests_refused", 34) {
+    for case in cases(&file, "requests_refused", 47) {
         let message = case["message"].to_string();
         assert_eq!(
             refusal(item_request_check(message.clone())),
@@ -500,7 +500,7 @@ fn every_request_reads_as_the_vectors_say() {
             case["name"]
         );
     }
-    for gate in cases(&file, "gates", 18) {
+    for gate in cases(&file, "gates", 20) {
         // `rollback: true` names the interrupt that carries a rollback.
         let rollback = gate.get("rollback").is_some();
         let request = requests
@@ -601,7 +601,7 @@ fn every_result_reads_as_the_vectors_say() {
 #[test]
 fn every_answers_case_correlates_as_the_vectors_say() {
     let file = vectors();
-    let answers = cases(&file, "answers", 44);
+    let answers = cases(&file, "answers", 48);
     for case in answers {
         assert_eq!(
             item_result_answers(case["request"].to_string(), session(&case["result"])),

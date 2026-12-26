@@ -72,13 +72,13 @@ impl HostBridge {
                 &self.start_view().projects(),
                 after,
             )?;
-            for sent in crate::runtime::collab::unfinished(&tx)? {
-                let project = list.membership.project(&sent.project_id);
+            for (sent, host) in crate::runtime::collab::unfinished(&tx)? {
+                let project = sent.project_id().and_then(|id| list.membership.project(id));
                 let me = &identity.atem_device_id;
-                if let Some(reason) = Reason::of_project(project, me, &sent.host_id)
-                    && crate::runtime::collab::cancelled(&tx, &sent.task_id, &reason)?
+                if let Some(reason) = Reason::of_project(project, me, &host)
+                    && crate::runtime::collab::cancelled(&tx, &sent.task_id, &host, &reason)?
                 {
-                    remote_send::settle(&tx, &sent.task_id, true)?;
+                    remote_send::settle(&tx, &sent.task_id, &host, true)?;
                 }
             }
             host_senders::set_applied_seq(&tx, &genesis, head.seq)?;

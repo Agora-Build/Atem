@@ -44,7 +44,7 @@ async fn pd_second_turn(rig: &mut LocalRig, task: &str, prompt: &str) {
 /// The owner's terminal resumes `task`, a session's of this host.
 fn pd_resume(rig: &mut LocalRig, task: &str) {
     let resumed = rig.bridge.collab_decide(None, task, Decision::Resume);
-    assert_eq!(resumed.unwrap().state(), "delivered");
+    assert_eq!(resumed.unwrap().hosts[0].state(), "delivered");
 }
 
 /// A task of this host's own, Paused `interrupted` after its agent replied
@@ -56,6 +56,10 @@ async fn pd_replied_and_interrupted(rig: &mut LocalRig, prompt: &str) -> (String
     tr_said(rig, &task, "paused (interrupted)").await;
     let first = tr_reply(rig, &task).unwrap().reply.binding.turn_id;
     (task, first)
+}
+
+fn pd_store(rig: &LocalRig) -> &Store {
+    rig.bridge.work.store.as_ref().unwrap()
 }
 
 /// `task` moved by hand to `state`'s columns.
@@ -474,8 +478,8 @@ fn a_decision_that_cant_hold_yet_is_busy() {
             ad_sql(
                 &rig,
                 &format!(
-                    "INSERT INTO work(id,record,status,n,at_ms)
-                    VALUES('pd-filler-{i}','{{}}','delivered',1,0)"
+                    "INSERT INTO work(id,record,kind,status,n,at_ms)
+                    VALUES('pd-filler-{i}','{{}}','task','delivered',1,0)"
                 ),
             );
         }
@@ -573,7 +577,7 @@ fn a_resumed_task_never_goes_to_another_agent() {
         let task = enqueued(&request);
         pd_interrupted(&mut rig, &task, "PD_GONE").await;
         let agent = stored_record(&rig, &task).agent;
-        let other = start_session(&mut rig, root, &root.join("project")).await;
+        let other = start_session(&mut rig, &root.join("project")).await;
         rig.joins(&other).await;
         rig.sessions[&sid].stop().unwrap();
         rig.until(|r| r.sessions[&sid].exited_at.is_some()).await;
@@ -621,7 +625,7 @@ fn a_resumed_local_tasks_answer_still_reaches_its_sender() {
             .bridge
             .collab_decide(None, &task, Decision::Resume)
             .unwrap();
-        assert_eq!(item.state(), "delivered");
+        assert_eq!(item.hosts[0].state(), "delivered");
         pd_second_turn(&mut rig, &task, "COLLAB_TEST_PROMPT").await;
         rig.until(|r| stored_record(r, &task).turn_id.is_some())
             .await;
@@ -646,7 +650,9 @@ fn a_command_that_cant_decide_says_why() {
         hold_host_work(&mut rig);
         let decide = |rig: &mut LocalRig, caller: Option<&SessionId>, decision| {
             let decided = rig.bridge.collab_decide(caller, &task, decision);
-            decided.map(|item| item.state()).map_err(|e| e.to_string())
+            decided
+                .map(|item| item.hosts[0].state())
+                .map_err(|e| e.to_string())
         };
         for decision in [Decision::Resume, Decision::Done] {
             assert_eq!(
@@ -744,8 +750,8 @@ fn another_hosts_resume_waits_for_room_in_the_inbox() {
             ad_sql(
                 &rig,
                 &format!(
-                    "INSERT INTO work(id,record,status,n,at_ms)
-                    VALUES('pd-filler-{i}','{{}}','delivered',1,0)"
+                    "INSERT INTO work(id,record,kind,status,n,at_ms)
+                    VALUES('pd-filler-{i}','{{}}','task','delivered',1,0)"
                 ),
             );
         }
@@ -793,7 +799,7 @@ fn a_decision_about_a_task_at_another_host_goes_as_its_own_envelope() {
         rb_receive(&mut rig, &mut host, &[paused]);
         for _ in 0..2 {
             let decided = rig.bridge.collab_decide(None, &task, Decision::Resume);
-            assert_eq!(decided.unwrap().state(), "paused (interrupted)");
+            assert_eq!(decided.unwrap().hosts[0].state(), "paused (interrupted)");
         }
         let sent = rs_decisions(&rig, &task);
         assert_eq!(sent.len(), 1);
@@ -813,7 +819,7 @@ fn a_decision_about_a_task_at_another_host_goes_as_its_own_envelope() {
         rb_receive(&mut rig, &mut host, &after);
         assert_eq!(rs_decisions(&rig, &task)[0].1, "done", "put no more");
         let decided = rig.bridge.collab_decide(None, &task, Decision::Done);
-        assert_eq!(decided.unwrap().state(), "paused (failed)");
+        assert_eq!(decided.unwrap().hosts[0].state(), "paused (failed)");
         let sent = rs_decisions(&rig, &task);
         assert_eq!(sent.len(), 2);
         let id = task.clone();
@@ -891,5 +897,136 @@ fn a_resumed_tasks_answer_is_delivered_past_the_expiry_it_was_sent_with() {
         let delivery = rb_delivery(&rig, &task);
         rig.until(|r| input(r).contains("PD_LATE")).await;
         complete(&mut rig, &delivery).await;
+    });
+}
+
+// ------------------------------------------ messages
+
+/// §9: only a task is resumed or done. A message's id is `forbidden`, as in
+/// `work_query`, whether the message is here, at another host or for the
+/// people in Astation, and `atem message resume` and `done` say that it is a
+/// message. Nothing of it changes, and nothing is sent.
+#[test]
+fn a_message_is_neither_resumed_nor_done() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let host = sp_host(&mut rig, root, &os);
+        let phone = host.s.phone.clone();
+        hold_host_work(&mut rig);
+        let here = ms_message(&rig, &phone, "PD_HERE");
+        ms_publish(&mut rig, &phone, &here).unwrap();
+        let mut sent = |to: &str| ms_send(&mut rig, None, to, "PD_SENT").unwrap().0;
+        let (away, people) = (sent("build/host-b"), sent("astation"));
+        for id in [&here.message_id, &away, &people] {
+            let before = ms_hosts(&mut rig, id);
+            for decision in [Decision::Resume, Decision::Done] {
+                let asked = pd_ask(&mut rig, &phone, id, decision, &pd_id());
+                assert_eq!(asked, forbidden(), "{decision:?} of {before:?}");
+                let said = rig.bridge.collab_decide(None, id, decision).unwrap_err();
+                assert_eq!(
+                    said.to_string(),
+                    format!("item {id} is a message; only a task is resumed or done")
+                );
+            }
+            assert_eq!(ms_hosts(&mut rig, id), before);
+            assert!(rs_decisions(&rig, id).is_empty());
+        }
+    });
+}
+
+/// §4.1, §9: another host's `resume` or `done` of its own message changes
+/// nothing: the message's receipt goes again, as for any decision.
+#[test]
+fn another_hosts_resume_or_done_of_its_message_changes_nothing() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = ms_mail_host(&mut rig, root, &os);
+        let item = ms_from_b(&mut rig, &mut host, "PD_FROM_B", None);
+        let id = &item.task_id;
+        waits(&mut rig, id, "no agent running").await;
+        hold_host_work(&mut rig);
+        let before = stored(&rig, id);
+        for decision in [Decision::Resume, Decision::Done] {
+            rig.bridge.mail_receipts();
+            ad_stored_all(&rig);
+            let told = ad_told(&rig, id).len();
+            ad_inbox_decision(&rig, id, decision, host_now().wall_ms + HOUR);
+            ad_admit(&mut rig);
+            assert_eq!(ad_inbox_rows(&rig), 0, "{decision:?}");
+            assert_eq!(stored(&rig, id), before, "{decision:?}");
+            assert_eq!(ad_told(&rig, id).len(), told + 1, "{decision:?}");
+        }
+        assert!(stored_record(&rig, id).decided.is_empty());
+    });
+}
+
+/// §5, §9, §13: a message's agents are no tasks. One whose turn on the message
+/// was interrupted took it: Consumed, no one's to decide, now or in 7 days,
+/// and no prompt says that it is resumed; the message ends Consumed. Among the
+/// unfinished items the message counts once, whatever number of agents it has.
+#[test]
+fn a_messages_agents_are_never_undecided_nor_counted_as_tasks() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let s = host_senders_host(&mut rig, root, &os);
+        let agents = ms_agents(&mut rig, root, 2).await;
+        for agent in &agents[1..] {
+            ms_busy(&mut rig, agent, "PD_BUSY").await;
+        }
+        let message = ms_message(&rig, &s.phone, "PD_TAKEN");
+        let id = message.message_id.clone();
+        ms_publish(&mut rig, &s.phone, &message).unwrap();
+        waits(&mut rig, &id, "taken by 1 of 3 agents").await;
+        let first = |r: &LocalRig| {
+            let rows = pd_store(r).agents_of(&id).unwrap();
+            rows.into_iter()
+                .find(|row| row.session_id() == agents[0].sid.as_str())
+                .unwrap()
+        };
+        let taker = first(&rig);
+        let turn = |r: &LocalRig| r.bridge.task_receipt(&taker).map(|rc| rc.state);
+        rig.until(|r| {
+            turn(r) == Some(wire::ReceiptState::Executing) && {
+                let chat = &r.sessions[&agents[0].sid].chat;
+                chat.current_turn_id().is_some()
+            }
+        })
+        .await;
+        std::fs::write(agents[0].fake.join("interrupt"), "").unwrap();
+        rig.until(|r| turn(r) == Some(wire::ReceiptState::Completed))
+            .await;
+        passes(&mut rig, 3);
+        assert_eq!(said(&rig, &id), "delivered (taken by 1 of 3 agents)");
+        assert_eq!(first(&rig).state.to_string(), "consumed");
+        assert_eq!(pd_store(&rig).undecided_tasks().unwrap(), 0);
+        let later = host_now().wall_ms + 30 * 24 * HOUR;
+        assert!(pd_store(&rig).never_decided(later).unwrap().is_empty());
+        // The message and the two tasks: 3 of 256.
+        for (more, room) in [(252, true), (1, false)] {
+            for _ in 0..more {
+                ad_sql(
+                    &rig,
+                    &format!(
+                        "INSERT INTO work(id,record,kind,status,n,at_ms)
+                        VALUES('pd-filler-{}','{{}}','task','delivered',1,0)",
+                        pd_id()
+                    ),
+                );
+            }
+            assert_eq!(pd_store(&rig).queue_room().unwrap(), room, "{more} more");
+        }
+        ad_sql(&rig, "DELETE FROM work WHERE id GLOB 'pd-filler-*'");
+        for agent in &agents[1..] {
+            agent.completes();
+        }
+        rig.until(|r| said(r, &id) == "consumed").await;
+        for agent in &agents {
+            let given = agent.input();
+            assert_eq!(given.matches("PD_TAKEN").count(), 1, "{given}");
+            assert!(!given.contains("Resume task"), "{given}");
+        }
     });
 }
