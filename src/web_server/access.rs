@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn the_key_s_pin_comes_with_the_code_only() {
+    fn the_pin_comes_with_the_code_only() {
         let code = code().with_pin("cGlu+/=".into());
         let cookie = format!("Cookie: atem_access_9443={CODE}\r\n");
         let answer = text(code.gate(&get(LINK_PATH, &cookie)));
