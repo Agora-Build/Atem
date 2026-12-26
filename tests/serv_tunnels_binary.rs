@@ -352,18 +352,52 @@ fn unavailable_provider_keeps_other_links_and_local_server_working() {
     fixture.assert_stopped(&["ngrok", "cloudflared"]);
 }
 
-/// The command that a page's Copy for agent button makes, with the system's
-/// `curl`: the file as it is, and each file it links to with only the path
-/// changed; another server's key is refused.
+/// Runs the script of the page on stdin as a browser at the address `argv[1]`
+/// does when Copy for agent is clicked, with `argv[2]` as the server's answer,
+/// and prints what it copies.
+const COPY_FOR_AGENT: &str = r#"
+const page = require('fs').readFileSync(0, 'utf8');
+const script = page.split('<script>').map(s => s.split('</script>')[0]).find(s => s.includes('forAgent'));
+const [href, answer] = process.argv.slice(1);
+const given = {
+  window: { isSecureContext: true },
+  navigator: { clipboard: { writeText: async text => process.stdout.write(text) } },
+  document: { addEventListener: (_, listener) => { given.click = listener; } },
+  location: { href },
+  fetch: async () => ({ ok: true, json: async () => JSON.parse(answer) }),
+  setTimeout: () => {},
+};
+new Function(...Object.keys(given), script)(...Object.values(given));
+const button = { textContent: '', matches: selector => selector === '[data-atem-copy-agent]' };
+given.click({ target: { closest: () => button }, preventDefault: () => {} });
+"#;
+
+/// What a page's Copy for agent button copies, run by a shell with the
+/// system's `curl`: the file as it is, whatever its name, and a file it links
+/// to with only the path changed; another server's key is refused. Needs
+/// `node` (for the page's script) and `curl`; without them there is nothing to
+/// check.
 #[test]
 fn the_command_for_an_agent_reads_a_page_and_the_files_it_links_to() {
+    for tool in ["node", "curl"] {
+        if Command::new(tool).arg("--version").output().is_err() {
+            eprintln!("not checked: no {tool} here");
+            return;
+        }
+    }
     let fixture = Fixture::new(&[]);
     let docs = fixture.sandbox.dir.path().join("docs");
     std::fs::create_dir_all(docs.join("more")).unwrap();
     let page = "# Start\n\n[next](next.md), [notes](more/my%20notes.md)\n";
-    std::fs::write(docs.join("README.md"), page).unwrap();
-    std::fs::write(docs.join("next.md"), "# Next <b>\n").unwrap();
-    std::fs::write(docs.join("more/my notes.md"), "# Notes\n").unwrap();
+    for (name, text) in [
+        ("README.md", page),
+        ("more/my notes.md", "# Notes\n"),
+        ("1.md", "# One\n"),
+        ("[1-3].md", "# Brackets <b>\n"),
+        ("it's $(echo x).md", "# Quote\n"),
+    ] {
+        std::fs::write(docs.join(name), text).unwrap();
+    }
     let mut command = fixture.command();
     command
         .args(["serv", "files"])
@@ -377,8 +411,8 @@ fn the_command_for_an_agent_reads_a_page_and_the_files_it_links_to() {
     let local = reqwest::Url::parse(link(&output, "Local:")).unwrap();
     let origin = format!("https://localhost:{}", local.port().unwrap());
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    // What the button's script asks for, with the page's cookie.
-    let answer: serde_json::Value = runtime.block_on(async {
+    // The page, and what its script asks for, both with the cookie.
+    let (html, answer) = runtime.block_on(async {
         let client = reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
             .no_proxy()
@@ -388,38 +422,64 @@ fn the_command_for_an_agent_reads_a_page_and_the_files_it_links_to() {
         let entered = client.get(local).send().await.unwrap();
         let cookie = entered.headers()["set-cookie"].to_str().unwrap();
         let cookie = cookie.split(';').next().unwrap().to_owned();
-        let asked = client.get(format!("{origin}/__atem/link"));
-        let answer = asked.header("Cookie", cookie).send().await.unwrap();
-        serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap()
+        let get = async |path: &str| {
+            let asked = client.get(format!("{origin}{path}"));
+            let answer = asked.header("Cookie", &cookie).send().await.unwrap();
+            answer.text().await.unwrap()
+        };
+        (get("/README.md").await, get("/__atem/link").await)
     });
-    let (code, pin) = (
-        answer["t"].as_str().unwrap(),
-        answer["pin"].as_str().unwrap(),
-    );
-    let read = |path: &str, pin: &str| {
-        let output = Command::new("curl")
+    let sandboxed = |program: &str| {
+        let mut command = Command::new(program);
+        command
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", fixture.sandbox.dir.path())
-            .args(["-sSL", "-b", "", "-k", "--pinnedpubkey"])
-            .arg(format!("sha256//{pin}"))
-            .arg(format!("{origin}{path}?raw=1&t={code}"))
-            .output()
+            .env("HOME", fixture.sandbox.dir.path());
+        command
+    };
+    let copied = |href: &str| {
+        let mut node = sandboxed("node")
+            .args(["-e", COPY_FOR_AGENT, href, &answer])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        let mut stdin = node.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, html.as_bytes()).unwrap();
+        drop(stdin);
+        let text = String::from_utf8(node.wait_with_output().unwrap().stdout).unwrap();
+        let (sentence, command) = text.split_once('\n').expect("a sentence and a command");
+        assert!(sentence.ends_with("change only the path in the URL."));
+        command.to_owned()
+    };
+    let run = |command: &str| {
+        let output = sandboxed("sh").args(["-c", command]).output().unwrap();
         (
             output.status.code(),
             String::from_utf8(output.stdout).unwrap(),
         )
     };
-    assert_eq!(read("/README.md", pin), (Some(0), page.into()));
-    assert_eq!(read("/next.md", pin), (Some(0), "# Next <b>\n".into()));
-    assert_eq!(
-        read("/more/my%20notes.md", pin),
-        (Some(0), "# Notes\n".into())
-    );
+    for (path, text) in [
+        ("/README.md", page),
+        ("/README.md?raw=0#start", page),
+        ("//README.md", page),
+        ("/[1-3].md", "# Brackets <b>\n"),
+        ("/it's%20$(echo%20x).md", "# Quote\n"),
+    ] {
+        let command = copied(&format!("{origin}{path}"));
+        assert_eq!(run(&command), (Some(0), text.into()), "{path}");
+    }
+    let command = copied(&format!("{origin}/README.md"));
+    let linked = command.replace("/README.md?", "/more/my%20notes.md?");
+    assert_eq!(run(&linked), (Some(0), "# Notes\n".into()));
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    let another = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let command = command.replace(answer["pin"].as_str().unwrap(), another);
     // CURLE_SSL_PINNEDPUBKEYNOTMATCH.
-    let other = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-    assert_eq!(read("/README.md", other), (Some(90), String::new()));
+    assert_eq!(run(&command), (Some(90), String::new()));
+    // A tunnel's certificate is checked as any other.
+    let command = copied("https://name.example/README.md");
+    assert!(command.starts_with("curl -gsSL -b '' 'https://name.example/README.md?"));
     server.stop(libc::SIGTERM);
 }
 

@@ -131,9 +131,13 @@ impl AccessCode {
         if !carried {
             return Gate::Closed(not_found());
         }
-        let path = if path.starts_with('/') { path } else { "/" };
+        // One slash first: `//name/…` in a `Location` is another host.
+        let path = match path.starts_with('/') {
+            true => format!("/{}", path.trim_start_matches('/')),
+            false => "/".into(),
+        };
         let location = if rest.is_empty() {
-            path.to_string()
+            path
         } else {
             format!("{path}?{}", rest.join("&"))
         };
@@ -205,8 +209,10 @@ pub fn copy_for_agent_button(class: &str) -> String {
 /// [`LINK_PATH`] for the code, adds it to this page's URL (its host, path,
 /// other parameters and fragment kept) and copies the link; for an agent, a
 /// sentence and the `curl` command that reads this page's file raw (`-b ''`
-/// carries the cookie over the redirect). A URL without a port is a tunnel's:
-/// its certificate is a trusted one, so the command has no pin. When
+/// carries the cookie over the redirect, `-g` takes `[` and `]` as they are).
+/// A URL without a port is taken for a tunnel's: its certificate is a trusted
+/// one, so the command has no pin. (On `--port 443`, and behind a proxy with a
+/// certificate of its own on another port, `curl` refuses the server.) When
 /// clipboard access is unavailable or denied, the text is shown to copy
 /// instead.
 pub const COPY_LINK: &str = r#"<script>
@@ -216,7 +222,7 @@ pub const COPY_LINK: &str = r#"<script>
     url.searchParams.set('raw', '1');
     const key = url.port ? " -k --pinnedpubkey 'sha256//" + pin + "'" : '';
     return 'Read this page with the command below. To open a file it links to, change only the path in the URL.\n'
-      + "curl -sSL -b ''" + key + " '" + url.toString().replace(/'/g, '%27') + "'";
+      + "curl -gsSL -b ''" + key + " '" + url.toString().replace(/'/g, '%27') + "'";
   }
   async function copyLink(button, agent) {
     const label = button.textContent;
@@ -400,6 +406,12 @@ mod tests {
         let response = text(code.gate(&get(&format!("/docs/a.md?x=1&t={CODE}&y=2"), "")));
         assert!(
             response.contains("\r\nLocation: /docs/a.md?x=1&y=2\r\n"),
+            "{response}"
+        );
+        // Two slashes first would be another host.
+        let response = text(code.gate(&get(&format!("//name.example/a.md?t={CODE}"), "")));
+        assert!(
+            response.contains("\r\nLocation: /name.example/a.md\r\n"),
             "{response}"
         );
     }
