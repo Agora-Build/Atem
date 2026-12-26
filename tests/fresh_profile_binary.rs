@@ -180,6 +180,50 @@ fn commands_that_use_no_profile_move_and_make_none() {
     assert_eq!(files(&old.config()), before);
 }
 
+/// The mark can't be written (a file size limit of 0, which its first byte
+/// breaks, once the old profile is moved). With the limit's signal ignored
+/// that is an error, as on a full disk, and the old profile goes back; else
+/// the kernel kills the command there, and the next one finishes what it
+/// began.
+#[test]
+fn a_command_that_cannot_write_the_mark_or_dies_there_loses_nothing() {
+    use std::os::unix::process::ExitStatusExt;
+    let sandbox = older();
+    let before = files(&sandbox.config());
+    let limited = |signal: &str| {
+        let script = format!("{signal} ulimit -f 0; exec \"$0\" status");
+        Command::new("/bin/sh")
+            .args(["-c", &script])
+            .arg(atem_bin())
+            .env_clear()
+            .envs(sandbox.env())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let ran = limited("trap '' XFSZ;");
+    let err = String::from_utf8_lossy(&ran.stderr).into_owned();
+    assert!(!ran.status.success(), "{err}");
+    assert!(
+        err.contains("File too large") && err.contains("is back in its place"),
+        "{err}"
+    );
+    assert_eq!(files(&sandbox.config()), before);
+    assert_eq!(beside(&sandbox), ["atem", "atem.lock"]);
+
+    let ran = limited("");
+    assert_eq!(ran.status.signal(), Some(libc::SIGXFSZ), "{ran:?}");
+    let aside = aside(&sandbox);
+    assert_eq!(files(&aside), before, "moved, whole");
+    assert!(!mark(&sandbox).exists());
+    let (_, err, ok) = sandbox.atem(&["status"]);
+    assert!(ok && err.starts_with(SET_ASIDE), "{err}");
+    assert!(err.contains(&aside.display().to_string()), "{err}");
+    assert_eq!(files(&aside), before);
+    assert_eq!(std::fs::read(mark(&sandbox)).unwrap(), b"1\n");
+    assert_eq!(beside(&sandbox), ["atem", "atem.before-0.20", "atem.lock"]);
+}
+
 /// A runtime, its cred agent and a worker as the older Atem left them
 /// running: every command names them and moves nothing, and the `kill` it
 /// prints ends them.

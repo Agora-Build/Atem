@@ -114,7 +114,7 @@ fn ready_in(dir: &Path, make: impl Fn(&Path) -> io::Result<()>) -> Result<Option
         refuse_while_in_use(dir)?;
         std::fs::rename(dir, &free).with_context(|| {
             format!(
-                "couldn't set the older Atem's profile aside, so it is unchanged; move {} away yourself, then run this command again",
+                "couldn't set the older Atem's profile aside, so it is unchanged; move what {} holds away yourself, then run this command again",
                 dir.display()
             )
         })?;
