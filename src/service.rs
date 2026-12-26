@@ -11,6 +11,8 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::pty_open::{Account, account};
+
 pub const UNIT: &str = "atem-runtime.service";
 pub const LABEL: &str = "build.agora.atem.runtime";
 const LINGER_DIR: &str = "/var/lib/systemd/linger";
@@ -122,46 +124,6 @@ pub enum Lookup {
     Here(Service),
 }
 
-/// The account this process runs as, from the password database.
-struct Account {
-    name: String,
-    home: PathBuf,
-    uid: u32,
-}
-
-fn account() -> Option<Account> {
-    use std::os::unix::ffi::OsStrExt;
-    let uid = unsafe { libc::getuid() };
-    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
-    let mut found = std::ptr::null_mut();
-    // SAFETY: every pointer is valid for the call, and the strings read
-    // below point into `buffer`, which outlives them.
-    let status = unsafe {
-        libc::getpwuid_r(
-            uid,
-            &mut entry,
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut found,
-        )
-    };
-    if status != 0 || found.is_null() {
-        return None;
-    }
-    let (name, home) = unsafe {
-        (
-            std::ffi::CStr::from_ptr(entry.pw_name),
-            std::ffi::CStr::from_ptr(entry.pw_dir),
-        )
-    };
-    Some(Account {
-        name: name.to_str().ok()?.to_string(),
-        home: PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())),
-        uid,
-    })
-}
-
 /// This process's [`Lookup`]; `None` where there is no service (another
 /// profile, another system).
 pub fn find() -> Option<Lookup> {
@@ -177,7 +139,8 @@ pub fn find() -> Option<Lookup> {
         return None;
     };
     let exe = std::env::current_exe().ok()?;
-    locate(platform, |name| std::env::var_os(name), account(), exe)
+    let account = account(unsafe { libc::getuid() });
+    locate(platform, |name| std::env::var_os(name), account, exe)
 }
 
 fn locate(

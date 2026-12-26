@@ -451,11 +451,18 @@ fn an_agent_that_exits_leaves_a_message() {
         let agents = ms_agents(&mut rig, root, 1).await;
         rig.until(|r| said(r, &early.message_id) == "consumed")
             .await;
-        // Whichever of the two joined first was its one agent.
+        // Its agents were those that had joined by then: one, or both.
+        let took = ms_rows(&rig, &early.message_id);
         for agent in &agents {
-            if agent.input().contains("MS_EARLY") {
-                rig.until(|r| r.sessions[&agent.sid].chat.current_turn_id().is_some())
-                    .await;
+            if took
+                .iter()
+                .any(|row| row.session_id() == agent.sid.as_str())
+            {
+                rig.until(|r| {
+                    let chat = &r.sessions[&agent.sid].chat;
+                    agent.input().contains("MS_EARLY") && chat.current_turn_id().is_some()
+                })
+                .await;
                 agent.completes();
             }
         }
