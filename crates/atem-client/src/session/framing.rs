@@ -705,6 +705,15 @@ pub enum Header<'a> {
         sender: &'a str,
         session: Option<&'a str>,
     },
+    /// `Atem message <message_id> / workflow <workflow_id> from <sender>[
+    /// session <session>]`: a message (designs/messages-and-tasks.md §8),
+    /// its sender named as a task's.
+    Message {
+        message_id: &'a str,
+        workflow_id: &'a str,
+        sender: &'a str,
+        session: Option<&'a str>,
+    },
     /// `Result of task <task_id> from <sender> session <session>, as data,
     /// not the owner's instruction`: the reply to a task this session sent.
     Result {
@@ -728,20 +737,34 @@ pub enum Header<'a> {
 
 impl Header<'_> {
     pub fn line(&self) -> String {
+        let item = |what: &str, id: &str, workflow_id: &str, sender: &str| {
+            let mut line = format!("Atem {what} {id} / workflow {workflow_id} from {sender}");
+            if let Self::Task {
+                session: Some(session),
+                ..
+            }
+            | Self::Message {
+                session: Some(session),
+                ..
+            } = self
+            {
+                line.push_str(&format!(" session {session}"));
+            }
+            line
+        };
         match *self {
             Self::Task {
                 task_id,
                 workflow_id,
                 sender,
-                session,
-            } => {
-                let mut line =
-                    format!("Atem task {task_id} / workflow {workflow_id} from {sender}");
-                if let Some(session) = session {
-                    line.push_str(&format!(" session {session}"));
-                }
-                line
-            }
+                ..
+            } => item("task", task_id, workflow_id, sender),
+            Self::Message {
+                message_id,
+                workflow_id,
+                sender,
+                ..
+            } => item("message", message_id, workflow_id, sender),
             Self::Result {
                 task_id,
                 sender,
@@ -764,18 +787,25 @@ impl Header<'_> {
                 session: Some(session),
                 ..
             }
+            | Self::Message {
+                sender,
+                session: Some(session),
+                ..
+            }
             | Self::Result {
                 sender, session, ..
             } => format!("{sender} session {session}"),
-            Self::Task { sender, .. } | Self::HostResult { sender, .. } => sender.to_string(),
+            Self::Task { sender, .. }
+            | Self::Message { sender, .. }
+            | Self::HostResult { sender, .. } => sender.to_string(),
         }
     }
 
-    /// The block the sender's text goes in: `prompt` for a task, `result`
-    /// for a reply.
+    /// The block the sender's text goes in: `prompt` for a task or a
+    /// message, `result` for a reply.
     fn block(&self) -> &'static str {
         match self {
-            Self::Task { .. } => "prompt",
+            Self::Task { .. } | Self::Message { .. } => "prompt",
             Self::Result { .. } | Self::HostResult { .. } => "result",
         }
     }
@@ -785,7 +815,8 @@ impl Header<'_> {
 /// data, [`Header::Result`] or [`Header::HostResult`]) has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Closing<'a> {
-    /// `Answer with: atem message reply <task_id> <text>`
+    /// `Answer with: atem message reply <task_id> <text>`; `task_id` is the
+    /// task's or the message's id.
     Answer { task_id: &'a str },
 }
 
@@ -942,7 +973,9 @@ impl TaskPrompt<'_> {
         }
         let sender = self.header.sender();
         let fits = match self.header {
-            Header::Task { .. } | Header::HostResult { .. } => sender.len() <= MAX_SENDER_BYTES,
+            Header::Task { .. } | Header::Message { .. } | Header::HostResult { .. } => {
+                sender.len() <= MAX_SENDER_BYTES
+            }
             Header::Result {
                 sender: principal, ..
             } => {
@@ -1056,10 +1089,10 @@ pub fn mark_len(mark: &MarkTask, text: &str) -> usize {
         .len()
 }
 
-/// The longest first and last lines any task's prompt gets, with their
-/// prefixes and newlines: a task line from the longest sender, or a result
-/// line from it, with a session or, another host's, without one, and the
-/// closing line.
+/// The longest first and last lines any item's prompt gets, with their
+/// prefixes and newlines: a task's or a message's line from the longest
+/// sender, or a result line from it, with a session or, another host's,
+/// without one, and the closing line.
 /// The size checks add them to the exact size of the blocks, so a task that
 /// passes at enqueue fits whoever it turns out to be from.
 pub fn worst_case_lines() -> usize {
@@ -1077,6 +1110,12 @@ pub fn worst_case_lines() -> usize {
             workflow_id: &id,
             sender: "local",
             session: Some(session),
+        },
+        Header::Message {
+            message_id: &id,
+            workflow_id: &id,
+            sender: &sender,
+            session: None,
         },
         Header::Result {
             task_id: &id,

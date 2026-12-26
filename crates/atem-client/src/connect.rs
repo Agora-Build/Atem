@@ -767,13 +767,11 @@ impl Attached {
     /// Any session-family message the app built (terminal-v1, chat-v1). Host
     /// work ops, `host_enc_key_get`, `host_enc_key_new`,
     /// `unlock_get` and `unlock_answer`, `key_get` and `key_put`, the
-    /// `host.creds` requests, and `work_resume`, `work_done` and
-    /// `activity_list`, are checked first, as their own methods check them: against the features the host advertised, with
-    /// their request tracked until the host answers. A `work_cancel`,
-    /// `work_query`, `message_query` or `work_interrupt` sent here is host
-    /// work's request, its answer read in host work's shape; their own
-    /// methods ([`Attached::send_work_cancel`] and the three beside it)
-    /// expect the one status shape.
+    /// `host.creds` requests, and the requests of
+    /// [`crate::session::items::Request`] (`message_publish` among them,
+    /// which has no method of its own), are checked first, as their own
+    /// methods check them: against the features the host advertised, with
+    /// their request tracked until the host answers.
     pub fn send(&mut self, message: &Value, now_ms: u64) -> Result<Vec<u8>, ConnectError> {
         let data = &message["data"];
         if message["type"] == "session" && data["op"] == "unlock_get" {
@@ -817,6 +815,7 @@ impl Attached {
                     "work_resume"
                         | "work_done"
                         | "activity_list"
+                        | "message_publish"
                         | "work_cancel"
                         | "work_query"
                         | "message_query"

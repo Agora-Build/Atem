@@ -109,15 +109,16 @@
 //! - [`host_work`]: a task's `result_id` (host-work-v1 §11.5), the
 //!   derivation the connection checks a `reply_query`'s reply against, and
 //!   the request reader and result correlation the connection applies;
-//! - [`items`]: items of v0.20.0 (designs/messages-and-tasks.md; no host
-//!   serves them yet): a message's or a task's status and its reason, the
+//! - [`items`]: items of v0.20.0 (designs/messages-and-tasks.md): a
+//!   message's or a task's status and its reason, the
 //!   status shape a request is answered with, the activity list's entries
 //!   and pages, an address and a channel request's target, and the checks
-//!   the connection applies to `work_resume`, `work_done`, `work_cancel`,
-//!   `work_query`, `message_query`, `work_interrupt` and `activity_list`
-//!   (`ClientConnection::send_work_resume`, `send_work_done`,
+//!   the connection applies to `work_resume`, `work_done`,
+//!   `message_publish`, `work_cancel`, `work_query`, `message_query`,
+//!   `work_interrupt` and `activity_list` (`ClientConnection::send_json` sends
+//!   a `message_publish`; `send_work_resume`, `send_work_done`,
 //!   `send_work_cancel`, `send_work_query`, `send_message_query`,
-//!   `send_work_interrupt` and `send_activity_list` send them); the
+//!   `send_work_interrupt` and `send_activity_list` the others); the
 //!   `astation_message` hint is [`push`]'s;
 //! - [`encoding`]: canonical JSON, `enc`, signing inputs and hashes;
 //! - [`framing`]: the prompt framing's escaping and marker check, the

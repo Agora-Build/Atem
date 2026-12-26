@@ -1000,11 +1000,11 @@ mod tests {
             (with(&|r| r.text = "bell \u{7}".into()), false, false),
             // Only a message answers one.
             (with(&|r| r.reply_to = Some(ID2.into())), false, true),
-            // A task's prompt is bounded as rendered.
+            // Either one's prompt is bounded as rendered.
             (
                 with(&|r| r.context = vec![snapshot(0, 40 * 1024)]),
                 false,
-                true,
+                false,
             ),
             (
                 with(&|r| r.context = (0..9).map(|i| snapshot(i, 1)).collect()),

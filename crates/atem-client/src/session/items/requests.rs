@@ -2,18 +2,19 @@
 //! (designs/messages-and-tasks.md §4.2, §9, §10, §12), `session` messages
 //! answered by a `host_work_result` or an error as host work's are
 //! (host-work-v1 §1, §7): `work_resume` and `work_done`, a person's decision
-//! about a task Paused with its turn over; `work_cancel`, `work_query`,
-//! `message_query` and `work_interrupt`; each of those six answered with the
-//! named item's status, `{"kind":"item","item":{…}}`; `activity_list`, one
-//! page of the host's activity list, answered with `{"kind":"activity",
-//! "entries","next","more"}`; and the unsolicited `activity_changed` that
-//! follows it.
+//! about a task Paused with its turn over; `message_publish`; `work_cancel`,
+//! `work_query`, `message_query` and `work_interrupt`; each of those seven
+//! answered with the named item's status, `{"kind":"item","item":{…}}`;
+//! `activity_list`, one page of the host's activity list, answered with
+//! `{"kind":"activity","entries","next","more"}`; and the unsolicited
+//! `activity_changed` that follows it.
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{
-    Item, Kind, MAX_AGENTS, Reason, Status, built, check_state, number, object, read_state, text,
+    Item, Kind, MAX_AGENTS, Message, Reason, Status, built, check_state, number, object,
+    read_state, text,
 };
 use crate::canonical::MAX_SAFE_INTEGER;
 use crate::identity::atem_id_ok;
@@ -23,25 +24,26 @@ use crate::session::host_work::{
 };
 use crate::session::wire::{is_session_id, is_uuid_v4};
 
-/// `message_publish` and `message_query`. No host lists it yet.
+/// `message_publish` and `message_query`.
 pub const MESSAGES_FEATURE: &str = "host.messages";
 /// `activity_list` and `activity_changed`.
 pub const ACTIVITY_FEATURE: &str = "host.activity";
 /// An activity page holds at most this many entries.
 pub const MAX_ACTIVITY_ENTRIES: usize = 64;
 
-/// The seven requests' `op`s.
-const OPS: [&str; 7] = [
+/// The eight requests' `op`s.
+const OPS: [&str; 8] = [
     "work_resume",
     "work_done",
     "activity_list",
+    "message_publish",
     "work_cancel",
     "work_query",
     "message_query",
     "work_interrupt",
 ];
 
-/// One of the seven requests. Exact fields, as host work's requests: `v` 1,
+/// One of the eight requests. Exact fields, as host work's requests: `v` 1,
 /// a fresh UUID v4 `id`, the `host` triple the welcome named.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "op")]
@@ -77,6 +79,15 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
         after: u64,
+    },
+    /// Send a message (§4.2), answered with its status: Delivered with `n`
+    /// 1 once the host took it.
+    #[serde(rename = "message_publish")]
+    MessagePublish {
+        v: u8,
+        id: String,
+        host: HostTarget,
+        message: Message,
     },
     /// Cancel (§9, §10): `task_id` is the id of a task or of a message, a
     /// UUID v4 either way. Answered with that item's status.
@@ -155,6 +166,15 @@ impl Request {
         }
     }
 
+    pub fn message_publish(id: &str, host: &HostTarget, message: Message) -> Request {
+        Request::MessagePublish {
+            v: 1,
+            id: id.to_owned(),
+            host: host.clone(),
+            message,
+        }
+    }
+
     pub fn work_cancel(id: &str, host: &HostTarget, task_id: &str) -> Request {
         Request::WorkCancel {
             v: 1,
@@ -205,6 +225,7 @@ impl Request {
             Self::WorkResume { id, .. }
             | Self::WorkDone { id, .. }
             | Self::ActivityList { id, .. }
+            | Self::MessagePublish { id, .. }
             | Self::WorkCancel { id, .. }
             | Self::WorkQuery { id, .. }
             | Self::MessageQuery { id, .. }
@@ -217,6 +238,7 @@ impl Request {
             Self::WorkResume { host, .. }
             | Self::WorkDone { host, .. }
             | Self::ActivityList { host, .. }
+            | Self::MessagePublish { host, .. }
             | Self::WorkCancel { host, .. }
             | Self::WorkQuery { host, .. }
             | Self::MessageQuery { host, .. }
@@ -226,9 +248,8 @@ impl Request {
 
     /// The feature a host lists to serve it. `host.work` for a decision and
     /// for `work_interrupt` (§4.2 "Features"), `host.activity` for the
-    /// list. `work_cancel`, `work_query` and `message_query` need none
-    /// beyond the one hosting lists for them already: `host.work` for the
-    /// first two, `host.messages` for the third.
+    /// list, `host.messages` for a message's two. `work_cancel` and
+    /// `work_query` need none beyond `host.work`, which hosting lists.
     pub fn feature(&self) -> &'static str {
         match self {
             Self::WorkResume { .. }
@@ -236,7 +257,7 @@ impl Request {
             | Self::WorkCancel { .. }
             | Self::WorkQuery { .. }
             | Self::WorkInterrupt { .. } => WORK_FEATURE,
-            Self::MessageQuery { .. } => MESSAGES_FEATURE,
+            Self::MessagePublish { .. } | Self::MessageQuery { .. } => MESSAGES_FEATURE,
             Self::ActivityList { .. } => ACTIVITY_FEATURE,
         }
     }
@@ -262,6 +283,9 @@ impl Request {
             Self::WorkCancel { v, task_id, .. } | Self::WorkQuery { v, task_id, .. } => {
                 *v == 1 && is_uuid_v4(task_id)
             }
+            Self::MessagePublish {
+                v, host, message, ..
+            } => *v == 1 && message.valid(host),
             Self::MessageQuery { v, message_id, .. } => *v == 1 && is_uuid_v4(message_id),
             Self::WorkInterrupt {
                 v,
@@ -299,7 +323,7 @@ impl Request {
         fields && is_uuid_v4(self.id()) && self.host().valid()
     }
 
-    /// [`Request::from_data`] of a `data` whose `op` is one of the seven;
+    /// [`Request::from_data`] of a `data` whose `op` is one of the eight;
     /// none for any other.
     pub fn read(value: &Value) -> Option<Result<Request, &'static str>> {
         let op = value.get("op").and_then(Value::as_str)?;
@@ -307,7 +331,7 @@ impl Request {
     }
 
     /// Reads a request's `data` as the host reads it: within host work's
-    /// request bound, one of the seven ops, exactly its fields, no `null`,
+    /// request bound, one of the eight ops, exactly its fields, no `null`,
     /// each within its rule. A refusal names what it found wrong; the host
     /// answers every one `invalid_request`.
     pub fn from_data(value: &Value) -> Result<Request, &'static str> {
@@ -326,6 +350,7 @@ impl Request {
                 &[],
             )?,
             "activity_list" => object(value, &["v", "op", "id", "host", "after"], &["project_id"])?,
+            "message_publish" => object(value, &["v", "op", "id", "host", "message"], &[])?,
             "message_query" => object(value, &["v", "op", "id", "host", "message_id"], &[])?,
             "work_interrupt" => {
                 object(value, &["v", "op", "id", "host", "task_id"], &["rollback"])?
@@ -355,6 +380,17 @@ impl Request {
             ),
             "work_resume" => Request::work_resume(id, &host, uuid("task_id")?, uuid("request_id")?),
             "work_done" => Request::work_done(id, &host, uuid("task_id")?, uuid("request_id")?),
+            "message_publish" => Request::message_publish(
+                id,
+                &host,
+                serde_json::from_value(o["message"].clone())
+                    .ok()
+                    .filter(|message: &Message| {
+                        message.valid(&host)
+                            && serde_json::to_value(message).ok().as_ref() == Some(&o["message"])
+                    })
+                    .ok_or("message")?,
+            ),
             "work_cancel" => Request::work_cancel(id, &host, uuid("task_id")?),
             "work_query" => Request::work_query(id, &host, uuid("task_id")?),
             "message_query" => Request::message_query(id, &host, uuid("message_id")?),
@@ -386,8 +422,8 @@ impl Item {
     /// Whether it is the item `request` names: a task's status for a
     /// decision, a `work_query` or a `work_interrupt` (never its rollback
     /// task's), a task's or a message's for a `work_cancel`, a message's
-    /// for a `message_query`, which alone may come with the message's
-    /// content (§4.3).
+    /// for a `message_publish` and a `message_query`, which alone may come
+    /// with the message's content (§4.3).
     pub fn answers(&self, request: &Request) -> bool {
         match request {
             Request::WorkResume { task_id, .. }
@@ -397,6 +433,11 @@ impl Item {
                 self.id() == task_id && self.kind() == Kind::Task
             }
             Request::WorkCancel { task_id, .. } => self.id() == task_id && self.content().is_none(),
+            Request::MessagePublish { message, .. } => {
+                self.id() == message.message_id
+                    && self.kind() == Kind::Message
+                    && self.content().is_none()
+            }
             Request::MessageQuery { message_id, .. } => {
                 self.id() == message_id && self.kind() == Kind::Message
             }
@@ -772,7 +813,7 @@ impl Activity {
     }
 }
 
-/// What a `host_work_result` answers one of the seven requests with.
+/// What a `host_work_result` answers one of the eight requests with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResultBody {
     /// `{"kind":"item","item":{…}}`: an item's status (§4.2).
@@ -802,7 +843,7 @@ impl ResultBody {
     }
 }
 
-/// A `host_work_result` that answers one of the seven requests: host
+/// A `host_work_result` that answers one of the eight requests: host
 /// work's result message (host-work-v1 §7) with a [`ResultBody`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
