@@ -10,8 +10,8 @@
 //!   ([`Store::delivers`]); an item finished 30 days ago ([`Store::unlist`]).
 //! - **The number** is the host's own, 1, 2, …: each change of an entry takes
 //!   the next. Triggers take it, in the statement that makes the change,
-//!   whatever that is: one of them more than the last per entry changed, and
-//!   none for a statement that changed nothing or was rolled back.
+//!   whatever that is: one for each row that changed, and none for a
+//!   statement that changed nothing or was rolled back.
 //!   `activity_seq` holds the last one: no entry may, once it is unlisted.
 use super::wire_sender;
 use crate::runtime::collab;
@@ -90,17 +90,20 @@ pub(crate) fn make_tables(db: &Connection) -> Result<()> {
         OR NEW.n IS NOT OLD.n";
     let own = number("work", "id=NEW.id");
     let sent = number("outbox_hosts", "id=NEW.id AND host=NEW.host");
-    let of_agent = number("work", "id=NEW.message AND seq IS NOT NULL");
+    let message = |row: &str| number("work", &format!("id={row}.message AND seq IS NOT NULL"));
+    let (found, gone) = (message("NEW"), message("OLD"));
     // An item of `work` is listed as it is inserted (`Store::insert`), each
-    // agent found for a message changes the message's entry, and every row of
-    // `outbox_hosts` is one.
+    // agent a message gets or loses changes the message's entry, and every
+    // row of `outbox_hosts` is one.
     db.execute_batch(&format!(
         "CREATE TRIGGER IF NOT EXISTS work_listed AFTER INSERT ON work
             WHEN NEW.seq IS NOT NULL {own}
         CREATE TRIGGER IF NOT EXISTS work_changed AFTER UPDATE OF status,reason,n,session ON work
             WHEN NEW.seq IS NOT NULL AND ({changed} OR NEW.session IS NOT OLD.session) {own}
         CREATE TRIGGER IF NOT EXISTS work_agent_found AFTER INSERT ON work
-            WHEN NEW.message IS NOT NULL {of_agent}
+            WHEN NEW.message IS NOT NULL {found}
+        CREATE TRIGGER IF NOT EXISTS work_agent_gone AFTER DELETE ON work
+            WHEN OLD.message IS NOT NULL {gone}
         CREATE TRIGGER IF NOT EXISTS outbox_hosts_listed AFTER INSERT ON outbox_hosts {sent}
         CREATE TRIGGER IF NOT EXISTS outbox_hosts_changed
             AFTER UPDATE OF status,reason,n ON outbox_hosts WHEN {changed} {sent}"

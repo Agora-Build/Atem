@@ -2015,10 +2015,10 @@ fn changed(dev: &mut Dev, r: &mut Router, id: &str, status: &str) -> Value {
 
 /// The activity list on real channels (designs/messages-and-tasks.md §12;
 /// feature `host.activity`): a device holding `manage` reads it and is told
-/// each later change; one without it is `forbidden` and told nothing. A
-/// message to the people in Astation is found by its entry and read with its
-/// id. `atem message list` shows the same items, and a restart keeps the
-/// numbers.
+/// each later change; one without it, or a service, is `forbidden` and told
+/// nothing. A message to the people in Astation is found by its entry and
+/// read with its id. `atem message list` shows the same items, and a restart
+/// keeps the numbers.
 #[test]
 fn a_manager_reads_the_activity_list_and_is_told_what_changes() {
     let mut rig = Rig::new("claude");
@@ -2029,8 +2029,11 @@ fn a_manager_reads_the_activity_list_and_is_told_what_changes() {
         let features = &dev.a.welcome().features;
         assert!(features.iter().any(|f| f == "host.activity"));
     }
-    let refused = activity(&mut phone, &mut r, 0);
-    assert_eq!(refused["code"], "forbidden", "{refused}");
+    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
+    for dev in [&mut phone, &mut service] {
+        let refused = activity(dev, &mut r, 0);
+        assert_eq!(refused["code"], "forbidden", "{refused}");
+    }
     let empty = activity(&mut mac, &mut r, 0);
     assert_eq!(
         empty["result"],

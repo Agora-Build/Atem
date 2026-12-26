@@ -299,9 +299,9 @@ fn each_change_of_an_item_of_this_host_takes_the_next_number() {
     );
 }
 
-/// A message's agents have no entry: each one found, and each status the
-/// message gets by them, is a change of the message's. Its `to` names them,
-/// and at its end the ones that took it.
+/// A message's agents have no entry: each one found or gone, and each status
+/// the message gets by them, is a change of the message's. Its `to` names
+/// them, and at its end the ones that took it.
 #[test]
 fn a_messages_agents_are_part_of_its_entry() {
     let (_dir, store) = store();
@@ -343,12 +343,14 @@ fn a_messages_agents_are_part_of_its_entry() {
         all(&store, None)[0].reason(),
         Some(&Reason::TakenBy { k: 1, n: 2 })
     );
-    assert_eq!(follow(true), (1, of_message));
+    // Consumed, and the agent that never took it goes with that.
+    assert_eq!(follow(true), (2, of_message));
     assert_eq!(all(&store, None)[0].status(), Status::Consumed);
     assert_eq!(reached(), ["ses-aaaaaaaaaaaa"]);
 }
 
-/// A message sent to one session names it once: when it was found there.
+/// A message sent to one session names it once, when it was found there, and
+/// no longer when it went before it took the message.
 #[test]
 fn a_message_to_one_session_names_it_once() {
     let (_dir, store) = store();
@@ -363,6 +365,9 @@ fn a_message_to_one_session_names_it_once() {
     row.agent = message.agent.clone();
     store.set_agents(&[row]).unwrap();
     assert_eq!(sessions(), ["ses-aaaaaaaaaaaa"]);
+    let gone = change(&store, |store| store.drop_agents(&message).unwrap());
+    assert_eq!(gone, (1, vec![at(&message.task.task_id, ME)]));
+    assert!(sessions().is_empty());
 }
 
 /// What an entry says of its item, on either host; and an item of this
