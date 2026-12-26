@@ -15,6 +15,11 @@
 //! button ([`copy_link_button`], [`COPY_LINK`]): it asks [`LINK_PATH`] for the
 //! code (only with the cookie, never cached) and copies the page's URL with
 //! the code added back, on whichever host the page was opened.
+//!
+//! The pages of `serv files` also have a **Copy for agent** button
+//! ([`copy_for_agent_button`]): it copies a `curl` command that reads the
+//! page's file as it is, with the pin of the server's own key
+//! ([`AccessCode::with_pin`]) in place of a certificate someone accepts.
 
 use base64::Engine;
 use rand::RngCore;
@@ -49,6 +54,8 @@ pub struct AccessCode {
     code: String,
     cookie: String,
     secure: bool,
+    /// The pin of the server's key, for its Copy for agent button.
+    pin: Option<String>,
 }
 
 impl AccessCode {
@@ -71,6 +78,15 @@ impl AccessCode {
             // on one host apart.
             cookie: format!("atem_access_{port}"),
             secure,
+            pin: None,
+        }
+    }
+
+    /// With the pin of the server's key ([`super::cert::key_pin`]).
+    pub fn with_pin(self, pin: String) -> Self {
+        Self {
+            pin: Some(pin),
+            ..self
         }
     }
 
@@ -136,7 +152,11 @@ impl AccessCode {
     }
 
     fn link(&self) -> Vec<u8> {
-        let body = format!("{{\"{PARAM}\":\"{}\"}}", self.code);
+        let mut body = serde_json::json!({ PARAM: self.code });
+        if let Some(pin) = &self.pin {
+            body["pin"] = pin.as_str().into();
+        }
+        let body = body.to_string();
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -175,20 +195,38 @@ pub fn copy_link_button(class: &str) -> String {
     format!(r#"<button type="button" class="{class}" data-atem-copy-link>Copy link</button>"#)
 }
 
-/// The script behind every Copy link button: it asks [`LINK_PATH`] for the
-/// code, adds it to this page's URL (its host, path, other parameters and
-/// fragment kept) and copies the link. When clipboard access is unavailable
-/// or denied, the link is shown to copy instead.
+/// The Copy for agent button of a server whose [`AccessCode`] has a pin; the
+/// page also includes [`COPY_LINK`].
+pub fn copy_for_agent_button(class: &str) -> String {
+    format!(r#"<button type="button" class="{class}" data-atem-copy-agent>Copy for agent</button>"#)
+}
+
+/// The script behind every Copy link and Copy for agent button: it asks
+/// [`LINK_PATH`] for the code, adds it to this page's URL (its host, path,
+/// other parameters and fragment kept) and copies the link; for an agent, a
+/// sentence and the `curl` command that reads this page's file raw (`-b ''`
+/// carries the cookie over the redirect). A URL without a port is a tunnel's:
+/// its certificate is a trusted one, so the command has no pin. When
+/// clipboard access is unavailable or denied, the text is shown to copy
+/// instead.
 pub const COPY_LINK: &str = r#"<script>
 (function () {
-  async function copyLink(button) {
+  function forAgent(url, pin) {
+    url.hash = '';
+    url.searchParams.set('raw', '1');
+    const key = url.port ? " -k --pinnedpubkey 'sha256//" + pin + "'" : '';
+    return 'Read this page with the command below. To open a file it links to, change only the path in the URL.\n'
+      + "curl -sSL -b ''" + key + " '" + url.toString().replace(/'/g, '%27') + "'";
+  }
+  async function copyLink(button, agent) {
     const label = button.textContent;
     try {
       const answer = await fetch('/__atem/link', { cache: 'no-store', credentials: 'same-origin' });
       if (!answer.ok) throw new Error('HTTP ' + answer.status);
+      const { t, pin } = await answer.json();
       const url = new URL(location.href);
-      url.searchParams.set('t', (await answer.json()).t);
-      const link = url.toString();
+      url.searchParams.set('t', t);
+      const link = agent ? forAgent(url, pin) : url.toString();
       if (window.isSecureContext && navigator.clipboard) {
         try {
           await navigator.clipboard.writeText(link);
@@ -197,7 +235,7 @@ pub const COPY_LINK: &str = r#"<script>
           return;
         } catch (_) { /* A browser may deny clipboard access after the fetch. */ }
       }
-      window.prompt('Copy this link (it includes the access code):', link);
+      window.prompt('Copy this (it includes the access code):', link);
     } catch (err) {
       console.warn('Copy link failed', err);
       button.textContent = 'Copy failed';
@@ -205,8 +243,8 @@ pub const COPY_LINK: &str = r#"<script>
     setTimeout(function () { button.textContent = label; }, 1500);
   }
   document.addEventListener('click', function (event) {
-    const button = event.target.closest('[data-atem-copy-link]');
-    if (button) { event.preventDefault(); copyLink(button); }
+    const button = event.target.closest('[data-atem-copy-link], [data-atem-copy-agent]');
+    if (button) { event.preventDefault(); copyLink(button, button.matches('[data-atem-copy-agent]')); }
   });
 })();
 </script>"#;
@@ -302,12 +340,29 @@ mod tests {
     }
 
     #[test]
+    fn the_key_s_pin_comes_with_the_code_only() {
+        let code = code().with_pin("cGlu+/=".into());
+        let cookie = format!("Cookie: atem_access_9443={CODE}\r\n");
+        let answer = text(code.gate(&get(LINK_PATH, &cookie)));
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())),
+            "{answer}"
+        );
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body, serde_json::json!({"t": CODE, "pin": "cGlu+/="}));
+        assert!(!text(code.gate(&get(LINK_PATH, ""))).contains("cGlu"));
+    }
+
+    #[test]
     fn copy_link_asks_for_the_code_and_adds_it_to_this_page() {
         assert!(COPY_LINK.contains(LINK_PATH));
         assert!(COPY_LINK.contains("searchParams.set('t'"));
         assert!(COPY_LINK.contains("[data-atem-copy-link]"));
         assert!(COPY_LINK.contains("isSecureContext"));
         assert!(copy_link_button("x").contains("data-atem-copy-link"));
+        assert!(copy_for_agent_button("x").contains("data-atem-copy-agent"));
+        assert!(COPY_LINK.contains("[data-atem-copy-agent]"));
     }
 
     #[test]

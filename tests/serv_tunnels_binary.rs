@@ -352,6 +352,77 @@ fn unavailable_provider_keeps_other_links_and_local_server_working() {
     fixture.assert_stopped(&["ngrok", "cloudflared"]);
 }
 
+/// The command that a page's Copy for agent button makes, with the system's
+/// `curl`: the file as it is, and each file it links to with only the path
+/// changed; another server's key is refused.
+#[test]
+fn the_command_for_an_agent_reads_a_page_and_the_files_it_links_to() {
+    let fixture = Fixture::new(&[]);
+    let docs = fixture.sandbox.dir.path().join("docs");
+    std::fs::create_dir_all(docs.join("more")).unwrap();
+    let page = "# Start\n\n[next](next.md), [notes](more/my%20notes.md)\n";
+    std::fs::write(docs.join("README.md"), page).unwrap();
+    std::fs::write(docs.join("next.md"), "# Next <b>\n").unwrap();
+    std::fs::write(docs.join("more/my notes.md"), "# Notes\n").unwrap();
+    let mut command = fixture.command();
+    command
+        .args(["serv", "files"])
+        .arg(&docs)
+        .arg("--no-browser");
+    let mut server = fixture.start(&mut command);
+    within("the server's links", || {
+        fixture.read("output").contains("Press Ctrl+C")
+    });
+    let output = fixture.read("output");
+    let local = reqwest::Url::parse(link(&output, "Local:")).unwrap();
+    let origin = format!("https://localhost:{}", local.port().unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // What the button's script asks for, with the page's cookie.
+    let answer: serde_json::Value = runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let entered = client.get(local).send().await.unwrap();
+        let cookie = entered.headers()["set-cookie"].to_str().unwrap();
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+        let asked = client.get(format!("{origin}/__atem/link"));
+        let answer = asked.header("Cookie", cookie).send().await.unwrap();
+        serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap()
+    });
+    let (code, pin) = (
+        answer["t"].as_str().unwrap(),
+        answer["pin"].as_str().unwrap(),
+    );
+    let read = |path: &str, pin: &str| {
+        let output = Command::new("curl")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", fixture.sandbox.dir.path())
+            .args(["-sSL", "-b", "", "-k", "--pinnedpubkey"])
+            .arg(format!("sha256//{pin}"))
+            .arg(format!("{origin}{path}?raw=1&t={code}"))
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    };
+    assert_eq!(read("/README.md", pin), (Some(0), page.into()));
+    assert_eq!(read("/next.md", pin), (Some(0), "# Next <b>\n".into()));
+    assert_eq!(
+        read("/more/my%20notes.md", pin),
+        (Some(0), "# Notes\n".into())
+    );
+    // CURLE_SSL_PINNEDPUBKEYNOTMATCH.
+    let other = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    assert_eq!(read("/README.md", other), (Some(90), String::new()));
+    server.stop(libc::SIGTERM);
+}
+
 #[test]
 fn ngrok_endpoint_collision_reports_reason_without_raw_log_secrets() {
     let fixture = Fixture::new(&["ngrok", "cloudflared"]);
