@@ -356,9 +356,9 @@ fn denied_after_auth_required_keeps_the_route(plan: fn(u64, Value) -> Reply) {
         plan,
     );
     rig.proof(1, Duration::from_secs(20));
+    // The line's last words: the runtime writes it in pieces.
     within("the denial to be logged", || {
-        rig.runtime_log()
-            .contains("Astation didn't authenticate the routed relay link")
+        rig.runtime_log().contains("the link stays routed for r9")
     });
     let log = rig.runtime_log();
     assert!(log.contains("host_route ok at head"), "{log}");
@@ -613,9 +613,9 @@ fn a_denied_astation_authentication_keeps_the_routed_link() {
         .unwrap_or_else(|e| panic!("{e:?}"));
     *rig.relay.auth.lock().unwrap() = AuthReply::Deny("session revoked".into());
     rig.relay.send(1, auth_required("relay").to_string());
+    // The line's last words: the runtime writes it in pieces.
     within("the denial to be logged", || {
-        rig.runtime_log()
-            .contains("Astation didn't authenticate the routed relay link")
+        rig.runtime_log().contains("the link stays routed for r9")
     });
     let log = rig.runtime_log();
     assert!(log.contains("expired or was refused"), "{log}");

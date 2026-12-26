@@ -2106,13 +2106,13 @@ impl HostBridge {
         let store = self.work.store.as_ref().unwrap();
         let mut tasks = store.active_tasks()?;
         let live = store.live_tasks()?;
-        // FIFO per session, with two exceptions: a message goes ahead of
-        // every queued task (designs/messages-and-tasks.md §11), and a
-        // rollback task runs next on its session, after the turn it follows
-        // and ahead of the tasks queued there (owner decision 2026-12-15). A
+        // FIFO per session, with two exceptions: a rollback task runs next on
+        // its session, after the turn it follows and ahead of all that waits
+        // there (owner decision 2026-12-15), and a message goes ahead of
+        // every other queued task (designs/messages-and-tasks.md §11). A
         // stable sort: what is in flight first (its session held before
-        // anything waiting is looked at), then the messages, the waiting
-        // rollback tasks and the rest, each in rowid order.
+        // anything waiting is looked at), then the waiting rollback tasks,
+        // the messages and the rest, each in rowid order.
         tasks.sort_by_key(|r| dispatch_rank(r, live.contains(&r.task.task_id)));
         // The principals of launches that wait for the workspace they create
         // or for their sign-in (their generation is compared until they are
@@ -2594,7 +2594,7 @@ impl HostBridge {
         }
         if let Some((decision, request_id)) = decision
             && !self
-                .decide_sent(&row, decision, request_id)
+                .decide_sent(&row, decision, &Reason::ByOwner, request_id)
                 .map_err(store_busy("decision"))?
         {
             return Err("busy".into());
@@ -2683,15 +2683,15 @@ fn projects_scoped(a: &Sender) -> bool {
 
 /// Where `schedule_work` looks at a row among the active ones (a stable
 /// sort; each group in rowid order): 0 in flight (its attempt is `live`, or
-/// its turn runs), 1 a message's agent, 2 a waiting rollback task
-/// (`work_interrupt` with `rollback`: ahead of the tasks queued on its
-/// session), 3 every other waiting task.
+/// its turn runs), 1 a waiting rollback task (`work_interrupt` with
+/// `rollback`: ahead of all that waits on its session), 2 a message's agent, 3
+/// every other waiting task.
 fn dispatch_rank(r: &WorkRecord, live: bool) -> u8 {
     if live || r.state.in_turn() {
         0
-    } else if r.state.kind == Kind::Message {
-        1
     } else if r.rollback_of.is_some() {
+        1
+    } else if r.state.kind == Kind::Message {
         2
     } else {
         3

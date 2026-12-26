@@ -529,16 +529,17 @@ An agent on a paired host sends other agents a message with `atem message send
 is `local`, on another host it goes, as a host sender's, through that host's
 mailbox on the Station (section 14, "Host senders on a dev host"). Its context
 is published and frozen before the item is made. The agent that got one may
-answer it with `atem message reply`: a reply to a session's message is a
-message back to that session, any other the item's one reply (section 7). A
-task completes when its turn ends, its answer that reply or else the turn's
-last text, delivered once, as data, into the session that sent it, when that
-session is still there. `atem message` connects only to the running runtime (it
-never starts or replaces one). An agent's sends are `local` whoever prompted it
-(section 4). A database fault pauses local work without fencing it (sends, a
-reply and a cancel are refused until `atem runtime restart`, tasks that haven't
-started wait); a halted session journal holds local tasks the same way until
-that restart; a mistake in `runtime.toml` pauses nothing.
+answer it once, with `atem message reply`: a reply to a session's message is a
+message back to that session, which takes no reply itself; any other is the
+item's one reply (section 7). A task completes when its turn ends, its answer
+that reply or else the turn's last text, delivered once, as data, into the
+session that sent it, when that session is still there. `atem message` connects
+only to the running runtime (it never starts or replaces one). An agent's sends
+are `local` whoever prompted it (section 4). A database fault pauses local work
+without fencing it (sends, a reply and a cancel are refused until `atem runtime
+restart`, tasks that haven't started wait); a halted session journal holds local
+tasks the same way until that restart; a mistake in `runtime.toml` pauses
+nothing.
 
 ## 7. Directed work
 

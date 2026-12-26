@@ -44,17 +44,19 @@ impl HostBridge {
     }
 
     /// `decision`, asked under `request_id`, about `row`, an item this host
-    /// sent. A cancel is at once, `by sender`, while its context is still
-    /// published, or when it is for the people in Astation; else each other
-    /// host where the decision applies gets it (a cancel: where the item isn't
-    /// finished), nothing more while the same one is on its way there or was
-    /// asked before, one that can't be sealed keeping none of the others back.
+    /// sent. A cancel is at once, for `reason` (who asked), while its context is
+    /// still published, or when it is for the people in Astation; else each
+    /// other host where the decision applies gets it (a cancel: where the item
+    /// isn't finished), nothing more while the same one is on its way there or
+    /// was asked before, one that can't be sealed keeping none of the others
+    /// back.
     /// False for a Resume or a Done of an item that, as its receipts say,
     /// isn't Paused with its turn over.
     pub(super) fn decide_sent(
         &self,
         row: &SentRow,
         decision: Decision,
+        reason: &Reason,
         request_id: &str,
     ) -> Result<bool> {
         let id = &row.sent.task_id;
@@ -63,9 +65,9 @@ impl HostBridge {
         if cancel && (row.publishing || row.sent.to == To::Astation) {
             let tx = store.immediate()?;
             if row.publishing {
-                collab::never_sent(&tx, id, &Reason::BySender)?;
+                collab::never_sent(&tx, id, reason)?;
             } else {
-                collab::cancelled(&tx, id, "", &Reason::BySender)?;
+                collab::cancelled(&tx, id, "", reason)?;
             }
             tx.commit()?;
             return Ok(true);

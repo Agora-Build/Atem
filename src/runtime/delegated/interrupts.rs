@@ -35,13 +35,16 @@
 //!   nothing is dispatched, reconciled or launched, so host-work starts
 //!   nothing new. No request is served meanwhile (no channel is open
 //!   without a pinned list), and both mailboxes' stops wait: no list says
-//!   who sent them. Two residuals:
+//!   who sent them. Three residuals:
 //!   - a **receipt-database fault** holds the intents in that database
 //!     until the restart it asks for (`atem runtime restart`); recovery's
 //!     step 3 and the first pass carry them out then;
 //!   - a **runtime started without a pinned list** opens and recovers its
 //!     store only once one is pinned: its pending intents (step 3) and
-//!     deadlines wait for that.
+//!     deadlines wait for that;
+//!   - a **message's attempt that waits behind a turn** has no intent: the
+//!     start check refuses it from the message's end on, and the first
+//!     scheduling pass with a list writes both ends.
 //! - **The reports** of host interrupt writes are taken by
 //!   `carry_out_intents`, and by `work_interrupt` before it decides (Task 27
 //!   review m3): the stream never grows. The drive hook reads a copy of its
@@ -185,7 +188,7 @@ impl HostBridge {
 
     /// Ruling T26a: the host's device list stopped being pinned while it
     /// ran, and the stops still run (see the module doc): a fresh `D`, every
-    /// task past its expiry stopped, every pending intent carried out. Only
+    /// item past its expiry stopped, every pending intent carried out. Only
     /// once the store was recovered, with no receipt-database fault; on the
     /// scheduling pass's cadence, whose time the caller took.
     pub(super) fn stops_without_a_list(&mut self, cx: &mut Cx) {
@@ -203,12 +206,14 @@ impl HostBridge {
         }
         let now_d = self.take_reading();
         let stopped = (|| -> anyhow::Result<()> {
-            let store = self.work.store.as_ref().unwrap();
-            let mut waiting = store.waiting_messages()?;
-            waiting.extend(store.active_tasks()?);
-            for mut r in waiting {
-                if r.ending.is_none() && now_d.is_some_and(|d| d >= r.task.expires_at) {
-                    self.stop_task(&mut r, Reason::Expired)?;
+            // The tasks are read once the messages past their expiry are
+            // stopped, as a scheduling pass does: the agents' rows of those
+            // are gone then.
+            for read in [Store::waiting_messages, Store::active_tasks] {
+                for mut r in read(self.work.store.as_ref().unwrap())? {
+                    if r.ending.is_none() && now_d.is_some_and(|d| d >= r.task.expires_at) {
+                        self.stop_task(&mut r, Reason::Expired)?;
+                    }
                 }
             }
             self.carry_out_intents(cx).map(|_| ())
@@ -416,7 +421,7 @@ impl HostBridge {
     /// - **A task that never started** (no attempt of it reached
     ///   `executing`) gets nothing; no task is stored.
     /// - **A task that started** gets a rollback task, which runs next on
-    ///   its session, after the stopped turn and ahead of the tasks queued
+    ///   its session, after the stopped turn and ahead of all that waits
     ///   there (`schedule_work`'s order): checked first as a `work_enqueue`
     ///   of the requester ([`HostBridge::rollback_task`]; any refusal
     ///   refuses the whole request before anything is written, `rollback

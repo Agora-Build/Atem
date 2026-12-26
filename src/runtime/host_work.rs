@@ -1234,7 +1234,7 @@ pub struct WorkRecord {
     /// `host.interrupt_rollback`; owner decision 2026-12-15, for Astation's
     /// agreement): the interrupted task it undoes. The same request again
     /// is known by it (with the task's sender and digest). It runs next on
-    /// its session, ahead of the tasks queued there (`schedule_work`). Its
+    /// its session, ahead of all that waits there (`schedule_work`). Its
     /// prompt is rendered at dispatch from that task's id and that task's
     /// prompt as the host still keeps it (`framing::rollback_prompt`); its
     /// own stored prompt is only Atem's instruction, untagged
@@ -1699,6 +1699,7 @@ const TABLES: &str = "
     CREATE INDEX IF NOT EXISTS outbox_hosts_host ON outbox_hosts(host, host_gen);
     CREATE INDEX IF NOT EXISTS outbox_publishing ON outbox(publishing, created_ms);
     CREATE INDEX IF NOT EXISTS outbox_created ON outbox(created_ms);
+    CREATE INDEX IF NOT EXISTS outbox_reply_to ON outbox(json_extract(record,'$.reply_to'));
     CREATE TABLE IF NOT EXISTS return_grants (task_id TEXT PRIMARY KEY, record TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'open');
     CREATE INDEX IF NOT EXISTS grant_state ON return_grants(state);

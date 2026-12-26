@@ -254,9 +254,19 @@ impl HostBridge {
             if task.state.status != Status::Consumed {
                 bail!("message {id} didn't reach this session yet");
             }
+            if task.reply_to.is_some() {
+                bail!(
+                    "message {id} is itself a reply and takes none; `atem message send` sends a new message"
+                );
+            }
             match collab::answers(&task) {
                 Some(Answers::Object) => {}
                 Some(Answers::Message) => {
+                    if let Some(back) = collab::message_back_of(&store.db, &id, from.as_str())? {
+                        bail!(
+                            "message {id} has this session's reply already ({back}); `atem message send` sends a new message"
+                        );
+                    }
                     let (text, specs) = (reply.text, reply.references);
                     let sent = self.message_back(session, &task, text, specs)?;
                     return Ok(Replied::Message(sent));
@@ -314,8 +324,14 @@ impl HostBridge {
                 if !message {
                     item.turn_id = Some(turn);
                 }
-                // Finished already, it keeps this reply 30 days from now.
+                // Finished already, it keeps this reply 30 days from now,
+                // counted by the next payload pass, also when its own content
+                // went before (a message past its expiry).
                 store.save_work(&mut item)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO open_records(kind,id) VALUES('work',?1)",
+                    [&id],
+                )?;
                 row
             }
         };
@@ -492,6 +508,10 @@ impl HostBridge {
         wall: u64,
         d: &mut Option<u64>,
     ) -> bool {
+        // A message's ends its delivery only (§8).
+        if task.state.kind == Kind::Message {
+            return false;
+        }
         let now = *d.get_or_insert_with(|| {
             let d = self
                 .work
@@ -1272,6 +1292,10 @@ impl HostBridge {
                 "item {id} wasn't sent by this session; only the session that sent it (or the owner, outside any session) decides it"
             );
         }
+        let reason = match sender {
+            true => Reason::BySender,
+            false => Reason::ByOwner,
+        };
         let task = store.work(&id)?;
         let kind = match (&task, &row) {
             (Some(task), _) => Some(task.state.kind),
@@ -1292,11 +1316,7 @@ impl HostBridge {
         };
         let request_id = uuid::Uuid::new_v4().to_string();
         let decided = if let Some(mut task) = task {
-            let by = match sender {
-                true => Reason::BySender,
-                false => Reason::ByOwner,
-            };
-            match self.decide_task(&mut task, decision, by, &request_id) {
+            match self.decide_task(&mut task, decision, reason, &request_id) {
                 Ok(decided) => decided,
                 Err(error) => {
                     // As a pass's failed write: hosting stops until a restart.
@@ -1306,7 +1326,9 @@ impl HostBridge {
             }
         } else {
             match row {
-                Some(row) if !self.decide_sent(&row, decision, &request_id)? => Decided::NotPaused,
+                Some(row) if !self.decide_sent(&row, decision, &reason, &request_id)? => {
+                    Decided::NotPaused
+                }
                 _ => Decided::Taken(vec![]),
             }
         };

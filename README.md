@@ -452,7 +452,8 @@ atem message reply ID "Contract verified"
 An `ID` is the item's id or its first 8 or more characters. A message goes to
 every agent the address leads to (with no host in it, on every other host of
 the project), at most 32 on a host, each as its next prompt ahead of the tasks
-queued there. A reply to it is a message back to the session that sent it.
+queued there. A reply to it is a message back to the session that sent it: each
+agent replies once, and a reply takes no reply.
 `--to astation` writes to the people in Astation: their manager devices get a
 notification and read it there. A task goes to one host: with no host in the
 address, the project's one other host (your own host only when you name it).

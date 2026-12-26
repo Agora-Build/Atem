@@ -974,11 +974,11 @@ good), the turn's final answer, read then, replaces it.
 ### Dispatch
 
 Tasks of one session run in the order they arrived, one turn at a time, with
-two exceptions: a message goes ahead of every task that waits there
-([../messages-and-tasks.md](../messages-and-tasks.md) §11), and a rollback
-task (§11.2, "`rollback`") runs next on its session,
-after the turn it follows and ahead of the tasks that wait there (**owner
-decision 2026-12-15, agreed with Astation, #120 7808168877**). A task holds
+two exceptions: a rollback task (§11.2, "`rollback`") runs next on its session,
+after the turn it follows and ahead of all that waits there (**owner
+decision 2026-12-15, agreed with Astation, #120 7808168877**), and a message
+goes ahead of every other task that waits there
+([../messages-and-tasks.md](../messages-and-tasks.md) §11). A task holds
 the later tasks of its session while it waits there or its turn is alive.
 These hold nothing: a task Paused with its turn over; one Working only until
 its explicit reply is published; one that waits for its sender or for the
@@ -2809,7 +2809,7 @@ with Astation, #120 7808168877, readings 1 to 5;
 [../task-delete.md](../task-delete.md)).** A single request stops a task
 and, if the user chose it, rolls it back: the host queues a **rollback
 task** to the task's session, which runs right after the stopped turn, ahead
-of the tasks that wait there, and whose prompt asks the agent to undo what it
+of all that waits there, and whose prompt asks the agent to undo what it
 did for the task. The agent does any rollback; the host touches no file.
 After the check above (the caller's authority):
 - **The answer** is always what the same request without `rollback`
@@ -2860,7 +2860,7 @@ After the check above (the caller's authority):
   with Astation, #120 7808168877**: the request names none); a browser
   grant's ends with the grant when that is sooner, as every task of it does
   (§4, "Enqueue"). It runs next on its session: after
-  the stopped turn, ahead of the tasks already waiting there (§4
+  the stopped turn, ahead of all that already waits there (§4
   "Dispatch").
   `work_query` and `reply_query` read it as any task, its sender the
   requester; it completes at its turn's end as any task does. It changes
