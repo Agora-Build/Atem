@@ -130,7 +130,7 @@ const LLM_PROVIDERS: &[Provider] = &[
     Provider { name: "Claude (Anthropic)", vendor_id: "anthropic", beta: false, style: "anthropic", params: &[
         Param { key: "url", label: "API URL", secret: false, default_value: "https://api.anthropic.com/v1/messages", hint: "" },
         Param { key: "api_key", label: "API Key", secret: true, default_value: "", hint: "" },
-        Param { key: "model", label: "Model", secret: false, default_value: "claude-sonnet-4-20250514", hint: "" },
+        Param { key: "model", label: "Model", secret: false, default_value: "claude-sonnet-4-6", hint: "" },
         Param { key: "max_tokens", label: "Max Tokens", secret: false, default_value: "1024", hint: "Required for Anthropic" },
     ]},
     Provider { name: "Amazon Bedrock", vendor_id: "bedrock", beta: false, style: "bedrock", params: &[

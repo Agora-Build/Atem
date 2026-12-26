@@ -122,7 +122,7 @@ fn print_help() {
     println!("Available commands:");
     println!("  config show                         Show configuration");
     println!("  token rtc create [options]           Generate RTC token");
-    println!("    --channel <NAME>  --uid <ID>  --role publisher|subscriber  --expire <SECS>");
+    println!("    --channel <NAME>  --rtc-user-id <ID>  --role publisher|subscriber  --expire <SECS>");
     println!("  token rtc decode <TOKEN>            Decode RTC token");
     println!("  token rtm create [options]           Generate RTM token");
     println!("    --rtm-user-id <ID>  --expire <SECS>");

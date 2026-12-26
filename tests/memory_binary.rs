@@ -47,7 +47,7 @@ fn purge_asks_first_and_status_shows_the_store() {
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(skill.join("SKILL.md"), "key sk-abcdefghijklmnopqrstuvwx").unwrap();
     let (out, err, ok) = sandbox.atem(&["sync"]);
-    let findings = "Credential findings (never uploaded — move them to the vault):\n";
+    let findings = "Credentials found in the agents' files (never uploaded; keep them in Astation instead):\n";
     assert!(out.contains(findings) && out.contains("sk-…uvwx"), "{out}");
     assert!(!out.contains("abcdefghijklmnop"), "{out}");
     assert!(!ok && err.contains("isn't verified"), "{out}{err}");

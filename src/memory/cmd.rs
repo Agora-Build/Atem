@@ -485,7 +485,7 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
 fn print_credential_findings(ctx: &Ctx) {
     let findings = credential_findings(ctx);
     if !findings.is_empty() {
-        println!("Credential findings (never uploaded — move them to the vault):");
+        println!("Credentials found in the agents' files (never uploaded; keep them in Astation instead):");
         for f in findings {
             println!("  {}", f);
         }

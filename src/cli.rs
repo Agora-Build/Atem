@@ -173,10 +173,12 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum TokenCommands {
+    /// Create or decode an RTC token
     Rtc {
         #[command(subcommand)]
         rtc_command: RtcCommands,
     },
+    /// Create or decode a Signaling (RTM) token
     Rtm {
         #[command(subcommand)]
         rtm_command: RtmCommands,
@@ -301,12 +303,16 @@ pub enum MessageCommands {
         /// PROJECT[/HOST[/REPO[/SESSION]]], as `atem message directory` lists them, or `astation`: the people in Astation
         #[arg(long, value_name = "ADDRESS")]
         to: String,
-        #[arg(long)]
+        /// A fact to send with it, by its id (repeatable)
+        #[arg(long, value_name = "ID")]
         memory: Vec<String>,
-        #[arg(long)]
+        /// A vault entry to send with it, ID[:ENTRY]@VERSION (repeatable)
+        #[arg(long, value_name = "REF")]
         vault: Vec<String>,
+        /// How long it may wait and run, 24h at most
         #[arg(long, default_value = "24h")]
         expires: String,
+        /// What to send
         text: String,
     },
     /// List the items the calling session sent and received, with their status; from your terminal, this host's
@@ -471,7 +477,7 @@ pub enum ServCommands {
         /// Local HTTP port (0 = use TOML or 9090 default)
         #[arg(long, default_value = "0")]
         port: u16,
-        /// Skip ngrok tunnel — POSTs must reach the local port directly.
+        /// Open no tunnel: POSTs must reach the local port directly.
         #[arg(long)]
         no_tunnel: bool,
         /// Don't auto-open the local console in a browser.
@@ -492,7 +498,7 @@ pub enum ServCommands {
     },
     /// Kill a background server by ID, or all of them
     Kill {
-        /// Server ID (e.g. rtc-demo-8443)
+        /// Server ID (e.g. rtc-demo-8443) or index from `atem serv list`
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         id: Option<String>,
         /// Kill all background servers

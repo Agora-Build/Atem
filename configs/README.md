@@ -5,7 +5,7 @@ Copy the one you need, edit, drop it into the config dir.
 
 | File | Where it goes | What it's for |
 |------|---------------|---------------|
-| [config.example.toml](config.example.toml) | `~/.config/atem/config.toml` | Astation WebSocket / relay URL, BFF / SSO overrides, extra hostnames for the self-signed cert |
+| [config.example.toml](config.example.toml) | `~/.config/atem/config.toml` | Astation's addresses, this host's name, extra host names for test servers, the key that opens a session's menu |
 | [runtime.example.toml](runtime.example.toml) | `~/.config/atem/runtime.toml` | The folders agents may start in and launch profiles |
 | [convo.example.toml](convo.example.toml) | `~/.config/atem/convo.toml` | `atem serv convo` — agent provider blocks (LLM/ASR/TTS/avatar), preset list, HIPAA / geofence / encryption / `enable_avatar` defaults |
 | [webhooks.example.toml](webhooks.example.toml) | `~/.config/atem/webhooks.toml` | `atem serv webhooks` — local port, HMAC secret, ngrok / cloudflared tunnel provider |
