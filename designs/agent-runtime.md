@@ -263,8 +263,8 @@ made and nothing is said.
   one's `instance_id`, `atem_id` and `display_name`, each only when it is valid
   by its rule (atem-identity.md), and nothing else of it. Nothing else in the
   old profile is read, converted or removed. The host trust generation starts
-  at 1 again: the pairing that follows starts a new device list, and what the
-  Station keeps about a host it keeps per list.
+  at 1 again: the account's device list starts afresh with v0.20.0, and what
+  the Station keeps about a host it keeps per list.
 - **An older Atem still runs.** A held `runtime.lock`, `cred/agent.lock` or
   `runtime/workers/<session>.lock` names it: the command fails, lists those
   processes with their ids, says that stopping them ends their agents' work
