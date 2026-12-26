@@ -2232,7 +2232,7 @@ What it does now:
 | `atem-membership-entry` | `atem-membership-entry-v1` | a manager at `seq-1`, or the current recovery key (R9.5) |
 | (`kit_sig` beside a `set_recovery_key` entry with `kit: "current"`) | `atem-recovery-cosign-v1` over the same `jcs(body)` | the current recovery key (R9.5) |
 | `atem-browser-grant` | `atem-browser-grant-v1` | a native member with `control` (R9.6) |
-| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent by every host listing `host.task_hints`, R9.9; and, agreed for Atem #234 (K rotation v2), the `key_needed` kind, open and resolved: e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.16; and the `cred_requested` kind, open and resolved: designs/credentials.md "Requests"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list, R9.17) |
+| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent by every host listing `host.task_hints`, R9.9; and the `astation_message` kind, designs/messages-and-tasks.md §4.3, sent by the same hosts, R9.9; and, agreed for Atem #234 (K rotation v2), the `key_needed` kind, open and resolved: e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.16; and the `cred_requested` kind, open and resolved: designs/credentials.md "Requests"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list, R9.17) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
 | (retired) `atem-host-route-proxy` | `atem-host-route-proxy-v1` | none: the local route proof through Astation's `:8080` proxy is removed (owner decision 2026-12-20, R9.7b); the label is never used again |
@@ -4783,6 +4783,15 @@ an unlock's ids:
     the head moves.
 
   The same suppression and message bounds.
+
+**`astation_message` hint** (designs/messages-and-tasks.md §4.3, which
+fixes its recipients and its sealed part; `R9Host::astation_message`). A
+message a session sends to the people in Astation is hinted to every native
+member holding `manage` at the committed head, once, when it is recorded.
+It is built, signed, verified and carried as the `task_status` hint above
+is, on the same feature and within the same bounds, each recipient's hint
+tracked as one task is there; a fact waits only for a device that still
+holds `manage`. No later hint follows for the same message.
 
 **`key_needed` hint** (K rotation v2, e2e-encryption.md "K rotation v2
 (#234)", "The `key_needed` push hint"; **agreed with Astation on #234**

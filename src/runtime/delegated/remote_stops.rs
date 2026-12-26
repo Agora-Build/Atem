@@ -8,18 +8,18 @@
 //! (`remote_send.rs`), or it expires. The item's status doesn't change here:
 //! the next receipt says what became of it.
 use super::*;
-use crate::runtime::collab::{Sent, SentRow};
+use crate::runtime::collab::{self, Sent, SentRow, To};
 use crate::runtime::delegated::remote_send;
 use anyhow::{Result, anyhow, bail};
-use atem_client::host_mail::EnvelopePlain;
+use atem_client::host_mail::{EnvelopePlain, HostRef};
 
 impl HostBridge {
-    /// A cancel of `sent`, an unfinished item on another host, committed as
-    /// the module docs say; nothing while an earlier one is on its way.
-    fn remote_cancel(&self, sent: &Sent) -> Result<()> {
+    /// A cancel of `sent`, an item not finished on the host `to`, committed
+    /// as the module docs say; nothing while an earlier one is on its way.
+    fn remote_cancel(&self, sent: &Sent, to: &HostRef) -> Result<()> {
         let id = &sent.task_id;
         let store = self.work.store.as_ref().unwrap();
-        if remote_send::cancelling(&store.db, id)? {
+        if remote_send::cancelling(&store.db, id, &to.host_id)? {
             return Ok(());
         }
         let Some(now_d) = self.start_view().now_d_ms else {
@@ -29,29 +29,36 @@ impl HostBridge {
         let lives = (now_d, now_d.saturating_add(hw::MAX_LIFETIME_MS));
         let plain = EnvelopePlain::Cancel { id: id.clone() };
         let bytes = self.with_sealer(|sealer| {
-            remote_send::seal(sealer, sent, &cancel, lives, &plain).map_err(|why| anyhow!(why))
+            remote_send::seal(sealer, sent, to, &cancel, lives, &plain).map_err(|why| anyhow!(why))
         })?;
         let Some(store) = self.outbox_store() else {
             bail!(delegated_send_pass::STORE_UNAVAILABLE);
         };
         let tx = store.immediate()?;
-        remote_send::enqueue(&tx, id, &bytes, &sent.to(), true)?;
+        remote_send::enqueue(&tx, id, &bytes, to, true)?;
         Ok(tx.commit()?)
     }
 
-    /// The cancel of `row`, an item this host sent to another host or whose
-    /// context it still publishes (`by sender` then, at once); nothing for a
-    /// finished one.
+    /// The cancel of `row`, an item this host sent: at once, `by sender`, while
+    /// its context is still published, or when it is for the people in
+    /// Astation; else on each other host where it isn't finished, one that
+    /// can't be sealed keeping none of the others back.
     pub(super) fn cancel_sent(&self, row: &SentRow) -> Result<()> {
-        if row.publishing {
-            let store = self.work.store.as_ref().unwrap();
+        let id = &row.sent.task_id;
+        let store = self.work.store.as_ref().unwrap();
+        if row.publishing || row.sent.to == To::Astation {
             let tx = store.immediate()?;
-            crate::runtime::collab::cancelled(&tx, &row.sent.task_id, &Reason::BySender)?;
+            if row.publishing {
+                collab::never_sent(&tx, id, &Reason::BySender)?;
+            } else {
+                collab::cancelled(&tx, id, "", &Reason::BySender)?;
+            }
             return Ok(tx.commit()?);
         }
-        match &row.state {
-            Some(state) if !state.finished() => self.remote_cancel(&row.sent),
-            _ => Ok(()),
-        }
+        let open = row.hosts.iter().filter(|(_, state)| !state.finished());
+        let sealed: Vec<Result<()>> = open
+            .map(|(host, _)| self.remote_cancel(&row.sent, host))
+            .collect();
+        sealed.into_iter().collect()
     }
 }

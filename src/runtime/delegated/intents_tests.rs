@@ -77,7 +77,7 @@ fn commit_expiry(rig: &LocalRig, task: &str) {
     let tx = store.immediate().unwrap();
     let mut r = stored_record(rig, task);
     let stopping = store.stop_task(&tx, &mut r, Reason::Expired).unwrap();
-    assert!(stopping.is_some());
+    assert!(!stopping.is_empty());
     tx.commit().unwrap();
 }
 

@@ -7,6 +7,7 @@ use super::collab::results::ReplyState;
 use super::protocol::{ClientMsg, LaunchEnv, RuntimeMsg, SessionSummary};
 use super::session_project::Caller;
 use anyhow::{Context, Result, anyhow, bail};
+use atem_client::session::items::Kind;
 use std::io::IsTerminal;
 use std::time::Duration;
 
@@ -80,7 +81,7 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     let mut client = RuntimeClient::connect_existing().await?;
     let request = match command {
         MessageCommands::Send {
-            task: _,
+            task,
             to,
             text,
             memory,
@@ -88,6 +89,7 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
             expires,
         } => ClientMsg::MessageSend {
             request: super::collab::SendRequest {
+                kind: if task { Kind::Task } else { Kind::Message },
                 to,
                 text,
                 memory,
@@ -109,6 +111,7 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
                 vault,
             },
         },
+        MessageCommands::List => ClientMsg::MessageList,
         MessageCommands::Status { id } => ClientMsg::MessageStatus { id },
         MessageCommands::Cancel { id } => ClientMsg::MessageCancel { id },
         MessageCommands::Directory => ClientMsg::MessageDirectory,
@@ -118,6 +121,7 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     let response = reply(&mut client, op, |m| match m {
         RuntimeMsg::MessageSent { .. }
         | RuntimeMsg::MessageReplied { .. }
+        | RuntimeMsg::MessageItems { .. }
         | RuntimeMsg::MessageStatus { .. }
         | RuntimeMsg::MessageCancelled { .. }
         | RuntimeMsg::MessageDirectory { .. } => Some(m),
@@ -125,7 +129,14 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     })
     .await?;
     match response {
-        RuntimeMsg::MessageSent { task_id } => println!("{task_id}"),
+        RuntimeMsg::MessageSent { id, left_out } => {
+            for host in left_out {
+                eprintln!(
+                    "not sent to host {host}: it has no encryption key in the device list yet"
+                );
+            }
+            println!("{id}");
+        }
         RuntimeMsg::MessageReplied {
             task_id,
             result_id,
@@ -140,9 +151,18 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
                 "{task_id}: reply refused: {detail}; send a corrected reply (result {result_id})"
             ),
         },
-        RuntimeMsg::MessageCancelled { item } => println!("{}", cancel_said(&item)),
+        RuntimeMsg::MessageCancelled { item } => {
+            for line in cancel_said(&item) {
+                println!("{line}");
+            }
+        }
         RuntimeMsg::MessageDirectory { directory } => {
             for line in directory_lines(directory) {
+                println!("{line}");
+            }
+        }
+        RuntimeMsg::MessageItems { items } => {
+            for line in items.into_iter().flat_map(status_lines) {
                 println!("{line}");
             }
         }
@@ -190,18 +210,28 @@ fn directory_lines(directory: super::collab::Directory) -> Vec<String> {
     lines
 }
 
-/// What `atem message status` prints for `item`: its status and reason, and
-/// its answer with its context's references. An answer another host sent
-/// reaches the terminal with its controls escaped (review L6).
+/// What `atem message status` prints for `item`, and `atem message list` for
+/// each of its items: its status and reason on each host, with the sessions
+/// it reached here, and its answer with its context's references. An answer
+/// another host sent reaches the terminal with its controls escaped (review
+/// L6).
 fn status_lines(item: super::collab::ItemView) -> Vec<String> {
+    let way = if item.sent { "sent" } else { "received" };
     let mut lines = vec![
-        format!("{}  {}", item.task_id, item.state()),
+        format!("{}  {} {way}", item.id, item.kind.as_str()),
         format!("  workflow {}", item.workflow_id),
-        match &item.session_id {
-            Some(session) => format!("  host {}  {session}", item.host_id),
-            None => format!("  host {}", item.host_id),
-        },
     ];
+    if let Some(message) = &item.reply_to {
+        lines.push(format!("  reply to {message}"));
+    }
+    for host in &item.hosts {
+        let place = match &host.host_id {
+            Some(id) => format!("host {id}"),
+            None => "astation".into(),
+        };
+        lines.push(format!("  {place}: {}", host.state()));
+        lines.extend(host.sessions.iter().map(|s| format!("    {s}")));
+    }
     if let Some(reply) = item.reply {
         let text = if reply.dropped {
             "(text no longer kept)".to_string()
@@ -226,15 +256,24 @@ fn status_lines(item: super::collab::ItemView) -> Vec<String> {
     lines
 }
 
-/// What `atem message cancel` prints for `item`, as the cancel left it: a
-/// running task stays what it is until its turn has stopped, and one on
-/// another host until that host says so.
-fn cancel_said(item: &super::collab::ItemView) -> String {
-    let (id, state) = (&item.task_id, item.state());
-    match item.status.as_str() {
-        "cancelled" | "completed" => format!("{id}: {state}"),
-        _ => format!("{id}: cancel asked; {state} until it takes effect"),
-    }
+/// What `atem message cancel` prints for `item`, as the cancel left it on each
+/// host: a running task stays what it is until its turn has stopped, and an
+/// item on another host until that host says so.
+fn cancel_said(item: &super::collab::ItemView) -> Vec<String> {
+    let said = |host: &super::collab::HostView| {
+        let state = host.state();
+        let of = match &host.host_id {
+            Some(host) if item.hosts.len() > 1 => format!("{} on host {host}", item.id),
+            _ => item.id.clone(),
+        };
+        match (host.status.as_str(), item.kind) {
+            ("cancelled" | "completed", _) | ("consumed", Kind::Message) => {
+                format!("{of}: {state}")
+            }
+            _ => format!("{of}: cancel asked; {state} until it takes effect"),
+        }
+    };
+    item.hosts.iter().map(said).collect()
 }
 
 /// `text` another host sent, its control characters (C0 other than
@@ -419,21 +458,33 @@ pub async fn stop(sid: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// An item to `host-b`, as `atem message status` gets it.
-    fn item(status: &str, reason: Option<&str>) -> super::super::collab::ItemView {
-        super::super::collab::ItemView {
-            task_id: "t-1".into(),
-            workflow_id: "w-1".into(),
-            host_id: "host-b".into(),
-            session_id: None,
+    use super::super::collab::HostView;
+
+    /// An item on `host`.
+    fn there(host: Option<&str>, status: &str, reason: Option<&str>) -> HostView {
+        HostView {
+            host_id: host.map(Into::into),
+            sessions: vec![],
             status: status.into(),
             reason: reason.map(Into::into),
+        }
+    }
+
+    /// A task to `host-b`, as `atem message status` gets it.
+    fn item(status: &str, reason: Option<&str>) -> super::super::collab::ItemView {
+        super::super::collab::ItemView {
+            id: "t-1".into(),
+            kind: Kind::Task,
+            sent: true,
+            workflow_id: "w-1".into(),
+            reply_to: None,
+            hosts: vec![there(Some("host-b"), status, reason)],
             reply: None,
         }
     }
 
-    /// `atem message status`: the item with its status and reason, its host
-    /// (and its session once one is known) and its answer (a dropped text
+    /// `atem message status`: the item with its status and reason on its
+    /// host (and its session once one is known) and its answer (a dropped text
     /// says so), with why it isn't submitted.
     #[test]
     fn status_shows_an_item_and_its_answer() {
@@ -442,13 +493,14 @@ mod tests {
         assert_eq!(
             status_lines(view.clone()),
             [
-                "t-1  relayed (host-b is offline)",
+                "t-1  task sent",
                 "  workflow w-1",
-                "  host host-b",
+                "  host host-b: relayed (host-b is offline)",
             ]
         );
-        (view.status, view.reason) = ("completed".into(), None);
-        view.session_id = Some("ses-aaaaaaaaaaaa".into());
+        view.sent = false;
+        view.hosts = vec![there(Some("host-b"), "completed", None)];
+        view.hosts[0].sessions = vec!["ses-aaaaaaaaaaaa".into()];
         view.reply = Some(ReplyView {
             result_id: "res-1".into(),
             state: ReplyState::Refused,
@@ -460,9 +512,10 @@ mod tests {
         assert_eq!(
             status_lines(view.clone()),
             [
-                "t-1  completed",
+                "t-1  task received",
                 "  workflow w-1",
-                "  host host-b  ses-aaaaaaaaaaaa",
+                "  host host-b: completed",
+                "    ses-aaaaaaaaaaaa",
                 "  reply res-1 (refused): done there",
                 "    context changed",
             ]
@@ -472,9 +525,43 @@ mod tests {
         reply.text.clear();
         reply.dropped = true;
         assert_eq!(
-            status_lines(view)[3],
+            status_lines(view)[4],
             "  reply res-1 (submitted): (text no longer kept)"
         );
+    }
+
+    /// A message has one status on each host, or the one of the people in
+    /// Astation, and names the message it answers; a cancel says what became
+    /// of it on each.
+    #[test]
+    fn a_message_shows_its_status_on_each_host() {
+        let mut view = item("", None);
+        view.kind = Kind::Message;
+        view.reply_to = Some("m-1".into());
+        let some = Some("taken by 1 of 2 agents");
+        view.hosts = vec![
+            there(Some("host-b"), "delivered", some),
+            there(Some("host-c"), "consumed", None),
+        ];
+        assert_eq!(
+            cancel_said(&view),
+            [
+                "t-1 on host host-b: cancel asked; delivered (taken by 1 of 2 agents) until it takes effect",
+                "t-1 on host host-c: consumed",
+            ]
+        );
+        assert_eq!(
+            status_lines(view.clone()),
+            [
+                "t-1  message sent",
+                "  workflow w-1",
+                "  reply to m-1",
+                "  host host-b: delivered (taken by 1 of 2 agents)",
+                "  host host-c: consumed",
+            ]
+        );
+        view.hosts = vec![there(None, "sent", None)];
+        assert_eq!(status_lines(view)[3], "  astation: sent");
     }
 
     /// `atem message directory`: each project with its hosts (this one
@@ -527,14 +614,14 @@ mod tests {
     #[test]
     fn a_cancel_says_what_became_of_the_item() {
         let cancelled = item("cancelled", Some("by sender"));
-        assert_eq!(cancel_said(&cancelled), "t-1: cancelled (by sender)");
+        assert_eq!(cancel_said(&cancelled), ["t-1: cancelled (by sender)"]);
         assert_eq!(
             cancel_said(&item("working", None)),
-            "t-1: cancel asked; working until it takes effect"
+            ["t-1: cancel asked; working until it takes effect"]
         );
         assert_eq!(
             cancel_said(&item("relayed", Some("host-b is offline"))),
-            "t-1: cancel asked; relayed (host-b is offline) until it takes effect"
+            ["t-1: cancel asked; relayed (host-b is offline) until it takes effect"]
         );
     }
 

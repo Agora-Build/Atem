@@ -95,7 +95,7 @@ fn no_answer_goes_to_a_sender_with_no_key_or_no_longer_a_host() {
         assert_eq!(rows(&rig, "mail_outbox"), 0);
         assert_eq!(rows(&rig, "receipts_owed"), 0, "none owed");
         let item = rig.bridge.collab_status(None, &id).unwrap();
-        assert_eq!(item.state(), "completed");
+        assert_eq!(item.hosts[0].state(), "completed");
         assert_eq!(item.reply.unwrap().text, "the answer");
     });
     local_test(async |root| {
@@ -383,7 +383,9 @@ fn the_receipt_with_the_highest_n_is_the_items_status() {
         let ended = rb_send(&mut rig);
         let store = rig.bridge.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction().unwrap();
-        assert!(crate::runtime::collab::cancelled(&tx, &ended, &Reason::Expired).unwrap());
+        assert!(
+            crate::runtime::collab::cancelled(&tx, &ended, "host-b", &Reason::Expired).unwrap()
+        );
         tx.commit().unwrap();
         assert_eq!(sent_state(&rig, &ended), "cancelled (expired)");
         rb_receive(&mut rig, &mut host, &[rb_is(&ended, Status::Working, 2)]);
@@ -753,11 +755,12 @@ fn message_status_shows_an_item_at_another_host_and_its_answer() {
         let mut host = sp_host(&mut rig, root, &os);
         let id = rb_send(&mut rig);
         let item = rig.bridge.collab_status(None, &id).unwrap();
+        let there = &item.hosts[0];
         assert_eq!(
-            (item.host_id.as_str(), item.state()),
-            ("host-b", "sent".into())
+            (there.host_id.as_deref(), there.state()),
+            (Some("host-b"), "sent".into())
         );
-        assert_eq!((item.session_id, item.reply), (None, None));
+        assert!(there.sessions.is_empty() && item.reply.is_none());
         let answer = rb_answer(&id, "seen there");
         rb_receive(&mut rig, &mut host, &[answer]);
         let sid = rig.sid.clone();
@@ -765,7 +768,7 @@ fn message_status_shows_an_item_at_another_host_and_its_answer() {
             // By its id's first characters too.
             let item = rig.bridge.collab_status(caller, &id[..8]).unwrap();
             assert_eq!(
-                (item.task_id.as_str(), item.state()),
+                (item.id.as_str(), item.hosts[0].state()),
                 (id.as_str(), "completed".into())
             );
             let reply = item.reply.unwrap();
@@ -808,10 +811,8 @@ fn an_answer_to_the_owners_terminal_is_kept_for_message_status() {
             expires_ms: HOUR,
             ..send_request("build/host-b")
         };
-        let id = rig
-            .bridge
-            .collab_send(None, request, &rig.sessions)
-            .unwrap();
+        let sent = rig.bridge.collab_send(None, request, &rig.sessions);
+        let id = sent.unwrap().0;
         let answer = rb_answer(&id, "RB_TO_TERMINAL");
         rb_receive(&mut rig, &mut host, &[answer]);
         let item = rig.bridge.collab_status(None, &id).unwrap();

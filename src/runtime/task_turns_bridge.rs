@@ -179,12 +179,9 @@ impl HostBridge {
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
-        let stored = store.work(task_id).and_then(|record| match record {
-            Some(mut r)
-                if r.user_message_id.is_none()
-                    && r.session_id() == sid
-                    && r.process_gen() == process_gen =>
-            {
+        let row = store.row_of(task_id, sid, process_gen);
+        let stored = row.and_then(|record| match record {
+            Some(mut r) if r.user_message_id.is_none() => {
                 r.user_message_id = Some(message_id.to_string());
                 store.save_work(&mut r)
             }

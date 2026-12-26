@@ -2,7 +2,8 @@
 //! host-work design II.4.4; host-work-v1 §11.5, "On the sending host"): its
 //! table ([`TABLES`]).
 //!
-//! An item's receipts move its row in the outbox (`collab::received`). The
+//! An item's receipts from a host move its status there
+//! (`collab::received`). The
 //! answer a Completed one carries is kept here ([`record`]: once, its delivery
 //! `due`, or `kept`, with the `add_host` generation and membership epoch its
 //! sender held). An answer `due` is delivered by the bridge into the session
@@ -32,10 +33,10 @@ pub(crate) const TABLES: &str = "
 /// over is not, long past its expiry), and those sent since `since_ms`.
 pub fn candidates(db: &Connection, sender: &HostRef, since_ms: u64) -> Result<Vec<ExpectedResult>> {
     let mut q = db.prepare(
-        "SELECT id FROM outbox WHERE (created_ms>=?3
-            OR status IN ('sent','relayed','delivered','consumed','working','paused'))
-        AND NOT publishing AND json_extract(record, '$.host_id')=?1
-        AND json_extract(record, '$.host_trust_gen')=?2 ORDER BY created_ms",
+        "SELECT o.id FROM outbox_hosts h JOIN outbox o ON o.id=h.id
+        WHERE h.host=?1 AND h.host_gen=?2 AND NOT o.publishing AND (o.created_ms>=?3
+            OR h.status IN ('sent','relayed','delivered','consumed','working','paused'))
+        ORDER BY o.created_ms",
     )?;
     let rows = q.query_map(
         params![sender.host_id, sender.host_trust_gen, since_ms],

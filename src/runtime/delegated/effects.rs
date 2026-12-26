@@ -43,7 +43,7 @@
 use crate::runtime::host_work::Store;
 use anyhow::Result;
 use atem_client::control::HostAction;
-use atem_client::session::items::{Reason, Status};
+use atem_client::session::items::{Kind, Reason, Status};
 use rusqlite::Transaction;
 
 /// What a record's effects ask of the bridge once their transaction
@@ -88,13 +88,13 @@ pub fn act(store: &Store, tx: &Transaction, actions: &[HostAction]) -> Result<Ve
     for action in actions {
         match action {
             HostAction::Revoke(principal) => {
-                wait_or_end(store, principal, Reason::SenderRemoved, &mut out)?;
+                wait_or_end(store, tx, principal, Reason::SenderRemoved, &mut out)?;
                 out.push(Followup::Fence {
                     principal: principal.clone(),
                 });
             }
             HostAction::Hold(principal) => {
-                wait_or_end(store, principal, Reason::SenderOnHold, &mut out)?;
+                wait_or_end(store, tx, principal, Reason::SenderOnHold, &mut out)?;
                 out.push(Followup::HoldFence {
                     principal: principal.clone(),
                 });
@@ -114,27 +114,39 @@ pub fn act(store: &Store, tx: &Transaction, actions: &[HostAction]) -> Result<Ve
 
 /// `principal` was revoked or held (`reason`): its waiting tasks take the
 /// reason now; one with a live attempt gets its withdrawal asked; a started
-/// one goes on.
+/// one goes on. A message is stopped when it is revoked, and held on each of
+/// its agents as a task is.
 fn wait_or_end(
     store: &Store,
+    tx: &Transaction,
     principal: &str,
     reason: Reason,
     out: &mut Vec<Followup>,
 ) -> Result<()> {
-    for mut r in store.unfinished(Some(principal))? {
-        if r.state.status != Status::Delivered {
+    for mut item in store.unfinished(Some(principal))? {
+        if item.state.kind == Kind::Message && reason.status() == Some(Status::Cancelled) {
+            out.extend(store.stop_task(tx, &mut item, reason.clone())?);
             continue;
         }
-        if let Some(attempt) = store.live_attempt(&r.task.task_id)? {
-            out.push(Followup::Withdraw {
-                task_id: r.task.task_id.clone(),
-                attempt_id: attempt.attempt_id,
-                then: reason.clone(),
-            });
-            continue;
+        let mut waiting = store.agents_of(&item.task.task_id)?;
+        if waiting.is_empty() {
+            waiting.push(item);
         }
-        r.state.set(reason.clone());
-        store.save_work(&mut r)?;
+        for mut r in waiting {
+            if r.state.status != Status::Delivered {
+                continue;
+            }
+            if let Some(attempt) = store.live_attempt(&r.task.task_id)? {
+                out.push(Followup::Withdraw {
+                    task_id: r.task.task_id.clone(),
+                    attempt_id: attempt.attempt_id,
+                    then: reason.clone(),
+                });
+                continue;
+            }
+            r.state.set(reason.clone());
+            store.save_work(&mut r)?;
+        }
     }
     Ok(())
 }

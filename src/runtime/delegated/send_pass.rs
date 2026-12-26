@@ -44,15 +44,16 @@ impl HostBridge {
             .map(|l| l.membership)
     }
 
-    /// The envelope of `sent` (accepted, its context frozen), sealed and
-    /// enqueued in the accepting transaction `tx`. With no committed list or
-    /// host key, [`SEAL_UNAVAILABLE`].
+    /// The envelope of `sent` (accepted, its context frozen) to its host `to`,
+    /// sealed and enqueued in the accepting transaction `tx`. With no
+    /// committed list or host key, [`SEAL_UNAVAILABLE`].
     pub(super) fn remote_seal(
         &self,
         tx: &rusqlite::Transaction,
         sent: &crate::runtime::collab::Sent,
+        to: &HostRef,
     ) -> Result<()> {
-        self.with_sealer(|sealer| remote_send::commit_request(tx, sealer, sent))
+        self.with_sealer(|sealer| remote_send::commit_request(tx, sealer, sent, to))
     }
 
     /// What signs and seals now, given to `seal`; [`SEAL_UNAVAILABLE`] with
@@ -212,8 +213,8 @@ impl HostBridge {
             match (&answer, code) {
                 (MailboxToHost::Stored(stored), _) => {
                     outbox::stored(&tx, n, now)?;
-                    if let Some(id) = remote_send::item_of(&tx, n)? {
-                        collab::relayed(&tx, &id, stored.online)?;
+                    if let Some((id, host)) = remote_send::item_of(&tx, n)? {
+                        collab::relayed(&tx, &id, &host, stored.online)?;
                     }
                 }
                 (_, Some(code)) if outbox::refused(&tx, n, code, now, place)? => {
@@ -234,11 +235,11 @@ impl HostBridge {
 }
 
 /// The envelope of the engine's row `n` never reaches its host any more: when
-/// it is an item's request, the item is Cancelled for `reason`.
+/// it is an item's request, the item is Cancelled there for `reason`.
 fn item_ends(tx: &rusqlite::Transaction, n: i64, reason: &Reason) -> Result<()> {
-    if let Some(id) = remote_send::item_of(tx, n)? {
-        collab::cancelled(tx, &id, reason)?;
-        remote_send::settle(tx, &id, true)?;
+    if let Some((id, host)) = remote_send::item_of(tx, n)? {
+        collab::cancelled(tx, &id, &host, reason)?;
+        remote_send::settle(tx, &id, &host, true)?;
     }
     Ok(())
 }

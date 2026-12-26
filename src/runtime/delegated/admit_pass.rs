@@ -13,16 +13,16 @@
 //!   membership epoch) and the device list's rule for the project it was
 //!   sent under (`host_sender_permits`, designs/projects.md §6: live,
 //!   `messaging` `true`, holding both hosts); its early stops; the limits.
-//!   Taken, it is a Delivered task (`Admission::for_host`), whose agent the
-//!   dispatch finds (`target.rs`); not taken, a Cancelled one with the
-//!   reason. With no room among the unfinished tasks (§13) it waits in the
-//!   inbox, holding no start.
-//! - **A cancel** (§9): stops its sender's own task admitted in its current
-//!   membership epoch (`Store::stop_task`); one whose task isn't here yet is
+//!   Taken, it is a Delivered task or message (`Admission::for_host`),
+//!   whose agents the dispatch finds (`target.rs`); not taken, a Cancelled
+//!   one with the reason. With no room among the unfinished items (§13) it
+//!   waits in the inbox, holding no start.
+//! - **A cancel** (§9): stops its sender's own item admitted in its current
+//!   membership epoch (`Store::stop_task`); one whose item isn't here yet is
 //!   kept as an early stop (ruling R38); any other changes nothing. It has
 //!   no receipt of its own: its item's goes again.
-//! - **Receipts** (§7): the write of a host sender's task's status owes one
-//!   ([`admit`]). Each pass, once the dispatch has looked at the tasks, the
+//! - **Receipts** (§7): the write of a host sender's item's status owes one
+//!   ([`admit`]). Each pass, once the dispatch has looked at the items, the
 //!   status as it is then is sealed to the sender's current `host_enc_key`
 //!   with this host's `host_channel_key`, signed at the committed head, and
 //!   enqueued in the put engine (`outbox::enqueue`, until stored). A sender
@@ -107,7 +107,7 @@ impl Signing {
         }
     }
 
-    /// The receipt of the host sender's task `record` (its status as it is
+    /// The receipt of the host sender's item `record` (its status as it is
     /// now, with its answer once Completed) enqueued in `tx`, the one before
     /// it superseded; none owed any more when its sender can't receive one:
     /// no longer a current host, no key, or another host key than the one
@@ -396,8 +396,14 @@ impl HostBridge {
         let tx = store.immediate()?;
         let mut followups = Vec::new();
         let decided = match &row.mail {
-            Some(Mail::Request { task, from_session }) => {
-                self.admit_request(&tx, store, signing, row, task, from_session.as_deref())?
+            Some(Mail::Request {
+                kind,
+                task,
+                from_session,
+                reply_to,
+            }) => {
+                let from = (from_session.as_deref(), reply_to.as_deref());
+                self.admit_request(&tx, store, signing, row, *kind, task, from)?
             }
             Some(Mail::Cancel { id }) => {
                 self.admit_cancel(&tx, store, signing, row, id, &mut followups)?
@@ -490,17 +496,21 @@ impl HostBridge {
     }
 
     /// A host sender's request (the module docs), decided in `tx`: taken as
-    /// a task, Delivered or Cancelled; false while it waits for room among
-    /// the unfinished tasks. An id this host already has for other content
-    /// is no new task: its sender's envelope is not accepted.
+    /// an item of `kind`, Delivered or Cancelled; false while it waits for
+    /// room among the unfinished items. An id this host already has for other
+    /// content is no new item: its sender's envelope is not accepted. `from`:
+    /// the session that sent it and the message it answers, if any; such a
+    /// reply counts nothing (§13).
+    #[allow(clippy::too_many_arguments)]
     fn admit_request(
         &self,
         tx: &Transaction,
         store: &Store,
         signing: &Signing,
         row: &InboxRow,
+        kind: Kind,
         task: &hw::WorkTask,
-        from_session: Option<&str>,
+        from: (Option<&str>, Option<&str>),
     ) -> anyhow::Result<bool> {
         let sender = row.sender_host.as_str();
         let id = &task.task_id;
@@ -528,11 +538,13 @@ impl HostBridge {
         let mut record = WorkRecord::new(
             admission,
             String::new(),
-            from_session.map(str::to_owned),
+            from.0.map(str::to_owned),
             task.clone(),
             row.digest.clone(),
-        );
-        // No task past its deadline (a long pause, an outage); not judged
+        )
+        .of_kind(kind);
+        record.reply_to = from.1.map(str::to_owned);
+        // No item past its deadline (a long pause, an outage); not judged
         // under a clock anchor.
         let host = self.work_host();
         let refused = if task.expires_at <= signing.now_d && !signing.anchored {
@@ -564,8 +576,9 @@ impl HostBridge {
             return Ok(false);
         }
         let limits = &crate::runtime::collab::LIMITS;
-        if let Err(error) =
-            crate::runtime::collab::count_received(tx, limits, &task.workflow_id, signing.now_d)
+        if record.reply_to.is_none()
+            && let Err(error) =
+                crate::runtime::collab::count_received(tx, limits, &task.workflow_id, signing.now_d)
         {
             if !error.to_string().starts_with("limit:") {
                 return Err(error);

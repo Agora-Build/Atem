@@ -236,12 +236,12 @@ pub enum AgentCommands {
 
 #[derive(Subcommand)]
 pub enum MessageCommands {
-    /// Send a task to the agent an address leads to, from the calling session or your terminal; prints its id
+    /// Send a message to every agent an address leads to, or with --task a task to one, from the calling session or your terminal; prints its id
     Send {
-        /// Send a task
-        #[arg(long, required = true)]
+        /// Send a task: it goes to one agent, and its answer comes back
+        #[arg(long)]
         task: bool,
-        /// PROJECT[/HOST[/REPO[/SESSION]]], as `atem message directory` lists them
+        /// PROJECT[/HOST[/REPO[/SESSION]]], as `atem message directory` lists them, or `astation`: the people in Astation
         #[arg(long, value_name = "ADDRESS")]
         to: String,
         #[arg(long)]
@@ -252,9 +252,11 @@ pub enum MessageCommands {
         expires: String,
         text: String,
     },
-    /// Show an item's state and its answer (ID: its id, or the first 8 or more characters of it)
+    /// List the items the calling session sent and received, with their status; from your terminal, this host's
+    List,
+    /// Show an item's status on each host and its answer (ID: its id, or the first 8 or more characters of it)
     Status { id: String },
-    /// Reply to a task sent to the calling agent, from any sender (bound to its turn; the turn's end completes the task with it)
+    /// Reply to an item sent to the calling agent: a task's answer (bound to its turn; the turn's end completes the task with it), or a message back
     Reply {
         id: String,
         #[arg(long)] memory: Vec<String>,
@@ -2710,7 +2712,7 @@ mod tests {
     }
 
     #[test]
-    fn a_send_is_a_task_to_one_address() {
+    fn a_send_is_a_message_or_a_task_to_one_address() {
         let send = |args: &[&str]| Cli::try_parse_from([&["atem", "message", "send"], args].concat());
         let Ok(cli) = send(&["--task", "--to", "build/mac", "look"]) else { panic!("refused") };
         assert!(matches!(
@@ -2718,8 +2720,14 @@ mod tests {
             Some(Commands::Message { command: MessageCommands::Send { task: true, to, text, .. } })
                 if to == "build/mac" && text == "look"
         ));
+        let Ok(cli) = send(&["--to", "astation", "look"]) else { panic!("refused") };
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Message { command: MessageCommands::Send { task: false, to, .. } })
+                if to == "astation"
+        ));
         for bad in [
-            &["--to", "build", "look"][..],
+            &["look"][..],
             &["--task", "look"],
             &["--task", "--to", "build", "--to", "web", "look"],
         ] {

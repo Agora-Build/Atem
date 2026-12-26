@@ -614,6 +614,33 @@ fn log(line: &str) {
     eprintln!("atem runtime: r9: {line}");
 }
 
+/// `fact`'s device's `enc_key`, while it takes that hint: a native member at
+/// `log`'s head holding `control` for a task's, `manage` for a message's.
+/// None otherwise, with a line.
+fn hint_recipient(
+    log: &atem_client::membership::Membership,
+    fact: &push::HintFact,
+) -> Option<atem_client::PublicKey> {
+    use atem_client::push::{astation_message_recipients, task_hint_recipient};
+    let (key, role) = match fact.told {
+        push::Told::Task(_) => (task_hint_recipient(log, &fact.device_id), "control"),
+        push::Told::Message(_) => (
+            astation_message_recipients(log)
+                .into_iter()
+                .find(|(device, _)| *device == fact.device_id)
+                .map(|(_, key)| key),
+            "manage",
+        ),
+    };
+    if key.is_none() {
+        eprintln!(
+            "atem runtime: r9: push: task hint {}: {} is no recipient (no native member holding {role}); no hint",
+            fact.hint_id, fact.device_id
+        );
+    }
+    key
+}
+
 /// A native member holding `manage` at the head, with the key it was
 /// admitted with (checked when each request is handled: roles change under
 /// a live channel).
@@ -941,6 +968,7 @@ impl R9Host {
                 atem_client::session::host_work::LAUNCH_FEATURE.to_owned(),
                 atem_client::session::host_work::WORK_FEATURE.to_owned(),
                 atem_client::session::host_work::REPLY_FEATURE.to_owned(),
+                atem_client::session::items::MESSAGES_FEATURE.to_owned(),
                 atem_client::session::attachments::FEATURE.to_owned(),
                 // `host_launch`'s required `workspace`
                 // (designs/agent-workspaces.md §4): a client sends a launch
@@ -3333,11 +3361,7 @@ impl R9Host {
     /// then, so the relay's skew bound never refuses it for the outage. A
     /// new task's fact finding no room waits too, signed as room frees
     /// ([`R9Host::sign_waiting_tasks`]). Only a recipient's fact waits.
-    pub fn task_status<J: Journal>(
-        &mut self,
-        fact: &push::TaskStatusFact,
-        parts: &mut Parts<'_, J>,
-    ) {
+    pub fn task_status<J: Journal>(&mut self, fact: &push::HintFact, parts: &mut Parts<'_, J>) {
         if !self.host_work_enabled {
             return;
         }
@@ -3353,19 +3377,39 @@ impl R9Host {
         let DeviceList::Open { m, .. } = &parts.list else {
             return;
         };
-        if atem_client::push::task_hint_recipient(m.membership(), &fact.device_id).is_none() {
-            eprintln!(
-                "atem runtime: r9: push: task hint {}: {} is no recipient (no native member holding control); no hint",
-                fact.hint_id, fact.device_id
-            );
-            self.push.drop_pending_task(&fact.hint_id);
+        if hint_recipient(m.membership(), fact).is_none() {
+            self.push.drop_pending_task(fact);
             return;
         }
-        if !self.push.task_signable(&fact.hint_id) {
+        if !self.push.task_signable(&fact.slot()) {
             self.push.defer_task(fact.clone());
             return;
         }
         self.sign_task(fact, parts);
+    }
+
+    /// A message to the people in Astation was recorded
+    /// (designs/messages-and-tasks.md §4.3): one `astation_message` hint to
+    /// each native member holding `manage` at the head, `plain` sealed to it,
+    /// all of one fresh `hint_id`. Each goes as a `task_status` hint does
+    /// ([`R9Host::task_status`]).
+    pub fn astation_message<J: Journal>(
+        &mut self,
+        plain: &atem_client::push::AstationMessagePlain,
+        parts: &mut Parts<'_, J>,
+    ) {
+        let DeviceList::Open { m, .. } = &parts.list else {
+            return;
+        };
+        let hint_id = uuid::Uuid::new_v4().to_string();
+        for (device_id, _) in atem_client::push::astation_message_recipients(m.membership()) {
+            let fact = push::HintFact {
+                hint_id: hint_id.clone(),
+                device_id,
+                told: push::Told::Message(plain.clone()),
+            };
+            self.task_status(&fact, parts);
+        }
     }
 
     /// The facts waiting ([`push::HostPush::defer_task`]) that can be
@@ -3385,7 +3429,7 @@ impl R9Host {
 
     /// Signs `fact`'s hint now (the link is up and there is room): its
     /// recipient read again at the head.
-    fn sign_task<J: Journal>(&mut self, fact: &push::TaskStatusFact, parts: &mut Parts<'_, J>) {
+    fn sign_task<J: Journal>(&mut self, fact: &push::HintFact, parts: &mut Parts<'_, J>) {
         let wall = parts.now.host.wall_ms;
         let DeviceList::Open { m, .. } = &parts.list else {
             return;
@@ -3397,24 +3441,14 @@ impl R9Host {
             pin.host_trust_gen,
             &fact.hint_id,
         );
-        let Some(enc_key) = atem_client::push::task_hint_recipient(m.membership(), &fact.device_id)
-        else {
-            eprintln!(
-                "atem runtime: r9: push: task hint {}: {} is no recipient (no native member holding control); no hint",
-                fact.hint_id, fact.device_id
-            );
+        let Some(enc_key) = hint_recipient(m.membership(), fact) else {
             return;
-        };
-        let plain = atem_client::push::TaskPlain {
-            task_id: fact.task_id.clone(),
-            status: fact.status,
-            reason: fact.reason.clone(),
         };
         self.push.task_status(
             key,
             &fact.device_id,
             &enc_key,
-            plain,
+            fact.told.clone(),
             signer_of(&parts.list),
             wall,
         );

@@ -5,10 +5,11 @@
 //! - **project**: a live project by its address, ASCII case ignored, that
 //!   holds this host and has `messaging` on.
 //! - **host**: a host of the project by its id, or by a start of it that no
-//!   other host of the project has. With no host part: the project's one
-//!   other host, for a task goes to one.
+//!   other host of the project has. With no host part, every host of the
+//!   project but this one: a message goes to each that has an encryption key,
+//!   the others named as left out; a task goes to one, so there must be one.
 //! - **repo**: a repo of the project's document by its short name (the last
-//!   part of its key), or by its full key. The host that takes the task finds
+//!   part of its key), or by its full key. The host that takes the item finds
 //!   its sessions there (`delegated_target.rs`).
 //! - **session**: by its form only; that host knows its sessions.
 //!
@@ -17,7 +18,7 @@
 use atem_client::host_mail::HostRef;
 use atem_client::membership::Membership;
 use atem_client::membership::projects::Project;
-use atem_client::session::items::ProjectAddress;
+use atem_client::session::items::{Kind, ProjectAddress};
 use atem_client::session_project::ProjectRepos;
 
 /// This host as the plan reads it.
@@ -28,47 +29,64 @@ pub struct Me<'a> {
     pub host_trust_gen: u64,
 }
 
-/// Where a send goes: one host, and what narrows the agents there.
+/// Where a send goes: its hosts, and what narrows the agents there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     /// The project it is sent under.
     pub project_id: String,
-    /// The host at its current generation: another host's, which has an
-    /// encryption key, or this one.
-    pub host: HostRef,
+    /// Its hosts at their current generation: other hosts, which have an
+    /// encryption key, or this one alone. One for a task.
+    pub hosts: Vec<HostRef>,
+    /// The hosts of the project left out, for they have no encryption key.
+    pub left_out: Vec<String>,
     pub repo: Option<String>,
     pub session: Option<String>,
 }
 
-/// Where `address` leads from `me`; why it can't be sent otherwise.
+/// Where an item of `kind` to `address` leads from `me`; why it can't be sent
+/// otherwise.
 pub fn plan(
     list: &Membership,
     repos: &ProjectRepos,
     me: Me<'_>,
     address: &ProjectAddress,
+    kind: Kind,
 ) -> Result<Plan, String> {
     let project = project(list, me, address.project())?;
-    let host_id = host(project, me, address.host())?;
-    let entry = list
-        .host(host_id)
-        .ok_or_else(|| format!("{host_id} isn't a current host of the device list"))?;
-    if host_id != me.host_id {
-        signs(list, me)?;
-        if list.host_enc_key(host_id).is_none() {
+    let (mut hosts, mut left_out) = (Vec::new(), Vec::new());
+    for host_id in to_hosts(project, me, address.host(), kind)? {
+        let entry = list
+            .host(host_id)
+            .ok_or_else(|| format!("{host_id} isn't a current host of the device list"))?;
+        if host_id != me.host_id && list.host_enc_key(host_id).is_none() {
+            left_out.push(host_id.to_owned());
+            continue;
+        }
+        hosts.push(HostRef {
+            host_id: host_id.to_owned(),
+            host_trust_gen: entry.host_trust_gen,
+        });
+    }
+    match hosts.as_slice() {
+        [] => {
             return Err(format!(
-                "host {host_id} has no encryption key in the device list yet; nothing can be sent to it"
+                "{} no encryption key in the device list yet; nothing can be sent there",
+                match left_out.as_slice() {
+                    [one] => format!("host {one} has"),
+                    several => format!("hosts {} have", several.join(", ")),
+                }
             ));
         }
+        [own] if own.host_id == me.host_id => {}
+        _ => signs(list, me)?,
     }
     if let Some(part) = address.repo() {
         repo(project, repos, part)?;
     }
     Ok(Plan {
         project_id: project.id.clone(),
-        host: HostRef {
-            host_id: host_id.to_owned(),
-            host_trust_gen: entry.host_trust_gen,
-        },
+        hosts,
+        left_out,
         repo: address.repo().map(str::to_owned),
         session: address.session().map(str::to_owned),
     })
@@ -92,10 +110,16 @@ fn project<'a>(list: &'a Membership, me: Me<'_>, address: &str) -> Result<&'a Pr
     Ok(project)
 }
 
-fn host<'a>(project: &'a Project, me: Me<'_>, part: Option<&str>) -> Result<&'a str, String> {
+/// The hosts of `project` that `part` names, for an item of `kind`.
+fn to_hosts<'a>(
+    project: &'a Project,
+    me: Me<'_>,
+    part: Option<&str>,
+    kind: Kind,
+) -> Result<Vec<&'a str>, String> {
     let ids = || project.hosts.iter().map(String::as_str);
     if let Some(host) = ids().find(|h| Some(*h) == part) {
-        return Ok(host);
+        return Ok(vec![host]);
     }
     let found: Vec<&str> = match part {
         Some(part) => ids().filter(|h| h.starts_with(part)).collect(),
@@ -103,7 +127,7 @@ fn host<'a>(project: &'a Project, me: Me<'_>, part: Option<&str>) -> Result<&'a 
     };
     let address = &project.address;
     match (found.as_slice(), part) {
-        ([one], _) => Ok(one),
+        ([one], _) => Ok(vec![one]),
         ([], Some(part)) => Err(format!(
             "no host {part} in project {address}; {}",
             choices("its hosts", ids())
@@ -116,6 +140,7 @@ fn host<'a>(project: &'a Project, me: Me<'_>, part: Option<&str>) -> Result<&'a 
             "{part} is the start of several hosts of project {address}: {}",
             found.join(", ")
         )),
+        (_, None) if kind == Kind::Message => Ok(found),
         (_, None) => Err(format!(
             "a task goes to one host; name one of project {address}'s: {}",
             found.join(", ")

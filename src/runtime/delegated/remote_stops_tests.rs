@@ -46,7 +46,11 @@ fn a_cancel_is_put_until_a_receipt_shows_its_item_finished() {
             rb_for(id, Reason::AgentWorking, 2)
         });
         let item = rig.bridge.collab_cancel(None, &task).unwrap();
-        assert_eq!(item.state(), "delivered (agent working)", "B says when");
+        assert_eq!(
+            item.hosts[0].state(),
+            "delivered (agent working)",
+            "B says when"
+        );
         let other = Store::open(&root.join("runtime")).unwrap();
         let committed: i64 = other
             .db
@@ -148,7 +152,7 @@ fn an_item_still_publishing_its_context_is_cancelled_here() {
         let _host = sp_host(&mut rig, root, &os);
         let id = sp_context_send(&mut rig, root);
         let item = rig.bridge.collab_cancel(None, &id).unwrap();
-        assert_eq!(item.state(), "cancelled (by sender)");
+        assert_eq!(item.hosts[0].state(), "cancelled (by sender)");
         assert!(!sp_publishing(&rig, &id));
         idle(&mut rig, 300).await;
         assert_eq!(rows(&rig, "mail_outbox"), 0);

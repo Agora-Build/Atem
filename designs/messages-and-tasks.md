@@ -72,7 +72,10 @@ addresses the people in Astation (section 4.3).
 - **Which agents get it:** the live sessions on the target host that belong
   to that project, narrowed by the repo and session parts, never the sending
   session. The target host fixes the set the first time it isn't empty.
-  - A **message** goes to each of them, at most 32 on a host.
+  - A **message** goes to each of them, at most 32 on a host. One whose
+    process ends before it took the message is no longer one of them: the
+    message is Consumed once each of the others took it; with none left it
+    stays Delivered, `no agent running`, until its expiry.
   - A **task** runs on exactly one agent. At send, its address must come down
     to one host, else the send fails with the hosts listed. On the target
     host, when several agents match, the task is Cancelled, `several agents
@@ -131,7 +134,7 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
 | Request | Fields | Answer | Rule |
 |---|---|---|---|
 | `work_enqueue` | `task` | status | The Task of host-work-v1 §4, with no `route_id` or `route_revision` beside it. `task_id` is the item's id, `prompt` its text. It may carry a `mark` (§6 "Mark") |
-| `message_publish` | `message` | status | The Message of host-work-v1 §5, with one `target` in place of `recipients` and no `mark`. `message_id` is the item's id |
+| `message_publish` | `message` | status | A message, below. `message_id` is the item's id |
 | `work_query`, `message_query` | `task_id`; `message_id` | status | The caller's own item; a message to `astation` (4.3) |
 | `reply_query` | `task_id` | `reply` | Unchanged (host-work-v1 §4 "Reply"). It reads a message's reply too (section 8) |
 | `work_cancel` | `task_id` | status | Section 10. The id of a task or of a message |
@@ -143,14 +146,34 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
   `session_id` and `process_gen` (one session, named directly) or
   `project_id` with optional `repo` and `session` (an address, resolved as
   an envelope's `project_id` and `target` are).
+- **`message`** has exactly these fields (host-work-v1 §1's formats):
+
+  | Field | Rule |
+  |---|---|
+  | `message_id`, `workflow_id` | UUID v4 |
+  | `sender` | `member:<device_id>` or `service:<id>`, equal to the channel's principal |
+  | `created_at`, `expires_at` | Ms since the epoch: `expires_at` after `created_at`, at most 24 hours later |
+  | `target` | As in a task, on this host |
+  | `text` | At most 16 KiB, no control character but a newline and a tab. Blank only when `context` has a snapshot |
+  | `context` | 0 to 8 context snapshots (host-work-v1 §4) |
+
+  Its rendered prompt is at most 32,768 bytes, checked as a task's is.
 - **Status** is one shape for both kinds, the fields of a receipt (section
   7): `{"kind":"item","item":{"id","kind","status","reason"?,"n","at"}}`.
   A sending host that answers for an item it sent, before the target's
   first receipt, answers the status it has (`sent`, `relayed`, or a
   `cancelled` it recorded itself) with `n` 0.
-- The op, scope and order of checks are unchanged (host-work-v1 §2, §4
-  "Enqueue", §5 "Publish"), less every route check. An accepted request
-  answers Delivered with `n` 1; a refused one an error, and no item is made.
+- The op, scope and order of checks of a task are unchanged (host-work-v1
+  §2, §4 "Enqueue"), less every route check. An accepted request answers
+  Delivered with `n` 1; a refused one an error, and no item is made.
+- **`message_publish`** needs the `message` op and is never a browser's. The
+  host checks, in order: `sender` is the channel's principal (`forbidden`);
+  an existing `message_id` (another principal's: `forbidden`; other content:
+  `request_id_reused`; else the status it has); who may send there, as for a
+  task (`forbidden`); the expiry, and `created_at` at most 60 s ahead of the
+  host's clock (`invalid_request`); storage (`busy`).
+- `message_query` names a message, `work_query` and `work_interrupt` a task:
+  an id of the other kind is `forbidden`.
 - **Offline host.** A member device seals a task into the host's native
   mailbox ([offline-tasks.md](offline-tasks.md)), unchanged but for its
   `task` plaintext (no `route_id` or `route_revision`) and its `complete`
@@ -289,11 +312,15 @@ A receipt tells the sender an item's status on one target host.
   "The delivery", without its last line); when that session is gone, the
   answer is kept for `atem message status <id>`.
 - A **reply to a message** that a session on a host sent is a new message to
-  that session, linked by `reply_to`. A member device or a service reads a
-  reply to its message with `reply_query`.
+  that session, linked by `reply_to`, of the same workflow and project. A
+  member device or a service reads a reply to its message with
+  `reply_query`: the first one an agent made, the message's one reply. A
+  message from an owner's terminal takes none.
 - An item's prompt is rendered as host-work-v1 §4 "Rendering" says. Its
   first line names no route: `Atem task <id> / workflow <workflow_id> from
   <sender>`, or `Atem message <id> / workflow <workflow_id> from <sender>`.
+  A message whose sender can read a reply ends with how to make one, `Answer
+  with: atem message reply <id> <text>`, unless it is itself a reply.
 
 ## 9. Paused
 

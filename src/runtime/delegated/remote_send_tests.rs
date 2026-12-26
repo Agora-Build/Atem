@@ -2,11 +2,13 @@
 // and host `b`, each with a key, and a project that lists both; an item's
 // envelope sealed once at acceptance, put no more once settled.
 use super::*;
+use crate::runtime::collab::To;
 use crate::runtime::delegated::send_plan::Me;
 use crate::runtime::host_work::Store;
 use crate::session_protocol::membership::r9log::{MAC, TestLog, project_id, secret};
 use atem_client::host_mail::{VerifiedMail, unseal_envelope};
 use atem_client::session::host_work::{ContextKind, ContextSnapshot, digest};
+use atem_client::session::items::Kind;
 use atem_client::{KeyId, SoftwareKeys};
 
 const ME: Me<'static> = Me {
@@ -31,17 +33,27 @@ fn store() -> (tempfile::TempDir, Store) {
     (dir, store)
 }
 
-/// An item for `b`, with `context`, from the owner's terminal.
-fn item(context: Vec<ContextSnapshot>) -> Sent {
-    Sent {
-        task_id: uuid::Uuid::new_v4().to_string(),
-        workflow_id: uuid::Uuid::new_v4().to_string(),
-        project_id: project_id("build"),
+/// The host `b`.
+fn b() -> HostRef {
+    HostRef {
         host_id: "b".into(),
         host_trust_gen: 1,
-        repo: Some("api".into()),
-        session: None,
+    }
+}
+
+/// A task for `b`, with `context`, from the owner's terminal.
+fn item(context: Vec<ContextSnapshot>) -> Sent {
+    Sent {
+        kind: Kind::Task,
+        task_id: uuid::Uuid::new_v4().to_string(),
+        workflow_id: uuid::Uuid::new_v4().to_string(),
+        to: To::Agents {
+            project_id: project_id("build"),
+            repo: Some("api".into()),
+            session: None,
+        },
         origin: None,
+        reply_to: None,
         created_at: T0,
         expires_at: T0 + 3_600_000,
         text: "adapt the client".into(),
@@ -80,7 +92,7 @@ fn commit(store: &Store, log: &TestLog, me: Me, sent: &Sent) -> Result<()> {
         key: &key,
     };
     let tx = store.db.unchecked_transaction()?;
-    commit_request(&tx, &sealer, sent)?;
+    commit_request(&tx, &sealer, sent, &b())?;
     tx.commit()?;
     Ok(())
 }
@@ -97,7 +109,10 @@ fn an_envelope_is_sealed_once_with_the_frozen_context() {
     commit(&store, &log, ME, &sent).unwrap();
     let (n, bytes) = engine_bytes(&store, &sent);
     let tx = store.db.unchecked_transaction().unwrap();
-    assert_eq!(item_of(&tx, n).unwrap().as_ref(), Some(&sent.task_id));
+    assert_eq!(
+        item_of(&tx, n).unwrap(),
+        Some((sent.task_id.clone(), "b".into()))
+    );
     drop(tx);
     let object = atem_client::host_mail::parse_object(&bytes).unwrap();
     assert_eq!(
@@ -125,9 +140,9 @@ fn an_envelope_is_sealed_once_with_the_frozen_context() {
     keys.insert_x25519(KeyId::new("enc"), &secret("b enc"));
     assert_eq!(
         unseal_envelope(&keys, &KeyId::new("enc"), &verified).unwrap(),
-        EnvelopePlain::Request(sent.request())
+        EnvelopePlain::Request(sent.request().unwrap())
     );
-    assert_eq!(sent.request().context, sent.context);
+    assert_eq!(sent.request().unwrap().context, sent.context);
 }
 
 /// An item that can't be sealed to its host now is refused for good with why,
@@ -141,7 +156,7 @@ fn an_item_that_cant_be_sealed_is_refused_with_why() {
         let why = commit(&store, log, me, &sent).unwrap_err();
         assert!(why.downcast_ref::<ForGood>().is_some(), "{why}");
         assert!(
-            standing(&store.db, &sent.task_id, false)
+            standing(&store.db, &sent.task_id, "b", false)
                 .unwrap()
                 .is_empty()
         );
@@ -188,21 +203,24 @@ fn a_receipt_settles_the_request_and_a_finished_item_its_cancels() {
             id: sent.task_id.clone(),
         },
     );
-    let bytes = seal(&sealer, &sent, &id, (T0, T0 + 1_000), &plain).unwrap();
-    assert!(!cancelling(&store.db, &sent.task_id).unwrap());
+    let bytes = seal(&sealer, &sent, &b(), &id, (T0, T0 + 1_000), &plain).unwrap();
+    assert!(!cancelling(&store.db, &sent.task_id, "b").unwrap());
     let tx = store.db.unchecked_transaction().unwrap();
-    enqueue(&tx, &sent.task_id, &bytes, &sent.to(), true).unwrap();
-    assert!(cancelling(&tx, &sent.task_id).unwrap());
-    let cancel = standing(&tx, &sent.task_id, true).unwrap()[0];
-    assert_eq!(item_of(&tx, request).unwrap().as_ref(), Some(&sent.task_id));
+    enqueue(&tx, &sent.task_id, &bytes, &b(), true).unwrap();
+    assert!(cancelling(&tx, &sent.task_id, "b").unwrap());
+    let cancel = standing(&tx, &sent.task_id, "b", true).unwrap()[0];
+    assert_eq!(
+        item_of(&tx, request).unwrap(),
+        Some((sent.task_id.clone(), "b".into()))
+    );
     assert_eq!(item_of(&tx, cancel).unwrap(), None);
     let state = |n| outbox::row_state(&tx, n).unwrap().unwrap().state;
-    settle(&tx, &sent.task_id, false).unwrap();
+    settle(&tx, &sent.task_id, "b", false).unwrap();
     assert_eq!(
         (state(request), state(cancel)),
         ("done".into(), "queued".into())
     );
-    settle(&tx, &sent.task_id, true).unwrap();
+    settle(&tx, &sent.task_id, "b", true).unwrap();
     assert_eq!(state(cancel), "done");
-    assert!(!cancelling(&tx, &sent.task_id).unwrap());
+    assert!(!cancelling(&tx, &sent.task_id, "b").unwrap());
 }

@@ -40,6 +40,7 @@ pub mod host_senders;
 pub mod intents;
 pub mod mailbox;
 pub mod mailbox_store;
+pub mod message_agents;
 pub mod native_mail_store;
 pub mod outbox;
 pub mod puts;

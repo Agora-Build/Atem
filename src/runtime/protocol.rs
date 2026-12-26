@@ -120,6 +120,8 @@ pub enum ClientMsg {
     MessageSend {
         request: super::collab::SendRequest,
     },
+    /// → `message_items`
+    MessageList,
     MessageReply {
         request: super::collab::ReplyRequest,
     },
@@ -243,6 +245,7 @@ impl ClientMsg {
             ClientMsg::ApprovalsAnswered { .. } => "approvals_answered",
             ClientMsg::List => "list",
             ClientMsg::MessageSend { .. } => "message_send",
+            ClientMsg::MessageList => "message_list",
             ClientMsg::MessageReply { .. } => "message_reply",
             ClientMsg::MessageStatus { .. } => "message_status",
             ClientMsg::MessageCancel { .. } => "message_cancel",
@@ -596,10 +599,17 @@ pub enum RuntimeMsg {
     Sessions {
         sessions: Vec<SessionSummary>,
     },
+    /// The item a send, or a reply to a session's message, made; `left_out`:
+    /// the project's hosts it doesn't go to, for they have no encryption key.
     MessageSent {
-        task_id: String,
+        id: String,
+        left_out: Vec<String>,
     },
-    /// The task's one reply as recorded: `publishing`, `submitted`, or
+    /// `message_list`'s answer.
+    MessageItems {
+        items: Vec<super::collab::ItemView>,
+    },
+    /// The item's one reply as recorded: `publishing`, `submitted`, or
     /// `refused` (`detail` says why; a corrected reply replaces it).
     MessageReplied {
         task_id: String,

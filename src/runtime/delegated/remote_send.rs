@@ -1,16 +1,17 @@
 //! The sending host's envelopes (host-work-v1 §11.5, "On the sending
 //! host"), put by the engine ([`super::outbox`]).
 //!
-//! - **Sealing, once** ([`commit_request`]): the item sealed to its host's
-//!   current `enc_key` in this host's committed device list, signed with this
-//!   host's `host_channel_key`, `signed_at_head` the committed head; its exact
-//!   bytes enqueued ([`outbox::enqueue`], [`Policy::Repeat`]) in the
+//! - **Sealing, once** ([`commit_request`]): the item sealed to each of its
+//!   hosts' current `enc_key` in this host's committed device list, signed
+//!   with this host's `host_channel_key`, `signed_at_head` the committed head;
+//!   its exact bytes enqueued ([`outbox::enqueue`], [`Policy::Repeat`]) in the
 //!   transaction that accepts the item. A cancel (`atem message cancel`, a
 //!   member device's `work_cancel`; `remote_stops.rs`) is an envelope of its
 //!   own.
-//! - **Until** a receipt of the item comes ([`settle`]); a cancel until one
-//!   shows it finished; or its expiry. The item's status is its outbox row's
-//!   (`collab.rs`): [`item_of`] tells which one a put is about.
+//! - **Until** a receipt of the item comes from that host ([`settle`]); a
+//!   cancel until one shows it finished there; or its expiry. The item's
+//!   status there is its row's of `outbox_hosts` (`collab.rs`): [`item_of`]
+//!   tells which one a put is about.
 use super::outbox::{self, Policy};
 use super::send_plan::{Me, signs};
 use crate::runtime::collab::{ForGood, Sent};
@@ -18,7 +19,7 @@ use crate::session_protocol::r9::HostKey;
 use anyhow::Result;
 use atem_client::host_mail::{EnvelopePlain, HostRef, MailFields, MailItem};
 use atem_client::membership::Membership;
-use atem_client::session::items::{Kind, Reason};
+use atem_client::session::items::Reason;
 use rusqlite::{OptionalExtension, Transaction, params};
 
 /// Which item each envelope of the put engine is about.
@@ -36,15 +37,19 @@ pub struct Sealer<'a> {
     pub key: &'a HostKey,
 }
 
-/// The envelope of `sent`, its context frozen, in the accepting transaction
-/// `tx`: sealed once, its bytes enqueued. [`ForGood`] when it can't be sealed.
-pub fn commit_request(tx: &Transaction, sealer: &Sealer, sent: &Sent) -> Result<()> {
-    let plain = EnvelopePlain::Request(sent.request());
+/// The envelope of `sent` to its host `to`, its context frozen, in the
+/// accepting transaction `tx`: sealed once, its bytes enqueued. [`ForGood`]
+/// when it can't be sealed.
+pub fn commit_request(tx: &Transaction, sealer: &Sealer, sent: &Sent, to: &HostRef) -> Result<()> {
+    let refused = |why| ForGood(why, Reason::NotAccepted);
+    let request = sent
+        .request()
+        .ok_or_else(|| refused("it is for the people in Astation".into()))?;
+    let plain = EnvelopePlain::Request(request);
     let id = &sent.task_id;
     let lives = (sent.created_at, sent.expires_at);
-    let bytes =
-        seal(sealer, sent, id, lives, &plain).map_err(|why| ForGood(why, Reason::NotAccepted))?;
-    enqueue(tx, id, &bytes, &sent.to(), false)
+    let bytes = seal(sealer, sent, to, id, lives, &plain).map_err(refused)?;
+    enqueue(tx, id, &bytes, to, false)
 }
 
 /// The sealed envelope `bytes` about the item `task_id`, to `to`, for the put
@@ -64,20 +69,20 @@ pub fn enqueue(
     Ok(())
 }
 
-/// `plain`, about the item `sent`, sealed to its host (its current key in the
-/// committed list) as the object `id`, its `created_at` and `expires_at`
-/// those of `lives`, signed at the committed head: its exact bytes, or why it
-/// can't be sealed.
+/// `plain`, about the item `sent`, sealed to its host `to` (its current key
+/// in the committed list) as the object `id`, its `created_at` and
+/// `expires_at` those of `lives`, signed at the committed head: its exact
+/// bytes, or why it can't be sealed.
 pub fn seal(
     sealer: &Sealer,
     sent: &Sent,
+    to: &HostRef,
     id: &str,
     lives: (u64, u64),
     plain: &EnvelopePlain,
 ) -> std::result::Result<Vec<u8>, String> {
     let list = sealer.list;
     signs(list, sealer.me)?;
-    let to = sent.to();
     if list
         .host(&to.host_id)
         .is_none_or(|h| h.host_trust_gen != to.host_trust_gen)
@@ -100,15 +105,15 @@ pub fn seal(
             host_id: sealer.me.host_id.to_owned(),
             host_trust_gen: sealer.me.host_trust_gen,
         },
-        recipient: to,
+        recipient: to.clone(),
         enc_kid: atem_client::encoding::hex(&key.current.kid),
         id: id.to_owned(),
         created_at: lives.0,
         expires_at: lives.1,
         signed_at_head: list.head(),
-        item: Some(MailItem {
-            kind: Kind::Task,
-            project_id: sent.project_id.clone(),
+        item: sent.project_id().map(|project_id| MailItem {
+            kind: sent.kind,
+            project_id: project_id.to_owned(),
         }),
     };
     let object = sealer
@@ -118,34 +123,41 @@ pub fn seal(
     Ok(object.to_json().to_string().into_bytes())
 }
 
-/// The item whose request the engine's row `n` is; none for a cancel, and for
-/// a receipt of this host's.
-pub fn item_of(tx: &Transaction, n: i64) -> Result<Option<String>> {
+/// The item whose request the engine's row `n` is, and the host it goes to;
+/// none for a cancel, and for a receipt of this host's.
+pub fn item_of(tx: &Transaction, n: i64) -> Result<Option<(String, String)>> {
     Ok(tx
         .query_row(
-            "SELECT task_id FROM item_envelopes WHERE outbox_n=?1 AND NOT cancel",
+            "SELECT e.task_id, o.target_host FROM item_envelopes e
+            JOIN mail_outbox o ON o.n=e.outbox_n WHERE e.outbox_n=?1 AND NOT e.cancel",
             [n],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
 }
 
-/// The envelopes of the item `task_id` still to be put.
-fn standing(db: &rusqlite::Connection, task_id: &str, cancels: bool) -> Result<Vec<i64>> {
+/// The envelopes of the item `task_id` to `host` still to be put.
+fn standing(
+    db: &rusqlite::Connection,
+    task_id: &str,
+    host: &str,
+    cancels: bool,
+) -> Result<Vec<i64>> {
     let mut q = db.prepare(
         "SELECT e.outbox_n FROM item_envelopes e JOIN mail_outbox o ON o.n=e.outbox_n
-        WHERE e.task_id=?1 AND e.cancel=?2 AND o.state IN ('queued', 'stored')",
+        WHERE e.task_id=?1 AND o.target_host=?2 AND e.cancel=?3
+            AND o.state IN ('queued', 'stored')",
     )?;
-    let rows = q.query_map(params![task_id, cancels], |r| r.get(0))?;
+    let rows = q.query_map(params![task_id, host, cancels], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The request of `task_id` is put no more, nor, once it is `finished`, its
-/// cancels.
-pub fn settle(tx: &Transaction, task_id: &str, finished: bool) -> Result<()> {
-    let mut rows = standing(tx, task_id, false)?;
+/// The request of `task_id` to `host` is put no more, nor, once it is
+/// `finished` there, its cancels.
+pub fn settle(tx: &Transaction, task_id: &str, host: &str, finished: bool) -> Result<()> {
+    let mut rows = standing(tx, task_id, host, false)?;
     if finished {
-        rows.extend(standing(tx, task_id, true)?);
+        rows.extend(standing(tx, task_id, host, true)?);
     }
     for n in rows {
         outbox::settle(tx, n)?;
@@ -153,9 +165,10 @@ pub fn settle(tx: &Transaction, task_id: &str, finished: bool) -> Result<()> {
     Ok(())
 }
 
-/// Whether a cancel of `task_id` is on its way: another would add nothing.
-pub fn cancelling(db: &rusqlite::Connection, task_id: &str) -> Result<bool> {
-    Ok(!standing(db, task_id, true)?.is_empty())
+/// Whether a cancel of `task_id` is on its way to `host`: another would add
+/// nothing.
+pub fn cancelling(db: &rusqlite::Connection, task_id: &str, host: &str) -> Result<bool> {
+    Ok(!standing(db, task_id, host, true)?.is_empty())
 }
 
 #[cfg(test)]

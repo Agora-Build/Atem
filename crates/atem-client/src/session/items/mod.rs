@@ -16,6 +16,7 @@
 //! A host answers `work_enqueue` with an [`Item`] too
 //! ([`crate::session::host_work::ResultBody::Item`]).
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::canonical::{MAX_SAFE_INTEGER, Numbers, jcs, parse_strict};
@@ -42,7 +43,8 @@ pub use requests::{
 pub use target::{Aim, Target};
 
 /// What an item is (§1): a task asks for a result, a message doesn't.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     Message,
     Task,

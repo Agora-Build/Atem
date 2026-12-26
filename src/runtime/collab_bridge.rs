@@ -1,18 +1,21 @@
-//! What `atem message` does (designs/messages-and-tasks.md): tasks sent from
-//! this host to an address, on this host or another, their replies, and the
-//! delivery of those replies into the sessions that sent them.
+//! What `atem message` does (designs/messages-and-tasks.md): messages and
+//! tasks sent from this host to an address, on this host or others, or to the
+//! people in Astation, their replies, and the delivery of tasks' answers into
+//! the sessions that sent them.
 use super::delegated_send_pass::{SEAL_UNAVAILABLE, STORE_UNAVAILABLE};
 use super::*;
 use crate::runtime::collab::results::{
     self, Binding, Origin, Reply, ReplyState, ResultRow, ReturnGrant, Submission,
 };
 use crate::runtime::collab::{
-    self, Directory, DirectoryAgent, DirectoryProject, ForGood, ItemView, SendRequest, Sent,
+    self, Answers, Directory, DirectoryAgent, DirectoryProject, ForGood, ItemView, Replied,
+    SendRequest, Sent, To,
 };
 use crate::runtime::collab_context::{self, ContextSpec, VaultRef};
 use crate::runtime::delegated::send_plan;
 use anyhow::{Result, anyhow, bail};
-use atem_client::session::items::Address;
+use atem_client::host_mail::HostRef;
+use atem_client::session::items::{Address, Aim, MAX_MESSAGE_TEXT_BYTES};
 
 /// A reply's text fits the task that carries it to its sender.
 const MAX_REPLY_TEXT: usize = atem_client::session::host_work::MAX_REPLY_TEXT_BYTES;
@@ -20,6 +23,15 @@ const MAX_REPLY_TEXT: usize = atem_client::session::host_work::MAX_REPLY_TEXT_BY
 /// The return grants a pass looks at, at most (`collab_result_pass`): after
 /// an input changed, thousands may be due at once.
 const GRANTS_PER_PASS: i64 = 256;
+
+/// The snapshots known before anything is published: a memory's text; a vault
+/// entry is checked once it is read back.
+fn known(specs: &[ContextSpec]) -> Vec<hw::ContextSnapshot> {
+    specs
+        .iter()
+        .filter_map(ContextSpec::known_snapshot)
+        .collect()
+}
 
 /// Whether `task` takes its agent's reply: in its turn, or Paused with that
 /// turn over (a reply made before a person decides is what Done completes it
@@ -52,6 +64,20 @@ fn fits(task: &hw::WorkTask) -> Result<()> {
         Some(problem) => Err(ForGood(problem.into(), Reason::NotAccepted).into()),
         None => Ok(()),
     }
+}
+
+/// Why `sent` could never be dispatched, or read in Astation, as [`fits`]
+/// says; `me` is any host's target. One that is only vault entries is judged
+/// once they are read.
+fn sent_fits(sent: &Sent, me: HostTarget) -> Result<()> {
+    if sent.text.trim().is_empty() && sent.context.is_empty() && !sent.specs.is_empty() {
+        return Ok(());
+    }
+    if sent.kind == Kind::Message && sent.text.len() > MAX_MESSAGE_TEXT_BYTES {
+        let why = "a message's text is at most 16 KiB";
+        return Err(ForGood(why.into(), Reason::NotAccepted).into());
+    }
+    fits(&sent.task(me)?)
 }
 
 impl HostBridge {
@@ -144,18 +170,21 @@ impl HostBridge {
             .map(str::to_string)
     }
 
-    /// `atem message reply`: the calling session's reply to a task sent to it,
-    /// by any sender, while [`takes_reply`] says so and before its expiry. The
-    /// reply is committed, bound to the task, session, process and the task's
-    /// own turn, before this returns; its context is published, and it is
-    /// delivered to a local sender, later and only outside a pause. A pause
-    /// refuses new sends, never a reply.
+    /// `atem message reply`: the calling session's reply to an item sent to
+    /// it, by any sender. To a message a session sent it is a message back
+    /// ([`Self::message_back`]). To a task ([`takes_reply`] says when), or to
+    /// a member device's or a service's message it took, it is the item's one
+    /// reply, before its expiry: committed, bound to the item, the session,
+    /// its process and the turn the prompt became, before this returns; its
+    /// context is published, and a task's is delivered to a local sender,
+    /// later and only outside a pause. A pause refuses new sends, never such
+    /// a reply.
     pub fn collab_reply(
         &mut self,
         from: &SessionId,
         request: collab::ReplyRequest,
         sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Result<ResultRow> {
+    ) -> Result<Replied> {
         self.collab_store_ready()?;
         let session = sessions
             .get(from)
@@ -214,23 +243,43 @@ impl HostBridge {
         let digest = reply.digest();
         let store = self.work.store.as_ref().unwrap();
         let id = collab::item_id(&store.db, &request.id)?;
-        let mut task = store
-            .work(&id)?
-            .ok_or_else(|| anyhow!("task {id} isn't on this host"))?;
-        if task.session_id() != from.as_str() || task.process_gen() != session.process_gen {
-            bail!("mismatch: task {id} was not sent to this session");
+        let Some(mut item) = store.work(&id)? else {
+            bail!("item {id} isn't on this host");
+        };
+        let Some(task) = store.row_of(&id, from.as_str(), &session.process_gen)? else {
+            bail!("mismatch: item {id} was not sent to this session");
+        };
+        let message = task.state.kind == Kind::Message;
+        if message {
+            if task.state.status != Status::Consumed {
+                bail!("message {id} didn't reach this session yet");
+            }
+            match collab::answers(&task) {
+                Some(Answers::Object) => {}
+                Some(Answers::Message) => {
+                    let (text, specs) = (reply.text, reply.references);
+                    let sent = self.message_back(session, &task, text, specs)?;
+                    return Ok(Replied::Message(sent));
+                }
+                None => bail!(
+                    "message {id} came from a host's terminal: no session or device reads a reply to it"
+                ),
+            }
         }
         if store.delivers(&id)? {
             bail!("task {id} delivers a result as data; it takes no reply");
         }
         // An identical retry returns the reply recorded, whatever happened
         // to the task since.
-        if let Some(old) = results::load(&store.db, &id)?
-            && old.digest == digest
-        {
-            return Ok(old);
+        if let Some(old) = results::load(&store.db, &id)? {
+            if old.digest == digest {
+                return Ok(Replied::Reply(old));
+            }
+            if message && old.state != ReplyState::Refused {
+                bail!("message {id} has a reply already");
+            }
         }
-        if !takes_reply(&task) {
+        if !message && !takes_reply(&task) {
             bail!(
                 "task {id} is {}; only a task in its agent's turn takes a reply",
                 task.state
@@ -238,41 +287,95 @@ impl HostBridge {
         }
         let now = host_now().wall_ms;
         if self.reply_past_deadline(&task, now, &mut None) {
-            bail!("task {id} expired");
+            bail!("{} {id} expired", task.state.kind.as_str());
         }
-        let Some(turn) = self.collab_task_turn(&task, sessions) else {
-            if task.state.in_turn() {
-                bail!("the turn of task {id} is not known yet; retry in a moment");
+        let turn = match self.collab_task_turn(&task, sessions) {
+            Some(turn) => turn,
+            // Nothing follows from a message's turn.
+            None if message => String::new(),
+            None if task.state.in_turn() => {
+                bail!("the turn of task {id} is not known yet; retry in a moment")
             }
-            bail!("the runtime never saw task {id}'s prompt accepted; no turn binds a reply");
+            None => {
+                bail!("the runtime never saw task {id}'s prompt accepted; no turn binds a reply")
+            }
         };
         reply.binding.task_id = id.clone();
         reply.binding.turn_id = turn.clone();
         // What is known now (a memory's text) must fit the task that would
         // carry the reply; a vault entry is checked once it is read.
-        let known = reply
-            .references
-            .iter()
-            .filter_map(ContextSpec::known_snapshot)
-            .collect();
+        let known = known(&reply.references);
         self.collab_reply_fits(&task, &reply, known)?;
         let row = ResultRow::new(reply, now);
         let tx = store.db.unchecked_transaction()?;
         let row = match results::submit(&tx, &row)? {
             Submission::Recorded(row) => row,
             Submission::Stored(row) => {
-                task.turn_id = Some(turn);
-                store.save_work(&mut task)?;
+                if !message {
+                    item.turn_id = Some(turn);
+                }
+                // Finished already, it keeps this reply 30 days from now.
+                store.save_work(&mut item)?;
                 row
             }
         };
         tx.commit()?;
-        Ok(row)
+        Ok(Replied::Reply(row))
+    }
+
+    /// The reply of `session` to the message `to`, which it took and which a
+    /// session on a host sent: a new message to that session, with `reply_to`,
+    /// of the same workflow and project (designs/messages-and-tasks.md §8).
+    /// Its id.
+    fn message_back(
+        &mut self,
+        session: &BrokerSession,
+        to: &WorkRecord,
+        text: String,
+        specs: Vec<ContextSpec>,
+    ) -> Result<String> {
+        self.collab_ready()?;
+        let Aim::Project { project_id, .. } = to.task.target.aim() else {
+            bail!("message {} names no project to answer under", to.item_id());
+        };
+        let me = self.work_host();
+        let host_id = match to.delegated.host_admitted() {
+            Some((host_id, _)) => host_id.to_owned(),
+            None => me.atem_device_id,
+        };
+        let list = self.send_list().ok_or_else(|| anyhow!(NO_LIST))?;
+        let host = list
+            .host(&host_id)
+            .ok_or_else(|| anyhow!("host {host_id} is no longer a host of the device list"))?;
+        let host = HostRef {
+            host_trust_gen: host.host_trust_gen,
+            host_id,
+        };
+        let now = host_now().wall_ms;
+        let sent = Sent {
+            kind: Kind::Message,
+            task_id: uuid::Uuid::new_v4().to_string(),
+            workflow_id: to.task.workflow_id.clone(),
+            to: To::Agents {
+                project_id: project_id.clone(),
+                repo: None,
+                session: to.from_session.clone(),
+            },
+            origin: Some(self.collab_origin(session)),
+            reply_to: Some(to.item_id().to_owned()),
+            created_at: now,
+            expires_at: now.saturating_add(hw::MAX_LIFETIME_MS),
+            text,
+            context: known(&specs),
+            specs,
+        };
+        self.collab_submit(&sent, &[host])?;
+        Ok(sent.task_id)
     }
 
     /// Whether the task carrying `reply` (with `context`) to its sender could
-    /// be dispatched: the same bounds for every sender. A task with no local
-    /// sender is measured against its own agent.
+    /// be dispatched: the same bounds for every sender. An item with no local
+    /// sender is measured against the agent that replied.
     fn collab_reply_fits(
         &self,
         task: &WorkRecord,
@@ -280,10 +383,16 @@ impl HostBridge {
         context: Vec<atem_client::session::host_work::ContextSnapshot>,
     ) -> Result<()> {
         let store = self.work.store.as_ref().unwrap();
-        let to = results::grant(store, &task.task.task_id)?
+        let host = self.work_host();
+        let to = results::grant(store, &reply.binding.task_id)?
             .map(|grant| grant.origin.target)
-            .or_else(|| task.agent.clone())
-            .ok_or_else(|| anyhow!("no agent took task {}", task.task.task_id))?;
+            .unwrap_or_else(|| wire::Target {
+                account_id: host.account_id,
+                atem_device_id: host.atem_device_id,
+                host_trust_gen: host.host_trust_gen,
+                session_id: reply.binding.session_id.clone(),
+                process_gen: reply.binding.process_gen.clone(),
+            });
         let carrier = results::delivery_task(
             &task.task.workflow_id,
             &to,
@@ -764,12 +873,13 @@ impl HostBridge {
         })
     }
 
-    /// The workflow of the task `from` is working on, if any; else a new
-    /// one. Only open tasks are read: one closed (a day past its deadline)
-    /// is in no running turn.
+    /// The workflow of the item `from` is working on, if any; else a new one.
+    /// Only open items are read: one closed (a day past its deadline) is in no
+    /// running turn.
     fn collab_workflow(&self, from: &BrokerSession) -> Result<String> {
         let turn = from.chat.current_turn_id();
-        for task in self.work.store.as_ref().unwrap().open_tasks()? {
+        let store = self.work.store.as_ref().unwrap();
+        for task in store.open_tasks()?.into_iter().chain(store.open_agents()?) {
             if task.session_id() != from.id.as_str() || task.process_gen() != from.process_gen {
                 continue;
             }
@@ -797,24 +907,28 @@ impl HostBridge {
         Ok(uuid::Uuid::new_v4().to_string())
     }
 
-    /// `atem message send --task`: from the session `from`, or from the
-    /// owner's terminal (none). The address is resolved once, here
-    /// ([`send_plan::plan`]). Accepted at once, or once its context is
-    /// published (`collab_pass`). The item's id.
+    /// `atem message send`: from the session `from`, or from the owner's
+    /// terminal (none). The address is resolved once, here
+    /// ([`send_plan::plan`]). The item's id, and the hosts of the project it
+    /// doesn't go to, for they have no encryption key.
     pub fn collab_send(
         &mut self,
         from: Option<&SessionId>,
         request: SendRequest,
         sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Result<String> {
+    ) -> Result<(String, Vec<String>)> {
         self.collab_ready()?;
+        let task = request.kind == Kind::Task;
         let address = match Address::parse(&request.to) {
-            Ok(Address::Project(address)) => address,
-            Ok(Address::Astation) => bail!("a task goes to an agent, not to {}", request.to),
+            Ok(Address::Astation) if task => {
+                bail!("a task goes to an agent, not to {}", request.to)
+            }
+            Ok(address) => address,
             Err(why) => bail!("invalid address {}: {why}", request.to),
         };
-        if request.text.trim().is_empty() {
-            bail!("a task needs text");
+        let no_context = request.memory.is_empty() && request.vault.is_empty();
+        if request.text.trim().is_empty() && (task || no_context) {
+            bail!("a {} needs text", request.kind.as_str());
         }
         if !(1_000..=hw::MAX_LIFETIME_MS).contains(&request.expires_ms) {
             bail!("expiry must be between 1s and 24h");
@@ -834,114 +948,162 @@ impl HostBridge {
                     .ok_or_else(|| anyhow!("originating session ended"))
             })
             .transpose()?;
-        let list = self.send_list().ok_or_else(|| anyhow!(NO_LIST))?;
-        let me = send_plan::Me {
-            host_id: &host.atem_device_id,
-            host_trust_gen: host.host_trust_gen,
+        let (to, hosts, left_out) = match &address {
+            Address::Astation => (To::Astation, vec![], vec![]),
+            Address::Project(address) => {
+                let list = self.send_list().ok_or_else(|| anyhow!(NO_LIST))?;
+                let me = send_plan::Me {
+                    host_id: &host.atem_device_id,
+                    host_trust_gen: host.host_trust_gen,
+                };
+                let documents = self.documents.held();
+                let plan = send_plan::plan(&list, documents, me, address, request.kind)
+                    .map_err(|why| anyhow!(why))?;
+                let to = To::Agents {
+                    project_id: plan.project_id,
+                    repo: plan.repo,
+                    session: plan.session,
+                };
+                (to, plan.hosts, plan.left_out)
+            }
         };
-        let plan = send_plan::plan(&list, self.documents.held(), me, &address)
-            .map_err(|why| anyhow!(why))?;
-        if plan.host.host_id != host.atem_device_id && self.mail_store().is_none() {
-            bail!(STORE_UNAVAILABLE);
-        }
         let now = host_now().wall_ms;
         let sent = Sent {
+            kind: request.kind,
             task_id: uuid::Uuid::new_v4().to_string(),
             workflow_id: match origin {
                 Some(session) => self.collab_workflow(session)?,
                 None => uuid::Uuid::new_v4().to_string(),
             },
-            project_id: plan.project_id,
-            host_id: plan.host.host_id,
-            host_trust_gen: plan.host.host_trust_gen,
-            repo: plan.repo,
-            session: plan.session,
+            to,
             origin: origin.map(|session| self.collab_origin(session)),
+            reply_to: None,
             created_at: now,
             expires_at: now.saturating_add(request.expires_ms),
             text: request.text,
-            // What is known now (a memory's text) must already fit a task; a
-            // vault entry is checked once it is read back.
-            context: specs
-                .iter()
-                .filter_map(ContextSpec::known_snapshot)
-                .collect(),
+            // What is known now must already fit.
+            context: known(&specs),
             specs,
         };
-        fits(&sent.task(&host.account_id)?)?;
-        if sent.specs.is_empty() {
-            self.collab_accept(&sent, false)?;
-        } else {
-            let store = self.work.store.as_ref().unwrap();
-            if let Some(from) = sent.sender_session() {
-                collab::check_send(store, &collab::LIMITS, from, &sent.workflow_id, now)?;
-            }
-            let tx = store.db.unchecked_transaction()?;
-            collab::record(&tx, &sent, true)?;
-            tx.commit()?;
+        self.collab_submit(&sent, &hosts)?;
+        Ok((sent.task_id, left_out))
+    }
+
+    /// `sent`, a new item to `hosts`: accepted at once, or, with context to
+    /// publish first, once that is done (`collab_pass`).
+    fn collab_submit(&self, sent: &Sent, hosts: &[HostRef]) -> Result<()> {
+        let me = self.work_host();
+        let away = hosts.iter().any(|h| h.host_id != me.atem_device_id);
+        if away && self.mail_store().is_none() {
+            bail!(STORE_UNAVAILABLE);
         }
-        Ok(sent.task_id)
+        sent_fits(sent, me)?;
+        if sent.specs.is_empty() {
+            return self.collab_accept(sent, hosts, false);
+        }
+        let store = self.work.store.as_ref().unwrap();
+        if let Some(from) = sent.counted_session() {
+            let workflow = &sent.workflow_id;
+            collab::check_send(store, &collab::LIMITS, from, workflow, sent.created_at)?;
+        }
+        let tx = store.db.unchecked_transaction()?;
+        collab::record(&tx, sent, hosts, true)?;
+        Ok(tx.commit()?)
     }
 
     /// Accepts `sent`, its context frozen, in one transaction: counted (one a
-    /// session sends), and a task of this host, or an envelope to its own. An
-    /// item whose session ended while its context was `published` goes on.
-    pub(super) fn collab_accept(&self, sent: &Sent, published: bool) -> Result<()> {
-        let host = self.work_host();
-        let task = sent.task(&host.account_id)?;
-        fits(&task)?;
+    /// session sends), and for each of `hosts` an item of this host, or an
+    /// envelope to that one; to the people in Astation it stays here. An item
+    /// whose session ended while its context was `published` goes on; a host
+    /// it can no longer go to then ends it there alone.
+    pub(super) fn collab_accept(
+        &self,
+        sent: &Sent,
+        hosts: &[HostRef],
+        published: bool,
+    ) -> Result<()> {
+        let me = self.work_host();
+        sent_fits(sent, me.clone())?;
         // Judged when it was addressed too; its context may have taken a
         // while.
         let list = self.send_list().ok_or_else(|| anyhow!(SEAL_UNAVAILABLE))?;
-        let project = list.project(&sent.project_id);
-        if let Some(reason) = Reason::of_project(project, &host.atem_device_id, &sent.host_id) {
-            return Err(ForGood(format!("not sent: {}", reason.as_text()), reason).into());
-        }
-        let own = sent.host_id == host.atem_device_id;
+        let project = sent.project_id().and_then(|id| list.project(id));
+        let own = |host: &HostRef| host.host_id == me.atem_device_id;
         let store = self.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction()?;
-        if let Some(from) = sent.sender_session() {
+        if let Some(from) = sent.counted_session() {
             let now = sent.created_at;
             collab::count_send(&tx, &collab::LIMITS, from, &sent.workflow_id, now)?;
         }
-        if own {
-            let admission = self
-                .admission(&Sender::Local)
-                .map_err(|_| anyhow!("the device list isn't open"))?;
-            store.enqueue(&WorkRecord::new(
-                admission,
-                Sender::Local.owner(),
-                sent.sender_session().map(str::to_owned),
-                task,
-                hw::digest(&serde_json::to_vec(sent)?),
-            ))?;
-            if let Some(origin) = &sent.origin {
-                results::save_grant(
-                    &tx,
-                    &ReturnGrant {
-                        task_id: sent.task_id.clone(),
-                        workflow_id: sent.workflow_id.clone(),
-                        origin: origin.clone(),
-                        expires_at: sent.expires_at,
-                    },
-                )?;
-            }
-        } else {
-            self.remote_seal(&tx, sent)?;
-        }
         if !published {
-            collab::record(&tx, sent, false)?;
+            collab::record(&tx, sent, hosts, false)?;
         }
-        collab::accepted(&tx, sent, own)?;
+        for host in hosts {
+            let to = &host.host_id;
+            let gone = Reason::of_project(project, &me.atem_device_id, to).map(|reason| {
+                anyhow::Error::from(ForGood(format!("not sent: {}", reason.as_text()), reason))
+            });
+            let taken = match gone {
+                Some(refused) => Err(refused),
+                None if own(host) => self.collab_own(&tx, sent, me.clone()),
+                None => self.remote_seal(&tx, sent, host),
+            };
+            match taken.map_err(|error| error.downcast::<ForGood>()) {
+                Ok(()) => {}
+                Err(Ok(refused)) if published => {
+                    eprintln!(
+                        "atem runtime: item {} not sent to host {to}: {refused}",
+                        sent.task_id
+                    );
+                    collab::cancelled(&tx, &sent.task_id, to, &refused.1)?;
+                }
+                Err(Ok(refused)) => return Err(refused.into()),
+                Err(Err(error)) => return Err(error),
+            }
+        }
+        collab::accepted(&tx, sent, store.work(&sent.task_id)?.is_some())?;
         tx.commit()?;
-        // Debug builds: the runtime is killed here, the item and its envelope
+        if sent.to == To::Astation {
+            store.owe_astation_hint(&sent.task_id);
+        }
+        // Debug builds: the runtime is killed here, the item and its envelopes
         // committed, none put yet.
         #[cfg(not(test))]
-        if !own {
+        if hosts.iter().any(|host| !own(host)) {
             crate::runtime::test_hooks::crash_point(
                 "crash_after_outbox_commit",
                 "after an item's envelope to another host was committed, before any put",
             );
+        }
+        Ok(())
+    }
+
+    /// `sent` as an item of this host's own, `me`, in `tx`: a task's answer
+    /// goes back into the session that sent it.
+    fn collab_own(&self, tx: &rusqlite::Transaction, sent: &Sent, me: HostTarget) -> Result<()> {
+        let admission = self
+            .admission(&Sender::Local)
+            .map_err(|_| anyhow!("the device list isn't open"))?;
+        let mut record = WorkRecord::new(
+            admission,
+            Sender::Local.owner(),
+            sent.sender_session().map(str::to_owned),
+            sent.task(me)?,
+            hw::digest(&serde_json::to_vec(sent)?),
+        )
+        .of_kind(sent.kind);
+        record.reply_to = sent.reply_to.clone();
+        self.work.store.as_ref().unwrap().enqueue(&record)?;
+        if let Some(origin) = sent.origin.as_ref().filter(|_| sent.kind == Kind::Task) {
+            results::save_grant(
+                tx,
+                &ReturnGrant {
+                    task_id: sent.task_id.clone(),
+                    workflow_id: sent.workflow_id.clone(),
+                    origin: origin.clone(),
+                    expires_at: sent.expires_at,
+                },
+            )?;
         }
         Ok(())
     }
@@ -955,6 +1117,7 @@ impl HostBridge {
         self.collab_result_pass(cx.sessions, full)?;
         let now = host_now().wall_ms;
         let store = self.work.store.as_ref().unwrap();
+        collab::expire_astation(&store.db, now)?;
         let expired: Vec<String> = store
             .db
             .prepare(
@@ -1015,7 +1178,15 @@ impl HostBridge {
             self.work.context_jobs.remove(&id);
             let result = result.and_then(|snapshots| {
                 sent.context = snapshots;
-                self.collab_accept(&sent, true)
+                let row = collab::sent(&self.work.store.as_ref().unwrap().db, &id)?;
+                // A host it was ended on meanwhile gets none.
+                let hosts: Vec<HostRef> = row
+                    .into_iter()
+                    .flat_map(|row| row.hosts)
+                    .filter(|(host, state)| !host.host_id.is_empty() && !state.finished())
+                    .map(|(host, _)| host)
+                    .collect();
+                self.collab_accept(&sent, &hosts, true)
             });
             let Err(error) = result else {
                 continue;
@@ -1041,7 +1212,7 @@ impl HostBridge {
     fn never_sent(&self, id: &str, why: &str, reason: &Reason) -> Result<()> {
         eprintln!("atem runtime: item {id} not sent: {why}");
         let tx = self.work.store.as_ref().unwrap().immediate()?;
-        collab::cancelled(&tx, id, reason)?;
+        collab::never_sent(&tx, id, reason)?;
         Ok(tx.commit()?)
     }
 
@@ -1057,15 +1228,28 @@ impl HostBridge {
         let store = self.work.store.as_ref().unwrap();
         let id = collab::item_id(&store.db, id)?;
         let scope = caller.map(SessionId::as_str);
-        collab::view(store, &id, &host.atem_device_id, scope)
+        collab::view(store, &id, &host.atem_device_id, scope)?
+            .ok_or_else(|| anyhow!("item {id} was neither sent by this session nor to it"))
+    }
+
+    /// `atem message list`: inside a session (`caller`), the items it sent and
+    /// received; from outside any session, this host's.
+    pub fn collab_list(&mut self, caller: Option<&SessionId>) -> Result<Vec<ItemView>> {
+        self.work_config();
+        let host = self.work_host();
+        if !self.work_store_ready(&host) {
+            bail!("collaboration receipt store unavailable");
+        }
+        let store = self.work.store.as_ref().unwrap();
+        collab::list(store, &host.atem_device_id, caller.map(SessionId::as_str))
     }
 
     /// `atem message cancel` (designs/messages-and-tasks.md §9, §10): inside a
     /// session (`caller`), an item it sent; from the owner's terminal, any
     /// item this host sent or runs. Under the host's current authority with
-    /// the store readable, as a reply (`collab_store_ready`). A task here is
+    /// the store readable, as a reply (`collab_store_ready`). An item here is
     /// stopped ([`HostBridge::stop_task`]), `by owner` when the terminal
-    /// didn't send it; one on another host gets a sealed cancel
+    /// didn't send it; one on other hosts gets a sealed cancel to each
     /// ([`HostBridge::cancel_sent`]). The item as it is then.
     pub fn collab_cancel(&mut self, caller: Option<&SessionId>, id: &str) -> Result<ItemView> {
         self.collab_store_ready()?;
@@ -1084,7 +1268,7 @@ impl HostBridge {
         let task = store.work(&id)?;
         let state = match (&task, &row) {
             (Some(task), _) => Some(&task.state),
-            (None, Some(row)) => row.state.as_ref(),
+            (None, Some(row)) => row.state(),
             (None, None) => None,
         };
         match state {
@@ -1106,7 +1290,8 @@ impl HostBridge {
             self.cancel_sent(row)?;
         }
         let me = self.work_host().atem_device_id;
-        collab::view(self.work.store.as_ref().unwrap(), &id, &me, caller)
+        collab::view(self.work.store.as_ref().unwrap(), &id, &me, caller)?
+            .ok_or_else(|| anyhow!("not found: {id}"))
     }
 }
 

@@ -202,7 +202,10 @@ impl HostBridge {
         }
         let now_d = self.take_reading();
         let stopped = (|| -> anyhow::Result<()> {
-            for mut r in self.work.store.as_ref().unwrap().active_tasks()? {
+            let store = self.work.store.as_ref().unwrap();
+            let mut waiting = store.waiting_messages()?;
+            waiting.extend(store.active_tasks()?);
+            for mut r in waiting {
                 if r.ending.is_none() && now_d.is_some_and(|d| d >= r.task.expires_at) {
                     self.stop_task(&mut r, Reason::Expired)?;
                 }
@@ -223,8 +226,10 @@ impl HostBridge {
         let tx = store.immediate()?;
         let stopping = store.stop_task(&tx, r, reason)?;
         tx.commit()?;
-        if let Some(Followup::Stop { attempt_id, reason }) = stopping {
-            self.start_view().stop(&attempt_id, reason);
+        for followup in stopping {
+            if let Followup::Stop { attempt_id, reason } = followup {
+                self.start_view().stop(&attempt_id, reason);
+            }
         }
         Ok(())
     }
@@ -423,6 +428,7 @@ impl HostBridge {
             .ok_or("busy")?
             .work(task_id)
             .map_err(crate::runtime::store_busy::store_busy("work"))?
+            .filter(|r| r.state.kind == Kind::Task)
             .ok_or("forbidden")?;
         let answer = item(task_id, &r.state)?;
         let plan = match self
