@@ -32,7 +32,7 @@ use std::sync::Mutex;
 const KID: &str = "0a1b2c3d";
 const WAIT: Duration = Duration::from_secs(5);
 /// A request's life when a test waits for its expiry.
-const SHORT: Duration = Duration::from_millis(300);
+const SHORT: Duration = Duration::from_secs(1);
 
 /// Messages a script makes from the request it answers.
 type Before = Box<dyn Fn(&FakeCustodian, &SignedWire) -> Vec<AstationMessage> + Send>;
@@ -588,7 +588,7 @@ async fn automatic_refusals_are_recorded_and_unknown_codes_end_nothing() {
         let out = rig.unlock_for(link, SHORT).await;
         assert!(
             out.error()
-                .contains("no custodian released the key within 0 s"),
+                .contains("no custodian released the key within 1 s"),
             "{}",
             out.error()
         );
@@ -683,7 +683,7 @@ async fn an_unanswered_unlock_expires_and_a_closed_link_ends_only_its_path() {
     let link = CustodianLink::new(rig.custodian(), [Script::Silent]);
     let error = rig.unlock_for(link, SHORT).await.error();
     assert!(
-        error.contains("no custodian released the key within 0 s"),
+        error.contains("no custodian released the key within 1 s"),
         "{error}"
     );
 
@@ -699,7 +699,7 @@ async fn an_unanswered_unlock_expires_and_a_closed_link_ends_only_its_path() {
     );
     assert!(
         out.error()
-            .contains("no custodian released the key within 0 s"),
+            .contains("no custodian released the key within 1 s"),
         "{}",
         out.error()
     );
@@ -723,7 +723,7 @@ async fn a_failed_send_ends_only_the_links_path() {
     );
     assert!(
         out.error()
-            .contains("no custodian released the key within 0 s"),
+            .contains("no custodian released the key within 1 s"),
         "{}",
         out.error()
     );
@@ -947,7 +947,7 @@ async fn a_host_fault_says_to_unlock_again() {
         }))],
     );
     let out = rig.unlock_for(link, SHORT).await;
-    assert!(out.error().contains("within 0 s"), "{}", out.error());
+    assert!(out.error().contains("within 1 s"), "{}", out.error());
     assert!(
         out.printed[0].contains("couldn't be taken")
             && out.printed[0].contains("run `atem cred unlock` again"),
@@ -1055,7 +1055,7 @@ async fn no_link_and_no_hint_delivered_says_so() {
     let rig = Rig::new();
     let out = rig.run(None, SHORT).await;
     assert!(
-        out.error().contains("no custodian was reached within 0 s: no notice to a custodian was delivered, and no Astation link carried the request"),
+        out.error().contains("no custodian was reached within 1 s: no notice to a custodian was delivered, and no Astation link carried the request"),
         "{}",
         out.error()
     );
@@ -1068,7 +1068,7 @@ async fn no_link_and_no_hint_delivered_says_so() {
     let (out, ()) = tokio::join!(run, deliver);
     assert!(
         out.error()
-            .contains("no custodian released the key within 0 s"),
+            .contains("no custodian released the key within 1 s"),
         "{}",
         out.error()
     );

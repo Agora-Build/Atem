@@ -184,8 +184,16 @@ pub struct PtyInput {
     prompts_held: Arc<PromptHolds>,
 }
 
+/// Whether `bytes`, typed at the terminal, may leave a draft in the agent's
+/// input. An Esc alone types nothing: an interrupt's, the host's own or a
+/// person's, may reach the agent just after its turn ended.
+pub fn may_leave_a_draft(bytes: &[u8]) -> bool {
+    bytes != b"\x1b"
+}
+
 impl PtyInput {
-    /// Count of fenced terminal writes, not respond() or pastes.
+    /// Count of fenced terminal writes that [`may_leave_a_draft`], not
+    /// respond() or pastes.
     pub fn input_count(&self) -> u64 {
         self.inputs.load(Ordering::SeqCst)
     }
@@ -240,8 +248,11 @@ impl PtyInput {
         sequence: u64,
         not_after: Option<u64>,
     ) -> Result<()> {
+        let counts = may_leave_a_draft(&data);
         self.enqueue_fenced_request(data, epoch, sequence, not_after, false, (false, false))?;
-        self.inputs.fetch_add(1, Ordering::SeqCst);
+        if counts {
+            self.inputs.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -1074,7 +1085,8 @@ mod tests {
             ]
         );
         assert_eq!(destination, b"new");
-        // Writes count as terminal input; pastes don't.
+        // Writes count as terminal input; pastes and an Esc alone don't.
+        input.write_fenced(b"\x1b".to_vec(), 4, 4, None).unwrap();
         assert_eq!(input.input_count(), 2);
         assert!(input.write_fenced(Vec::new(), 4, 4, None).is_err());
         assert!(

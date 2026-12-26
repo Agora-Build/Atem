@@ -16,6 +16,20 @@ fn not_running(rig: &mut LocalRig, who: &Authority, task: &str) {
     assert_eq!(stored(rig, task), before, "nothing stored");
 }
 
+/// An Esc that reaches the agent just after its turn ended leaves no draft
+/// there: the next task starts.
+#[test]
+fn an_esc_after_the_turns_end_holds_no_task() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        local_task_runs(&mut rig, "ESC_FIRST").await;
+        let agent = rig.sessions.get_mut(&rig.sid).unwrap();
+        agent.write(b"\x1b").unwrap();
+        escs_reach(&rig, 1).await;
+        local_task_runs(&mut rig, "ESC_NEXT").await;
+    });
+}
+
 /// Design I.4.5, host-work-v1 §11.2: the task's sender, holding `interrupt`
 /// in its current grant (a bot whose scope lists it), interrupts its task's
 /// running turn. The answer is the task's status, and the Esc is written at once on the host's authority, once (it is no
