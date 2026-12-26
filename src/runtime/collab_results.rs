@@ -361,16 +361,13 @@ pub fn publishing(db: &Connection) -> Result<Vec<String>> {
 
 /// Commits `reply` as its task's one reply: an identical one returns the
 /// row recorded (in any state); another is refused while the recorded one
-/// is publishing or submitted, and replaces it once it was refused, or when
-/// that one was made in an earlier turn, before the task was resumed.
+/// is publishing or submitted, and replaces it once it was refused.
 pub fn submit(tx: &Transaction<'_>, reply: &ResultRow) -> Result<Submission> {
     if let Some(old) = load(tx, reply.task_id())? {
         if old.digest == reply.digest {
             return Ok(Submission::Recorded(old));
         }
-        if old.state != ReplyState::Refused
-            && old.reply.binding.turn_id == reply.reply.binding.turn_id
-        {
+        if old.state != ReplyState::Refused {
             bail!("request_id_reused");
         }
     }

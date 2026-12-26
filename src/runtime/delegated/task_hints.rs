@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 /// Why a task owes its sender a hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owed {
-    /// Admitted in this run: its hint tells whatever state it is in.
+    /// Admitted or resumed in this run: its hint tells whatever state it is in.
     Admitted,
     /// Its turn over, or it is finished, in this run: its hint tells that
     /// (nothing if that write rolled back).
@@ -72,8 +72,8 @@ pub(crate) fn hint_id_for(record: &WorkRecord) -> Option<String> {
 }
 
 impl Store {
-    /// `record`, just inserted, owes its sender a hint if it is a native's
-    /// task (its admission).
+    /// `record`, just inserted or resumed by a person, owes its sender a hint
+    /// if it is a native's task.
     pub(crate) fn owe_admission_hint(&self, record: &WorkRecord) {
         if native_sender(record).is_some() {
             self.task_hints.owe(&record.task.task_id, Owed::Admitted);

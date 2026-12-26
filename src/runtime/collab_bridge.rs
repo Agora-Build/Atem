@@ -267,8 +267,6 @@ impl HostBridge {
             }
         };
         tx.commit()?;
-        // What an earlier turn's reply still published isn't this one's.
-        self.work.context_jobs.remove(&row.result_id);
         Ok(row)
     }
 
@@ -376,8 +374,9 @@ impl HostBridge {
     /// Whether `task`'s deadline passed for a reply to it, at wall time
     /// `wall`: on the delegated clock `D` (step 4's clock rule; `d` keeps
     /// the reading taken for it, one a pass; without one, the wall clock,
-    /// which `D` never trails). A reply then is refused, `expired`, whatever
-    /// the task's status.
+    /// which `D` never trails). A reply then is refused, `expired`. Never for
+    /// a task Paused with its turn over: its expiry doesn't end it
+    /// (designs/messages-and-tasks.md §9).
     pub(super) fn reply_past_deadline(
         &self,
         task: &WorkRecord,
@@ -394,7 +393,7 @@ impl HostBridge {
                 .map_or(0, |n| n.d_ms);
             wall.max(d)
         });
-        now >= task.task.expires_at
+        now >= task.task.expires_at && !task.state.undecided()
     }
 
     /// Publishes `specs` in the background (at most two at a time); the
@@ -972,7 +971,8 @@ impl HostBridge {
             )?;
         }
         // Jobs of sends and of replies still publishing are kept (each of
-        // the two at most looked up by its key).
+        // the two at most looked up by its key): a resumed task's earlier
+        // reply is gone, and so its job, before its next attempt.
         let mut gone = Vec::new();
         for id in self.work.context_jobs.keys() {
             let publishing: bool = store.db.query_row(

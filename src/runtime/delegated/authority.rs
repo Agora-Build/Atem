@@ -1,6 +1,6 @@
 //! Interaction authority (design I.3.1, I.4.5; host-work-v1 §11.2
-//! "Authority"; step 4's Decision 15): who may query or cancel a task over
-//! a channel once it was admitted, and read its reply.
+//! "Authority"; step 4's Decision 15): who may query a task over a channel
+//! once it was admitted, decide it (cancel, resume, done) and read its reply.
 //!
 //! - **The sender** ([`Caller::Sender`]): the principal and key that
 //!   enqueued it (the admission record's), with its current authority on

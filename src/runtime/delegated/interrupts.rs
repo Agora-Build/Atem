@@ -537,7 +537,7 @@ impl HostBridge {
         // nothing.
         let planned = match rollback {
             Some((rb, digest)) => {
-                if !self.task_started(&task_id, &now)? {
+                if !self.task_started(&r, &now)? {
                     return Ok(Interrupt::NotRunning);
                 }
                 // Refused, it is the rollback's (`rollback task refused:
@@ -710,28 +710,30 @@ impl HostBridge {
         }
     }
 
-    /// Whether `task_id` started: an attempt of it reached `executing`
+    /// Whether the task `r` started: an attempt of it reached `executing`
     /// (its row ended `started`), or its current attempt is past
     /// `accepted` now (`now`: running, shown or not, reconciled after a
-    /// restart, or its receipt ended). A task that waits, and one whose
-    /// attempt waits `accepted`, never did.
-    fn task_started(&self, task_id: &str, now: &AttemptNow) -> Result<bool, HostWorkError> {
-        if matches!(
+    /// restart, or its receipt ended). A task that waits (Delivered) and one
+    /// whose attempt waits `accepted` never did, or a person resumed them:
+    /// whatever ran before, nothing of them runs now.
+    fn task_started(&self, r: &WorkRecord, now: &AttemptNow) -> Result<bool, HostWorkError> {
+        let task_id = &r.task.task_id;
+        let store = self.work.store.as_ref().ok_or("busy")?;
+        let runs_or_ran = matches!(
             now,
             AttemptNow::Running { .. }
                 | AttemptNow::NotShown
                 | AttemptNow::Reconciling
                 | AttemptNow::Ended
-        ) {
-            return Ok(true);
-        }
-        Ok(self
-            .work
-            .store
-            .as_ref()
-            .ok_or("busy")?
-            .attempt_started(task_id)
-            .map_err(crate::runtime::store_busy::store_busy("attempts"))?)
+        );
+        let started = match (r.state.status, runs_or_ran) {
+            (Status::Delivered, false) => Ok(false),
+            // An attempt a person's Resume followed has its end.
+            (Status::Delivered, true) => store.live_attempt(task_id).map(|live| live.is_some()),
+            (_, true) => Ok(true),
+            (_, false) => store.attempt_started(task_id),
+        };
+        Ok(started.map_err(crate::runtime::store_busy::store_busy("attempts"))?)
     }
 
     /// The rollback task `rb` of the started task `of`, from `a` (owner

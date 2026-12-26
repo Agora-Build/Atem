@@ -1012,6 +1012,7 @@ one of these ([../messages-and-tasks.md](../messages-and-tasks.md) §9):
 - `work_resume`: the task is Delivered again, for one more attempt on the
   agent it had, in the place it had among that agent's tasks. The prompt is
   the task's own again, after Atem's line that says so ("Rendering", above).
+  A reply an earlier turn made is removed: the next turn's answer is its own.
   Its expiry becomes 24 hours after the resume, or its browser grant's when
   that comes first. A resumed task counts among the unfinished ones (§11.6,
   "Capacity"). Its agent gone, it waits, `no agent running`: no other agent
@@ -1021,21 +1022,21 @@ one of these ([../messages-and-tasks.md](../messages-and-tasks.md) §9):
 
 Each is `busy` for a task in any other state; `work_resume` while there is no
 room for it, and `work_done` while the agent's reply is being published, too.
-`request_id` is a UUID v4, fresh for every decision: the last one is kept with
-the task, and the same one again answers the task's status and does nothing
-more. Undecided for 7 days after its last change (on the clock of §11.6), the
-task is Cancelled, `no decision`.
+`request_id` is a UUID v4, fresh for every decision: each one that held is
+kept with the task, and any of them again answers the task's status and does
+nothing more. Undecided for 7 days, the task is Cancelled, `no decision`: the
+time of its last change is compared with the clock of §11.6.
 
 ### Reply
 
 The agent working on a task submits one reply with `atem message reply`, for a
 task of any sender, while the task is Consumed, Working or Paused and its
-expiry hasn't passed. The sender reads it with `reply_query` (feature
+expiry hasn't passed (it doesn't count while the task is Paused with its turn
+over). The sender reads it with `reply_query` (feature
 `host.reply`). It is the task's answer at its turn's end; without one, the
 turn's final answer is stored as its reply ("Results at the turn's end",
 above). A reply to a task Paused with its turn over is stored and leaves the
-task as it is. A resumed task keeps the reply an earlier turn made, until its
-agent makes another.
+task as it is; `work_resume` removes it ("Paused", above).
 
 ```json
 {"type":"session","data":{"v":1,"op":"reply_query","id":"11111111-1111-4111-8111-111111111111",
@@ -1843,19 +1844,6 @@ applies again; what needs the session host comes after that commit.
   cover waited for it (`host not ready`: a service no feed
   covers has no gate that can open), and may start once the covering feed's
   gate is open.
-- **While hosting is paused** (stopped, or a `runtime.toml` that doesn't
-  load), the control state still loads when the store is bound to the
-  host's current identity: the store is opened for it, the
-  records still apply with their effects, and the withdrawals and intents
-  they ask for are carried out (a stop always wins); before the start's
-  recovery they wait for it. A revoked service stays refused and the
-  others are admitted. A store bound to another identity (hosting paused
-  across a re-verify) is never loaded while paused, and the pass never
-  moves it aside then; hosting replaces it when it resumes, and an
-  owner's command that opens the store does so meanwhile (above), after
-  which this identity's store loads and reads its feed
-  while paused. Until then, and until the new store's first complete
-  read, every service is `busy` (above).
 
 **Resets** (**Atem's proposal, agreed with Astation (2026-11-11, #120
 comment 6810116314) and Auth/Portal (2026-11-12, #147 comment 6813332550)**: design I.5.2's snapshot re-issues "the latest revoke, hold or
@@ -2823,7 +2811,8 @@ After the check above (the caller's authority):
   `work_enqueue`.
 - **A task that never started** (no attempt reached `executing`: it waits,
   or its attempt waits `accepted`) gets nothing and no rollback task, as
-  without `rollback`. The client uses `work_cancel`.
+  without `rollback`; so does a resumed task that waits again. The client
+  uses `work_cancel`.
 - **A task that started** gets a rollback task. Started: an attempt ended
   `started` (it reached `executing`), or its current attempt is executing
   (its turn shown running or not, being rebound after a restart) or its

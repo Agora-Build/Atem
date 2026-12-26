@@ -5,9 +5,10 @@
 //!
 //! - **Cancel** stops it, in any state ([`Store::stop_task`]).
 //! - **Resume** and **Done** decide a task Paused with its turn over: one
-//!   more attempt at the same agent, or Completed as it stands. Each carries
-//!   a `request_id`; the last one is kept with the task, and the same one
-//!   again does nothing more.
+//!   more attempt at the same agent, or Completed as it stands. A Resume
+//!   removes the reply an earlier turn made: the next turn's answer is its
+//!   own. Each carries a `request_id`; those that held are kept with the
+//!   task, and one of them again does nothing more.
 //! - With neither, [`NO_DECISION_MS`] after its last change, the task is
 //!   Cancelled, `no decision` ([`Store::never_decided`]).
 use crate::runtime::collab::results::{self, ReplyState};
@@ -82,7 +83,7 @@ impl Store {
         if decision == Decision::Cancel {
             return Ok(Decided::Taken(self.stop_task(tx, r, by)?));
         }
-        if r.decided.as_deref() == Some(request_id) {
+        if r.decided.iter().any(|id| id == request_id) {
             return Ok(Decided::Taken(None));
         }
         if !r.state.undecided() {
@@ -93,7 +94,7 @@ impl Store {
             if reply.is_some_and(|row| row.state == ReplyState::Publishing) {
                 return Ok(Decided::NotYet);
             }
-            r.decided = Some(request_id.to_owned());
+            r.decided.push(request_id.to_owned());
             r.state.enter(Status::Completed);
             self.write_completed(tx, r, None)?;
             return Ok(Decided::Taken(None));
@@ -106,7 +107,7 @@ impl Store {
             DelegatedSender::Browser { .. } => r.delegated.grant_expires_at,
             _ => None,
         };
-        r.decided = Some(request_id.to_owned());
+        r.decided.push(request_id.to_owned());
         r.task.expires_at = now_ms
             .saturating_add(MAX_LIFETIME_MS)
             .min(grant_ends.unwrap_or(u64::MAX));
@@ -116,13 +117,15 @@ impl Store {
         r.user_message_id = None;
         r.ending = None;
         r.state.enter(Status::Delivered);
+        tx.execute("DELETE FROM results WHERE task_id=?1", [&r.task.task_id])?;
         self.save_work(r)?;
         self.owe_admission_hint(r);
         Ok(Decided::Taken(None))
     }
 
-    /// The tasks no one decided by `now_ms`: Paused with their turn over,
-    /// their last change [`NO_DECISION_MS`] ago.
+    /// The tasks no one decided by `now_ms` (the delegated clock's `D`):
+    /// Paused with their turn over, the time of their last change
+    /// [`NO_DECISION_MS`] before it.
     pub fn never_decided(&self, now_ms: u64) -> Result<Vec<WorkRecord>> {
         self.tasks(
             &format!(

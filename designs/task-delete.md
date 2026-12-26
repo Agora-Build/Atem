@@ -67,8 +67,9 @@ otherwise (`host feature not available`) before anything is sealed.
   an Esc that wrote nothing is written again.
 - **A task whose turn is over:** no Esc. The rollback task goes
   the same way. This is the owner's "done means a new task".
-- **A task that never started** (no attempt of it reached `executing`):
-  nothing, and no rollback task; the client uses `work_cancel`.
+- **A task that never started** (no attempt of it reached `executing`), or
+  that waits again because a person resumed it: nothing, and no rollback
+  task; the client uses `work_cancel`.
 
 "Started" is read from the host's own records: an attempt of the task ended
 `started` (it reached `executing`), or its current attempt is executing now
@@ -132,7 +133,9 @@ aren't carried.
   a task that has one is `forbidden`, detail `rollback task refused: the
   task already has a rollback task`, nothing written, no Esc: no sender
   keeps the head of a session's queue, and a double tap never has the agent
-  undo the same work twice. The first request again stays a retry.
+  undo the same work twice. The first request again stays a retry. A task
+  that a person resumed and that ran again after its rollback gets no second
+  one.
 - **A different request reusing the rollback id** (another task's
   interrupt, another requester, a `work_enqueue` of that id) is
   `request_id_reused`, as for `work_enqueue`.

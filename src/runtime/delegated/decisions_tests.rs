@@ -41,6 +41,23 @@ async fn pd_second_turn(rig: &mut LocalRig, task: &str, prompt: &str) {
         .await;
 }
 
+/// The owner's terminal resumes `task`, a session's of this host.
+fn pd_resume(rig: &mut LocalRig, task: &str) {
+    let resumed = rig.bridge.collab_decide(None, task, Decision::Resume);
+    assert_eq!(resumed.unwrap().state(), "delivered");
+}
+
+/// A task of this host's own, Paused `interrupted` after its agent replied
+/// `PD_FIRST` in its turn. Its id, and the turn that reply is of.
+async fn pd_replied_and_interrupted(rig: &mut LocalRig, prompt: &str) -> (String, String) {
+    let task = tr_task(rig, prompt).await;
+    reply(rig, &task, "PD_FIRST", &[]).unwrap();
+    turn_interrupted(rig, &task).await;
+    tr_said(rig, &task, "paused (interrupted)").await;
+    let first = tr_reply(rig, &task).unwrap().reply.binding.turn_id;
+    (task, first)
+}
+
 /// `task` moved by hand to `state`'s columns.
 fn pd_state(rig: &LocalRig, task: &str, status: &str, reason: Option<&str>) {
     let db = &rig.bridge.work.store.as_ref().unwrap().db;
@@ -144,6 +161,221 @@ fn a_task_done_as_it_stands_completes_with_its_agents_reply_if_any() {
             assert_eq!(attempts(&rig, &task).len(), 1);
         });
     }
+}
+
+/// §9: every `request_id` that held is kept: any of them again, whatever was
+/// decided since, answers the status the task has and does nothing more.
+#[test]
+fn every_request_id_that_held_answers_the_status_again() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        hold_host_work(&mut rig);
+        let task = phone_task(&mut rig, &phone, "PD_AGAIN", start + HOUR);
+        let held: Vec<(Decision, String)> = [Decision::Resume, Decision::Resume, Decision::Done]
+            .into_iter()
+            .map(|decision| (decision, pd_id()))
+            .collect();
+        for (i, (decision, id)) in held.iter().enumerate() {
+            pd_state(&rig, &task, "paused", Some("interrupted"));
+            for (earlier, id) in &held[..i] {
+                let again = pd_ask(&mut rig, &phone, &task, *earlier, id);
+                assert_eq!(status(again).to_string(), "paused (interrupted)");
+            }
+            status(pd_ask(&mut rig, &phone, &task, *decision, id));
+        }
+        let done = stored(&rig, &task);
+        assert_eq!(done.to_string(), "completed");
+        for (decision, id) in &held {
+            let again = pd_ask(&mut rig, &phone, &task, *decision, id);
+            assert_eq!(status(again), done);
+        }
+        let ids: Vec<String> = held.into_iter().map(|(_, id)| id).collect();
+        assert_eq!(stored_record(&rig, &task).decided, ids);
+    });
+}
+
+/// §8, §9: a Resume removes the reply an earlier turn made, one still
+/// publishing with its job: the resumed turn's answer is its own last text.
+#[test]
+fn a_resumed_turns_answer_is_its_own() {
+    for publishing in [false, true] {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let (task, first) = pd_replied_and_interrupted(&mut rig, "PD_OWN").await;
+            let result_id = tr_results::result_id(&task);
+            // Its job never answers (kept open).
+            let (_job, answer) = tokio::sync::oneshot::channel();
+            if publishing {
+                tr_publishing(&rig, &task, false);
+                rig.bridge
+                    .work
+                    .context_jobs
+                    .insert(result_id.clone(), answer);
+            }
+            pd_resume(&mut rig, &task);
+            assert!(tr_reply(&rig, &task).is_none());
+            pd_second_turn(&mut rig, &task, "PD_OWN").await;
+            assert!(!rig.bridge.work.context_jobs.contains_key(&result_id));
+            tr_finish(&rig, tr_text("PD_SECOND"));
+            tr_said(&mut rig, &task, "completed").await;
+            let row = tr_reply(&rig, &task).unwrap();
+            assert_eq!(
+                (row.state, row.reply.text.as_str(), row.reply.turn),
+                (ReplyState::Submitted, "PD_SECOND", true)
+            );
+            assert_ne!(row.reply.binding.turn_id, first);
+        });
+    }
+}
+
+/// §8, §9: the reply of an earlier turn made again, word for word, in the
+/// resumed one is that turn's reply, and its answer.
+#[test]
+fn the_same_reply_again_after_a_resume_is_the_resumed_turns() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let (task, first) = pd_replied_and_interrupted(&mut rig, "PD_SAME").await;
+        pd_resume(&mut rig, &task);
+        pd_second_turn(&mut rig, &task, "PD_SAME").await;
+        rig.until(|r| stored_record(r, &task).turn_id.is_some())
+            .await;
+        reply(&mut rig, &task, "PD_FIRST", &[]).unwrap();
+        tr_finish(&rig, tr_text("the turn's last text"));
+        let record = tr_said(&mut rig, &task, "completed").await;
+        let row = tr_reply(&rig, &task).unwrap();
+        assert_eq!(
+            (row.reply.text.as_str(), row.reply.turn),
+            ("PD_FIRST", false)
+        );
+        assert_ne!(row.reply.binding.turn_id, first);
+        assert_eq!(Some(row.reply.binding.turn_id), record.turn_id);
+    });
+}
+
+/// §9: the expiry of a task Paused with its turn over doesn't count for its
+/// agent's reply either, made or published after it: a Done completes the
+/// task with it.
+#[test]
+fn a_paused_task_takes_its_agents_reply_past_its_expiry() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let task = phone_task(&mut rig, &phone, "PD_LATE_REPLY", start + HOUR);
+        pd_interrupted(&mut rig, &task, "PD_LATE_REPLY").await;
+        os.pass(2 * HOUR);
+        passes(&mut rig, 2);
+        reply(&mut rig, &task, "after its expiry", &[]).unwrap();
+        tr_publishing(&rig, &task, true);
+        rig.until(|r| tr_reply(r, &task).unwrap().state != ReplyState::Publishing)
+            .await;
+        let row = tr_reply(&rig, &task).unwrap();
+        assert_eq!(row.state, ReplyState::Submitted, "{:?}", row.detail);
+        assert_eq!(said(&rig, &task), "paused (interrupted)");
+        let done = pd_ask(&mut rig, &phone, &task, Decision::Done, &pd_id());
+        assert_eq!(status(done).to_string(), "completed");
+        let answer = ask(&mut rig, &phone, Q::Reply(&task));
+        assert_eq!(reply_text(answer), "after its expiry");
+    });
+}
+
+/// §9, §11: a resumed task has the place its arrival gives it among its
+/// agent's tasks: behind the turn that runs, ahead of what came after it.
+#[test]
+fn a_resumed_task_runs_before_the_tasks_that_came_after_it() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let first = phone_task(&mut rig, &phone, "PD_PLACE_A", start + HOUR);
+        pd_interrupted(&mut rig, &first, "PD_PLACE_A").await;
+        let second = phone_task(&mut rig, &phone, "PD_PLACE_B", start + HOUR);
+        turn_journaled(&mut rig, &second, "PD_PLACE_B").await;
+        let third = phone_task(&mut rig, &phone, "PD_PLACE_C", start + HOUR);
+        waits(&mut rig, &third, "agent working").await;
+        let resumed = pd_ask(&mut rig, &phone, &first, Decision::Resume, &pd_id());
+        assert_eq!(status(resumed).to_string(), "delivered");
+        complete(&mut rig, &second).await;
+        pd_second_turn(&mut rig, &first, "PD_PLACE_A").await;
+        assert_eq!(said(&rig, &third), "delivered (agent working)");
+        complete(&mut rig, &first).await;
+        turn_journaled(&mut rig, &third, "PD_PLACE_C").await;
+    });
+}
+
+/// Designs/task-delete.md §3: stop with rollback of a resumed task that waits,
+/// with no attempt since or with one behind another turn, is answered as for
+/// any task that waits: its status, nothing stored, and it runs.
+#[test]
+fn a_resumed_task_that_waits_gets_no_rollback() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let task = phone_task(&mut rig, &phone, "PD_WAITING", start + HOUR);
+        pd_interrupted(&mut rig, &task, "PD_WAITING").await;
+        let other = phone_task(&mut rig, &phone, "PD_AHEAD", start + HOUR);
+        turn_journaled(&mut rig, &other, "PD_AHEAD").await;
+        hold_host_work(&mut rig);
+        let resumed = pd_ask(&mut rig, &phone, &task, Decision::Resume, &pd_id());
+        let resumed = status(resumed);
+        let tasks = task_count(&rig);
+        for accepted in [false, true] {
+            if accepted {
+                attempt_behind_the_turn(&mut rig, &task, "PD_WAITING");
+            }
+            let rb = rollback_id();
+            let answer = ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb));
+            assert_eq!(status(answer), resumed, "accepted: {accepted}");
+            assert_eq!(task_count(&rig), tasks, "accepted: {accepted}");
+            assert_eq!(intent(&rig, &task), None);
+        }
+        rig.bridge.work.scheduled = Instant::now();
+        complete(&mut rig, &other).await;
+        pd_second_turn(&mut rig, &task, "PD_WAITING").await;
+        complete(&mut rig, &task).await;
+        assert_eq!(attempts(&rig, &task).len(), 2);
+    });
+}
+
+/// §9 (host-work-v1, "Hints"): a Resume owes the native that sent the task a
+/// hint, as its admission did: Delivered again.
+#[test]
+fn a_resumed_natives_task_is_hinted_again() {
+    use crate::session_protocol::membership::r9log::enc;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
+        task_hints_on(&mut rig);
+        relay_up(&mut rig);
+        let task = phone_task(&mut rig, &s.phone, "PD_HINTED", start + HOUR);
+        pd_interrupted(&mut rig, &task, "PD_HINTED").await;
+        passes(&mut rig, 1);
+        let paused = task_hints_in(&s.log, &relay_out(&mut rig));
+        assert!(!paused.is_empty(), "the admission's and the pause's");
+        for hint in &paused {
+            let ack = atem_client::push::push_ack(&[hint.identity()]);
+            rig.bridge.r9.relay_message(&ack.to_string());
+        }
+        hold_host_work(&mut rig);
+        let resumed = pd_ask(&mut rig, &s.phone, &task, Decision::Resume, &pd_id());
+        assert_eq!(status(resumed).to_string(), "delivered");
+        passes(&mut rig, 1);
+        let hints = task_hints_in(&s.log, &relay_out(&mut rig));
+        assert_eq!(hints.len(), 1);
+        let opened = hints[0]
+            .open(&s.log.keys, &enc("dev-phone"), "dev-phone")
+            .unwrap();
+        assert_eq!((opened.task_id, opened.status), (task, Status::Delivered));
+    });
 }
 
 /// §9: a Resume and a Done are `busy` for a task in any state but Paused with
@@ -358,7 +590,7 @@ fn a_resumed_task_never_goes_to_another_agent() {
 
 /// §8: a session of this host's always gets its task's answer, of a task
 /// resumed long past the expiry it was sent with too: the reply made in the
-/// turn it completed in, which replaces an earlier turn's.
+/// turn it completed in, never an earlier turn's.
 #[test]
 fn a_resumed_local_tasks_answer_still_reaches_its_sender() {
     local_test(async |root| {
@@ -476,7 +708,7 @@ fn another_hosts_resume_and_done_decide_its_own_task() {
         ad_admit(&mut rig);
         assert_eq!(ad_told(&rig, id).last().unwrap(), "delivered n 3");
         let record = ad_work(&rig, &item).unwrap();
-        assert_eq!(record.decided.as_ref(), Some(&resume));
+        assert_eq!(record.decided, [resume]);
         assert_eq!(record.task.expires_at, now + 24 * HOUR);
         ad_stored_all(&rig);
         ad_move(&rig, &item, |state| state.set(Reason::Failed));

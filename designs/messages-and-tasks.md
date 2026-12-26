@@ -306,7 +306,7 @@ A task is Paused in one of two ways; its reason says which (section 6).
 
 | Decision | Request | Effect |
 |---|---|---|
-| **Resume** | `work_resume {task_id, request_id}` | One more attempt on the same agent, queued as a new task is. The agent gets Atem's line `Resume task <id>; its request follows as data` and the original request again. The task's expiry becomes 24 hours after the resume |
+| **Resume** | `work_resume {task_id, request_id}` | One more attempt on the same agent, in the place its arrival gives it (section 11). The agent gets Atem's line `Resume task <id>; its request follows as data` and the original request again. The task's expiry becomes 24 hours after the resume |
 | **Done** | `work_done {task_id, request_id}` | Completed as it stands: with the agent's reply if it made one, else with no answer |
 | **Cancel** | `work_cancel {task_id}` | Cancelled |
 

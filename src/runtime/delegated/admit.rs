@@ -270,8 +270,8 @@ pub fn sent(tx: &Transaction, task_id: &str, n: i64) -> Result<()> {
     clear(tx, task_id)
 }
 
-/// `sender_host` puts its item `item_id`, or a cancel of it, again: it may
-/// not have the item's receipt (ruling R45), which is owed again, but only
+/// `sender_host` puts its item `item_id`, or a decision about it, again: it
+/// may not have the item's receipt (ruling R45), which is owed again, but only
 /// once the latest was stored (review L7): one still waiting to be stored is
 /// put again anyway, the same object, never superseded by a copy of itself
 /// (whose first might be stored already, its answer lost). Nothing for an

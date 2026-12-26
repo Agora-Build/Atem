@@ -1199,11 +1199,11 @@ pub struct WorkRecord {
     /// check refuses a task that has it. None on every other task.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "ending")]
     pub ending: Option<Reason>,
-    /// The `request_id` of the last Resume or Done a person gave it
+    /// The `request_id` of each Resume or Done a person gave it that held
     /// (`delegated::decisions`). A task that isn't finished has one once it
     /// was resumed: its prompt then says so ([`WorkRecord::resumed`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decided: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decided: Vec<String>,
     /// A rollback task (`work_interrupt` with `rollback`, feature
     /// `host.interrupt_rollback`; owner decision 2026-12-15, for Astation's
     /// agreement): the interrupted task it undoes. The same request again
@@ -1289,7 +1289,7 @@ impl WorkRecord {
             user_message_id: None,
             delegated: admission,
             ending: None,
-            decided: None,
+            decided: Vec::new(),
             rollback_of: None,
             atem_line: false,
         }
@@ -1334,7 +1334,7 @@ impl WorkRecord {
     /// Whether a person resumed it: Done finishes a task, so a decision on
     /// one that isn't finished was a Resume.
     pub fn resumed(&self) -> bool {
-        self.decided.is_some()
+        !self.decided.is_empty()
     }
 
     /// Its turn is over without the task being finished: Cancelled for what
