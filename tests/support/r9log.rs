@@ -9,7 +9,7 @@ use atem_client::encoding::{Hash32, b64u};
 use atem_client::membership::entry::{
     Action, HostRecord, Member, MemberKind, Role, RolesChange, Scope,
 };
-use atem_client::membership::{Entry, Head, HostNow, Membership, sign_entry};
+use atem_client::membership::{Entry, Head, HostNow, Machine, Membership, sign_entry};
 use atem_client::principal::{BrowserGrant, Op};
 use atem_client::{Alg, KeyId, PublicKey, SignedObject, SoftwareKeys};
 use serde_json::Value;
@@ -326,6 +326,12 @@ impl TestLog {
             host_key: PublicKey::new(Alg::Ed25519, host_pub).unwrap(),
             machine: None,
         };
+        self.add_host_as(signer, host)
+    }
+
+    /// An `add_host` of exactly `host` ([`revealed_host`] in a pairing),
+    /// signed by the manager `signer`.
+    pub fn add_host_as(&mut self, signer: &str, host: HostRecord) -> Value {
         self.append(signer, Action::AddHost { host })
     }
 
@@ -797,6 +803,42 @@ impl TestLog {
         );
         body
     }
+}
+
+/// The host a `verifyReveal`'s `data` names: its `host_channel_pub` and its
+/// `machine` (designs/credentials.md, "The machine proof"), which Astation
+/// copies unchanged into the `add_host` it signs. `host_id` and
+/// `host_trust_gen` are the `verifyCommit`'s.
+pub fn revealed_host(
+    reveal: &Value,
+    host_id: &str,
+    host_trust_gen: u64,
+) -> Result<HostRecord, String> {
+    use atem_client::encoding::b64u_decode;
+    let host_pub = reveal["host_channel_pub"]
+        .as_str()
+        .and_then(|p| b64u_decode(p).ok())
+        .ok_or("host_channel_pub")?;
+    let machine = &reveal["machine"];
+    let key = || PublicKey::from_json(&machine["key"]).map_err(|e| format!("machine: {e}"));
+    let machine = match machine["kind"].as_str() {
+        Some("secure_enclave") => Machine::SecureEnclave { key: key()? },
+        Some("tpm2") => Machine::Tpm2 { key: key()? },
+        Some("fingerprint") => Machine::Fingerprint {
+            value: Hash32::from_hex(machine["value"].as_str().unwrap_or_default())
+                .map_err(|e| format!("machine: {e}"))?,
+        },
+        _ => return Err("no machine".into()),
+    };
+    if reveal["machine"] != machine.to_json() {
+        return Err("another form of machine".into());
+    }
+    Ok(HostRecord {
+        host_id: host_id.into(),
+        host_trust_gen,
+        host_key: PublicKey::new(Alg::Ed25519, &host_pub).map_err(|e| e.to_string())?,
+        machine: Some(machine),
+    })
 }
 
 /// Astation's checks of a `verifyReveal`'s `host_enc_key` (host-work-v1

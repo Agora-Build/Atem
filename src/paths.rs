@@ -82,6 +82,10 @@ pub struct PairingPaths {
     /// at the current trust generation, durable before a key is handed out
     /// (deleted with `host_enc_key`).
     pub host_enc_generated: PathBuf,
+    /// `enclave_key`: on a Mac with a Secure Enclave, the blob of the key
+    /// this host's machine proof is signed with (`machine_proof`; made in the
+    /// verification ceremony, kept with the pin and deleted with it).
+    pub enclave_key: PathBuf,
     /// Authenticated selected-Station routing metadata (not credentials).
     pub station_route: PathBuf,
 }
@@ -101,6 +105,7 @@ impl PairingPaths {
             revoked_floor: dir.join("revoked_floor"),
             host_channel_key: dir.join("host_channel_key"),
             host_enc_key: dir.join("host_enc_key"),
+            enclave_key: dir.join("enclave_key"),
             host_enc_generated: dir.join("host_enc_generated"),
             station_route: dir.join("station_route.json"),
         }

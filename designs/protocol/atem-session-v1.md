@@ -2695,16 +2695,18 @@ Ed25519 key, R9.6, in base64url without padding as R9.1 says; the
 ceremony's older fields stay standard base64), inside the commitment,
 whose label is unchanged: `C = SHA-256(enc(["atem-verify-commit-v1",
 device_pub, device_sign_pub, unlock_auth_pub, host_channel_pub,
-nonce_a]))`; the safety code becomes `base32(SHA-256(enc(["atem-safety-code-v2",
+nonce_a]))`, and the required `machine`, outside it, which Astation copies
+into the `add_host` (designs/credentials.md, "The machine proof");
+the safety code becomes `base32(SHA-256(enc(["atem-safety-code-v2",
 device_pub, device_sign_pub, unlock_auth_pub, host_channel_pub,
 astation_sign_pub, astation_enc_pub, recovery_sign_pub, genesis_hash,
 nonce_a, nonce_s])))[:12]`. After Touch ID the pairing manager appends
-`add_host{host_id = atem_device_id, host_trust_gen, host_key}` (relay
+`add_host{host_id = atem_device_id, host_trust_gen, host_key, machine}` (relay
 CAS, R9.4) and `deviceVerified` gains `membership{entries}` (genesis to
 that entry). Atem verifies the whole chain, that the signer of its
 `add_host` is the verified Astation (`member.auth_key` equals the pinned
-`astation_sign_pub`) and that the entry names its own key and trust
-generation, and pins it (R9.3) before reporting success. Atem refuses a
+`astation_sign_pub`) and that the entry names its own key, trust
+generation and machine, and pins it (R9.3) before reporting success. Atem refuses a
 log whose genesis is in its `frozen_genesis` list (R9.4). **Proposed
 (owner decision 2026-11-15, agreed with Astation 2026-11-16):** the ceremony also
 hands over the host's new encryption key, so that the same confirmation

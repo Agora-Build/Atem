@@ -55,6 +55,7 @@ mod tests {
             "repo_names.json",
             "repo_names.json.corrupt-1700000000",
             "../pairing/host_channel_key",
+            "../pairing/enclave_key",
         ];
         for name in gone {
             crate::paths::write_test_file(&cred.join(name), "x");

@@ -23,7 +23,7 @@ use crate::profile::Sources;
 use crate::runtime::custody::unlock::session_of;
 use crate::websocket_client::{AstationClient, AstationMessage};
 use anyhow::{Result, anyhow, bail};
-use atem_client::custody::unlock::Ask;
+use atem_client::custody::unlock::AskedBy;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::FutureExt;
 use std::future::Future;
@@ -49,8 +49,8 @@ pub(super) type OpId = u64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Op {
     Pair,
-    /// An unlock, for the whole host or for the session its `ask` names.
-    Unlock(Ask),
+    /// An unlock: who asks, for the whole host or for the session named.
+    Unlock(AskedBy),
 }
 
 impl Op {
@@ -65,7 +65,7 @@ impl Op {
     pub(super) fn session(&self) -> Option<&str> {
         match self {
             Op::Pair => None,
-            Op::Unlock(ask) => session_of(ask),
+            Op::Unlock(by) => session_of(by),
         }
     }
 
@@ -174,6 +174,11 @@ impl Waiters {
         let before = waiting.waiters.len();
         waiting.waiters.retain(|w| w.client != client);
         waiting.waiters.is_empty() && before > 0
+    }
+
+    /// No command waits.
+    pub(super) fn is_empty(&self) -> bool {
+        self.lock().waiters.is_empty()
     }
 
     /// Whether `client`'s `request_id` waits for this one.
@@ -515,7 +520,7 @@ async fn run<U: OpUi>(op: Op, ui: &U, calls: &OpCalls, env: &OpEnv) -> Result<()
     match op {
         // Verification ends itself when the CLI goes away (`verifyAbort`).
         Op::Pair => pair(ui, calls, env).await,
-        Op::Unlock(ask) => guard(ui, cred_unlock(ui, calls, env, &ask)).await,
+        Op::Unlock(by) => guard(ui, cred_unlock(ui, calls, env, &by)).await,
     }
 }
 
@@ -822,6 +827,13 @@ pub(crate) async fn verify_device<U: OpUi>(
         return Err(abandon_verification(client, &paths.trust, astation_id, failure).await);
     }
 
+    // The first kind of machine proof this machine has; a TPM can take a
+    // second.
+    let machine = {
+        let pairing = capture.sources().paths.pairing.clone();
+        blocking(move || Ok(crate::machine_proof::register(&pairing))).await?
+    };
+
     // host-work-v1 §11.5: this host's new encryption key for the
     // ceremony's trust generation, vouched for by the new host_channel_key
     // for the account and genesis verifyKeys named, its id durable in the
@@ -871,6 +883,7 @@ pub(crate) async fn verify_device<U: OpUi>(
             host_channel_pub: atem_client::encoding::b64u(&reveal.host_channel_pub),
             nonce: STANDARD.encode(reveal.nonce_a),
             host_enc_key: crate::pair_verify::RevealHostEncKey::of(&enc_key),
+            machine: machine.machine.to_json(),
         })
         .await?;
     let code = handshake.safety_code(&astation);
@@ -939,6 +952,7 @@ pub(crate) async fn verify_device<U: OpUi>(
                 host_seed: &host_seed,
                 account_id: &account_id,
                 enc_key: &enc_key,
+                machine: &machine,
             };
             crate::pair_verify::apply_device_verified(
                 &capture,
@@ -1308,7 +1322,7 @@ async fn introduction_from(client: &mut AstationClient) -> Result<(String, Strin
 
 // ── atem cred unlock | projects ──
 
-async fn cred_unlock<U: OpUi>(ui: &U, calls: &OpCalls, env: &OpEnv, ask: &Ask) -> Result<()> {
+async fn cred_unlock<U: OpUi>(ui: &U, calls: &OpCalls, env: &OpEnv, by: &AskedBy) -> Result<()> {
     let src = env.sources()?;
     // A host paired before custody is told to pair again here, first
     // (`unlock_home`).
@@ -1316,10 +1330,10 @@ async fn cred_unlock<U: OpUi>(ui: &U, calls: &OpCalls, env: &OpEnv, ask: &Ask) -
         let src = src.clone();
         blocking(move || crate::memory::unlock::unlock_home(&src)).await?;
     }
-    cred_unlock_custody(ui, calls, env, ask, &src).await
+    cred_unlock_custody(ui, calls, env, by, &src).await
 }
 
-/// An unlock, for the whole host or for `ask`'s session (unlock custody, plan rows 10, 11 and 13;
+/// An unlock, for the whole host or for `by`'s session (unlock custody, plan rows 10, 11 and 13;
 /// e2e-encryption.md "Unlock custody (#234)", "`atem cred unlock`"): every
 /// custodian at the host's committed head is asked at once
 /// (`custody_unlock::unlock`): through the hints and r9 (the bridge's
@@ -1335,7 +1349,7 @@ async fn cred_unlock_custody<U: OpUi>(
     ui: &U,
     calls: &OpCalls,
     env: &OpEnv,
-    ask: &Ask,
+    by: &AskedBy,
     src: &Sources,
 ) -> Result<()> {
     use crate::memory::custody_unlock::{LinkPath, LinkSlot, custodians_of, unlock};
@@ -1345,9 +1359,9 @@ async fn cred_unlock_custody<U: OpUi>(
         let agent = agent.clone();
         blocking(move || agent.status()).await?
     };
-    if status.serves(session_of(ask)) {
+    if status.serves(session_of(by)) {
         let detail = format!("storage key {}", status.storage_kid.unwrap_or_default());
-        print_open(ui, "Already unlocked", ask, status.open.as_ref(), &detail);
+        print_open(ui, "Already unlocked", by, status.open.as_ref(), &detail);
         print_key_line(ui, &agent).await;
         return Ok(());
     }
@@ -1392,7 +1406,7 @@ async fn cred_unlock_custody<U: OpUi>(
         &format!(
             "Asking this host's unlock custodians ({}) to release its storage key{}…",
             custodians.all.join(", "),
-            session_of(ask)
+            session_of(by)
                 .map(|session| format!(" for session {session}"))
                 .unwrap_or_default()
         ),
@@ -1418,13 +1432,13 @@ async fn cred_unlock_custody<U: OpUi>(
         &env.unlocks,
         &agent,
         paths,
-        ask,
+        by,
         &mut path,
         &say,
         crate::memory::unlock::UNLOCK_TIMEOUT,
     )
     .await?;
-    let by = granted
+    let released = granted
         .signer
         .map(|signer| format!(", released by {signer}"))
         .unwrap_or_default();
@@ -1432,8 +1446,8 @@ async fn cred_unlock_custody<U: OpUi>(
         let agent = agent.clone();
         blocking(move || agent.status()).await?.open
     };
-    let detail = format!("storage key {}{by}", granted.storage_kid);
-    print_open(ui, "✅ Unlocked", ask, open.as_ref(), &detail);
+    let detail = format!("storage key {}{released}", granted.storage_kid);
+    print_open(ui, "✅ Unlocked", by, open.as_ref(), &detail);
     // K rotation v2: no `keyRequest`. The agent judged the grants kept
     // pending while it was locked; a key this host still lacks it asks the
     // managers for itself (`key_needed`).
@@ -1444,8 +1458,8 @@ async fn cred_unlock_custody<U: OpUi>(
 /// The answer of an unlock: `what`, and for whom the agent's keys are `open`
 /// when that isn't the whole host, which another unlock's grant may have
 /// opened meanwhile.
-fn print_open<U: OpUi>(ui: &U, what: &str, ask: &Ask, open: Option<&Opening>, detail: &str) {
-    let only = session_of(ask).filter(|_| !open.is_some_and(|open| open.serves(None)));
+fn print_open<U: OpUi>(ui: &U, what: &str, by: &AskedBy, open: Option<&Opening>, detail: &str) {
+    let only = session_of(by).filter(|_| !open.is_some_and(|open| open.serves(None)));
     let Some(session) = only else {
         return ui.print(PrintLevel::Info, &format!("{what} ({detail})."));
     };

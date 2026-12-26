@@ -15,8 +15,11 @@
 //! (the debug host clock moved); a custodian promoted mid-unlock is hinted
 //! and asked; `forbidden` and `stale_target`; both paths at once, the
 //! first grant wins; a resend gets its first outcome; a frozen list, the
-//! link path only; the retry's two `unlock_id`s both resolved. And the
-//! host's lock state (session-v1 R9.17, designs/credentials.md "Unlock") as
+//! link path only; the retry's two `unlock_id`s both resolved. The
+//! automatic unlock of a host that starts (designs/credentials.md "Unlock"),
+//! released by the core's own check for a host that `atem pair` paired,
+//! asked for once its network is up and never when it is told not to. And
+//! the host's lock state (session-v1 R9.17, designs/credentials.md "Unlock") as
 //! a manager's app reads it: `unlock_begin`; `host_lock`, in force over a
 //! restart and until a statement clears it; `atem cred lock`; the unlock an
 //! agent's own `atem cred get`, `atem cred run` or `atem cred unlock` opens
@@ -29,7 +32,7 @@ mod support;
 use atem_client::credentials::Scope;
 use atem_client::credentials::verify::Device;
 use atem_client::custody::unlock::{Ask, AskedBy};
-use atem_client::membership::Action;
+use atem_client::membership::{Action, Machine};
 use atem_client::push::{CredRequestHintState, CredRequestReason, UnlockReason};
 use atem_client::session::creds::{
     CREDS_FEATURE, CredAnswer, CredAnswerOutcome, CredCause, CredState, LockState,
@@ -40,9 +43,10 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
+use support::astation::Ceremony;
 use support::cred_station::scenario::{Account, Books, for_sessions, put_connection, put_value};
-use support::custodian::{Channel, Cli, Custodian, Link, locked_host, wall_ms};
-use support::custody::{ACCOUNT, HOST, OLD_KID, Rig};
+use support::custodian::{Channel, Cli, Custodian, Link, host_that_asks, locked_host, wall_ms};
+use support::custody::{ACCOUNT, HOST, OLD_KID, Rig, Setup, pair};
 use support::r9::{Router, client_ms};
 use support::r9log::{MAC, enc, secret};
 
@@ -521,6 +525,208 @@ fn the_retrys_two_unlock_ids_are_both_resolved() {
     );
 }
 
+// ---------------------------------------------------- the automatic unlock
+
+/// A paired host that starts is unlocked with no person: `atem pair`
+/// registered its fingerprint in its `add_host`, its runtime and cred agent
+/// start again, it asks by itself, and the shared core's own check releases
+/// the request it really made.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_paired_host_that_starts_is_unlocked_with_no_person() {
+    let mut rig = Rig::start(Setup::pairing(1));
+    rig.start_agent();
+    let mut ceremony = Ceremony::new(ACCOUNT);
+    let (mut cli, _, _) = pair(&mut rig, &mut ceremony, &[]);
+    let listed = &rig.log.log.host(HOST).unwrap().machine;
+    assert!(matches!(listed, Some(Machine::Fingerprint { .. })));
+    rig.serve_until_proved();
+    rig.heads();
+    rig.until_complete(1);
+    assert!(cli.exits(), "{}", cli.written());
+
+    rig.stop_runtime();
+    rig.stop_agent();
+    rig.station_has(None);
+    rig.start_agent();
+    rig.start_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut link = Link::default();
+    let hint = link.open_for(&mut router, &rig, MAC, &[]);
+    let mut mac = Channel::open(&mut router, &rig, MAC);
+    let locked = mac.cred_when(&mut router, is(LockState::Locked));
+    assert_eq!(locked.cause, CredCause::Start);
+    let asked = UnlockPending::from_data(&mac.get(&mut router, &rig, &hint)).unwrap();
+    assert_eq!(asked.ask.by, AskedBy::Auto);
+    let copy = rig.station().custody_slot(HOST, MAC).unwrap();
+    let released = mac
+        .custodian
+        .answer_alone(&asked, &copy, &rig.log, wall_ms());
+    assert_eq!(
+        mac.answer(&mut router, &asked.unlock_id, &released),
+        "accepted"
+    );
+    let open = mac.cred_when(&mut router, is(LockState::Unlocked));
+    assert_eq!(why(&open), (CredCause::Grant, Some(MAC), 0));
+}
+
+/// A host asks by itself each time it starts: its runtime, or the cred agent
+/// losing its keys. When nobody answered it asks again as a custodian comes;
+/// after the owner's denial only once it starts again, and after `atem cred
+/// lock` not even then. (A manager's lock and the off switch:
+/// `an_app_unlocks_the_host_and_locks_it_again`.)
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_host_asks_by_itself_until_it_is_told_no() {
+    // `unlock_begin` gives the unlock that is open, or a person's new one.
+    let begun = |router: &mut Router, custodian: &mut Channel, by: AskedBy| {
+        let asked = custodian.unlock_begin(router).unwrap();
+        assert_eq!(asked.ask.by, by);
+        asked
+    };
+    let mut rig = host_that_asks(vec![KEEPER]);
+    rig.start_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut link = Link::default();
+    let hint = link.open_for(&mut router, &rig, KEEPER, &[]);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let first = begun(&mut router, &mut keeper, AskedBy::Auto);
+    assert_eq!(first.unlock_id, hint.key().id);
+    assert_eq!(first.ask.machine, None, "this list names no machine");
+    assert!(rig.runtime_log().contains("goes without a machine proof"));
+    // The keeper's app has it now: the runtime can't be replaced under it.
+    let (out, err, ok) = rig.sandbox.atem(&["runtime", "restart"]);
+    assert!(!ok, "{out}{err}");
+    assert!(err.contains("an Astation operation runs"), "{out}{err}");
+
+    rig.clock.advance(300_001);
+    let ended = link.resolved(&mut router, &rig, &first.unlock_id);
+    assert_eq!(ended, UnlockReason::Expired);
+    rig.serve_until("the end of that unlock", |rig| failed(rig) == 1);
+    let mut mac = Channel::open(&mut router, &rig, MAC);
+    let second = begun(&mut router, &mut mac, AskedBy::Auto);
+    assert_ne!(second.unlock_id, first.unlock_id);
+    let denied = mac.answer(&mut router, &second.unlock_id, &Custodian::deny(false));
+    assert_eq!(denied, "accepted");
+    rig.serve_until("the end of that one", |rig| failed(rig) == 2);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    begun(&mut router, &mut keeper, AskedBy::Person);
+
+    rig.restart_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    Link::default().open_for(&mut router, &rig, KEEPER, &[]);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let asked = begun(&mut router, &mut keeper, AskedBy::Auto);
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+    keeper.cred_when(&mut router, is(LockState::Unlocked));
+
+    rig.stop_agent();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let locked = keeper.cred_when(&mut router, is(LockState::Locked));
+    assert_eq!(locked.cause, CredCause::Start);
+    let asked = begun(&mut router, &mut keeper, AskedBy::Auto);
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+    keeper.cred_when(&mut router, is(LockState::Unlocked));
+
+    let (out, err, ok) = rig.sandbox.atem(&["cred", "lock"]);
+    assert!(ok, "{out}{err}");
+    keeper.cred_when(&mut router, is(LockState::Locked));
+    rig.restart_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    begun(&mut router, &mut keeper, AskedBy::Person);
+}
+
+/// A host that starts before its network is up asks by itself once it reaches
+/// Astation, however long that took: the notices of an unlock opened before
+/// would have ended (they go for 120 s), and nobody would have heard of it.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_CRED_STATION hooks"
+)]
+fn a_host_whose_network_comes_late_asks_once_it_is_there() {
+    let mut rig = host_that_asks(vec![KEEPER]);
+    rig.astation.reachable(false);
+    rig.start_without_link();
+    let looks = |rig: &Rig| {
+        support::within("the runtime's look at its locked keys", || {
+            let (status, _, _) = rig.sandbox.atem(&["status"]);
+            status.contains("Atem's runtime started")
+        });
+    };
+    looks(&rig);
+    rig.clock.advance(130_000);
+    looks(&rig);
+    assert!(!asked_by_itself(&rig), "{}", rig.runtime_log());
+
+    rig.astation.reachable(true);
+    rig.until_linked();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let hint = Link::default().open_for(&mut router, &rig, KEEPER, &[]);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(asked.unlock_id, hint.key().id);
+    assert_eq!(asked.ask.by, AskedBy::Auto);
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+    keeper.cred_when(&mut router, is(LockState::Unlocked));
+}
+
+/// A host whose automatic unlock a manager switched off while the host was
+/// away asks for none: it reads the Station's newest lock statement first.
+/// One that comes over a channel ends the unlock the host opened by itself.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_CRED_STATION hooks"
+)]
+fn a_host_told_not_to_asks_for_no_unlock_by_itself() {
+    let mut rig = host_that_asks(vec![KEEPER]);
+    rig.start_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut link = Link::default();
+    let hint = link.open_for(&mut router, &rig, KEEPER, &[]);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let off = rig.log.host_lock(MAC, HOST, 1, (false, false));
+    assert_eq!(keeper.host_lock(&mut router, &off), 1);
+    let ended = link.resolved(&mut router, &rig, &hint.key().id);
+    assert_eq!(ended, UnlockReason::Expired, "withdrawn");
+    let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(asked.ask.by, AskedBy::Person);
+    assert_eq!(rig.runtime_log().matches(BY_ITSELF).count(), 1);
+
+    // The same statement at the Station, none on the host.
+    let mut rig = host_that_asks(vec![KEEPER]);
+    rig.station_has(Some(&off));
+    rig.start_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let locked = keeper.cred_when(&mut router, |cred| cred.lock == 1);
+    assert_eq!(why(&locked), (CredCause::Start, None, 1));
+    let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(asked.ask.by, AskedBy::Person, "none was open");
+    assert!(!asked_by_itself(&rig), "{}", rig.runtime_log());
+}
+
+/// The runtime.log text of an unlock the host opens by itself.
+const BY_ITSELF: &str = "atem cred unlock for this host, by itself";
+
+fn asked_by_itself(rig: &Rig) -> bool {
+    rig.runtime_log().contains(BY_ITSELF)
+}
+
+/// How many unlocks ended without a grant.
+fn failed(rig: &Rig) -> usize {
+    let log = rig.runtime_log();
+    log.matches("atem runtime: cred_unlock failed\n").count()
+}
+
 // ------------------------------------------------------- the lock state
 
 /// What a lock state says besides its state: cause, by, newest statement.
@@ -577,7 +783,7 @@ fn an_app_unlocks_the_host_and_locks_it_again() {
         assert_eq!(again.unlock_id, asked.unlock_id, "the one that is open");
         assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
         let open = keeper.cred_when(&mut router, is(LockState::Unlocked));
-        assert_eq!(why(&open), (CredCause::Grant, Some(KEEPER), 0));
+        assert_eq!(why(&open), (CredCause::Grant, Some(KEEPER), 1));
         assert_eq!(rig.custody_status()["unlocked"], true);
         assert_eq!(
             keeper.unlock_begin(&mut router).unwrap_err(),
@@ -603,6 +809,7 @@ fn an_app_unlocks_the_host_and_locks_it_again() {
     assert!(status.contains("(by dev-keeper)"), "{status}");
 
     let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(asked.ask.by, AskedBy::Person, "none was open");
     assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "refused");
     let cleared = rig.log.host_lock(MAC, HOST, 3, (false, true));
     assert_eq!(keeper.host_lock(&mut router, &cleared), 3);
@@ -640,7 +847,7 @@ fn a_lock_by_command_lasts_until_a_grant() {
         assert!(ok, "{out}{err}");
         agent_stops(&rig);
         let locked = keeper.cred_when(&mut router, is(LockState::Locked));
-        assert_eq!(why(&locked), (CredCause::Command, None, 0));
+        assert_eq!(why(&locked), (CredCause::Command, None, 1));
 
         // Locked again while an unlock is open: that unlock ends.
         let asked = keeper.unlock_begin(&mut router).unwrap();
@@ -818,7 +1025,7 @@ fn a_sessions_read_opens_the_keys_for_it_alone() {
     let sessions = vec![session_id.clone()];
     let for_first = LockState::Session { sessions };
     let open = keeper.cred_when(&mut router, is(for_first.clone()));
-    assert_eq!(why(&open), (CredCause::Grant, Some(KEEPER), 0));
+    assert_eq!(why(&open), (CredCause::Grant, Some(KEEPER), 1));
     first.runs("cred unlock");
     let (code, out, err) = first.got();
     assert_eq!(code, "0", "{out}{err}");
@@ -876,7 +1083,7 @@ fn a_sessions_read_opens_the_keys_for_it_alone() {
 
     first.end();
     let locked = keeper.cred_when(&mut router, is(LockState::Locked));
-    assert_eq!(why(&locked), (CredCause::SessionEnd, None, 0));
+    assert_eq!(why(&locked), (CredCause::SessionEnd, None, 1));
     second.end();
 }
 
@@ -1052,7 +1259,11 @@ fn a_custodian_answers_an_agents_request() {
     let second = out.trim().to_string();
     for word in ["Agora:prod", APP_ID] {
         let again = agent.runs(&["cred", "request", word, "--why", WHY]);
-        assert_eq!(again, (0, out.clone(), String::new()), "{word}: the open one");
+        assert_eq!(
+            again,
+            (0, out.clone(), String::new()),
+            "{word}: the open one"
+        );
     }
     let denied = keeper.cred_answer(&mut router, &second, CredAnswer::Denied);
     assert_eq!(denied, CredAnswerOutcome::Recorded);

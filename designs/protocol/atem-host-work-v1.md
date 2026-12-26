@@ -5547,6 +5547,7 @@ R9.2's ("Pairing (ceremony changes)"):
   "nonce":"<base64>","genesis_hash":"<hex>","account_id":"acct-test-1"}}
 {"type":"verifyReveal","data":{"device_pub":"<base64>","device_sign_pub":"<base64>",
   "unlock_auth_pub":"<base64>","host_channel_pub":"<b64u, 32 bytes>","nonce":"<base64>",
+  "machine":{"kind":"fingerprint","value":"<64 lowercase hex>"},
   "host_enc_key":{"host_id":"host-a","host_trust_gen":2,
     "enc_key":{"alg":"x25519","pub":"<b64u, 32 bytes>"},"enc_sig":"<b64u, 64 bytes>"}}}
 {"type":"atem-membership-entry","v":1,"account_id":"acct-test-1","genesis_hash":"<hex>",

@@ -25,7 +25,7 @@ mod support;
 
 use serde_json::Value;
 use support::astation::{ASTATION, Ceremony, Event};
-use support::custody::{ACCOUNT, DAY, HOST, OLD_KID, PUT_DEADLINE, Rig, Setup, Via};
+use support::custody::{ACCOUNT, DAY, HOST, OLD_KID, PUT_DEADLINE, Rig, Setup, Via, pair};
 use support::r9log::MAC;
 
 const PAD: &str = "dev-pad";
@@ -711,89 +711,6 @@ fn a_rotation_that_cant_complete_is_superseded_after_a_day() {
         begun[1].starts_with("custody epoch 2 (generation 1) begun (keep_alive)"),
         "{begun:?}"
     );
-}
-
-/// The next message of type `kind` the runtime sent the fake Astation, and
-/// its link; the types of the messages before it go to `seen`.
-#[track_caller]
-fn astation_saw(rig: &Rig, kind: &str, seen: &mut Vec<String>) -> (u64, Value) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        match rig.astation.events.recv_timeout(left) {
-            Ok(Event::Message(link, value)) if value["type"] == kind => return (link, value),
-            Ok(Event::Message(_, value)) => {
-                seen.push(value["type"].as_str().unwrap_or_default().to_owned())
-            }
-            Ok(_) => {}
-            Err(_) => panic!("Astation never got {kind} (got {seen:?})"),
-        }
-    }
-}
-
-/// `atem pair` through the real binary on the rig's unpaired profile (the
-/// custody plan's row 12): the
-/// pairing-code link Astation grants, the ceremony on it (the account's
-/// list grown with this host's `add_host` and `host_enc_key`), the codes
-/// confirmed, the certificate sent; then the Station serves the account's
-/// list and requires the relay proof, and the runtime's next link that
-/// proves its route becomes the rig's: the operation's local link is
-/// dropped once it ended (a paired host connects only through the relay:
-/// the owner's decision of 2026-12-20), and the relay link proves its route
-/// at connect. Another link Astation authenticates may come in between
-/// under load (a local one, which never proves), so the rig's link is the
-/// first relay link after the pairing's that Astation authenticated; the
-/// runtime may still reconnect it once to prove its route, and
-/// [`Rig::serve_until_proved`] then moves the rig's link to the one that
-/// proves. The CLI, the reveal, and the types of what the runtime sent
-/// Astation meanwhile.
-fn pair(
-    rig: &mut Rig,
-    ceremony: &mut Ceremony,
-    env: &[(&str, &str)],
-) -> (support::Frontend, Value, Vec<String>) {
-    let mut cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, env);
-    let mut seen = Vec::new();
-    let (link, commit) = astation_saw(rig, "verifyCommit", &mut seen);
-    rig.astation
-        .send(link, ceremony.verify_keys(&commit["data"]).to_string());
-    let (_, reveal) = astation_saw(rig, "verifyReveal", &mut seen);
-    let (certificate, _) = ceremony
-        .device_verified(&reveal["data"], true)
-        .unwrap_or_else(|e| panic!("Astation refuses the reveal: {e}"));
-    cli.shows("Does the code on your Astation device match? Type y or n:");
-    cli.send(b"y\r");
-    rig.astation.send(link, certificate.to_string());
-    std::mem::swap(&mut rig.log, &mut ceremony.log);
-    rig.station().set_log(&rig.log);
-    rig.station().require_relay_proof(ASTATION, HOST);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let relay_links = rig.astation.relay_nonces();
-    rig.link = loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        match rig.astation.events.recv_timeout(left) {
-            // A relay identity room's link: the Station's challenge went
-            // there at connect, its nonce kept until the Station judged a
-            // proof answering it.
-            Ok(Event::Authenticated(n))
-                if n > link
-                    && (relay_links.lock().unwrap().contains_key(&n)
-                        || rig.station().proofs().iter().any(|p| p.link == n)) =>
-            {
-                break n;
-            }
-            Ok(Event::Message(_, value)) => {
-                seen.push(value["type"].as_str().unwrap_or_default().to_owned())
-            }
-            Ok(_) => {}
-            Err(_) => panic!(
-                "the runtime's relay link never came up after the pairing\n{}\n{}",
-                cli.written(),
-                rig.runtime_log()
-            ),
-        }
-    };
-    (cli, reveal, seen)
 }
 
 /// The CLI wrote `text` (within the CLI's wait and a margin).

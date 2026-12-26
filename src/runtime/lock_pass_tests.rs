@@ -5,6 +5,7 @@
 use crate::memory::may_hold::test_store::{names, open as store_of, put};
 use crate::runtime::host_bridge::host_work_bridge::lock_pass::{CredReads, Locks};
 use atem_client::account_key::SignedStatement;
+use atem_client::custody::unlock::{Ask, AskedBy};
 use atem_client::session::creds::{CredCause, CredState, LockState};
 
 /// A Station that hands out `lock`, or doesn't answer, and how often it was
@@ -104,15 +105,26 @@ fn pass_until_state(rig: &mut LocalRig, state: LockState, cause: CredCause) {
     });
 }
 
-/// An unlock that waits for its grant: one the host's lock ends.
+/// An unlock of a session that waits for its grant: one the host's lock ends.
 fn waiting_unlock(rig: &mut LocalRig) -> impl Fn() -> bool + use<> {
-    use crate::runtime::custody::unlock::{Outcome, Unlocks, ask};
+    let session_id = "ses-1".to_string();
+    waiting_unlock_of(rig, AskedBy::Session { session_id })
+}
+
+/// An unlock asked for by `by`, and whether the host has ended it.
+fn waiting_unlock_of(rig: &mut LocalRig, by: AskedBy) -> impl Fn() -> bool + use<> {
+    use crate::runtime::custody::unlock::{Outcome, Unlocks};
     let unlocks = Unlocks::new();
     rig.bridge.set_unlocks(unlocks.clone());
     let request = unlocks.request(
         uuid::Uuid::new_v4().to_string(),
         b"a request".to_vec(),
         [7; 64],
+        Ask {
+            by,
+            why: None,
+            machine: None,
+        },
         "0a1b2c3d".into(),
         300_000,
     );
@@ -125,7 +137,7 @@ fn waiting_unlock(rig: &mut LocalRig) -> impl Fn() -> bool + use<> {
             anyhow::bail!("no grant comes")
         }
     }
-    let run = unlocks.start(Arc::new(NoAgent), ask(Some("ses-1")), request);
+    let run = unlocks.start(Arc::new(NoAgent), request);
     move || matches!(unlocks.outcome(run), Some(Outcome::Withdrawn(_)))
 }
 
@@ -193,6 +205,64 @@ fn a_station_that_does_not_answer_is_asked_for_the_statement_again() {
     });
 }
 
+/// A host that starts asks for its unlock by itself, once, and only with the
+/// Station's newest lock statement: not with no link, nor while the Station
+/// doesn't answer. It is due again when that unlock couldn't be opened, and
+/// not after the owner's denial. A statement that switches it off ends one
+/// that is open.
+#[test]
+fn a_host_asks_by_itself_once_it_has_the_newest_statement() {
+    use std::sync::atomic::Ordering::SeqCst;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let (log, agent, station) = lock_rig(&mut rig, root);
+        agent.lock_keys().unwrap();
+        pass_until(&mut rig, "the first look", |rig| {
+            rig.bridge.locks.holder.may_ask()
+        });
+        pass(&mut rig);
+        assert_eq!(rig.bridge.take_unlock_wanted(), None, "no link");
+
+        station.down.store(true, SeqCst);
+        rig.app.astation_routed = true;
+        rig.app.astation_link_gen = 7;
+        pass_until(&mut rig, "a read that fails", |rig| {
+            station.asked() == 1 && rig.bridge.locks.ask.is_some()
+        });
+        assert_eq!(rig.bridge.take_unlock_wanted(), None, "not read");
+        station.down.store(false, SeqCst);
+        // The pause is over.
+        rig.bridge.locks.ask = Some(Instant::now());
+        let mut wanted = None;
+        let mut until_wanted = |rig: &mut LocalRig| {
+            pass_until(rig, "its own unlock", |rig| {
+                wanted = rig.bridge.take_unlock_wanted();
+                wanted.is_some()
+            });
+            assert_eq!(wanted, Some(AskedBy::Auto));
+            pass(rig);
+            assert_eq!(rig.bridge.take_unlock_wanted(), None, "once");
+        };
+        until_wanted(&mut rig);
+        rig.bridge.unlock_due();
+        until_wanted(&mut rig);
+        rig.bridge.unlock_denied();
+        rig.bridge.unlock_due();
+        pass(&mut rig);
+        assert_eq!(rig.bridge.take_unlock_wanted(), None, "denied");
+
+        let ended = waiting_unlock_of(&mut rig, AskedBy::Auto);
+        pass(&mut rig);
+        assert!(!ended());
+        *station.lock.lock().unwrap() = Some(log.host_lock(MAC, "host", 1, (false, false)));
+        rig.app.astation_link_gen = 8;
+        pass_until(&mut rig, "the end of its own unlock", |_| ended());
+        let ended = waiting_unlock_of(&mut rig, AskedBy::Person);
+        pass(&mut rig);
+        assert!(!ended(), "a person's goes on");
+    });
+}
+
 /// A host that was removed, and is paired again while the account's recovery
 /// is pending, isn't removed: the committed list still ends in the earlier
 /// removal, and its new `add_host` is held behind the recovery. What it
@@ -230,7 +300,7 @@ fn a_host_paired_again_during_a_recovery_keeps_its_new_keys() {
             .pairing;
         let (dir, seed) = (rig.bridge.dir.clone(), secret("delegated host"));
         let (list, held) = (&list.membership, Some(&held));
-        MembershipHost::pin_locked(&pairing, &dir, &pin, list, held, &seed, None).unwrap();
+        MembershipHost::pin_locked(&pairing, &dir, &pin, list, held, &seed, None, None).unwrap();
         rig.bridge.pairing = Some(pairing);
         rig.reopen_list();
         rig.bridge.pairing = None;
