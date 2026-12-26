@@ -553,8 +553,8 @@ fn a_paused_task_on_another_host_is_resumed_or_completed_as_it_stands() {
     let tid = task.as_str().unwrap().to_owned();
     support::delegated::in_turn(&pair.b, &task, "HS_STOPPED");
     pause(&task);
-    let paused = format!("{tid}  paused (interrupted)");
-    pair.a.message_status(&id, &[paused.clone()]);
+    pair.a
+        .message_status(&id, &[format!("{tid}  paused (interrupted)")]);
     let (out, err, ok) = pair.a.sandbox.atem(&["message", "resume", &tid]);
     assert!(ok, "{out}{err}");
     assert_eq!(

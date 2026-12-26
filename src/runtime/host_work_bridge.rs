@@ -1981,8 +1981,8 @@ impl HostBridge {
 
     /// About once a minute, after a scheduling pass: the tasks no one decided
     /// are Cancelled (`Store::never_decided`, on the delegated clock's `D`);
-    /// the payloads of host-work records settled a day past their deadline go, remote and
-    /// local alike (`Store::drop_payloads`; every record stays, one
+    /// the payloads of host-work records settled a day past their deadline
+    /// go, remote and local alike (`Store::drop_payloads`; every record stays, one
     /// runtime.log line says how many), a task's reply, kept 30 days after
     /// its task settled, then goes (`Store::drop_kept_replies`;
     /// over the kept replies' budget the oldest go early, and one

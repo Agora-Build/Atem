@@ -176,7 +176,8 @@ const HOUR_MS: u64 = 3_600_000;
 
 /// A workflow's row lasts two days from the latest item it counted: no
 /// item lives longer than a day, and a turn one of them started may
-/// outlast it. After that, nothing can send under the workflow any more.
+/// outlast it. After that, only a task of it that a person resumed sends
+/// under the workflow, and its items count from none.
 const WORKFLOW_WINDOW_MS: u64 = 2 * atem_client::session::host_work::MAX_LIFETIME_MS;
 
 /// Counts `amount` items in the row of `key` whose window starts at
@@ -1164,7 +1165,7 @@ mod tests {
         prune_counters(&store.db, t + 2 * DAY).unwrap();
         assert_eq!(counted(&store, "send:flow"), 2);
         assert_eq!(counted(&store, "receive:flow"), 2);
-        // Two days after the latest: the workflow can't send any more.
+        // Two days after the latest: the count ends.
         prune_counters(&store.db, t + 3 * DAY).unwrap();
         assert!(rows(&store).is_empty(), "{:?}", rows(&store));
         // Counting prunes too.
