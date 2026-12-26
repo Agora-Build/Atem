@@ -2067,9 +2067,9 @@ impl CredAgent {
     /// exists: it stays until a custody rotation seals the storage key to
     /// the custodians (`custody::complete` deletes it). Seal it under a new
     /// storage key (overwriting any earlier sealed file, e.g. from an agent
-    /// that stopped before that rotation), split out the unlock-auth key,
-    /// record the home Astation. The keys stay unlocked here until the
-    /// runtime's first custody rotation completes.
+    /// that stopped before that rotation) and split out the unlock-auth key.
+    /// The keys stay unlocked here until the runtime's first custody rotation
+    /// completes.
     fn migrate_plain_keys(&mut self) -> Result<()> {
         self.migrate_inner()
             .map_err(|error| anyhow!("{error:#}. {RESET}"))
@@ -2130,7 +2130,6 @@ impl CredAgent {
         .save_to(&self.paths.device_keys_sealed)?;
         keys.unlock_auth_key()
             .save_to(&self.paths.unlock_auth_key)?;
-        trust.set_home(&home);
         trust.save_to(&self.paths.trust)?;
         // The plain file stays until the first custody rotation completes.
         eprintln!(

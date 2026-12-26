@@ -5715,8 +5715,7 @@ Android; owner decision 2026-12-13):**
   pairing.
 - `cred/cred_floors.json`: the credentials floor per account (`(counter,
   hash or none)`: "Floors"; #236 question 1, review I1), beside
-  `state.json` and under its lock, written atomically, only ever raised; a
-  file no older build touches.
+  `state.json` and under its lock, written atomically, only ever raised.
 - `agent.log`; the agent socket (`$XDG_RUNTIME_DIR/atem/cred-agent.sock`
   when set, else `agent.sock` here) and its `<socket>.lock`; `agent.lock`,
   which the one agent serving these key files holds (`flock`) for its life,

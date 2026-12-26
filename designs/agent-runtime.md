@@ -67,8 +67,9 @@ decided later: [account-trust.md](account-trust.md) and the contract's r9 append
   lease it types, prompts (a chat Send may take the lease), interrupts and
   stops; with `control` alone it answers approvals and revokes session rules;
   it publishes Chisel/mark through the shared authenticated task queue.
-- **CLI.** `atem status` is the one read-only, offline status command (no
-  `atem cred status`). `atem pair` on a paired, verified profile only
+- **CLI.** `atem status` is the one status command (no `atem cred status`),
+  offline; it changes nothing, but as the first command it sets an older
+  Atem's profile aside (below). `atem pair` on a paired, verified profile only
   reports; replacing a pairing is `atem unpair`, then `atem pair`. On a
   paired profile that isn't verified with its device list pinned, `atem
   pair` verifies the existing pairing and keeps it on failure. `atem cred
@@ -254,23 +255,37 @@ at it (`profile::ready`, called by `main`; so do the runtime, the workers and
 the cred agent as they start). A profile without the mark is an older Atem's.
 It is renamed as a whole to `~/.config/atem.before-0.20` (`-2`, `-3`, … when
 that name is taken), a new one is made with the mark, and two lines on stderr
-say where the old files are and to run `atem pair`. Nothing in the old profile
-is read, converted or removed. With no profile, or an empty directory, the
-new one is made and nothing is said.
+say where the old files are and to run `atem pair`. With no profile, or an
+empty directory (a volume's own `lost+found` doesn't count), the new one is
+made and nothing is said.
 
+- **The host stays the same one.** The new `config.toml` starts with the old
+  one's `instance_id`, `atem_id` and `display_name`, each only when it is valid
+  by its rule (atem-identity.md), and nothing else of it. Nothing else in the
+  old profile is read, converted or removed. The host trust generation starts
+  at 1 again: the pairing that follows starts a new device list, and what the
+  Station keeps about a host it keeps per list.
 - **An older Atem still runs.** A held `runtime.lock`, `cred/agent.lock` or
   `runtime/workers/<session>.lock` names it: the command fails, lists those
-  processes with their ids and the `kill` that stops them, and moves nothing.
-  `kill`, because the commands that stop them are refused too. A lock that
-  can't be opened refuses as well.
+  processes with their ids, says that stopping them ends their agents' work
+  and that an agent leaves that to its user, and moves nothing. It offers the
+  `kill` (the commands that stop them are refused too) only for processes it
+  confirmed (`daemon::confirmed_atem_pid`; on macOS none). A lock that can't be
+  opened refuses as well.
+- **A newer Atem's profile,** whose mark has a higher number, is an error;
+  nothing moves. Any other content of the mark counts as none.
+- **Another user's profile** (`sudo atem` with the user's `HOME`) is an error
+  too; nothing changes.
 - **Commands at once.** One holds `~/.config/atem.lock`, beside the profile;
   the others, the service's `atem runtime` among them, wait for it and find
-  the new profile.
+  the new profile. With nothing to move, a lock that can't be made (a volume
+  mounted in a directory of root's) is done without.
 - **A failure.** A rename that is refused (no permission, a mount point)
   leaves the old profile where it was. When the new one can't be made, the
-  old one is moved back, or the error says where it is whole. A command
-  killed after the rename leaves the rest to the next one, which finishes the
-  new profile and says the two lines.
+  old one is moved back, or the error says where it is whole. The identity is
+  written before the mark. A command killed after the rename leaves the rest
+  to the next one: it finds no mark and, at most, that identity, reads it from
+  the last profile set aside, finishes the new one and says the two lines.
 - **A symlink** at `~/.config/atem` is renamed itself; the directory it leads
   to stays where it is.
 - **Commands that leave the profile alone:** `--help`, `token … decode`,

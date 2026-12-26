@@ -160,8 +160,7 @@ pub fn repos_dir(state: &Path) -> PathBuf {
 /// a retry is answered from; written with the record's `deleted`).
 /// `bare_clones`: when each of Atem's bare clones was first found with no
 /// worktree in its registry (`lifecycle::prune_bare`), until it has one
-/// again or is pruned. A `workspaces` table made before `start` was kept
-/// gains it ([`prepare`]), its rows none.
+/// again or is pruned.
 pub(super) const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,

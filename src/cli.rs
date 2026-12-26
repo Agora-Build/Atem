@@ -58,7 +58,7 @@ pub enum Commands {
     },
     /// Interactive REPL with AI-powered command interpretation
     Repl,
-    /// Show pairing, verification and credential status (read-only, offline)
+    /// Show pairing, verification and credential status (offline)
     Status,
     /// Pair with Astation and verify this device (shows the status when already paired and verified)
     Pair,

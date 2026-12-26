@@ -395,12 +395,9 @@ profile". Both are reads: nothing is reserved or granted.
   ready". A delegated sender's launch is unchanged: it needs no channel.
 
 A root itself is never a workspace (Atem's reading, for Astation): a
-launch never names one (`path` `""` is refused, above), a `{"id"}` of a
-record of one (an earlier build of the host recorded some) is
-`forbidden`, "a workspace root itself is no workspace", and
-`workspace_list` never lists one (a reader refuses a workspace whose `path`
-is `""`). A browse of the root itself (`path` `""`) still lists its
-subdirectories.
+launch never names one (`path` `""` is refused, above), and `workspace_list`
+never lists one (a reader refuses a workspace whose `path` is `""`). A browse
+of the root itself (`path` `""`) still lists its subdirectories.
 
 A request's path is at most 1024 bytes of `/`-separated components, none
 empty, `.` or `..`, none beginning with `.` (hidden), and no control

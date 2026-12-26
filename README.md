@@ -54,15 +54,15 @@ cargo build --release
 
 Atem 0.20 starts with a new profile. The first `atem` command renames
 `~/.config/atem` to `~/.config/atem.before-0.20`, with everything in it, and
-says so. It reads nothing from there and removes nothing. Then pair this host
-again with `atem pair`, and set again what you had in `config.toml`,
-`runtime.toml`, `convo.toml` and `webhooks.toml`. Don't copy the old
-`config.toml` as a whole: its `instance_id` and `atem_id` name the old
-pairing's host, which Astation refuses under a new pairing.
+says so. The host stays the same one: the new `config.toml` keeps the old
+one's `instance_id`, `atem_id` and `display_name`. Atem takes nothing else from
+there and removes nothing. Then pair this host again with `atem pair`, and set
+again what you had in `config.toml`, `runtime.toml`, `convo.toml` and
+`webhooks.toml`.
 
 If the older Atem still runs, the command moves nothing: it names the
-processes and the `kill` command that stops them. An agent's session ends
-with its worker, so let running work finish first.
+processes and, on Linux, the `kill` command that stops them. That ends the
+work of the agents in its sessions, so let it finish first.
 
 ## Commands
 
@@ -74,7 +74,7 @@ atem repl                               # Interactive REPL with AI command inter
 ### Pairing
 
 ```bash
-atem status                             # Default Agora connection, pairing, verification, credentials, Astation link, sessions, Memory (read-only)
+atem status                             # Default Agora connection, pairing, verification, credentials, Astation link, sessions, Memory
 atem pair                               # Pair with Astation and verify this device (shows the status when already paired and verified)
 atem unpair [--yes]                     # Remove the Astation pairing (asks first)
 ```

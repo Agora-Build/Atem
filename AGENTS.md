@@ -58,7 +58,7 @@ python3 -I scripts/gen-<cred|cred-request|custody|host-lock|key|repos|row>-vecto
 7. **The profile is private.** Directories are 0700, files 0600, writes are atomic. `src/paths.rs` is the one definition of the layout.
 8. **New cross-machine or cross-agent features need a pairing:** gate them with `auth::require_pairing` (see What needs a pairing).
 9. **A design changes with its code.** Update the design in the same change, and delete the text it replaces.
-10. **A development build doesn't move the service.** Set `ATEM_SERVICE=off` for a build you run against the default profile: its commands would otherwise point the installed service at that build.
+10. **A development build leaves your own profile and service alone.** Run it with a temp `HOME` (see Profile) and `ATEM_SERVICE=off`: its commands would otherwise move your profile and point the installed service at that build.
 
 ## Where things are
 
@@ -67,7 +67,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Area | Code | Design |
 |---|---|---|
 | CLI entry and commands | `src/main.rs`, `cli.rs`, `repl.rs` | |
-| `atem status`, `atem --version` (read-only) | `src/status.rs`, `version.rs` | |
+| `atem status`, `atem --version` | `src/status.rs`, `version.rs` | |
 | Runtime (the broker), its local protocol, workers | `src/runtime/{mod,server,protocol,client,commands,broker,adopt}.rs`, `worker*.rs` | `agent-runtime.md` |
 | The per-user service that starts the runtime with the machine | `src/service.rs` | `agent-hosting.md` |
 | Session host: sessions, leases, receipts, journal | `src/session_protocol/`, `src/runtime/host_bridge.rs` | `protocol/atem-session-v1.md` |

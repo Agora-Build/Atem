@@ -25,7 +25,7 @@ pub const LAYOUT: u32 = 1;
 #[derive(Debug, Clone)]
 pub struct ProfilePaths {
     /// `layout`: the mark, with [`LAYOUT`] in it. A profile without it is an
-    /// older Atem's: never read, set aside whole (`profile::ready`).
+    /// older Atem's: set aside whole (`profile::ready`).
     pub mark: PathBuf,
     /// `config.toml`.
     pub config: PathBuf,

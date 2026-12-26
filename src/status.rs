@@ -1,10 +1,9 @@
-//! `atem status`: one read-only report of the pairing, this device's
-//! verification and its credentials, and — from an `atem runtime` that is
-//! already running, asked as a passive client within 500 ms — the Astation
-//! link, its session authorization, the local agents and the default Agora
-//! connection. It never
-//! connects to the network, never starts the cred agent or the runtime (it
-//! asks only ones already running) and never writes a file.
+//! `atem status`: one report of the pairing, this device's verification and
+//! its credentials, and — from an `atem runtime` that is already running,
+//! asked as a passive client within 500 ms — the Astation link, its session
+//! authorization, the local agents and the default Agora connection. It never
+//! connects to the network and never starts the cred agent or the runtime (it
+//! asks only ones already running).
 //!
 //! The same facts decide `atem pair` (the first pairing, the verification
 //! of an existing one, a no-op once paired and verified, never after a

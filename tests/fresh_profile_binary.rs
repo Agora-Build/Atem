@@ -13,11 +13,20 @@ use support::{Sandbox, atem_bin, cred_station, within};
 
 const SET_ASIDE: &str = "This version of Atem starts with a new profile";
 
+/// The identity in [`older`]'s `config.toml`, which the host keeps.
+const IDENTITY: &str = "\
+atem_id = \"Genie-dc1649f-550e8400\"
+display_name = \"The Genie\"
+instance_id = \"550e8400-e29b-41d4-a716-446655440000\"
+";
+
 /// A sandbox whose profile an older Atem left: files, and no mark.
 fn older() -> Sandbox {
     let sandbox = Sandbox::new();
     let config = sandbox.config();
+    let settings = format!("{IDENTITY}terminal_prefix = \"Ctrl-a\"\n");
     for (file, text) in [
+        ("config.toml", &*settings),
         ("pairing/pairing.enc", "sealed"),
         ("cred/state.json", "{}"),
         ("knowledge.db", "not a database of this version"),
@@ -56,8 +65,10 @@ fn beside(sandbox: &Sandbox) -> Vec<String> {
     names
 }
 
-/// Every file under `dir` with its content, but its sockets and the
-/// runtime's log.
+/// Every file under `dir` with its content, but its sockets and
+/// `runtime.log`: the service opens that before its runtime runs, so when
+/// that runtime moves the profile, its output still goes to the older one's
+/// until it starts again (no release has the service with an older layout).
 fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
     let mut dirs = vec![dir.to_path_buf()];
@@ -93,6 +104,10 @@ fn the_first_command_sets_the_older_profile_aside_and_says_so_once() {
     let before = files(&sandbox.config());
     let (out, err, ok) = sandbox.atem(&["status"]);
     assert!(ok, "{out}{err}");
+    assert!(
+        out.contains("The Genie (atem_id Genie-dc1649f-550e8400)"),
+        "the same host: {out}"
+    );
     let aside = aside(&sandbox);
     assert_eq!(
         err,
@@ -104,7 +119,11 @@ fn the_first_command_sets_the_older_profile_aside_and_says_so_once() {
     );
     assert_eq!(files(&aside), before);
     assert_eq!(std::fs::read(mark(&sandbox)).unwrap(), b"1\n");
-    assert!(!sandbox.config().join("config.toml").exists());
+    assert_eq!(
+        std::fs::read_to_string(sandbox.config().join("config.toml")).unwrap(),
+        IDENTITY,
+        "its identity and nothing else"
+    );
     // The second command finds a profile of its own.
     let (_, err, ok) = sandbox.atem(&["status"]);
     assert!(ok && err.is_empty(), "{err}");
@@ -180,13 +199,13 @@ fn commands_that_use_no_profile_move_and_make_none() {
     assert_eq!(files(&old.config()), before);
 }
 
-/// The mark can't be written (a file size limit of 0, which its first byte
-/// breaks, once the old profile is moved). With the limit's signal ignored
+/// The new profile can't be written (a file size limit of 0, which its first
+/// byte breaks, once the old one is moved). With the limit's signal ignored
 /// that is an error, as on a full disk, and the old profile goes back; else
 /// the kernel kills the command there, and the next one finishes what it
 /// began.
 #[test]
-fn a_command_that_cannot_write_the_mark_or_dies_there_loses_nothing() {
+fn a_command_that_cannot_write_the_new_profile_or_dies_there_loses_nothing() {
     use std::os::unix::process::ExitStatusExt;
     let sandbox = older();
     let before = files(&sandbox.config());
@@ -221,6 +240,8 @@ fn a_command_that_cannot_write_the_mark_or_dies_there_loses_nothing() {
     assert!(err.contains(&aside.display().to_string()), "{err}");
     assert_eq!(files(&aside), before);
     assert_eq!(std::fs::read(mark(&sandbox)).unwrap(), b"1\n");
+    let config = std::fs::read_to_string(sandbox.config().join("config.toml")).unwrap();
+    assert_eq!(config, IDENTITY);
     assert_eq!(beside(&sandbox), ["atem", "atem.before-0.20", "atem.lock"]);
 }
 
@@ -255,6 +276,7 @@ fn nothing_moves_until_the_older_atem_is_stopped() {
         for (line, _) in &running {
             assert!(err.contains(line), "{args:?}: no {line:?} in {err}");
         }
+        assert!(err.contains("If you are an agent, don't: "), "{err}");
         assert_eq!(beside(&sandbox), ["atem", "atem.lock"], "{args:?}");
         assert!(!mark(&sandbox).exists(), "{args:?}");
     }

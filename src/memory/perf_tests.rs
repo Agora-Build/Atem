@@ -369,7 +369,7 @@ impl RealAgent {
         private_dir(&run);
         let config = home.join(".config").join("atem");
         let paths = CredPaths::in_dir(&config);
-        crate::profile::make(&config).unwrap();
+        crate::profile::make(&config, "").unwrap();
         crate::paths::create_private_dir(&paths.dir).unwrap();
         let keys = DeviceKeys::generate();
         keys.save_to(&paths.device_keys).unwrap();

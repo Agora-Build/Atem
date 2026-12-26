@@ -22,7 +22,9 @@ tell multiple atems apart in a room, that the signed device list can name
 
 `instance_id` and `atem_id` are generated once and frozen, so they survive
 restarts. `atem_id` is also frozen against hostname changes (it's stored,
-not recomputed each connect).
+not recomputed each connect). When an older Atem's profile is set aside, the
+new `config.toml` keeps all three, each that is valid (agent-runtime.md, "The
+first run on an older Atem's profile").
 
 ### `instance_id`
 
