@@ -26,7 +26,7 @@ use atem_client::push::{self, HintPlain, HostApproval, Outbox, SeenOutcome};
 use atem_client::session::r9::{
     self, Hello, PendingRecovery, R9_FEATURES, REVISION, SessionError, Welcome, code,
 };
-use atem_client::session::revision::KNOWN_FEATURES;
+use atem_client::session::revision::FEATURES;
 use atem_client::session::wire::{
     self, Activity, Binding, Descriptor, Envelope, ErrorCode, Op as WireOp, Receipt, ReceiptLease,
     ReceiptState, SessionMessage, SessionState, Target,
@@ -659,7 +659,7 @@ impl HostConn {
         };
         let attachment_gen = uuid(0x1000 + self.id);
         let controller_session = uuid(0x2000 + self.id);
-        let mut features: Vec<String> = KNOWN_FEATURES.iter().map(|f| f.to_string()).collect();
+        let mut features: Vec<String> = FEATURES.iter().map(|f| f.to_string()).collect();
         features.extend(R9_FEATURES.iter().map(|f| f.to_string()));
         let welcome = Welcome {
             id: uuid(0x3000 + self.id),
@@ -1352,7 +1352,6 @@ impl HostConn {
                 op: WireOp::Error {
                     code,
                     detail: detail.map(str::to_owned),
-                    revision: None,
                     controller: None,
                 },
             }))

@@ -214,7 +214,6 @@ fn reauth_advice(paired: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal_share::Message;
     use crate::websocket_client::device_auth_proof;
     use futures_util::{SinkExt, StreamExt};
     use std::collections::HashMap;
@@ -778,33 +777,6 @@ mod tests {
         assert!(!app.astation_connected);
     }
 
-    #[tokio::test]
-    async fn requests_are_ignored_while_reauthentication_is_pending() {
-        let (mut app, mut peer) = connected_app().await;
-        app.hosted = Some(crate::app::hosted::Hosted::default());
-        let subscribe = Message::Subscribe {
-            terminal_id: "ses-aaaaaaaaaaaa".into(),
-            generation: uuid::Uuid::new_v4().to_string(),
-        };
-        peer.send
-            .send(auth_required(ASTATION, &"b".repeat(64)))
-            .unwrap();
-        next_auth(&mut app, &mut peer).await;
-
-        peer.send
-            .send(AstationMessage::Terminal(subscribe.into()))
-            .unwrap();
-        let frames = pump(&mut app, &mut peer).await;
-        assert!(app.hosted.as_ref().unwrap().inbox.is_empty());
-        assert!(
-            !frames
-                .iter()
-                .any(|frame| matches!(frame, Some(AstationMessage::SessionWire(_)))),
-            "answered a request while unauthenticated"
-        );
-        assert!(!app.astation_connected);
-    }
-
     /// A channel envelope (session-v1 R9.7a: `type` `channel`).
     fn envelope(handle: &str) -> String {
         serde_json::json!({"type": "channel", "event": "frame", "channel": handle,
@@ -931,82 +903,5 @@ mod tests {
         let client = AstationClient::new_with_test_state(ATEM_ID, peer._state.path());
         app.install_astation_link(client);
         assert_eq!(app.r9_channel_gen, channels + 1);
-    }
-
-    #[tokio::test]
-    async fn session_messages_go_to_the_runtime_host_with_their_link() {
-        let (mut app, mut peer) = connected_app().await;
-        let subscribe = Message::Subscribe {
-            terminal_id: "ses-aaaaaaaaaaaa".to_string(),
-            generation: "g".to_string(),
-        };
-        // Bare `atem` never links; were it to get one, nothing is answered.
-        app.handle_astation_message(AstationMessage::SessionWire(
-            serde_json::to_string(&AstationMessage::Terminal(subscribe.clone().into())).unwrap(),
-        ))
-        .await;
-        assert!(session_errors(&pump(&mut app, &mut peer).await).is_empty());
-
-        // Inside the runtime they go to the session host, with their link.
-        app.hosted = Some(crate::app::hosted::Hosted::default());
-        peer.send
-            .send(AstationMessage::Terminal(subscribe.into()))
-            .unwrap();
-        pump(&mut app, &mut peer).await;
-        let inbox = &app.hosted.as_ref().unwrap().inbox;
-        assert_eq!(inbox.len(), 1);
-        assert_eq!(inbox[0].0, app.astation_link_gen);
-        assert!(inbox[0].1.contains("subscribe"));
-    }
-
-    fn session_errors(frames: &[Option<AstationMessage>]) -> Vec<serde_json::Value> {
-        frames
-            .iter()
-            .flatten()
-            .filter_map(|frame| match frame {
-                AstationMessage::SessionWire(text) => serde_json::from_str(text).ok(),
-                _ => None,
-            })
-            .filter(|v: &serde_json::Value| v["type"] == "session" && v["data"]["op"] == "error")
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn a_full_session_inbox_refuses_with_busy() {
-        let (mut app, mut peer) = connected_app().await;
-        let mut hosted = crate::app::hosted::Hosted::default();
-        for _ in 0..crate::app::hosted::INBOX_LIMIT {
-            hosted
-                .inbox
-                .push_back((app.astation_link_gen, String::new()));
-        }
-        app.hosted = Some(hosted);
-        let list = r#"{"type":"session","data":{"v":1,"op":"list","id":"11111111-1111-4111-8111-111111111111"}}"#;
-        app.handle_astation_message(AstationMessage::SessionWire(list.into()))
-            .await;
-        let errors = session_errors(&pump(&mut app, &mut peer).await);
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0]["data"]["code"], "busy");
-        assert_eq!(
-            errors[0]["data"]["re"],
-            "11111111-1111-4111-8111-111111111111"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_oversize_session_message_is_answered_with_an_error() {
-        let (mut app, mut peer) = connected_app().await;
-        app.hosted = Some(crate::app::hosted::Hosted::default());
-        let subscribe = Message::Subscribe {
-            terminal_id: "ses-aaaaaaaaaaaa".into(),
-            generation: "x".repeat(40 * 1024),
-        };
-        peer.send
-            .send(AstationMessage::Terminal(subscribe.into()))
-            .unwrap();
-        let errors = session_errors(&pump(&mut app, &mut peer).await);
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0]["data"]["code"], "unsupported_version");
-        assert!(app.hosted.as_ref().unwrap().inbox.is_empty());
     }
 }

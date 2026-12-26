@@ -104,14 +104,8 @@ mod support;
 /// The r9 host scenarios against the real runtime.
 mod r9_runner;
 
-/// r8 revision and features, and which `r8-*` fixtures can run: the same
-/// list the core runner gates on.
-#[allow(dead_code)]
-#[path = "../crates/atem-client/src/session/revision.rs"]
-mod revision;
-
 use atem_client::connect::{Attached, Event as ChannelEvent, Identity};
-use atem_client::session::{r9, wire};
+use atem_client::session::{r9, revision, wire};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -755,17 +749,6 @@ fn uuid() -> String {
 
 /// Why a scenario can't run against the real runtime, if it can't.
 fn unsupported(scenario: &Value) -> Option<String> {
-    match scenario["name"].as_str() {
-        Some("r8-hello-without-revision-8-is-refused-before-any-attachment") => {
-            return Some("r8 link admission; r9 revision is checked in r9-hello-needs-revision-9-inside-the-channel".into());
-        }
-        Some("second-hello-replaces-the-attachment") => {
-            return Some(
-                "r8 replaces an attachment with a second hello; r9 opens a new channel".into(),
-            );
-        }
-        _ => {}
-    }
     let clients = scenario["setup"]["clients"].as_array().map_or(0, Vec::len);
     if clients != 1 {
         return Some(format!(
@@ -2411,7 +2394,7 @@ fn scenarios() -> Vec<Value> {
         .map(|p| serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap())
         .filter(|v: &Value| v.get("side").is_none_or(|s| s == "host"))
         // The r9 ones run in `r9_fixtures_run_against_the_real_runtime`.
-        .filter(|v: &Value| !revision::is_r9_fixture(v["name"].as_str().unwrap()))
+        .filter(|v: &Value| !v["name"].as_str().unwrap().starts_with("r9-"))
         .collect()
 }
 
@@ -2546,27 +2529,14 @@ fn r9_fixtures_run_against_the_real_runtime() {
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
-/// Why a scenario waits for host work (an `r8-*` one whose work isn't
-/// implemented).
-fn waiting(scenario: &Value) -> Option<String> {
-    let name = scenario["name"].as_str().unwrap();
-    if name.starts_with("r8-") {
-        revision::r8_fixture_runnable(name).err()
-    } else {
-        None
-    }
-}
-
 /// The host scenarios that can't be honoured against real processes (the
 /// reason is printed); every other scenario runs.
 const NOT_RUN: &[&str] = &[
-    "r8-hello-without-revision-8-is-refused-before-any-attachment",
-    "second-hello-replaces-the-attachment",
     "approval-needs-control-and-the-lease",
     "approval-rule-revoke-needs-control-not-the-lease",
     "closed-session-refuses-work-before-the-lease-check",
     "receipt-query-is-scoped-to-the-exact-target",
-    "removed-ops-have-no-effect",
+    "malformed-requests-have-no-effect",
     "takeover-moves-control-and-the-old-holder-becomes-a-viewer",
     // r8 scenarios with two or three attachments (core harness only).
     "r8-approval-answer-by-a-non-holder-leaves-the-lease",
@@ -2619,12 +2589,9 @@ fn run_named(scenarios: &[Value], only: Option<&str>) -> Vec<(String, Result<(),
             .filter(|s| only.is_none_or(|o| s["name"] == o))
             .map(|s| {
                 let name = s["name"].as_str().unwrap().to_string();
-                let handle = scope.spawn(move || match waiting(s) {
+                let handle = scope.spawn(move || match unsupported(s) {
                     Some(why) => Err(format!("not run: {why}")),
-                    None => match unsupported(s) {
-                        Some(why) => Err(format!("not run: {why}")),
-                        None => run(s),
-                    },
+                    None => run(s),
                 });
                 (name, handle)
             })
@@ -2646,15 +2613,10 @@ fn shared_host_fixtures_run_against_the_real_runtime() {
     assert!(scenarios.len() >= 13, "host fixtures missing");
     let only = std::env::var("ATEM_FIXTURE").ok();
     let results = run_named(&scenarios, only.as_deref());
-    let draft: Vec<&str> = scenarios
-        .iter()
-        .filter(|s| waiting(s).is_some())
-        .map(|s| s["name"].as_str().unwrap())
-        .collect();
     let mut failed = Vec::new();
     for (name, result) in &results {
         let known = KNOWN_DEVIATIONS.iter().find(|(n, _)| n == name);
-        let not_run = NOT_RUN.contains(&name.as_str()) || draft.contains(&name.as_str());
+        let not_run = NOT_RUN.contains(&name.as_str());
         match (result, known) {
             (Err(e), _) if e.starts_with("not run:") && not_run => {
                 eprintln!("NOT RUN  {name} ({})", &e["not run: ".len()..])
@@ -2787,14 +2749,14 @@ fn one_attachment(scenario: &Value, into: &str, from: &str) -> Value {
     s
 }
 
-/// removed-ops-have-no-effect needs two clients; one attachment can still
-/// express it: the lease holder itself sends every removed op, with and
-/// without the lease, and local input still works.
+/// malformed-requests-have-no-effect needs two clients; one attachment can
+/// still express it: the lease holder itself sends every malformed request,
+/// with and without the lease, and local input still works.
 #[test]
-fn removed_ops_have_no_effect_on_one_attachment() {
+fn malformed_requests_have_no_effect_on_one_attachment() {
     let scenario = scenarios()
         .into_iter()
-        .find(|s| s["name"] == "removed-ops-have-no-effect")
+        .find(|s| s["name"] == "malformed-requests-have-no-effect")
         .unwrap();
     let single = one_attachment(&scenario, "up", "other");
     if let Err(e) = run(&single) {

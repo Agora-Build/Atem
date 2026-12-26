@@ -1,9 +1,6 @@
 //! The host authority for atem-session v1 (contract r8, the inner protocol
 //! of r9's channels): attachments, welcomed only as r9 channels are
-//! (`welcome_r9`, R9.8; session-v1 "No r8 admission": every `hello` it
-//! reads, one that doesn't decode included, is `unsupported_version` naming
-//! revision 9, [`R8_REMOVED`], and nothing else happens; ops of unadvertised
-//! features and the forms r8 removed are `unsupported_version`), the session
+//! (`welcome_r9`, R9.8), the session
 //! registry with a per-attachment `seq` (§4), control leases with
 //! input-epoch fencing (§5), submissions with durable receipts (§6) and
 //! errors without disclosure (§7).
@@ -15,10 +12,10 @@
 //! `Effect`s the runtime must perform, in order. Durability goes through the
 //! `Journal`: a receipt state is reported only after its record is durable.
 //!
-//! There are no legacy paths (§0): removed message families and ops are
-//! answered `unsupported_version` and change nothing, and every remote
-//! mutation is a session-v1 request (or a bound terminal-v1/chat-v1 request)
-//! carrying `binding` and the current lease, after `welcome`.
+//! Every remote mutation is a session-v1 request (or a bound
+//! terminal-v1/chat-v1 request) carrying `binding` and the current lease,
+//! after `welcome` (§0); a message that doesn't decode is answered
+//! `unsupported_version` and changes nothing.
 //!
 //! The PTY write boundary is the runtime's: right before writing a queued
 //! remote chunk it calls `admit_write(session, input_epoch, now)`; transfer,
@@ -108,7 +105,7 @@
 //!
 //! Delegated host work (session-v1 R9.14): the host-local `host-work`
 //! principal has one internal attachment, connected and welcomed by the
-//! runtime (`welcome_r9`; a `hello` on it is `unauthorized`) with `view` and
+//! runtime (`welcome_r9`) with `view` and
 //! `control`. It is no remote principal and is never fenced: its `control_gen`
 //! stays 1 through device-list fences, freezes and faults. It submits only
 //! through `submit_host_work`, whose provenance (`task_id`, `sender`) is
@@ -223,13 +220,6 @@ pub const DETAIL_QUESTION_ON_SCREEN: &str =
 /// build before force send (it can't hold one for a question).
 pub const DETAIL_RESTART_TO_FORCE_SEND: &str = "restart the agent to send while it works";
 pub const DETAIL_TURN_INTERRUPTED: &str = "interrupted";
-/// The detail of every `hello` the session host reads (session-v1 "No r8
-/// admission"): `unsupported_version`, `revision: 9`, nothing else happens.
-/// It can't tell a host with a device list from one without; no remote
-/// `hello` reaches it (the runtime answers the link's itself, and r9
-/// admission refuses one inside a channel).
-pub const R8_REMOVED: &str =
-    "atem-session r8 admission is removed: connect through an atem-ch1 channel (revision 9)";
 /// A `host-work` request its start check refused, or host-work withdrew
 /// (session-v1 R9.14 items 3, 4): `rejected` before any effect.
 pub const DETAIL_WITHDRAWN_BY_HOST: &str = "withdrawn by the host";
@@ -2950,9 +2940,7 @@ impl<J: Journal> SessionHost<J> {
             return self.take();
         }
         match msg {
-            // Removed ops (§0) and invalid representations: no effect. A
-            // `hello` that doesn't decode is refused as any `hello` is.
-            Err(e) if e.hello => self.refuse_hello(attachment, e.id),
+            // An unknown op or an invalid representation: no effect.
             Err(e) => self.error(attachment, e.id, e.code, None),
             Ok(Envelope::Session(m)) => self.on_session(attachment, m),
             Ok(Envelope::Family(f)) => self.on_family(attachment, f),
@@ -3207,7 +3195,6 @@ impl<J: Journal> SessionHost<J> {
         let op = Op::Error {
             code,
             detail,
-            revision: None,
             controller: None,
         };
         self.send(attachment, re, op);
@@ -3232,26 +3219,9 @@ impl<J: Journal> SessionHost<J> {
         let op = Op::Error {
             code,
             detail: detail.map(str::to_string),
-            revision: None,
             controller: refused.controller,
         };
         self.send(att, re, op);
-    }
-
-    /// A `hello` (any revision, or one that doesn't decode) is
-    /// `unsupported_version` naming revision 9, with [`R8_REMOVED`], and
-    /// nothing else happens (session-v1 "No r8 admission": r9 clients come
-    /// through `atem-ch1`, §R9.7a, and are welcomed with `welcome_r9`). Only
-    /// the `host-work` attachment's decoded `hello` is `unauthorized` instead
-    /// (R9.14 item 1).
-    fn refuse_hello(&mut self, attachment: &str, re: Option<String>) {
-        let op = Op::Error {
-            code: ErrorCode::UnsupportedVersion,
-            detail: Some(R8_REMOVED.to_string()),
-            revision: Some(atem_client::session::r9::REVISION),
-            controller: None,
-        };
-        self.send(attachment, re, op);
     }
 
     /// r9 (§R9.8): welcomes the connected attachment `att` admitted through
@@ -3306,7 +3276,7 @@ impl<J: Journal> SessionHost<J> {
             return Err(ErrorCode::Busy);
         }
         if !a.welcomed() {
-            // Any session op before welcome is a removed form (§0).
+            // Nothing is served before `welcome` (§3).
             return Err(ErrorCode::UnsupportedVersion);
         }
         if self.halted {
@@ -3320,50 +3290,36 @@ impl<J: Journal> SessionHost<J> {
 
     fn on_session(&mut self, att: &str, m: SessionMessage) {
         let re = Some(m.id.clone());
-        let result = match m.op {
-            // R9.14 item 1: never welcomed over a link, only through the
-            // runtime's internal path (`welcome_r9`).
-            Op::Hello { .. } if is_host_work(&self.attachments[att].principal) => {
-                Err(ErrorCode::Unauthorized)
-            }
-            Op::Hello { .. } => {
-                self.refuse_hello(att, re);
-                return;
-            }
-            Op::ResumeProof { .. } => Err(ErrorCode::Unauthorized),
-            op => self.admit_request(att).and_then(|()| match op {
-                Op::List {} => self.list(att, re.clone()),
-                Op::Acquire { binding, takeover } => {
-                    self.acquire(att, re.clone(), &binding, takeover)
-                }
-                Op::Renew { binding } => self.on_renew(att, re.clone(), &binding),
-                Op::Release { binding } => self.on_release(att, re.clone(), &binding),
-                Op::Submit {
-                    binding,
-                    request_id,
-                    kind,
-                    payload,
+        let result = self.admit_request(att).and_then(|()| match m.op {
+            Op::List {} => self.list(att, re.clone()),
+            Op::Acquire { binding, takeover } => self.acquire(att, re.clone(), &binding, takeover),
+            Op::Renew { binding } => self.on_renew(att, re.clone(), &binding),
+            Op::Release { binding } => self.on_release(att, re.clone(), &binding),
+            Op::Submit {
+                binding,
+                request_id,
+                kind,
+                payload,
+                acquire,
+                takeover,
+                expected_controller,
+                deliver,
+            } => {
+                let send = SendParams {
                     acquire,
                     takeover,
                     expected_controller,
                     deliver,
-                } => {
-                    let send = SendParams {
-                        acquire,
-                        takeover,
-                        expected_controller,
-                        deliver,
-                    };
-                    self.submit_session(att, re.clone(), &binding, &request_id, kind, payload, send)
-                }
-                Op::ReceiptQuery {
-                    binding,
-                    request_ids,
-                } => self.receipt_query(att, re.clone(), &binding, &request_ids),
-                // Host-to-client ops are not requests.
-                _ => Err(ErrorCode::UnsupportedVersion),
-            }),
-        };
+                };
+                self.submit_session(att, re.clone(), &binding, &request_id, kind, payload, send)
+            }
+            Op::ReceiptQuery {
+                binding,
+                request_ids,
+            } => self.receipt_query(att, re.clone(), &binding, &request_ids),
+            // Host-to-client ops are not requests.
+            _ => Err(ErrorCode::UnsupportedVersion),
+        });
         if let Err(code) = result {
             self.refuse(att, re, code);
         }

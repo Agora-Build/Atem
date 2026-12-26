@@ -2,8 +2,7 @@
 //! (§5 reply-correlation rules 1–5), the session registry client (§4),
 //! which also keeps the pending approvals (r7) of the processes it holds,
 //! and the chat client (§B, §C). The channel's welcome (r9, R9.8) is
-//! `connect`'s; r8's own revision admission is retired with r8 admission
-//! (session-v1 "No r8 admission").
+//! `connect`'s.
 //!
 //! They are pure: the caller passes a monotonic `now_ms` with every event and
 //! performs any I/O they ask for (`RegistryClient::take_list_request`).
@@ -986,7 +985,6 @@ mod tests {
         let err = Op::Error {
             code: ErrorCode::StaleLease,
             detail: None,
-            revision: None,
             controller: None,
         };
         assert_eq!(

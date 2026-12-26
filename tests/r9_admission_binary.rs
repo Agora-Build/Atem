@@ -17,24 +17,8 @@ use support::r9::{Out, Router, client_ms, write_pin};
 use support::r9log::{self, MAC, TestLog, auth, secret};
 use support::{Sandbox, within};
 
-/// The longest a "wait until" helper waits. A passing run never gets near it;
-/// a slow runner (the Intel macOS CI one takes ~340 s for ~45 s of tests) needs
-/// the slack, and a hung test still ends.
-const WAIT: Duration = Duration::from_secs(60);
 const ACCOUNT: &str = "acct-r9";
 const HOST: &str = "host-r9";
-
-fn session_reply(router: &mut Router<'_>) -> Value {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let value = router
-            .other_within(deadline.saturating_duration_since(Instant::now()))
-            .expect("the runtime sent no session reply");
-        if value["type"] == "session" {
-            return value;
-        }
-    }
-}
 
 struct Rig {
     sandbox: Sandbox,
@@ -172,8 +156,8 @@ fn signed(value: &Value) -> atem_client::SignedObject {
 /// A phone, a bot and a browser share the runtime's one link, each on its
 /// own channel and attachment; the router closing one channel leaves the
 /// others; a removal carried by the phone fences the bot's live channel;
-/// out-of-scope, expired and tampered principals are refused; the link's
-/// r8 hello is refused once a device list exists.
+/// out-of-scope, expired and tampered principals are refused; a session
+/// message on the link itself gets no answer.
 #[test]
 fn clients_share_the_link_and_are_fenced_one_by_one() {
     let wall = r9log::host_now().wall_ms;
@@ -242,9 +226,7 @@ fn clients_share_the_link_and_are_fenced_one_by_one() {
     assert!(router.list("bot", &mut bt).contains(&sid));
 
     // A second session `hello` inside an open channel is no request
-    // (R9.8): `invalid_request`, and the channel keeps serving. This is
-    // what replaces r8's second-`hello` replacement, which neither runner
-    // runs any more.
+    // (R9.8): `invalid_request`, and the channel keeps serving.
     for (n, revision) in [8, 9].into_iter().enumerate() {
         let hello = json!({"type": "session", "data": {"v": 1, "op": "hello",
             "id": format!("aaaaaaaa-0000-4000-8000-0000000000c{n}"), "revision": revision}});
@@ -263,15 +245,17 @@ fn clients_share_the_link_and_are_fenced_one_by_one() {
         assert!(router.list("ph", &mut ph).contains(&sid));
     }
 
-    // The link itself can't come in through r8 any more.
+    // The link itself carries no session: a session message on it gets no
+    // answer (the channel's `list` after it does).
     router.send_raw(
-        json!({"type": "session", "data": {"v": 1, "op": "hello",
-            "id": "aaaaaaaa-0000-4000-8000-0000000000a1", "revision": 8}})
+        json!({"type": "session", "data": {"v": 1, "op": "list",
+            "id": "aaaaaaaa-0000-4000-8000-0000000000a1"}})
         .to_string(),
     );
-    let refused = session_reply(&mut router);
-    assert_eq!(refused["data"]["code"], "unsupported_version", "{refused}");
-    assert_eq!(refused["data"]["revision"], 9);
+    assert!(router.list("ph", &mut ph).contains(&sid));
+    while let Some(v) = router.other_within(Duration::from_millis(1)) {
+        assert_ne!(v["type"], "session", "{v}");
+    }
 
     // A scoped service sees nothing outside its scope; a session that
     // doesn't exist and one out of scope are both unknown_session.
@@ -617,16 +601,12 @@ fn a_pending_recovery_shows_in_the_welcome_and_atem_status() {
 }
 
 /// A device list pinned while the runtime runs is picked up: before it,
-/// r9 is refused (`stale_target`: nothing pinned) and the link's r8 hello
-/// too, naming the missing pin (every host refuses r8; runtime.log said so
-/// at the start); after it (and the link's reconnect: the local link a
-/// paired host no longer keeps, the owner's decision of 2026-12-20), the
-/// phone is admitted and the link's r8 hello
-/// refused naming the list; a re-pin ends the channel and the link.
+/// r9 is refused (`stale_target`: nothing pinned; runtime.log said so at
+/// the start); after it (and the link's reconnect: the local link a paired
+/// host no longer keeps, the owner's decision of 2026-12-20), the phone is
+/// admitted; a re-pin ends the channel and the link.
 #[test]
 fn a_pin_while_the_runtime_runs_is_picked_up() {
-    const NO_PIN: &str =
-        "no device list pinned: Atem serves remote sessions only over r9 (run atem pair)";
     const NO_PIN_LINE: &str = "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair)";
     let mut rig = Rig::new(false, |_| {});
     rig.start();
@@ -638,15 +618,6 @@ fn a_pin_while_the_runtime_runs_is_picked_up() {
             .0,
         "stale_target"
     );
-    router.send_raw(
-        json!({"type": "session", "data": {"v": 1, "op": "hello",
-            "id": "aaaaaaaa-0000-4000-8000-0000000000b1", "revision": 8}})
-        .to_string(),
-    );
-    let refused = session_reply(&mut router);
-    assert_eq!(refused["data"]["code"], "unsupported_version", "{refused}");
-    assert_eq!(refused["data"]["revision"], 9, "{refused}");
-    assert_eq!(refused["data"]["detail"], NO_PIN, "{refused}");
     let log = rig.runtime_log();
     assert_eq!(log.matches(NO_PIN_LINE).count(), 1, "{log}");
     write_pin(&rig.sandbox.config(), &rig.log, HOST, 1, &rig.host_seed);
@@ -673,23 +644,6 @@ fn a_pin_while_the_runtime_runs_is_picked_up() {
         started.elapsed()
     );
     assert_eq!(ph.welcome().principal, "member:dev-phone");
-    router.send_raw(
-        json!({"type": "session", "data": {"v": 1, "op": "hello",
-            "id": "aaaaaaaa-0000-4000-8000-0000000000b2", "revision": 8}})
-        .to_string(),
-    );
-    let refused = loop {
-        let v = router.next_other();
-        if v["data"]["op"] == "error" {
-            break v;
-        }
-    };
-    assert_eq!(refused["data"]["code"], "unsupported_version", "{refused}");
-    assert_eq!(
-        refused["data"]["detail"],
-        "this host has a device list: connect with atem-session revision 9",
-        "{refused}"
-    );
     // A re-pin (another list, same host and generation) ends the live
     // channel: the router gets its close.
     let mut other = TestLog::genesis(ACCOUNT, &secret("another astation"));

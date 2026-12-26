@@ -40,7 +40,7 @@ const OLDER_RUNTIME_NOTE: &str = " (started by another atem build, and Atem's ru
 pub const NO_RUNTIME: &str = "no runtime running";
 
 /// The Authorization line of a host with no device list pinned (session-v1
-/// "No r8 admission").
+/// "Channels only").
 const NO_PIN_LINE: &str = "not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair)";
 /// The Authorization line of a host whose device list failed to open: the
 /// `Device list:` line says why. No missing pin: the runtime's refusal names

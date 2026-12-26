@@ -381,8 +381,6 @@ struct Rt {
     out: HashMap<String, VecDeque<Out>>,
     /// Envelopes Atem sent, in order (close envelopes for `expect_envelope`).
     envelopes: Vec<Value>,
-    /// Link messages that aren't envelopes or relay messages (r8 replies).
-    other: VecDeque<Value>,
     /// Relay messages (§R9.9) no `expect_relay` took yet.
     relay: VecDeque<Value>,
     sessions: Vec<Sess>,
@@ -619,8 +617,6 @@ impl Rt {
                     let mut value = value;
                     replace_strings(&mut value, &self.ids, false);
                     self.relay.push_back(value);
-                } else {
-                    self.other.push_back(value);
                 }
             }
             Event::Message(..) => {}
@@ -1177,7 +1173,6 @@ impl Runner {
                 authenticated: 0,
                 out: HashMap::new(),
                 envelopes: Vec::new(),
-                other: VecDeque::new(),
                 relay: VecDeque::new(),
                 sessions: Vec::new(),
                 ids: Vec::new(),
@@ -2212,8 +2207,6 @@ impl Runner {
             "expect_none",
             "expect_record",
             "expect_closed",
-            "expect_plain",
-            "plain_frame",
             "send_record",
             "replay",
             "advance_ms",
@@ -2380,36 +2373,6 @@ impl Runner {
                 self.pass();
             }
             "replay" => self.replay(step),
-            "plain_frame" => {
-                let json = step["json"].clone();
-                self.host().send_raw(json.to_string());
-                self.pass();
-            }
-            "expect_plain" => {
-                let want = step["match"].clone();
-                let deadline = Instant::now() + WAIT;
-                let host = self.host();
-                let found = loop {
-                    host.poll();
-                    let found = host.other.iter().position(|m| {
-                        want.as_object()
-                            .unwrap()
-                            .iter()
-                            .all(|(k, w)| get_path(&m["data"], k).as_ref() == Some(w))
-                    });
-                    if let Some(at) = found {
-                        break host.other.remove(at);
-                    }
-                    if Instant::now() > deadline {
-                        break None;
-                    }
-                    host.pump(Duration::from_millis(50));
-                };
-                let name = self.name.clone();
-                let other = self.host().other.clone();
-                assert!(found.is_some(), "{name}: expect_plain {want} in {other:?}");
-                self.pass();
-            }
             "advance_ms" => {
                 self.advance(step["advance_ms"].as_u64().unwrap(), false);
                 self.pass();

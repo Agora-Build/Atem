@@ -837,14 +837,13 @@ fn an_item_reads_as_it_was_built() {
         new(Kind::Task, Status::Delivered, Some(Reason::Expired), 1),
         Err("reason")
     );
+    // The target's reason, outside this build's table, is shown as it came.
+    let unknown = Reason::Unknown { text: s("queued") };
     assert_eq!(
-        new(
-            Kind::Task,
-            Status::Delivered,
-            Some(Reason::Unknown { text: s("queued") }),
-            1
-        ),
-        Err("reason")
+        new(Kind::Task, Status::Delivered, Some(unknown.clone()), 1)
+            .unwrap()
+            .reason(),
+        Some(&unknown)
     );
     assert_eq!(
         new(

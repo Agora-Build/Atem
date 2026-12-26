@@ -4,7 +4,7 @@
   "kind": "scenario",
   "side": "host",
   "log": "r9-vectors-membership-log",
-  "note": "R9.8: hello must carry revision 9 and travel inside atem-ch1; r8's link admission is gone.",
+  "note": "R9.8: hello must carry revision 9, inside atem-ch1.",
   "setup": {
     "host": {
       "account_id": "acct-test-1",
@@ -52,30 +52,6 @@
         "op": "error",
         "code": "unsupported_version",
         "revision": 9
-      }
-    },
-    {
-      "assert": {
-        "attachments": 0
-      }
-    },
-    {
-      "plain_frame": "phone",
-      "json": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "op": "hello",
-          "id": "aaaaaaaa-0000-4000-8000-000000000009",
-          "revision": 9
-        }
-      }
-    },
-    {
-      "expect_plain": "phone",
-      "match": {
-        "op": "error",
-        "code": "unsupported_version"
       }
     },
     {

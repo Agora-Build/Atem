@@ -211,28 +211,27 @@ impl Peer {
         }
     }
 
-    /// A session-v1 request; its id.
-    fn request(&self, op: &str, fields: Value) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut data = json!({"v": 1, "op": op, "id": id});
-        for (k, v) in fields.as_object().unwrap() {
-            data[k] = v.clone();
-        }
-        self.send_json(json!({"type": "session", "data": data}));
-        id
+    /// The runtime serves this link and handled everything sent on it so
+    /// far: a frame for a channel it doesn't hold is closed
+    /// `unknown_channel` (session-v1 §R9.7a).
+    async fn served(&mut self) {
+        let handle = format!("ghost-{}", uuid::Uuid::new_v4());
+        self.send_json(channel_frame(&handle));
+        let at = self.wait_from(0, |v| v["channel"] == handle.as_str()).await;
+        assert_eq!(self.seen[at]["reason"], "unknown_channel");
     }
+}
 
-    async fn reply(&mut self, id: &str) -> Value {
-        let at = self
-            .wait_from(0, |v| v["type"] == "session" && v["data"]["re"] == id)
-            .await;
-        self.seen[at]["data"].clone()
-    }
+/// A channel envelope for `handle` (session-v1 §R9.7a) with an empty frame.
+fn channel_frame(handle: &str) -> Value {
+    json!({"type": "channel", "event": "frame", "channel": handle, "frame": {}})
+}
 
-    /// session-v1 hello; the welcome (or the error).
-    async fn hello(&mut self) -> Value {
-        let id = self.request("hello", json!({"revision": 8}));
-        self.reply(&id).await
+/// A message no operation takes.
+fn noise(n: usize) -> AstationMessage {
+    AstationMessage::StatusUpdate {
+        status: format!("noise-{n}"),
+        data: Default::default(),
     }
 }
 
@@ -959,15 +958,6 @@ fn verifying_a_pairing_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
         let mut frontend = rt.client().await;
         let session = rt.attached_session(&mut frontend).await;
-        // No list yet: the link's r8 hello is refused, naming the missing pin.
-        let refused = peer.hello().await;
-        assert_eq!(refused["code"], "unsupported_version", "{refused}");
-        assert_eq!(
-            refused["detail"],
-            crate::runtime::host_bridge::R8_REFUSED_NO_PIN,
-            "{refused}"
-        );
-
         let (mut op, question, certificate, verifier) =
             verify_until_the_question(&rt, &mut peer, "acct-op").await;
         op.answer(question, AnswerValue::Yes).await;
@@ -990,17 +980,13 @@ fn verifying_a_pairing_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         );
 
         // The same link (never reconnected) carries r9 now: the device
-        // list pinned while the runtime ran is picked up, an r8 hello is
-        // refused (no compatibility) and the Mac, the list's genesis member,
-        // is admitted through the channel envelope on that link.
+        // list pinned while the runtime ran is picked up and the Mac, the
+        // list's genesis member, is admitted through the channel envelope on
+        // that link.
         assert!(
             !peer.drain(Duration::from_millis(200)).await,
             "the link closed"
         );
-        let refused = peer.hello().await;
-        assert_eq!(refused["op"], "error", "{refused}");
-        assert_eq!(refused["code"], "unsupported_version");
-        assert_eq!(refused["revision"], 9);
         let mac = atem_client::connect::Identity::native(
             MAC,
             crate::session_protocol::membership::r9log::auth(MAC),
@@ -1176,9 +1162,7 @@ fn a_certificate_then_a_1013_close_verifies(ahead: usize) {
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         for n in 0..ahead {
-            peer.send(&AstationMessage::Heartbeat {
-                timestamp: n.to_string(),
-            });
+            peer.send(&noise(n));
         }
         peer.send(&certificate);
         peer.close_again();
@@ -1220,9 +1204,7 @@ fn the_pump_routes_a_certificate_queued_behind_a_backlog() {
         let (mut app, peer) = linked_app(&profile, relay()).await;
         let mut op = op_on_link(&mut app);
         for n in 0..40 {
-            peer.send(&AstationMessage::Heartbeat {
-                timestamp: n.to_string(),
-            });
+            peer.send(&noise(n));
         }
         let signer = FakeAstation::new();
         peer.send(&AstationMessage::DeviceVerified {
@@ -1488,9 +1470,8 @@ fn a_reply_without_an_operation_is_dropped() {
             held: None,
             unlock_id: None,
         });
-        // Handled in order: once the hello after them is answered, they were.
         let mut peer = peer;
-        peer.hello().await;
+        peer.served().await;
         assert!(!rt.keys().trust.exists(), "nothing was applied");
         rt.shutdown().await;
     });
@@ -2733,17 +2714,12 @@ fn routing_is_by_operation_and_link() {
         txs: vec![tx],
     });
     assert!(app.route_to_op(verify_abort()).is_none());
-    assert!(
-        app.route_to_op(AstationMessage::Heartbeat {
-            timestamp: "1".into()
-        })
-        .is_some()
-    );
+    assert!(app.route_to_op(noise(1)).is_some());
     assert!(matches!(
         rx.try_recv(),
         Ok(AstationMessage::VerifyAbort { .. })
     ));
-    assert!(rx.try_recv().is_err(), "the heartbeat went on");
+    assert!(rx.try_recv().is_err(), "the other message went on");
     // Another link's replies never reach it.
     app.astation_link_gen = 5;
     assert!(app.route_to_op(verify_abort()).is_none());
@@ -3499,18 +3475,18 @@ fn a_lagging_list_never_blanks_a_newer_kids_vault() {
     });
 }
 
-/// `credentialSync` is retired (owner decision 2026-12-12, #234 item 3):
-/// one Astation still sent is an unknown message on the link, with no
-/// effect (nothing saved, in the link's profile or any other) and no
-/// answer.
+/// Messages of types nothing reads (a `credentialSync`, the link's key
+/// messages before K rotation v2) have no effect (nothing saved, in the
+/// link's profile or any other) and no answer.
 #[test]
-fn an_incoming_credential_sync_has_no_effect() {
+fn a_message_of_an_unknown_type_has_no_effect() {
     local(async {
         let elsewhere = crate::config::AtemConfig::config_dir();
         let dir = short_dir();
         let profile = dir.path().join("profile");
         paired(&profile);
         let (mut app, mut peer) = linked_app(&profile, relay()).await;
+        app.hosted = Some(Default::default());
         let before = crate::status::tests::snapshot(&profile);
         peer.send_json(json!({"type": "credentialSync", "data": {
             "access_token": "synced",
@@ -3520,74 +3496,33 @@ fn an_incoming_credential_sync_has_no_effect() {
             "astation_id": ASTATION,
             "save_credentials": true,
         }}));
-        // A mark task after it, answered at once: once that answer comes,
-        // the credentialSync before it was read.
-        peer.send_json(json!({"type": "markTaskAssignment", "data": {"taskId": "t-1"}}));
+        peer.send_json(json!({"type": "encryptionMode", "data": {"account_state": {"statement": "AA==", "signature": "AA=="}}}));
+        peer.send_json(json!({"type": "keyGrant", "data": {"grant": null}}));
+        peer.send_json(json!({"type": "keyRequest", "data": {"public_key": "AA=="}}));
+        peer.send_json(json!({"type": "encryptionMigrationComplete", "data": {"mode": "on", "kid": "0123abcd"}}));
+        // A channel envelope after them, kept for the broker: once it is
+        // there, those before it were handled.
+        peer.send_json(channel_frame("ch-1"));
         tokio::time::timeout(WAIT, async {
-            while !peer.seen.iter().any(|m| m["type"] == "markTaskResult") {
+            while app.hosted.as_ref().unwrap().channels.is_empty() {
                 app.process_astation_messages().await;
-                peer.drain(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the mark task was answered");
+        .expect("the envelope was kept");
         assert!(app.astation_connected, "the link stays");
         assert_eq!(app.status_message, None);
         assert_eq!(crate::status::tests::snapshot(&profile), before);
         let elsewhere = crate::paths::ProfilePaths::in_dir(&elsewhere);
         assert!(!elsewhere.pairing.record.exists());
         assert!(!peer.drain(Duration::from_millis(200)).await);
-        // The mark task's answer only (besides the link's own Station
-        // route request): nothing for the credentialSync.
-        let answers: Vec<_> = peer
-            .seen
-            .iter()
-            .filter(|m| m["type"] != "stationRoute")
-            .collect();
-        assert_eq!(answers.len(), 1, "{:?}", peer.seen);
-        assert_eq!(answers[0]["type"], "markTaskResult");
-    });
-}
-
-/// K rotation v2 retired the link's key messages (review 2 of PR B, M6):
-/// an older Astation's `encryptionMode`, `keyGrant`, `keyRequest` and
-/// `encryptionMigrationComplete`, each sent twice, are dropped by the
-/// link's reader, unanswered and with no effect: nothing in the profile
-/// changes, the link stays, and only the mark task after them is answered.
-#[test]
-fn the_links_retired_key_messages_are_dropped_unanswered() {
-    local(async {
-        let dir = short_dir();
-        let profile = dir.path().join("profile");
-        paired(&profile);
-        let (mut app, mut peer) = linked_app(&profile, relay()).await;
-        let before = crate::status::tests::snapshot(&profile);
-        for _ in 0..2 {
-            peer.send_json(json!({"type": "encryptionMode", "data": {"account_state": {"statement": "AA==", "signature": "AA=="}}}));
-            peer.send_json(json!({"type": "keyGrant", "data": {"grant": null}}));
-            peer.send_json(json!({"type": "keyRequest", "data": {"public_key": "AA=="}}));
-            peer.send_json(json!({"type": "encryptionMigrationComplete", "data": {"mode": "on", "kid": "0123abcd"}}));
-        }
-        peer.send_json(json!({"type": "markTaskAssignment", "data": {"taskId": "t-1"}}));
-        tokio::time::timeout(WAIT, async {
-            while !peer.seen.iter().any(|m| m["type"] == "markTaskResult") {
-                app.process_astation_messages().await;
-                peer.drain(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the mark task was answered");
-        assert!(app.astation_connected, "the link stays");
-        assert_eq!(app.status_message, None);
-        assert_eq!(crate::status::tests::snapshot(&profile), before);
-        assert!(!peer.drain(Duration::from_millis(200)).await);
-        let answers: Vec<_> = peer
-            .seen
-            .iter()
-            .filter(|m| m["type"] != "stationRoute")
-            .collect();
-        assert_eq!(answers.len(), 1, "{:?}", peer.seen);
-        assert_eq!(answers[0]["type"], "markTaskResult");
+        // Nothing but the link's own Station route request.
+        assert!(
+            peer.seen.iter().all(|m| m["type"] == "stationRoute"),
+            "{:?}",
+            peer.seen
+        );
     });
 }
 
@@ -5239,17 +5174,12 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
             !notes.iter().any(|n| n.contains("to pin a device list")),
             "{notes:?}"
         );
-        // Pinned: the link stays, r8 is refused as on every host with a
-        // list, and the Mac is admitted through a channel on that link and
-        // sees the session in the host's new trust generation.
+        // Pinned: the link stays, and the Mac is admitted through a channel
+        // on it and sees the session in the host's new trust generation.
         assert!(
             !peer.drain(Duration::from_millis(300)).await,
             "the link stays"
         );
-        let refused = peer.hello().await;
-        assert_eq!(refused["op"], "error", "{refused}");
-        assert_eq!(refused["code"], "unsupported_version");
-        assert_eq!(refused["revision"], 9);
         let log = verifier.log.into_inner();
         let mut viewer = Viewer::open(&mut peer, &log, ATEM_ID, "mac-1").await;
         assert_eq!(viewer.attached.welcome().host_trust_gen, start + 1);

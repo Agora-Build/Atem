@@ -1,5 +1,5 @@
 {
- "name": "removed-ops-have-no-effect",
+ "name": "malformed-requests-have-no-effect",
  "setup": {
   "host": {
    "account_id": "account-a",
@@ -77,125 +77,6 @@
   {
    "send": "other",
    "json": {
-    "type": "terminal",
-    "data": {
-     "v": 1,
-     "op": "subscribe",
-     "terminal_id": "ses-aaaaaaaaaaaa",
-     "generation": "22222222-2222-4222-8222-222222222222",
-     "binding": {
-      "target": {
-       "account_id": "account-a",
-       "atem_device_id": "host-a",
-       "host_trust_gen": 1,
-       "session_id": "ses-aaaaaaaaaaaa",
-       "process_gen": "22222222-2222-4222-8222-222222222222"
-      },
-      "attachment_gen": "66666666-6666-4666-8666-666666666666"
-     }
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "attached"
-   },
-   "capture": {
-    "s2": "stream_id"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
-    "type": "agentInput",
-    "data": {
-     "agent_id": null,
-     "kind": "text",
-     "text": "rm -rf x"
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "error",
-    "code": "unsupported_version"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
-    "type": "agentInput",
-    "data": {
-     "agent_id": "ses-aaaaaaaaaaaa",
-     "kind": "key",
-     "key": "enter"
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "error",
-    "code": "unsupported_version"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
-    "type": "agentPrompt",
-    "data": {
-     "agent_id": "ses-aaaaaaaaaaaa",
-     "session_id": null,
-     "text": "hi"
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "error",
-    "code": "unsupported_version"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
-    "type": "voiceCommand",
-    "data": {
-     "text": "run the tests",
-     "is_final": true
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "error",
-    "code": "unsupported_version"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
-    "type": "userCommand",
-    "data": {
-     "command": "ls",
-     "action": "cli_input"
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "error",
-    "code": "unsupported_version"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
     "type": "agentChat",
     "data": {
      "v": 1,
@@ -205,27 +86,6 @@
      "generation": "22222222-2222-4222-8222-222222222222",
      "requestId": "44444444-4444-4444-8444-444444444445",
      "text": "hi"
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "error",
-    "code": "unsupported_version"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
-    "type": "terminal",
-    "data": {
-     "v": 1,
-     "op": "control",
-     "terminal_id": "ses-aaaaaaaaaaaa",
-     "generation": "22222222-2222-4222-8222-222222222222",
-     "stream_id": "${s2}",
-     "take": true
     }
    }
   },
@@ -314,94 +174,6 @@
   {
    "send": "other",
    "json": {
-    "type": "agentInput",
-    "data": {
-     "agent_id": null,
-     "kind": "text",
-     "text": "rm -rf x"
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "error",
-    "code": "unsupported_version"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
-    "type": "agentInput",
-    "data": {
-     "agent_id": "ses-aaaaaaaaaaaa",
-     "kind": "key",
-     "key": "enter"
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "error",
-    "code": "unsupported_version"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
-    "type": "agentPrompt",
-    "data": {
-     "agent_id": "ses-aaaaaaaaaaaa",
-     "session_id": null,
-     "text": "hi"
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "error",
-    "code": "unsupported_version"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
-    "type": "voiceCommand",
-    "data": {
-     "text": "run the tests",
-     "is_final": true
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "error",
-    "code": "unsupported_version"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
-    "type": "userCommand",
-    "data": {
-     "command": "ls",
-     "action": "cli_input"
-    }
-   }
-  },
-  {
-   "expect": "other",
-   "match": {
-    "op": "error",
-    "code": "unsupported_version"
-   }
-  },
-  {
-   "send": "other",
-   "json": {
     "type": "agentChat",
     "data": {
      "v": 1,
@@ -433,5 +205,5 @@
    }
   }
  ],
- "note": "r6: no legacy paths. Old ops (agentInput, agentPrompt, voice, userCommand, unbound chat submit, terminal-v1 control) and provider-name terminal ids are refused with unsupported_version and no effect, whether or not a lease is held; only session-v1 acquire grants control; local input still works."
+ "note": "A chat submit without a binding and a terminal request for a provider-name id are refused with unsupported_version and have no effect, whether or not a lease is held; local input still works."
 }

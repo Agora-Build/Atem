@@ -645,10 +645,6 @@ Uploads belong to the uploading principal and key; only that sender's tasks can
 use them. The URL is text; the runtime fetches nothing. An upload grants no
 agent input.
 
-The old ID-only `markTaskAssignment` is answered with a failed
-`markTaskResult` asking to upgrade the Chisel/Astation sender. Atem no longer
-reads `.chisel/tasks/` files.
-
 ## 9. Durable records
 
 `<config>/runtime/host-work.sqlite` (0600, full-sync commits) holds launch

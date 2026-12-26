@@ -750,13 +750,9 @@ on the existing authenticated Astation connection.
 - Outgoing text and tool summaries pass Atem's credential detector
   (`src/memory/secrets.rs`); matches become `[redacted]`. Thinking, tool output
   and file contents are never sent.
-- Transport: on every host (r9, Atem v0.8.0; the only way since v0.9.0) chat-v1 runs
-  inside the end-to-end `atem-ch1` channel, so the relay can't read it. Since
-  v0.9.0 (#128) there is no r8 host: chat-v1 is served only inside
-  `atem-ch1` channels (see
-  [protocol/atem-session-v1.md](protocol/atem-session-v1.md), "No r8
-  admission"); before, an r8 host sent it over the TLS connection through the
-  relay, which could read chat content.
+- Transport: chat-v1 is served only inside end-to-end `atem-ch1` channels
+  ([protocol/atem-session-v1.md](protocol/atem-session-v1.md), "Channels
+  only"), so the relay can't read it.
 
 ## Failure handling
 

@@ -235,14 +235,10 @@ fn every_fixture_wire_message_decodes_and_round_trips() {
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let file = read_fixture(&name);
-        // r8 fixtures whose work isn't implemented use wire forms the
-        // decoder doesn't know yet.
+        // r9 fixtures (vectors and channel-level scenarios) have their own
+        // runners.
         let fixture_name = file["name"].as_str().unwrap_or_default();
-        let r8_waiting = fixture_name.starts_with("r8-")
-            && super::revision::r8_fixture_runnable(fixture_name).is_err();
-        // r9 fixtures are drafts of an unimplemented revision (vectors and
-        // channel-level scenarios), reported as not run by the runners.
-        if r8_waiting || super::revision::is_r9_fixture(fixture_name) {
+        if fixture_name.starts_with("r9-") {
             continue;
         }
         let steps = file["steps"].as_array().unwrap();
@@ -256,9 +252,8 @@ fn every_fixture_wire_message_decodes_and_round_trips() {
                     refused += 1;
                     match wire::decode(&serde_json::to_vec(&msg).unwrap()) {
                         Err(e) => assert_eq!(e.code, ErrorCode::UnsupportedVersion),
-                        // r8 refusals the host makes, not the decoder: a
-                        // `hello` without `revision: 8`, anything before
-                        // its `welcome`, `open.before` (§A).
+                        // r8 refusals the host makes, not the decoder:
+                        // `open.before` (§A).
                         Ok(_) if fixture_name.starts_with("r8-") => {
                             round_trip(&msg);
                         }
@@ -326,24 +321,6 @@ fn all_ops() -> Vec<Value> {
     let receipt = json!({"request_id":RE,"target":target(),"kind":"prompt","state":"completed",
                          "detail":"done","updated_at":1760500000000u64});
     vec![
-        session("hello", json!({"revision":8})),
-        session(
-            "hello",
-            json!({"revision":8,"resume":{"controller_session":RE}}),
-        ),
-        session(
-            "challenge",
-            json!({"re":RE,"nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
-        ),
-        session("resume_proof", json!({"re":RE,"proof":"c2ln"})),
-        session(
-            "welcome",
-            json!({"re":RE,"account_id":"account-a","atem_device_id":"host-a",
-            "host_trust_gen":1,"runtime_gen":PG,"controller_session":RE,"attachment_gen":AG,
-            "client_kind":"native","permissions":["view","control"],
-            "authorization_ms_left":86400000,"server_time":1760500000000u64,
-            "revision":8,"features":["approval.session_rules","chat.future-thing"]}),
-        ),
         session("list", json!({})),
         session(
             "sessions",
@@ -450,7 +427,7 @@ fn every_op_decodes_and_round_trips() {
 
 #[test]
 fn decoded_values_are_typed() {
-    let env = round_trip(&all_ops()[16]);
+    let env = round_trip(&all_ops()[11]);
     let Envelope::Session(m) = env else { panic!() };
     assert_eq!(m.id, ID);
     let Op::Submit {
@@ -481,7 +458,7 @@ fn terminal_requests_decode_typed() {
         f.request
     };
     assert_eq!(
-        request(&ops[26]),
+        request(&ops[21]),
         Some(wire::TerminalRequest::Input {
             terminal_id: "ses-aaaaaaaaaaaa".into(),
             generation: PG.into(),
@@ -491,7 +468,7 @@ fn terminal_requests_decode_typed() {
         })
     );
     assert!(matches!(
-        request(&ops[27]),
+        request(&ops[22]),
         Some(wire::TerminalRequest::Resize {
             rows: 40,
             cols: 120,
@@ -499,7 +476,7 @@ fn terminal_requests_decode_typed() {
         })
     ));
     // Chat and host messages have no terminal request.
-    assert_eq!(request(&ops[30]), None);
+    assert_eq!(request(&ops[25]), None);
     let exited = json!({"type":"terminal","data":{"v":1,"op":"exited","terminal_id":"ses-aaaaaaaaaaaa",
         "generation":PG,"status":"0"}});
     assert_eq!(request(&exited), None);
@@ -558,7 +535,7 @@ fn with(mut msg: Value, path: &str, value: Option<Value>) -> Value {
 }
 
 fn submit() -> Value {
-    all_ops()[16].clone()
+    all_ops()[11].clone()
 }
 
 #[test]
@@ -861,7 +838,7 @@ fn descriptors_need_every_field() {
         json!({"runtime_gen":PG,"runtime_epoch":7,"seq":2,"descriptor":d}),
     ));
     // lease_changed.controller is required too (null when nobody holds it).
-    let lc = all_ops()[14].clone();
+    let lc = all_ops()[9].clone();
     rejects(&with(lc.clone(), "controller", None));
     rejects(&with(lc, "reason", Some(json!("bored"))));
 }
@@ -869,107 +846,73 @@ fn descriptors_need_every_field() {
 #[test]
 fn lease_epoch_presence_follows_mutation_rules() {
     let ops = all_ops();
-    rejects(&with(ops[9].clone(), "binding.lease_epoch", Some(json!(1)))); // acquire
-    rejects(&with(ops[10].clone(), "binding.lease_epoch", None)); // renew
-    rejects(&with(ops[11].clone(), "binding.lease_epoch", None)); // release
-    rejects(&with(ops[12].clone(), "binding.lease_epoch", None)); // lease
-    rejects(&with(ops[16].clone(), "binding.lease_epoch", None)); // submit
+    rejects(&with(ops[4].clone(), "binding.lease_epoch", Some(json!(1)))); // acquire
+    rejects(&with(ops[5].clone(), "binding.lease_epoch", None)); // renew
+    rejects(&with(ops[6].clone(), "binding.lease_epoch", None)); // release
+    rejects(&with(ops[7].clone(), "binding.lease_epoch", None)); // lease
+    rejects(&with(ops[11].clone(), "binding.lease_epoch", None)); // submit
     rejects(&with(
-        ops[21].clone(),
+        ops[16].clone(),
         "binding.lease_epoch",
         Some(json!(1)),
     )); // receipt_query
-    rejects(&with(ops[9].clone(), "takeover", None));
+    rejects(&with(ops[4].clone(), "takeover", None));
     // terminal-v1 / chat-v1 bound forms
     rejects(&with(
-        ops[25].clone(),
+        ops[20].clone(),
         "binding.lease_epoch",
         Some(json!(1)),
     )); // subscribe
-    rejects(&with(ops[26].clone(), "binding.lease_epoch", None)); // input
-    rejects(&with(ops[27].clone(), "binding.lease_epoch", None)); // resize
-    rejects(&with(ops[28].clone(), "binding.lease_epoch", None)); // stop
+    rejects(&with(ops[21].clone(), "binding.lease_epoch", None)); // input
+    rejects(&with(ops[22].clone(), "binding.lease_epoch", None)); // resize
+    rejects(&with(ops[23].clone(), "binding.lease_epoch", None)); // stop
     rejects(&with(
-        ops[29].clone(),
+        ops[24].clone(),
         "binding.lease_epoch",
         Some(json!(1)),
     )); // chat open
-    rejects(&with(ops[30].clone(), "binding.lease_epoch", None)); // chat submit
+    rejects(&with(ops[25].clone(), "binding.lease_epoch", None)); // chat submit
     rejects(&with(
-        ops[26].clone(),
+        ops[21].clone(),
         "binding.target.session_id",
         Some(json!("claude")),
     ));
-    rejects(&with(ops[26].clone(), "binding", Some(json!("x"))));
+    rejects(&with(ops[21].clone(), "binding", Some(json!("x"))));
     // A bound op still needs its own fields, in their v1 shapes.
-    rejects(&with(ops[26].clone(), "terminal_id", None));
-    rejects(&with(ops[30].clone(), "generation", None));
-    rejects(&with(ops[26].clone(), "sequence", Some(json!(-1))));
-    rejects(&with(ops[26].clone(), "bytes", Some(json!("not base64!"))));
-    rejects(&with(ops[30].clone(), "requestId", Some(json!("r1"))));
-    rejects(&with(ops[29].clone(), "agentId", Some(json!("claude"))));
-    // Provider-name terminal ids are gone (an invalid representation, not a
-    // removed op).
-    let claude = with(ops[25].clone(), "terminal_id", Some(json!("claude")));
-    assert_eq!(rejects(&claude).removed, None);
+    rejects(&with(ops[21].clone(), "terminal_id", None));
+    rejects(&with(ops[25].clone(), "generation", None));
+    rejects(&with(ops[21].clone(), "sequence", Some(json!(-1))));
+    rejects(&with(ops[21].clone(), "bytes", Some(json!("not base64!"))));
+    rejects(&with(ops[25].clone(), "requestId", Some(json!("r1"))));
+    rejects(&with(ops[24].clone(), "agentId", Some(json!("claude"))));
+    // A terminal id is a session id, never a provider's name.
+    rejects(&with(ops[20].clone(), "terminal_id", Some(json!("claude"))));
     // Other families never carry a binding.
     rejects(&json!({"type":"heartbeat","data":{"ts":1,"binding":binding(None)}}));
     rejects(&json!({"type":"terminal","data":{"v":1,"op":"warp"}}));
     rejects(&json!({"type":"terminal","data":{"v":1,"op":"frame","binding":binding(None)}}));
 }
 
-/// r6 §0: removed forms fail with `removed` set (answered `unsupported_version`).
+/// §2: a terminal-v1 or chat-v1 request without its binding, and an op or a
+/// family's op nobody defines, don't decode.
 #[test]
-fn removed_ops_decode_as_removed() {
+fn unbound_requests_and_unknown_ops_dont_decode() {
     let ops = all_ops();
-    let removed = |msg: &Value| {
-        let e = rejects(msg);
-        assert_eq!(e.code, ErrorCode::UnsupportedVersion);
-        let r = e
-            .removed
-            .unwrap_or_else(|| panic!("not marked removed: {msg}"));
-        (r.family, r.op)
-    };
-    for family in wire::REMOVED_FAMILIES {
-        let msg = json!({"type": family, "data": {"agent_id": null, "kind": "text", "text": "x"}});
-        assert_eq!(removed(&msg), (family.to_string(), None));
-        assert_eq!(
-            removed(&json!({"type": family})),
-            (family.to_string(), None)
-        );
-    }
-    let t = |op: &str| ("terminal".to_string(), Some(op.to_string()));
-    let control = json!({"type":"terminal","data":{"v":1,"op":"control","terminal_id":"ses-aaaaaaaaaaaa",
-        "generation":PG,"stream_id":"s1","take":true}});
-    assert_eq!(removed(&control), t("control"));
-    let controller = json!({"type":"terminal","data":{"v":1,"op":"controller","terminal_id":"ses-aaaaaaaaaaaa",
-        "generation":PG,"stream_id":"s1","lease_id":null}});
-    assert_eq!(removed(&controller), t("controller"));
-    // session-v1 `list` is the only registry.
-    let list = json!({"type":"terminal","data":{"v":1,"op":"list"}});
-    assert_eq!(removed(&list), t("list"));
-    let sessions = json!({"type":"terminal","data":{"v":1,"op":"sessions","sessions":[]}});
-    assert_eq!(removed(&sessions), t("sessions"));
-    // terminal-v1 requests without their binding, or with a lease_id.
     for (i, op) in [
-        (25, "subscribe"),
-        (26, "input"),
-        (27, "resize"),
-        (28, "stop"),
+        (20, "subscribe"),
+        (21, "input"),
+        (22, "resize"),
+        (23, "stop"),
+        (24, "open"),
+        (25, "submit"),
     ] {
-        assert_eq!(removed(&with(ops[i].clone(), "binding", None)), t(op));
+        assert_eq!(ops[i]["data"]["op"], op);
+        rejects(&with(ops[i].clone(), "binding", None));
     }
-    assert_eq!(
-        removed(&with(ops[26].clone(), "lease_id", Some(json!("l")))),
-        t("input")
-    );
-    // chat-v1 requests without their binding.
-    let c = |op: &str| ("agentChat".to_string(), Some(op.to_string()));
-    assert_eq!(removed(&with(ops[29].clone(), "binding", None)), c("open"));
-    assert_eq!(
-        removed(&with(ops[30].clone(), "binding", None)),
-        c("submit")
-    );
+    for family in ["session", "terminal", "agentChat"] {
+        let msg = json!({"type": family, "data": {"v": 1, "op": "warp", "id": ID}});
+        assert_eq!(rejects(&msg).code, ErrorCode::UnsupportedVersion);
+    }
 }
 
 #[test]
@@ -992,55 +935,17 @@ fn binding_validator() {
 #[test]
 fn enums_and_codes() {
     rejects(&session("error", json!({"code":"teapot"})));
-    rejects(&with(
-        all_ops()[4].clone(),
-        "client_kind",
-        Some(json!("web")),
-    ));
-    rejects(&with(
-        all_ops()[4].clone(),
-        "permissions",
-        Some(json!(["view", "root"])),
-    ));
-    // r8 welcome: features are opaque names, bounded.
-    rejects(&with(
-        all_ops()[4].clone(),
-        "features",
-        Some(json!(["bad name"])),
-    ));
-    rejects(&with(
-        all_ops()[4].clone(),
-        "features",
-        Some(json!(vec!["f"; 65])),
-    ));
-    rejects(&with(all_ops()[4].clone(), "revision", Some(json!("8"))));
-    rejects(&session(
-        "error",
-        json!({"code":"invalid_request","revision":-1}),
-    ));
     assert!(
         wire::decode(
             &serde_json::to_vec(&session("error", json!({"code":"invalid_request"}))).unwrap()
         )
         .is_ok()
     );
-    rejects(&with(all_ops()[20].clone(), "state", Some(json!("done"))));
+    rejects(&with(all_ops()[15].clone(), "state", Some(json!("done"))));
     rejects(&with(
-        all_ops()[20].clone(),
+        all_ops()[15].clone(),
         "detail",
         Some(json!("d".repeat(513))),
-    ));
-    rejects(&with(all_ops()[2].clone(), "nonce", Some(json!("short"))));
-    rejects(&with(
-        all_ops()[2].clone(),
-        "nonce",
-        Some(json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+")),
-    ));
-    rejects(&with(all_ops()[3].clone(), "proof", Some(json!(""))));
-    rejects(&with(
-        all_ops()[1].clone(),
-        "resume.controller_session",
-        Some(json!("x")),
     ));
     assert_eq!(
         serde_json::to_value(ErrorCode::RequestIdReused).unwrap(),

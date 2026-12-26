@@ -119,7 +119,10 @@ impl AstationLink for CustodianLink {
             run();
         }
         // Unrelated traffic arrives before every answer, as on the socket.
-        self.inbox.push_back(AstationMessage::SystemStatusRequest);
+        self.inbox.push_back(AstationMessage::StatusUpdate {
+            status: "noise".into(),
+            data: Default::default(),
+        });
         let answer = |custodian: &FakeCustodian| custodian.answer(&request).message();
         match self.script.pop_front().unwrap_or(Script::Answer) {
             Script::Answer => self.inbox.push_back(answer(&self.custodian)),

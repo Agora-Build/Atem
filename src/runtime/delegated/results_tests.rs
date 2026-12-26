@@ -393,6 +393,30 @@ fn the_receipt_with_the_highest_n_is_the_items_status() {
     });
 }
 
+/// designs/messages-and-tasks.md §6: a reason this host doesn't know, from a
+/// target of a newer build, is shown as it came: in the item's status and in
+/// what `work_query` answers.
+#[test]
+fn a_reason_this_host_doesnt_know_is_answered_as_it_came() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = sp_host(&mut rig, root, &os);
+        let phone = host.s.phone.clone();
+        let id = rb_send(&mut rig);
+        let text = format!(
+            r#"{{"at":{},"id":"{id}","kind":"receipt","n":1,"reason":"queued behind a backup","status":"delivered"}}"#,
+            host_now().wall_ms
+        );
+        let receipt = Receipt::parse(text.as_bytes()).unwrap();
+        rb_receive(&mut rig, &mut host, &[receipt]);
+        let state = "delivered (queued behind a backup)";
+        assert_eq!(sent_state(&rig, &id), state);
+        let answer = ask(&mut rig, &phone, Q::Query(&id)).unwrap();
+        assert_eq!(item_state(&answer).to_string(), state);
+    });
+}
+
 /// An item Paused with its turn over isn't ended by its expiry: a receipt
 /// that comes days later still counts (its cancel's, here). One of an item
 /// that finished days ago is dropped.

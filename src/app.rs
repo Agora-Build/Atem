@@ -35,10 +35,6 @@ pub const PAIRING_UNREADABLE: &str = "the pairing record can't be read; not conn
 /// device list (Astation PR #81).
 pub const REPROOF_CLOSE: u16 = 1013;
 
-/// Legacy ID-only notifications cannot authenticate a task sender or transfer files.
-pub const MARK_UPGRADE_REQUIRED: &str =
-    "Chisel/mark requires work_enqueue with a mark payload and uploaded screenshot; upgrade the Astation/Chisel sender";
-
 #[derive(Debug, Clone)]
 pub enum AppMode {
     MainMenu,
@@ -110,9 +106,8 @@ pub struct App {
     pub r9_channel_gen: u64,
     /// Reconnect after the link drops (tests turn it off: they never reach a real Astation).
     pub astation_reconnect: bool,
-    /// Inside `atem runtime`: the broker's sessions and the session-family
-    /// messages for its session host (see `app/hosted.rs`). `None` in the TUI,
-    /// which refuses remote session, terminal and chat messages.
+    /// Inside `atem runtime`: the channel envelopes and relay messages for
+    /// the broker (see `app/hosted.rs`). `None` in the TUI.
     pub hosted: Option<hosted::Hosted>,
     /// The host route state the broker keeps current (§R9.7b): the relay
     /// link answers the relay's `host_challenge` from it.
@@ -815,7 +810,7 @@ impl App {
         }
         // §R9.7b: a link routed for r9 only serves channel envelopes (above)
         // and push relay messages; nothing of Astation's (operations,
-        // encryption, mark tasks, r8 session messages).
+        // encryption).
         if self.astation_routed && !self.astation_connected {
             match message {
                 AstationMessage::Relay(text, stamp) => self.relay_message(text, stamp),
@@ -842,50 +837,15 @@ impl App {
             return;
         };
         match message {
-            AstationMessage::ClaudeLaunchResponse {
-                success,
-                message,
-                timestamp: _,
-            } => {
-                if success {
-                    self.output_text = format!(
-                        "\u{2705} Claude Code launched from Astation: {}\n\nPress 'b' to go back to main menu",
-                        message
-                    );
-                } else {
-                    self.output_text = format!(
-                        "\u{274c} Failed to launch Claude Code from Astation: {}\n\nPress 'b' to go back to main menu",
-                        message
-                    );
-                }
-            }
             AstationMessage::StatusUpdate { status: _, data: _ } => {
                 // `auth_required` and auth replies were handled by
                 // `intercept_astation_reauth`; other status updates need nothing.
-            }
-            AstationMessage::MarkTaskAssignment { task_id, .. } => {
-                let _ = self.astation_client
-                    .send_mark_result(&task_id, false, MARK_UPGRADE_REQUIRED).await;
-            }
-            AstationMessage::SessionWire(text) => {
-                self.session_wire(text);
             }
             AstationMessage::Relay(text, stamp) => {
                 self.relay_message(text, stamp);
             }
             AstationMessage::RelayTooLarge(bytes) => {
                 self.relay_dropped(bytes);
-            }
-            AstationMessage::SessionOversize { id, family } => {
-                self.session_oversize(id, &family);
-            }
-            AstationMessage::RemovedOp { detail } => {
-                // r6 §0: refused, with no effect.
-                self.session_refusal(
-                    None,
-                    crate::session_protocol::wire::ErrorCode::UnsupportedVersion,
-                    Some(detail.as_str()),
-                );
             }
             _ => {
                 // Unknown/unhandled message type — ignore silently

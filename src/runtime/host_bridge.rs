@@ -6,11 +6,7 @@
 //! channels on the App's link (`R9Host`, one attachment per channel), plus
 //! the runtime's internal ones (`local`, `host-work`). The authenticated
 //! Astation link itself (direct or relay; the App holds one at a time)
-//! carries no session (session-v1 "No r8 admission"): every r8 `hello` on
-//! it is refused `unsupported_version`, `revision: 9`, naming why (a device
-//! list, or none pinned), and every other session-family message
-//! `unsupported_version`, each with one runtime.log line (`receive`). The
-//! link's verified pairing still names the host's identity
+//! carries no session (session-v1 "Channels only"). The link's verified pairing names the host's identity
 //! (`sync_identity`): the verified account (`data_account`), this device's
 //! id from its verification, and the host trust generation from
 //! `pairing/trust_gen`; a new identity (a pairing verified after the broker
@@ -40,9 +36,7 @@
 //! host (whoever holds the lease); the host's effects become `approval_request`
 //! for attachments with `control`, a chat-v1 card in the session's
 //! conversations, and, on a host with a device list, R9.9's sealed push
-//! hints (the clear `push_approval`/`push_resolved` of r8 hosts no longer
-//! go out: the link carries no session to send them on). The
-//! host's hand-off goes to the worker as `approval_decision`, a release as
+//! hints. The host's hand-off goes to the worker as `approval_decision`, a release as
 //! `release_approval`; the worker's `approval_closed`/`approval_applied`
 //! finish them (`not_delivered` → the hand-off failed with no effect). An
 //! adopted worker is told the approvals this broker knows (none), so it
@@ -68,13 +62,11 @@ use super::delegated::station::{
     Call as StationCall, Inbound as StationInbound, LinkKind, Station,
 };
 use super::delegated::sync::Clocks;
-use super::refusal_log::{self, RefusalLog, Request};
 use super::session_model;
 use super::session_project::{LocalProjects, Projects, SessionRepos};
 use super::worker_approvals::Event as ApprovalEvent;
 use super::worker_protocol::{Activity as WorkerActivity, ApplyOutcome, HeldRule, RuleGrant};
 use crate::app::App;
-use crate::app::hosted::refusal;
 use crate::chat::adapter::{ApprovalCard, ApprovalCardState};
 use crate::chat::history::{self, Conversations, HistoryCall, HistoryKey, Opening, is_card};
 use crate::chat::session::{Out, State as ChatState, Submitted as ChatSubmitted};
@@ -158,7 +150,7 @@ const RECORD_RETRY: Duration = Duration::from_secs(5);
 /// An r9 channel's terminal frames wait while this much is queued for it.
 const R9_FRAME_BACKLOG: usize = 512 * 1024;
 /// runtime.log's line for a paired host with no device list (session-v1
-/// "No r8 admission"): once at the runtime's start, and again when a pinned
+/// "Channels only"): once at the runtime's start, and again when a pinned
 /// list goes away while the host is still paired. An unpaired host says
 /// nothing: it has no remote session to explain, and `atem pair` comes
 /// first anyway.
@@ -592,7 +584,7 @@ pub struct HostBridge {
     dir: std::path::PathBuf,
     clock: Clock,
     /// The link generation whose identity was last considered
-    /// (`sync_identity`); its session-family messages are answered.
+    /// (`sync_identity`).
     considered: Option<u64>,
     last_advance: u64,
     /// The device list is read again in the next pass, whatever its
@@ -673,13 +665,9 @@ pub struct HostBridge {
     approvals: HashMap<String, OpenApproval>,
     /// Rule revocations sent to a worker: request id → (session, rule id).
     revokes: HashMap<String, (String, String)>,
-    /// runtime.log lines for the link's refused requests, rate-limited per
-    /// link.
-    refusal_log: RefusalLog,
-    /// The detail the link's r8 `hello` is refused with (`R8_REFUSED`, or
-    /// `R8_REFUSED_NO_PIN` with no device list; `receive`), as
-    /// `sync_r8_refusal` last set it.
-    r8_refusal: &'static str,
+    /// The host has a device list, open or one that failed to open, as
+    /// `sync_listed` last read it.
+    listed: bool,
     /// The r9 device list (§R9.3; `session_protocol::membership`), when this
     /// host has one.
     membership: Option<MembershipHost>,
@@ -946,11 +934,10 @@ impl HostBridge {
             // pending encryption key stamps its application first.
             m.set_commit_watch(host_work_bridge::commit_watch(&start_view));
         }
-        // The link's r8 `hello` is refused (session-v1 "No r8 admission"),
-        // naming a device list (even one that failed to open) or the missing
-        // pin; with none on a paired host, runtime.log says why once now.
-        let r8_refusal = r8_refusal_for(membership.is_some() || membership_error.is_some());
-        if r8_refusal == R8_REFUSED_NO_PIN && profile.is_some_and(paired) {
+        // A paired host with no device list serves no remote session:
+        // runtime.log says so once now.
+        let listed = membership.is_some() || membership_error.is_some();
+        if !listed && profile.is_some_and(paired) {
             say_no_list();
         }
         // §R9.5: the previous run's clean checkpoint names its epoch.
@@ -1103,8 +1090,7 @@ impl HostBridge {
             drive_go: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             approvals: HashMap::new(),
             revokes: HashMap::new(),
-            refusal_log: RefusalLog::default(),
-            r8_refusal,
+            listed,
             membership,
             membership_error,
             #[cfg(test)]
@@ -1179,8 +1165,8 @@ impl HostBridge {
     }
 
     /// The r9 device list: none (not paired for r9), open (Task 7 admits
-    /// through it), or failed to open (Task 7 refuses r9 admission; r8 is
-    /// unaffected, so `host_error` doesn't report it).
+    /// through it), or failed to open (Task 7 refuses r9 admission;
+    /// `host_error` doesn't report it).
     #[cfg(test)]
     pub fn device_list(&self) -> membership::DeviceList {
         use membership::DeviceList;
@@ -1286,7 +1272,7 @@ impl HostBridge {
             self.host_key = None;
             self.host_pub = None;
             self.restart_channels(cx);
-            self.sync_r8_refusal();
+            self.sync_listed();
         }
         let Some(membership) = self.membership.as_mut() else {
             return;
@@ -2023,7 +2009,7 @@ impl HostBridge {
                 && (!fetch_only || matches!(call, StationCall::Fetch(_)))
                 && call
                     .to_text()
-                    .is_some_and(|text| cx.client.try_send_wire(text, false).is_ok());
+                    .is_some_and(|text| cx.client.try_send_wire(text).is_ok());
             custody_put |= sent && matches!(call, StationCall::CustodyPut(_));
             if !sent {
                 match call {
@@ -2062,7 +2048,7 @@ impl HostBridge {
             let Some(text) = self.ack_text(&due) else {
                 continue;
             };
-            if linked && !fetch_only && cx.client.try_send_wire(text, false).is_ok() {
+            if linked && !fetch_only && cx.client.try_send_wire(text).is_ok() {
                 acked.push(due);
             }
         }
@@ -2082,9 +2068,8 @@ impl HostBridge {
 
     /// The device list changed on disk while the runtime runs (a pairing
     /// pinned one, `atem unpair` removed it, a re-pin replaced it): it is
-    /// opened again, the session host takes the pin's identity, an r8
-    /// `hello` is refused naming the list as it now is, and every channel
-    /// starts over.
+    /// opened again, the session host takes the pin's identity, and every
+    /// channel starts over.
     fn reopen_list_if_changed(&mut self, cx: &mut Cx) {
         let Some(pairing) = self.pairing.clone() else {
             return;
@@ -2226,22 +2211,18 @@ impl HostBridge {
         // The stamp stays the one read before opening: a pin still being
         // written (its key and applied head first, the list last) changes
         // it again, and the next pass opens the finished list.
-        self.sync_r8_refusal();
+        self.sync_listed();
     }
 
-    /// The link's r8 `hello` is refused (session-v1 "No r8 admission"),
-    /// naming the device list (open or failed) while one exists and the
-    /// missing pin otherwise; when a list goes away while the host is still
-    /// paired, runtime.log says why again.
-    fn sync_r8_refusal(&mut self) {
-        let refusal = r8_refusal_for(self.membership.is_some() || self.membership_error.is_some());
-        if refusal == self.r8_refusal {
-            return;
-        }
-        self.r8_refusal = refusal;
-        if refusal == R8_REFUSED_NO_PIN && self.profile.as_ref().is_some_and(paired) {
+    /// Reads whether the host has a device list; when it goes away while the
+    /// host is still paired, runtime.log says why remote sessions aren't
+    /// served.
+    fn sync_listed(&mut self) {
+        let listed = self.membership.is_some() || self.membership_error.is_some();
+        if self.listed && !listed && self.profile.as_ref().is_some_and(paired) {
             say_no_list();
         }
+        self.listed = listed;
     }
 
     /// An r9 channel is mid-admission (§R9.7b: the route reconnect waits).
@@ -2414,25 +2395,15 @@ impl HostBridge {
         // The services' r9 admission as the control state stands, before
         // any `hello` of this pass (ruling T35c).
         self.sync_services(&mut cx);
-        if !adopting
-            && app
-                .hosted
-                .as_ref()
-                .is_some_and(|h| !h.inbox.is_empty() || !h.channels.is_empty())
-        {
+        if !adopting && app.hosted.as_ref().is_some_and(|h| !h.channels.is_empty()) {
             // A pin made just now (by a pairing in this runtime) is seen by
-            // the very next request, never after it: the next channel finds
-            // the list, and an r8 hello's refusal names it.
+            // the very next channel, never after it.
             self.reopen_list_if_changed(&mut cx);
             // The control state a pin just made asks for, before any
             // service's `hello` under it.
             self.sync_services(&mut cx);
         }
         if !adopting && let Some(hosted) = app.hosted.as_mut() {
-            let inbox: Vec<(u64, String)> = hosted.inbox.drain(..).collect();
-            for (link_gen, text) in inbox {
-                self.receive(link_gen, &text, &mut cx);
-            }
             let channels: Vec<(u64, String)> = hosted.channels.drain(..).collect();
             hosted.channel_bytes = 0;
             let overflow = std::mem::take(&mut hosted.channel_overflow);
@@ -2471,7 +2442,6 @@ impl HostBridge {
         #[cfg(debug_assertions)]
         self.chat_paste_pass(&mut cx);
         self.worker_reports(&mut cx);
-        self.app_refusals(&mut app.hosted);
         let now = self.clock.now();
         let host = host_now();
         let host_moved = host.wall_ms >= self.last_host.0 + ADVANCE_EVERY
@@ -2542,7 +2512,7 @@ impl HostBridge {
         self.r9.flush(&mut |text| client.try_send_channel(text));
         if self.r9_link.is_some() {
             self.r9
-                .flush_relay(&mut |text| client.try_send_wire(text, false).is_ok());
+                .flush_relay(&mut |text| client.try_send_wire(text).is_ok());
         }
         self.r9.end_pass();
         // §R9.7b: the relay link answers challenges at this pass's state;
@@ -2722,7 +2692,7 @@ impl HostBridge {
     /// re-authentication over the open socket): its verified pairing names
     /// the host's identity (`adopt_identity`: a later trust generation,
     /// another account or device). The link itself gets no session
-    /// attachment (session-v1 "No r8 admission").
+    /// attachment.
     fn sync_identity(&mut self, want: Option<u64>, cx: &mut Cx) {
         if want == self.considered {
             return;
@@ -3083,67 +3053,6 @@ impl HostBridge {
     }
 
     // ── Messages ──
-
-    /// A session-family message on the Astation link (`App::session_wire`).
-    /// The link carries no session on any host (session-v1 "No r8
-    /// admission"): a `hello` (any revision, or one that doesn't decode) is
-    /// answered `unsupported_version` naming revision 9 and why (a device
-    /// list, or none pinned), anything else `unsupported_version` alone
-    /// (its `re` when it has an id). Each refusal is one runtime.log line
-    /// (rate-limited per link), never with the request's content. Messages
-    /// of a link generation that isn't the current one are dropped.
-    fn receive(&mut self, link_gen: u64, text: &str, cx: &mut Cx) {
-        use crate::session_protocol::wire::{ErrorCode, Op, SessionMessage};
-        if self.considered != Some(link_gen) {
-            return;
-        }
-        let decoded = wire::decode(text.as_bytes());
-        let (re, hello) = match &decoded {
-            Ok(Envelope::Session(m)) => (Some(m.id.clone()), matches!(m.op, Op::Hello { .. })),
-            Ok(Envelope::Family(_)) => (None, false),
-            Err(e) => (e.id.clone(), e.hello),
-        };
-        let reply = Envelope::Session(SessionMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            re,
-            op: Op::Error {
-                code: ErrorCode::UnsupportedVersion,
-                detail: hello.then(|| self.r8_refusal.to_string()),
-                revision: hello.then_some(atem_client::session::r9::REVISION),
-                controller: None,
-            },
-        });
-        let answer = String::from_utf8(wire::encode(&reply)).expect("wire JSON is UTF-8");
-        let _ = cx.client.try_send_wire(answer, false);
-        let reason = match &decoded {
-            Err(e) => refusal_log::decode_reason(e),
-            Ok(_) if !hello => "no session on the link".into(),
-            Ok(_) if self.r8_refusal == R8_REFUSED_NO_PIN => "no device list pinned".into(),
-            Ok(_) => "r9 channels only".into(),
-        };
-        let request = Request::of(&decoded, text);
-        let line = refusal_log::line(&request, "unsupported_version", Some(&reason));
-        self.log_refusal(link_gen, line);
-    }
-
-    /// Writes `line` unless the link's refusal lines are suppressed.
-    fn log_refusal(&mut self, link_gen: u64, line: String) {
-        let now = self.clock.now();
-        refusal_log::write(self.refusal_log.record(link_gen, now, line));
-    }
-
-    /// Refusals the App answered itself (oversize, a full inbox).
-    fn app_refusals(&mut self, hosted: &mut Option<crate::app::hosted::Hosted>) {
-        let refused = hosted
-            .as_mut()
-            .map(|h| std::mem::take(&mut h.refused))
-            .unwrap_or_default();
-        for (link_gen, line) in refused {
-            self.log_refusal(link_gen, line);
-        }
-        let now = self.clock.now();
-        refusal_log::write(self.refusal_log.flush(now));
-    }
 
     /// `message` to `attachment`: into its r9 channel (the only remote
     /// attachments there are); nothing leaves for an internal one.
@@ -5544,25 +5453,6 @@ impl HostBridge {
     }
 }
 
-/// The link's r8 `hello` on a host with a device list (r9 "No
-/// compatibility").
-pub(crate) const R8_REFUSED: &str =
-    "this host has a device list: connect with atem-session revision 9";
-/// The link's r8 `hello` on a host with no device list (session-v1 "No r8
-/// admission"): no remote client is served until one is pinned.
-pub(crate) const R8_REFUSED_NO_PIN: &str =
-    "no device list pinned: Atem serves remote sessions only over r9 (run atem pair)";
-
-/// Why the link's r8 `hello` is refused: this host has a device list
-/// (`listed`: open, or one that failed to open), or none is pinned.
-fn r8_refusal_for(listed: bool) -> &'static str {
-    if listed {
-        R8_REFUSED
-    } else {
-        R8_REFUSED_NO_PIN
-    }
-}
-
 /// Whether `src` is paired: a pairing with its current binding, which
 /// `atem pair` verifies (`NO_LIST_LINE` is written only then).
 fn paired(src: &crate::profile::Sources) -> bool {
@@ -6051,23 +5941,6 @@ pub(super) fn rule_revoked_line(sid: &str, rule_id: &str, ok: bool) -> String {
         format!("atem runtime: {sid}: session rule {rule_id} revoked")
     } else {
         format!("atem runtime: {sid}: session rule {rule_id} not revoked (no longer active)")
-    }
-}
-
-/// Without a session host (its journal could not be opened), session-family
-/// messages are refused as the TUI refuses them.
-pub fn refuse_all(app: &mut App) {
-    let Some(hosted) = app.hosted.as_mut() else {
-        return;
-    };
-    let inbox: Vec<(u64, String)> = hosted.inbox.drain(..).collect();
-    for (_, text) in inbox {
-        let re = match wire::decode(text.as_bytes()) {
-            Ok(Envelope::Session(m)) => Some(m.id),
-            Ok(Envelope::Family(_)) => None,
-            Err(e) => e.id,
-        };
-        let _ = app.astation_client.try_send_wire(refusal(re), false);
     }
 }
 

@@ -2240,7 +2240,6 @@ impl Server {
         match self.bridge.as_mut() {
             Some(bridge) => bridge.tick(&mut self.app, &mut self.sessions, self.adopting),
             None => {
-                super::host_bridge::refuse_all(&mut self.app);
                 // No session host: the agents ask in their own prompts.
                 for session in self.sessions.values_mut() {
                     session.release_untaken();
