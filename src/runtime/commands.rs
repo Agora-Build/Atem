@@ -182,11 +182,15 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
 async fn message_list(client: &mut RuntimeClient) -> Result<()> {
     let mut entries: std::collections::HashMap<(String, String), Entry> = Default::default();
     let mut after = 0;
-    let host_id = loop {
+    let (host_id, session) = loop {
         let request = ClientMsg::MessageList { after };
         client.send(&request).await?;
-        let (host_id, page) = reply(client, request.op(), |m| match m {
-            RuntimeMsg::MessageItems { host_id, page } => Some((host_id, page)),
+        let (host_id, session, page) = reply(client, request.op(), |m| match m {
+            RuntimeMsg::MessageItems {
+                host_id,
+                session,
+                page,
+            } => Some((host_id, session, page)),
             _ => None,
         })
         .await?;
@@ -198,7 +202,7 @@ async fn message_list(client: &mut RuntimeClient) -> Result<()> {
             entries.insert((entry.id().to_owned(), to), entry.clone());
         }
         if !page.more() {
-            break host_id;
+            break (host_id, session);
         }
         after = page.next();
     };
@@ -206,16 +210,19 @@ async fn message_list(client: &mut RuntimeClient) -> Result<()> {
     entries.sort_by_key(Entry::seq);
     for line in entries
         .iter()
-        .flat_map(|entry| entry_lines(entry, &host_id))
+        .flat_map(|entry| entry_lines(entry, &host_id, session.as_deref()))
     {
         println!("{line}");
     }
     Ok(())
 }
 
-/// What `atem message list` prints for `entry` of the host `me`'s list.
-fn entry_lines(entry: &Entry, me: &str) -> Vec<String> {
-    let sent = entry.from().sender == atem_client::host_principal::host_principal(me);
+/// What `atem message list` prints for `entry` of the host `me`'s list: inside
+/// a session (`caller`), whether that session sent it or received it.
+fn entry_lines(entry: &Entry, me: &str, caller: Option<&str>) -> Vec<String> {
+    let from = entry.from();
+    let sent = from.sender == atem_client::host_principal::host_principal(me)
+        && (caller.is_none() || from.session.as_deref() == caller);
     let (host_id, sessions) = match entry.to() {
         EntryTo::Host { host_id, sessions } => (Some(host_id.clone()), sessions.clone()),
         EntryTo::Astation => (None, vec![]),
@@ -566,7 +573,7 @@ mod tests {
             };
             let kind = Kind::Message;
             let entry = Entry::new(1, id, kind, None, from, to, status, reason, n, 1, 2);
-            entry_lines(&entry.unwrap(), "host-a")
+            entry_lines(&entry.unwrap(), "host-a", None)
         };
         let to = |host: &str, sessions: &[&str]| EntryTo::Host {
             host_id: host.into(),

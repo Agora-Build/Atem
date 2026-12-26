@@ -611,9 +611,11 @@ pub enum RuntimeMsg {
         id: String,
         left_out: Vec<String>,
     },
-    /// `message_list`'s answer; `host_id` is this host's.
+    /// `message_list`'s answer; `host_id` is this host's, `session` the asking
+    /// session, if one asked.
     MessageItems {
         host_id: String,
+        session: Option<String>,
         page: atem_client::session::items::Activity,
     },
     /// The item's one reply as recorded: `publishing`, `submitted`, or

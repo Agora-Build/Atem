@@ -1550,7 +1550,15 @@ impl Server {
                     .and_then(|b| b.collab_list(caller.as_ref(), after));
                 match result {
                     Ok((host_id, page)) => {
-                        self.send(id, &RuntimeMsg::MessageItems { host_id, page })
+                        let session = caller.map(|s| s.as_str().to_owned());
+                        self.send(
+                            id,
+                            &RuntimeMsg::MessageItems {
+                                host_id,
+                                session,
+                                page,
+                            },
+                        )
                     }
                     Err(e) => self.error(id, e.to_string(), "message_list"),
                 }

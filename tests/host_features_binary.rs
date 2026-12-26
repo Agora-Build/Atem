@@ -796,6 +796,7 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
             "host.work",
             "host.reply",
             "host.messages",
+            "host.activity",
             "host.attachments",
             "host.interrupt_rollback",
             "host.native_mail",
