@@ -451,11 +451,11 @@ fn a_comparison_that_failed_is_tried_again() {
         let db = root.join("profile/knowledge.db");
         let aside = root.join("profile/aside.db");
         std::fs::rename(&db, &aside).unwrap();
-        std::fs::create_dir(&db).unwrap();
+        std::fs::write(&db, "no database, for a while").unwrap();
         pass_until(&mut rig, "it fails", |rig| {
             rig.bridge.locks.compare_failed.is_some()
         });
-        std::fs::remove_dir(&db).unwrap();
+        // In one step: a comparison that finds no file there has nothing to do.
         std::fs::rename(&aside, &db).unwrap();
         pass_until(&mut rig, "the comparison", |rig| {
             rig.bridge.locks.compare_failed.is_none()
