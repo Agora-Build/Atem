@@ -1227,7 +1227,7 @@ part "Lock by hand, and the off switch"; the core's
 
 signed and put on the wire, `{"statement", "signature"}`, as a credential
 statement is (P-256 ECDSA over SHA-256 of its exact bytes by the signer's
-`auth_key`, 64-byte `r‖s` with low S). `counter` is 1 to 2^62; `locked` and
+`auth_key`, 64-byte `r‖s` with low S). `counter` is 1 to 2^53-1; `locked` and
 `auto` are one byte each, `0x00` or `0x01`; `signer` and `host_id` follow
 the id rule; `time` is the signing time in ms. Every refusal is
 `AtemError.Credential{code, detail}` with a credential statement's codes.
@@ -1237,7 +1237,7 @@ In JS `counter`, `time` (out), `heldCounter`, `highestSeen` and
 | call | what it does |
 |---|---|
 | `host_lock_parse(statement)` | the statement's fields, `HostLock{account, signer, host_id, counter, locked, auto, time}`, read strictly (`malformed` otherwise, with the reader's reason); nothing is verified |
-| `HostLockRequest(log, signer, host_id, locked, auto_unlock, time, previous, key_id)` (`auto_unlock` is the statement's `auto`, which a C header can't name; WASM keeps `auto`) | the next statement of `host_id` to sign, as an immutable handle (UniFFI Object, a WASM class), built against `log` at its head for `signer` (this app's `device_id`). `previous` is the host's newest statement **as the Station gave it**, a `CredSigned{statement, signature}` (JS: `{statement, signature}`, two `Uint8Array`s), or none (`nil`, `null`) when the host has none. The app passes the Station's bytes through and never verifies or parses them first: the builder checks them. The counter is one above `previous`', or 1. Refused, in this order, the first check that fails deciding: (1) a `host_id` outside the id rule, `malformed`; (2) a `previous` whose statement doesn't read, `malformed` with the reader's reason; (3) the signer's class: `list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`; then `previous` as a verifier refuses it, each `detail` beginning `the previous statement`: (4) its signer, when it isn't a current manager with a P-256 `auth_key`: absent from the log (`signer_unknown`), in the log with no `auth_key` recorded for it (`signer_not_manager`: a host, the recovery key, a recovery not in effect) or with one that isn't P-256 (`signer_not_p256`, a current manager's too); (5) its signature over its exact bytes under its signer's key, `bad_signature`; (6) its account, the log's, `mismatch`; (7) its host, `host_id`, `mismatch`; (8) its counter at 2^62, which no statement follows, `counter_refused` |
+| `HostLockRequest(log, signer, host_id, locked, auto_unlock, time, previous, key_id)` (`auto_unlock` is the statement's `auto`, which a C header can't name; WASM keeps `auto`) | the next statement of `host_id` to sign, as an immutable handle (UniFFI Object, a WASM class), built against `log` at its head for `signer` (this app's `device_id`). `previous` is the host's newest statement **as the Station gave it**, a `CredSigned{statement, signature}` (JS: `{statement, signature}`, two `Uint8Array`s), or none (`nil`, `null`) when the host has none. The app passes the Station's bytes through and never verifies or parses them first: the builder checks them. The counter is one above `previous`', or 1. Refused, in this order, the first check that fails deciding: (1) a `host_id` outside the id rule, `malformed`; (2) a `previous` whose statement doesn't read, `malformed` with the reader's reason; (3) the signer's class: `list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`; then `previous` as a verifier refuses it, each `detail` beginning `the previous statement`: (4) its signer, when it isn't a current manager with a P-256 `auth_key`: absent from the log (`signer_unknown`), in the log with no `auth_key` recorded for it (`signer_not_manager`: a host, the recovery key, a recovery not in effect) or with one that isn't P-256 (`signer_not_p256`, a current manager's too); (5) its signature over its exact bytes under its signer's key, `bad_signature`; (6) its account, the log's, `mismatch`; (7) its host, `host_id`, `mismatch`; (8) its counter at 2^53-1, which no statement follows, `counter_refused` |
 | `request.confirmation()` | **which confirmation the statement asks, decided by the core**: `Routine` (none) when no flag moves toward access, `Fresh` (the owner's fresh confirmation) when one does (`locked` set to clear, or `auto` clear to set), against: no `previous`, `locked` clear and `auto` set, so a first statement is always `Routine`; a `previous` signed by a current manager with a P-256 `auth_key` at the log's head, its flags (`locked` clear to set, `auto` set to clear, or both flags as they were is `Routine`); a `previous` signed by any other device the log recorded a P-256 `auth_key` for (removed, or without `manage`), which **can't be checked** (credentials.md, "Lock by hand, and the off switch"): its flags aren't trusted, and every statement is `Fresh` but the one with `locked` set and `auto` clear, which is `Routine`. The counter is one above `previous`' in each case |
 | `request.sign_request()` / `request.statement()` / `request.statement_bytes()` / `request.finish(signature)` | the `SignRequest` for `key_id`: purpose **`HostLockRoutine`** (`fresh_confirmation: false`) for a `Routine` statement, else **`HostLock`** (`fresh_confirmation: true`); `label` `atem-host-lock-v1`, `input` the statement itself, no `body_json`. The held statement's fields, for the confirmation; its bytes; the signature normalized to low S once it verifies under the signer's key over the held statement (`bad_signature` otherwise) |
 | `sign_host_lock(provider, request)` (Swift, Kotlin; JS `signHostLock(store, request)` with a `SoftwareKeyStore`, tests and tools only) | the provider asked `sign_request()` at once, then `finish`: the signature, or `signing_failed` when it declines (the owner cancelled) or fails, `bad_signature` when the key isn't the signer's in the log |
@@ -1507,8 +1507,8 @@ keeps it (a resolved hint dominates its request's opens in either order:
 open hint ends 15 minutes after it was signed; the request stays open on the
 host, for `send_cred_requests`, up to its 24 hours.
 
-**An unlock's `ask`** (`UnlockPendingInfo.ask`): `UnlockAsk{by, why?,
-machine?}`, `by` `Auto`, `Person` or `Session{session_id}`, `machine` a
+**An unlock's `ask`** (`UnlockPendingInfo.ask`): `UnlockAsk{by, machine?}`,
+`by` `Auto`, `Person` or `Session{session_id}`, `machine` a
 `MachineProof`: `SecureEnclave{sig}`, `Tpm2{sig}` (64-byte `r‖s`) or
 `Fingerprint{value}` (64 lowercase hex). An `unlock_pending` without `ask`
 doesn't read. It isn't signed: show it, and give it to
@@ -1583,7 +1583,7 @@ The host's functions are feature `host`, never in an app build:
 `test-vectors`): `cred_state_read`, `sign_cred_request_hint_with_ikm`.
 
 Tests: `credentials/cred-requests-v1.json` (48 access requests, 42
-`host.creds` and `unlock_pending` messages, 26 `ask`s, 15 machine proofs, 35
+`host.creds` and `unlock_pending` messages, 24 `ask`s, 15 machine proofs, 35
 automatic unlocks and 40 lock states, taken and refused, over
 `credentials/device-list-v1.json` and its keys) runs in the core's
 `tests/cred_requests.rs`, the FFI's `tests/cred_requests.rs` and all three
@@ -2234,7 +2234,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 
   | purpose | what is signed | confirmation (R9.6) |
   |---|---|---|
-  | `Channel` | `sig_c` over the transcript (`body_json` none) | may reuse one owner confirmation ≤ 5 min; cleared on lock and background |
+  | `Channel` | `sig_c` over the transcript (`body_json` none) | may reuse one owner confirmation ≤ 5 min; cleared on lock and background; none for the automatic unlock's channel (R9.6 rule 3) |
   | `NativeMail` | a native envelope (`atem-native-envelope`, §2 "A phone's native mail"): a task or a stop of one for a host's native mailbox; `body_json` the envelope's body (the plaintext is sealed: show what the app composed) | R9.6 rule 3's routine class, as `Channel` (sending a task through the mailbox is the same act as over a channel): one owner confirmation reused ≤ 5 min, cleared on lock and background; in the foreground only, never in a notification extension; a resend is the same bytes and never signs (offline-tasks.md §1.3) |
   | `Genesis` | the account's first entry | fresh, bound to `body_json` |
   | `Enroll` | `add` | fresh |
@@ -2269,8 +2269,9 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   the signer its body names, never from the key asked. A fresh confirmation covers exactly `body_json` (show the
   account, head and seq, applicant keys, roles, scope, expiry); a changed
   body needs a new one; never in the background or a notification
-  extension. Managers' keys always need owner authentication (biometrics
-  with the passcode fallback).
+  extension. Managers' keys need owner authentication (biometrics with the
+  passcode fallback), which the app asks for, not the key itself: a purpose
+  that needs no confirmation signs without a prompt (R9.6 rule 2).
 - **Cancel.** Return `ProviderError.Cancelled`: nothing is sent; the call
   fails with `Channel{code: signing_failed}` (handshake), `Report{code:
   signing_failed}` (a verifier or signer report) or `Publish{code: sign}` /
@@ -2594,7 +2595,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `credentials/cred-requests-v1.json` over `credentials/device-list-v1.json`:
   the 48 access requests read, written again or refused; the 42 messages of
   `host.creds` and `unlock_pending`, each read or refused by its reader and
-  written again by the host's builder; the 26 `ask`s, each in an
+  written again by the host's builder; the 24 `ask`s, each in an
   `unlock_pending`; the 15 machine proofs, each accepted or refused with its
   code; the 35 automatic unlocks (all five conditions met, each failing alone,
   two failing with the first named, and a refusal of the request's checks

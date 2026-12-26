@@ -431,7 +431,6 @@ impl Rig {
             now,
             ask: Ask {
                 by: AskedBy::Auto,
-                why: None,
                 machine,
             },
             own_channel: true,

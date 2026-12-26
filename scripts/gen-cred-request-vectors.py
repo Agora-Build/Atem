@@ -240,20 +240,16 @@ def read_machine(m):
 
 
 def read_ask(ask):
-    if not isinstance(ask, dict) or not set(ask) <= {"by", "session_id", "why", "machine"}:
+    if not isinstance(ask, dict) or not set(ask) <= {"by", "session_id", "machine"}:
         raise Refused("ask")
     if ask.get("by") not in ("auto", "person", "session"):
         raise Refused("by")
     if ("session_id" in ask) != (ask["by"] == "session"):
         raise Refused("session_id")
-    if "why" in ask and not isinstance(ask["why"], str):
-        raise Refused("why")
     if "machine" in ask:
         read_machine(ask["machine"])
     if "session_id" in ask and not matches(SESSION, ask["session_id"]):
         raise Refused("session_id")
-    if "why" in ask and not why_ok(ask["why"]):
-        raise Refused("why")
 
 
 def read_pending(m):
@@ -698,9 +694,9 @@ def ask_cases(world):
         ("auto_with_a_fingerprint", {"by": "auto", "machine": fingerprint}, None),
         ("auto_with_no_proof", {"by": "auto"}, None),
         ("a_person", {"by": "person"}, None),
-        ("a_person_who_says_why", {"by": "person", "why": "Deploy the demo", "machine": tpm}, None),
+        ("a_person_with_a_proof", {"by": "person", "machine": tpm}, None),
         ("a_session", session, None),
-        ("a_session_that_says_why", {**session, "why": "Read FISH_AUDIO_DEMO_KEY", "machine": tpm}, None),
+        ("a_session_with_a_proof", {**session, "machine": tpm}, None),
         ("not_an_object", "auto", "ask"),
         ("another_member", {"by": "person", "host_id": "host-tpm"}, "ask"),
         ("no_by", {}, "by"),
@@ -709,9 +705,7 @@ def ask_cases(world):
         ("a_person_with_a_session_id", {**session, "by": "person"}, "session_id"),
         ("auto_with_a_session_id", {**session, "by": "auto"}, "session_id"),
         ("another_session_id", {"by": "session", "session_id": "ses-1"}, "session_id"),
-        ("a_null_why", {"by": "person", "why": None}, "why"),
-        ("a_blank_why", {"by": "person", "why": "  "}, "why"),
-        ("a_why_with_a_control_character", {"by": "person", "why": "a\u0007b"}, "why"),
+        ("a_why", {"by": "person", "why": "Deploy the demo"}, "ask"),
         ("a_null_machine", {"by": "auto", "machine": None}, "machine"),
         ("another_kind", {"by": "auto", "machine": {**tpm, "kind": "tpm"}}, "machine"),
         ("a_hardware_kind_with_a_value", {"by": "auto", "machine": {**fingerprint, "kind": "tpm2"}}, "machine"),
@@ -956,7 +950,7 @@ def build(directory):
     for cases, reasons in (
         (requests, 8),
         (messages, 5 + 7),
-        (asks, 5),
+        (asks, 4),
         (proofs, 5),
         (states, 8),
     ):

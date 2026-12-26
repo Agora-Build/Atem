@@ -261,7 +261,6 @@ It is strict JSON with exactly these members, the optional ones absent when they
    |---|---|
    | `by` | `auto`: the host asks by itself after it starts. `person`: `atem cred unlock` in a terminal outside a session, or a manager's `unlock_begin`. `session`: a session needs a credential, or `atem cred unlock` was run in it |
    | `session_id` | With `session`: the session the unlock is for |
-   | `why` | Optional, by the rule of a request's `why` |
    | `machine` | The machine proof (below) |
 
 2. **`unlock_begin {id}`**, for Unlock Host in the apps. A custodian calls it, and the host opens an unlock for the whole host with `by: person`, or returns the one that is open, as `unlock_pending`. Who may call, and the refusals, are `unlock_get`'s. A host that is `unlocked` answers `stale_target`.
@@ -281,7 +280,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | 4 | `ask.machine` verifies against the `machine` of the host's newest `add_host` at the custodian's head |
 | 5 | The copy it would release is inside the 7-day window, so no stale-key confirmation is due |
 
-- The rule is the same for every custodian, a Mac or a phone. An app that isn't open signs nothing.
+- The rule is the same for every custodian, a Mac or a phone. An app that isn't open signs nothing. The channel of condition 1 needs no confirmation either (`atem-session-v1.md`, R9.6, rule 3).
 - When one fails, or can't be checked, the app asks a person, and says which one. The person's approval is an unlock by a person.
 - **The same network** (condition 3) is the same public IPv4 address, or the same IPv6 /64. After a grant the host accepted, the custodian tells Station, which records the network of the host's link then. That report is signed under Astation's own label, `astation-host-unlocked-v1`, which Atem's core reserves and never signs or reads. Station keeps a keyed hash of it, not the address, and compares for equality.
 - **A host that got no answer asks again** when a custodian's channel is welcomed, while it is still Locked from its start (`cause: start`), automatic unlock is allowed and no unlock for the whole host is open. After the owner's denial it asks no more until it starts again. For a host that is Locked, the start of Atem's runtime is a start, so it asks again after the next one: a denial means "not now", and an owner who wants the host shut locks it.
@@ -308,7 +307,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | Field | Rule |
 |---|---|
 | `signer` | A current manager with a P-256 `auth_key`, judged as a credential statement's signer is |
-| `counter` | 1 to 2^62. Each statement of a host is one above the last |
+| `counter` | 1 to 2^53-1. Each statement of a host is one above the last |
 | `locked` | One byte: `0x01` locked by hand, `0x00` not |
 | `auto` | One byte: `0x01` automatic unlock allowed, `0x00` switched off for this host |
 | `time` | The signing time, in ms. For display |

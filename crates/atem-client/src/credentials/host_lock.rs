@@ -9,7 +9,7 @@
 //!
 //! `locked` and `auto` are one byte each, `0x00` or `0x01`: `locked` set
 //! means the host is locked by hand, `auto` set that automatic unlock is
-//! allowed. `counter` is 1 to 2^62, one above the host's previous
+//! allowed. `counter` is 1 to 2^53-1, one above the host's previous
 //! statement; `time` is when it was signed, in ms. The statement is its
 //! own signing input, signed and put on the wire (`{"statement",
 //! "signature"}`) as a credential statement is: P-256 ECDSA over SHA-256
@@ -57,12 +57,17 @@ use super::commit::Confirmation;
 use super::read::Signed;
 use super::statements::{id, id_ok, label, number, signing_input, statement_fields, text};
 use super::verify::{check_signature, signer_key, signer_key_at_head};
-use super::{COUNTER_MAX, CredResult, Refusal, RefusalClass};
+use super::{CredResult, Refusal, RefusalClass};
+use crate::canonical::MAX_SAFE_INTEGER;
 use crate::domain::{SignLabel, SigningInput};
 use crate::encoding::{enc, u64_field};
 use crate::keys::{Alg, PublicKey, normalize_signature};
 use crate::membership::Membership;
 use crate::provider::{KeyId, KeyProvider};
+
+/// The highest counter of a lock statement: the ops and the sealed state
+/// carry it as a JSON integer.
+pub const LOCK_COUNTER_MAX: u64 = MAX_SAFE_INTEGER;
 
 /// `atem-host-lock-v1`: one host's lock by hand and its automatic unlock's
 /// off switch, at one counter.
@@ -73,7 +78,7 @@ pub struct HostLock {
     pub signer: String,
     /// The host it is for (its device-list `host_id`).
     pub host_id: String,
-    /// 1 to 2^62, one above the host's previous statement.
+    /// 1 to 2^53-1, one above the host's previous statement.
     pub counter: u64,
     /// The host is locked by hand.
     pub locked: bool,
@@ -96,6 +101,15 @@ fn flag(field: &[u8], what: &str) -> CredResult<bool> {
             "{what} isn't one byte, 0x00 or 0x01"
         ))),
     }
+}
+
+/// A counter: 8 bytes, 1 to [`LOCK_COUNTER_MAX`].
+fn counter(field: &[u8]) -> CredResult<u64> {
+    let n = number(field, "counter", false)?;
+    if n > LOCK_COUNTER_MAX {
+        return Err(Refusal::malformed("counter is above 2^53-1"));
+    }
+    Ok(n)
 }
 
 /// A time: 8 bytes, any value.
@@ -126,7 +140,7 @@ impl HostLock {
     /// another number of fields than 8; then each field in the statement's
     /// order: an account that isn't UTF-8 or is empty, a `signer` or
     /// `host_id` outside the id rule, a `counter` that isn't 8 bytes, is 0
-    /// or above 2^62, a `locked` or `auto` that isn't one byte `0x00` or
+    /// or above 2^53-1, a `locked` or `auto` that isn't one byte `0x00` or
     /// `0x01`, a `time` that isn't 8 bytes.
     pub fn parse(statement: &[u8]) -> CredResult<HostLock> {
         let f = statement_fields(statement)?;
@@ -141,7 +155,7 @@ impl HostLock {
             account: text(f[1], "account")?,
             signer: id(f[2], "signer")?,
             host_id: id(f[3], "host_id")?,
-            counter: number(f[4], "counter", true)?,
+            counter: counter(f[4])?,
             locked: flag(f[5], "locked")?,
             auto: flag(f[6], "auto")?,
             time: time(f[7])?,
@@ -238,7 +252,7 @@ pub struct HostLockRequest {
 ///    signer's key: `bad_signature`;
 /// 6. the previous statement's account, the list's: `mismatch`;
 /// 7. the previous statement's host, `host_id`: `mismatch`;
-/// 8. a previous statement at counter 2^62, which no statement follows:
+/// 8. a previous statement at counter 2^53-1, which no statement follows:
 ///    `counter_refused`.
 ///
 /// Steps 4 to 6 are the verifiers' own body ([`verify_host_lock`]), with
@@ -275,10 +289,10 @@ pub fn host_lock_request(
                 "the previous statement is another host's",
             ));
         }
-        if previous.counter >= COUNTER_MAX {
+        if previous.counter >= LOCK_COUNTER_MAX {
             return Err(Refusal::new(
                 RefusalClass::CounterRefused,
-                "the previous statement's counter is 2^62: no statement follows it",
+                "the previous statement's counter is 2^53-1: no statement follows it",
             ));
         }
         before = if current_manager_key(list, previous).is_ok() {
@@ -628,14 +642,14 @@ mod tests {
     }
 
     #[test]
-    fn the_counter_is_1_to_2_to_the_62_and_the_time_any() {
-        for counter in [1, 2, COUNTER_MAX] {
+    fn the_counter_is_1_to_2_to_the_53_less_1_and_the_time_any() {
+        for counter in [1, 2, LOCK_COUNTER_MAX] {
             let lock = HostLock { counter, ..lock() };
             assert_eq!(HostLock::new(lock.clone()).unwrap(), lock);
         }
         for (counter, reason) in [
             (0, "counter is 0"),
-            (COUNTER_MAX + 1, "counter is above 2^62"),
+            (LOCK_COUNTER_MAX + 1, "counter is above 2^53-1"),
         ] {
             let r = HostLock::new(HostLock { counter, ..lock() }).unwrap_err();
             assert_eq!((r.code(), r.reason.as_str()), ("malformed", reason));

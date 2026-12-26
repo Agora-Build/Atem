@@ -120,11 +120,7 @@ fn waiting_unlock_of(rig: &mut LocalRig, by: AskedBy) -> impl Fn() -> bool + use
         uuid::Uuid::new_v4().to_string(),
         b"a request".to_vec(),
         [7; 64],
-        Ask {
-            by,
-            why: None,
-            machine: None,
-        },
+        Ask { by, machine: None },
         "0a1b2c3d".into(),
         300_000,
     );

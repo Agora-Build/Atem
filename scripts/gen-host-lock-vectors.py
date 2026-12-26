@@ -157,7 +157,7 @@ def ed25519_sign(seed, message):
 # ------------------------------------------------------- the statement
 
 LABEL = "atem-host-lock-v1"
-COUNTER_MAX = 2**62
+COUNTER_MAX = 2**53 - 1
 MAX_STATEMENT_BYTES = 256 * 1024
 ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 RECOVERY_SIGNER = "recovery"
@@ -173,7 +173,7 @@ OTHER_HOST = "a lock statement for another host"
 NO_KEY = "the device list records no auth_key for the signer"
 PREVIOUS = "the previous statement: "
 PREVIOUS_HOST = "the previous statement is another host's"
-NO_NEXT = "the previous statement's counter is 2^62: no statement follows it"
+NO_NEXT = "the previous statement's counter is 2^53-1: no statement follows it"
 
 # The refusal codes of each function, in the order it first makes them: the
 # first check that fails decides the outcome. The builder judges its own
@@ -242,7 +242,7 @@ def _counter(field, what):
     if out == 0:
         raise Refused("malformed", f"{what} is 0")
     if out > COUNTER_MAX:
-        raise Refused("malformed", f"{what} is above 2^62")
+        raise Refused("malformed", f"{what} is above 2^53-1")
     return out
 
 
@@ -556,7 +556,7 @@ def build(directory):
 
     statements = []
     for name, data in [(name, made["statement"]) for name, made in chain] + [
-        ("at_2_to_the_62", lock(counter=COUNTER_MAX)),
+        ("at_the_largest_counter", lock(counter=COUNTER_MAX)),
         ("time_0", lock(time=0)),
         ("the_largest_time", lock(time=2**64 - 1)),
         ("ids_of_128_bytes", lock(signer="s" * 128, host_id="h" * 128)),
@@ -602,7 +602,7 @@ def build(directory):
         ("host_id_empty", fields_with(3, b""), "host_id is empty"),
         ("counter_of_4_bytes", fields_with(4, b"\x00\x00\x00\x01"), "counter isn't 8 bytes"),
         ("counter_0", fields_with(4, u64(0)), "counter is 0"),
-        ("counter_above_2_to_the_62", fields_with(4, u64(COUNTER_MAX + 1)), "counter is above 2^62"),
+        ("counter_above_the_largest_counter", fields_with(4, u64(COUNTER_MAX + 1)), "counter is above 2^53-1"),
         ("locked_empty", fields_with(5, b""), "locked isn't one byte, 0x00 or 0x01"),
         ("locked_2", fields_with(5, b"\x02"), "locked isn't one byte, 0x00 or 0x01"),
         ("locked_of_two_bytes", fields_with(5, b"\x00\x01"), "locked isn't one byte, 0x00 or 0x01"),
@@ -687,8 +687,8 @@ def build(directory):
         for locked, auto in [(False, True), (True, False)]:
             got = request_case(f"by_{name}_open_to_{words[(locked, auto)]}", None, locked=locked, auto=auto, previous=signed(lock(signer=by, counter=3, locked=False, auto=True)))
             assert got["counter"] == "4" and got["confirmation"] == ("routine" if (locked, auto) == (True, False) else "fresh")
-    request_case("a_previous_statement_just_below_2_to_the_62", None, previous=signed(lock(counter=COUNTER_MAX - 1)))
-    got = request_case("by_a_removed_manager_just_below_2_to_the_62", None, locked=True, auto=False, previous=signed(lock(signer="mgr-old", counter=COUNTER_MAX - 1)))
+    request_case("a_previous_statement_just_below_the_largest_counter", None, previous=signed(lock(counter=COUNTER_MAX - 1)))
+    got = request_case("by_a_removed_manager_just_below_the_largest_counter", None, locked=True, auto=False, previous=signed(lock(signer="mgr-old", counter=COUNTER_MAX - 1)))
     assert got["counter"] == str(COUNTER_MAX) and got["confirmation"] == "routine"
     request_case("a_host_the_list_doesnt_hold", None, host_id="dev-9")
     # 3. The refusals. A forged previous statement: its flags changed, so
@@ -724,8 +724,8 @@ def build(directory):
         ("a_previous_statement_of_another_account", "mismatch", {"previous": signed(lock(account="acct-2"))}),
         ("a_removed_managers_previous_statement_of_another_account", "mismatch", {"previous": signed(lock(signer="mgr-old", account="acct-2"))}),
         ("a_previous_statement_of_another_host", "mismatch", {"previous": signed(lock(host_id="host-old"))}),
-        ("a_previous_statement_at_2_to_the_62", "counter_refused", {"previous": signed(lock(counter=COUNTER_MAX))}),
-        ("a_removed_managers_previous_statement_at_2_to_the_62", "counter_refused", {"previous": signed(lock(signer="mgr-old", counter=COUNTER_MAX))}),
+        ("a_previous_statement_at_the_largest_counter", "counter_refused", {"previous": signed(lock(counter=COUNTER_MAX))}),
+        ("a_removed_managers_previous_statement_at_the_largest_counter", "counter_refused", {"previous": signed(lock(signer="mgr-old", counter=COUNTER_MAX))}),
         # The order: the first check that fails decides.
         ("a_bad_host_id_and_a_bad_previous_statement", "malformed", {"host_id": "dev/1", "previous": signed(base[:-1])}),
         ("a_bad_host_id_and_an_absent_signer", "malformed", {"host_id": "dev/1", "signer": "mgr-new"}),
@@ -740,7 +740,7 @@ def build(directory):
         ("a_previous_statement_by_an_ed25519_manager_with_a_bad_signature", "signer_not_p256", {"previous": signed(lock(signer="mgr-ed"), signature=garbage)}),
         ("a_forged_previous_statement_of_another_account", "bad_signature", {"previous": signed(lock(account="acct-2"), signature=garbage)}),
         ("another_account_and_another_host", "mismatch", {"previous": signed(lock(account="acct-2", host_id="host-old"))}),
-        ("another_host_at_2_to_the_62", "mismatch", {"previous": signed(lock(host_id="host-old", counter=COUNTER_MAX))}),
+        ("another_host_at_the_largest_counter", "mismatch", {"previous": signed(lock(host_id="host-old", counter=COUNTER_MAX))}),
     ]:
         request_case(name, cls, **kwargs)
     by_name = {c["name"]: c["expect"] for c in requests}
@@ -755,8 +755,8 @@ def build(directory):
         ("a_forged_previous_statement_of_a_removed_manager", PREVIOUS + SIG_BAD),
         ("a_previous_statement_with_a_signature_of_63_bytes", PREVIOUS + SIG_LENGTH),
         ("another_account_and_another_host", PREVIOUS + OTHER_ACCOUNT),
-        ("another_host_at_2_to_the_62", PREVIOUS_HOST),
-        ("a_previous_statement_at_2_to_the_62", NO_NEXT),
+        ("another_host_at_the_largest_counter", PREVIOUS_HOST),
+        ("a_previous_statement_at_the_largest_counter", NO_NEXT),
     ]:
         assert by_name[name]["reason"] == reason, (name, by_name[name])
 
@@ -811,7 +811,7 @@ def build(directory):
 
     for name, made in chain:
         verify_case(name, None, made["statement"], parse_lock(made["statement"])["counter"] - 1)
-    verify_case("at_2_to_the_62", None, lock(counter=COUNTER_MAX), COUNTER_MAX - 1)
+    verify_case("at_the_largest_counter", None, lock(counter=COUNTER_MAX), COUNTER_MAX - 1)
     verify_case("for_a_host_the_list_doesnt_hold", None, lock(host_id="dev-9"), 0)
     verify_case("for_a_removed_host", None, lock(host_id="host-old"), 0)
     for name, cls, data, kwargs in before_the_counter:
@@ -853,7 +853,7 @@ def build(directory):
         ("the_highest_seen_again", None, lock(counter=3), 3),
         ("several_above_the_highest_seen", None, lock(counter=9, locked=False), 2),
         ("none_seen_at_counter_5", None, lock(counter=5), 0),
-        ("at_2_to_the_62_seen_already", None, lock(counter=COUNTER_MAX), COUNTER_MAX),
+        ("at_the_largest_counter_seen_already", None, lock(counter=COUNTER_MAX), COUNTER_MAX),
         ("for_a_host_the_list_doesnt_hold", None, lock(host_id="dev-9"), 0),
         ("for_a_removed_host", None, lock(host_id="host-old"), 0),
     ]:
@@ -901,7 +901,7 @@ def build(directory):
         host_case(name, None, made["statement"], parse_lock(made["statement"])["counter"] - 1)
     for name, cls, data, applied, kwargs in [
         ("several_above_the_applied_counter", None, lock(counter=9, locked=False), 2, {}),
-        ("at_2_to_the_62", None, lock(counter=COUNTER_MAX), 0, {}),
+        ("at_the_largest_counter", None, lock(counter=COUNTER_MAX), 0, {}),
         # One that only takes access away, by a device that was a manager.
         ("a_lock_by_a_removed_manager", None, lock(signer="mgr-old", locked=True, auto=True), 0, {}),
         ("the_off_switch_by_a_removed_manager", None, lock(signer="mgr-old", locked=False, auto=False), 0, {}),

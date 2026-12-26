@@ -773,7 +773,6 @@ fn an_app_unlocks_the_host_and_locks_it_again() {
         let asked = keeper.unlock_begin(&mut router).unwrap();
         let person = Ask {
             by: AskedBy::Person,
-            why: None,
             machine: None,
         };
         assert_eq!(asked.ask, person);

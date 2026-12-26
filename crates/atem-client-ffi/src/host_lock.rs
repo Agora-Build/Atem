@@ -38,7 +38,7 @@
 //! `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`
 //! (another account, another host), `counter_refused`, and the signer's
 //! `signing_failed`. In JS `counter` and `time` are bigints (a counter
-//! goes to 2^62).
+//! goes to 2^53-1).
 use std::sync::Arc;
 
 use atem_client::KeyId;
@@ -59,7 +59,7 @@ record! {
         pub signer: String,
         /// The host it is for.
         pub host_id: String,
-        /// 1 to 2^62, one above the host's previous statement.
+        /// 1 to 2^53-1, one above the host's previous statement.
         pub counter: u64,
         /// The host is locked by hand.
         pub locked: bool,
@@ -85,7 +85,7 @@ fn lock_info(lock: &core::HostLock) -> HostLock {
 /// A host lock statement read strictly (`Credential{malformed}` otherwise:
 /// over 256 KiB, not `enc`, another label, another number of fields than
 /// 8, a `signer` or `host_id` outside the id rule, a `counter` that isn't
-/// 1 to 2^62, a `locked` or `auto` that isn't one byte `0x00` or `0x01`, a
+/// 1 to 2^53-1, a `locked` or `auto` that isn't one byte `0x00` or `0x01`, a
 /// `time` that isn't 8 bytes). Nothing is verified.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn host_lock_parse(statement: Vec<u8>) -> Result<HostLock> {
@@ -197,7 +197,7 @@ pub fn verify_host_lock_for_host(
 /// its signer absent from the log (`signer_unknown`), in the log with no
 /// `auth_key` recorded for it (`signer_not_manager`) or with one that
 /// isn't P-256 (`signer_not_p256`); its signature (`bad_signature`); its
-/// account (`mismatch`); its host (`mismatch`); its counter at 2^62
+/// account (`mismatch`); its host (`mismatch`); its counter at 2^53-1
 /// (`counter_refused`). A refusal of `previous` after its parse says so in
 /// its `detail` (`the previous statement…`).
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]

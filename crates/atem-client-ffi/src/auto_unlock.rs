@@ -3,7 +3,7 @@
 //! "Unlock").
 //!
 //! - **`ask`** (`UnlockPendingInfo.ask`): who asked for the unlock, for
-//!   which session, why, and the machine proof. It isn't signed: show it,
+//!   which session, and the machine proof. It isn't signed: show it,
 //!   and give it to `unlock_check_request_auto` as it came.
 //! - **Automatic unlock**: `unlock_check_request_auto` decides whether a
 //!   custodian's app grants a request with no confirmation. It runs
@@ -63,8 +63,6 @@ io_record! {
     /// An unlock's `ask`.
     pub struct UnlockAsk {
         pub by: UnlockAskedBy,
-        /// Why, in one line, when the asker said.
-        pub why: Option<String>,
         pub machine: Option<MachineProof>,
     }
 }
@@ -106,7 +104,6 @@ pub(crate) fn ask_info(ask: &core::Ask) -> UnlockAsk {
                 session_id: session_id.clone(),
             },
         },
-        why: ask.why.clone(),
         machine: ask.machine.as_ref().map(proof_info),
     }
 }
@@ -120,7 +117,6 @@ fn ask_of(ask: &UnlockAsk) -> Result<core::Ask> {
                 session_id: session_id.clone(),
             },
         },
-        why: ask.why.clone(),
         machine: ask.machine.as_ref().map(proof_of).transpose()?,
     })
 }

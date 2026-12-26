@@ -6786,8 +6786,7 @@
               "kind": "tpm2",
               "sig": "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWg=="
             },
-            "session_id": "ses-abcdefgh2345",
-            "why": "A session needs FISH_AUDIO_DEMO_KEY"
+            "session_id": "ses-abcdefgh2345"
           },
           "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
           "op": "unlock_pending",
@@ -6949,8 +6948,7 @@
               "kind": "tpm2",
               "sig": "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWg=="
             },
-            "session_id": "ses-abcdefgh2345",
-            "why": "A session needs FISH_AUDIO_DEMO_KEY"
+            "session_id": "ses-abcdefgh2345"
           },
           "id": "aaaaaaaa-0000-4000-8000-0000000000d2",
           "op": "unlock_pending",

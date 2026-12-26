@@ -2678,9 +2678,13 @@ state_hash, report)`: the kid and the statement's hash from `key_info.state`
 and the statement the custodian signed or read; a report of another kid or
 state is refused whatever its proof; the proof covers the report's own
 `remaining`, which the custodian takes as given) and, once it holds and
-`remaining` is 0, signs `on` for the kid. The book keeps a report only for the
-counting `enabling` state (a pass under a replaced kid or state reports
-nothing), a later one replacing it, and `on` for its kid answers it.
+`remaining` is 0, signs `on` for the kid. When a report that holds left rows,
+the custodian's app may seal or delete those rows itself and then sign `on` at
+once, without waiting for the host's next report: the Station's 409
+`migration_incomplete` (below) is the check that decides. The book keeps a
+report only for the counting `enabling` state (a pass under a replaced kid or
+state reports nothing), a later one replacing it, and `on` for its kid answers
+it.
 
 #### Rows under repos the host can't name
 
@@ -2788,9 +2792,9 @@ rotation (`remaining` 0) once every repo's name is recorded
 - **Agents** never get its contents ([vault.md](vault.md), "The directory of
   repo names (reserved)").
 - **What it can't do:** rows under a repo that only a host removed before it
-  published the name used keep `remaining > 0` on every host for good, and the
-  account stays `enabling`: no host can name them, and there is no way out
-  today short of removing those rows.
+  published the name used keep `remaining > 0` on every host: no host can name
+  them. The account stays `enabling` until a manager's app seals them, when it
+  can name the repo, or deletes them ("The migration report").
 
 ### Atem's readings and open questions
 
@@ -3798,7 +3802,7 @@ Before the account's first directory: 200 with `"directory": null` and
 (exit 1 when a verified grant or its floor shows a directory existed: a
 withheld one). Never a 404 for it.
 
-**`POST read`.** One of three forms a request:
+**`POST read`.** One of two forms a request:
 
 - manifests only, of 1 to 64 scopes (no fetch logged):
 
@@ -3813,27 +3817,6 @@ withheld one). Never a 404 for it.
   "v": 1,
   "manifests": {
     "0742bd68d9c1d7178efa480b1b7f180aafd09f03b101ecfd1e75ace92f8a75ad": {"statement": "<base64: statement bytes>", "signature": "<base64: r‖s>"}
-  }
-}
-```
-
-- display names only, of 1 to 1,024 names of one scope (no fetch logged; no
-  host asks it: the list of names has them):
-
-```json
-{"v": 1, "form": "names", "scope": "0742bd68d9c1d7178efa480b1b7f180aafd09f03b101ecfd1e75ace92f8a75ad", "names": ["05257062f9b33f709e6a9d5c331507478b11a34d50dea4da084a7dbd460955df", "d57ab744d868130372b2509032e493ebc40f6a6fb2c99c5c23431d82c85a1046"]}
-```
-
-  answered with each row served, keyed by the name asked, without its value:
-
-```json
-{
-  "v": 1,
-  "rows": {
-    "05257062f9b33f709e6a9d5c331507478b11a34d50dea4da084a7dbd460955df": {
-      "row": {"statement": "<base64: statement bytes>", "signature": "<base64: r‖s>"},
-      "name": "c1.3c4d5e6f.srKysrKysrKysrKysrKysrKysrKysrKyAdlmpSs9vU/6Saw40wEz3xhORPvNv+UrCNkQAVXRj+SG"
-    }
   }
 }
 ```
@@ -3889,7 +3872,7 @@ cuts each at its bound before it reaches a terminal.
 - 400 `invalid_request`: not strict JSON (the core's strict reader: a
   duplicate key at any depth refused), another `v`, an unknown `form` or
   field, an hmac that isn't 64 lowercase hex characters, none or too many
-  asked (more than 64 scopes or 1,024 names), one asked twice, a missing
+  asked (more than 64 scopes), one asked twice, a missing
   `?id=`, a `Content-Type` other than `application/json` (400, not 415);
 - 401 `unauthorized`: no session, or one that expired or was refused, as
   the relay's other APIs;
@@ -3919,9 +3902,8 @@ passes the bound, the rest left unread: exit 1; `wire::read_response`,
 `wire::read_capped`); a statement at most 256
 KiB, as the core refuses one before decoding its fields (a full directory
 is about 105 KB, a full manifest about 94 KB); at most 64 scopes a
-manifest-only read (a host with more asks in several), 1,024 names a
-display-name-only read (a manifest's most), one name a value read, 2,048
-grants a `GET device`.
+manifest-only read (a host with more asks in several), one name a value
+read, 2,048 grants a `GET device`.
 
 **Fetch log** ("What each side stores", `cred_fetch_log`): an entry for each
 row a `value` read serves, written in the read's own transaction: no log row,
@@ -3929,8 +3911,8 @@ no value. Astation keeps one entry per (device, scope, name, version), with
 its first fetch, its last fetch and a count, upserted in that transaction: it
 keeps who fetched which version and when it first did, and a host that loops
 on `atem cred get` can't grow the table without bound. Entries are kept 365
-days after their last fetch. None for a `manifests` or a `names` read, nor for
-`GET device`. The Station never serves a value outside the `value` form.
+days after their last fetch. None for a `manifests` read, nor for `GET
+device`. The Station never serves a value outside the `value` form.
 Statements go out as the exact bytes the Station checked at upload.
 
 **Readers.** The host reads an answer strictly too (a duplicate key
@@ -4471,8 +4453,7 @@ Android):** a floor per host and a release log ("Unlock custody (#234)").
   ("Writing").
 - `cred_fetch_log`: device, scope, `name_hmac`, version, first and last fetch
   and a count: one entry per (device, scope, name, version) a value read
-  served, kept 365 days after its last fetch; none for manifest-only or
-  display-name-only reads.
+  served, kept 365 days after its last fetch; none for manifest-only reads.
 - The K backups: `atem-k-backup-v2` blobs versioned by the device list
   (§R9.5). They hold `K` only, never credential keys.
 - The managers' signed `atem-account-state-v2`s (Astation's; a host takes

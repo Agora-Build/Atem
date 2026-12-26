@@ -211,7 +211,6 @@ async fn new_request(
             .ok();
         let ask = Ask {
             by,
-            why: None,
             machine,
         };
         Ok((statement, signature, ask, challenge.storage_kid, kids))

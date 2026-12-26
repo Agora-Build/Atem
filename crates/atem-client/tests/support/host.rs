@@ -182,7 +182,6 @@ impl StandInKeys {
 pub fn asked_by_a_person() -> atem_client::custody::unlock::Ask {
     atem_client::custody::unlock::Ask {
         by: atem_client::custody::unlock::AskedBy::Person,
-        why: None,
         machine: None,
     }
 }

@@ -31,7 +31,8 @@ unit_enum! {
     /// confirmation bound to the exact body shown (`SignRequest.body_json`)
     /// and is never given in the background or a notification extension.
     pub enum SigningPurpose {
-        /// `sig_c`: the routine channel signature (every connection).
+        /// `sig_c`: the routine channel signature (every connection). The
+        /// automatic unlock's channel needs no confirmation (R9.6 rule 3).
         Channel,
         /// A native member's sealed object for a host's native mailbox
         /// (`atem-native-envelope`, designs/offline-tasks.md §1.3): a task,

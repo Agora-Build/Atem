@@ -5544,7 +5544,6 @@ fun main(args: Array<String>) {
                 is UnlockAskedBy.Person -> listOf("person", null)
                 is UnlockAskedBy.Session -> listOf("session", by.sessionId)
             }, listOf(ask["by"], ask["session_id"]), c["name"].s())
-            eq(pending.ask.why, ask["why"], c["name"].s())
             eq(cqProofWire(pending.ask.machine), ask["machine"], c["name"].s())
             cqSame(c, unlockPendingMessage(pending.re, pending.unlockId, pending.request, pending.signature, pending.ask))
         }

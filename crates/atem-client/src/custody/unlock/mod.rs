@@ -7,7 +7,7 @@
 //!   strict reader, [`request_hash`] and the seal's [`unlock_info`]
 //!   (`atem-unlock-info-v1`);
 //! - [`ask`]: what an unlock says about itself ([`Ask`]: who asks, for
-//!   which session, why) with the machine proof ([`MachineProof`]) and a
+//!   which session) with the machine proof ([`MachineProof`]) and a
 //!   custodian's check of it ([`verify_machine_proof`]);
 //! - [`check`]: a custodian's checks of a request, 1 to 7 in the design's
 //!   order ([`check_request`]), its [`DeniedCode`]s and the [`Verdict`]

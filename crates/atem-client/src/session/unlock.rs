@@ -228,7 +228,7 @@ pub struct UnlockPending {
     /// The statement, 1 byte to 1 KiB.
     pub request: Vec<u8>,
     pub signature: [u8; 64],
-    /// Who asks, for which session, why, and the machine proof.
+    /// Who asks, for which session, and the machine proof.
     pub ask: Ask,
 }
 

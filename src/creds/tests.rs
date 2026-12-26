@@ -965,15 +965,13 @@ fn the_proposals_examples_are_the_wire() {
     }
     assert_eq!(
         kinds,
-        [
-            "device", "request", "read", "request", "read", "request", "read", "error"
-        ]
+        ["device", "request", "read", "request", "read", "error"]
     );
     // The stand-in, holding the vectors' first whole read, answers the
     // examples' requests with the examples' shapes and texts.
     let v = scenario::vectors();
     let station = FileStation::new(scenario::read_case_doc(&v, &v["reads"][0]));
-    for (request, example) in requests.iter().zip([blocks[2], blocks[4], blocks[6]]) {
+    for (request, example) in requests.iter().zip([blocks[2], blocks[4]]) {
         let (status, body) = station.serve(wire::CONTENT_TYPE, request.as_bytes());
         assert_eq!(status, 200);
         let answer: Value = serde_json::from_slice(&body).unwrap();
@@ -1074,8 +1072,8 @@ fn an_answer_or_request_outside_the_wire() {
             "unknown form",
         ),
         (
-            json!({"v": 1, "form": "names", "scope": h(1), "names": []}).to_string(),
-            "1 to 1024",
+            json!({"v": 1, "form": "names", "scope": h(1), "names": [h(2)]}).to_string(),
+            "unknown form",
         ),
         (
             json!({"v": 1, "form": "value", "scope": h(1)}).to_string(),
@@ -1501,7 +1499,7 @@ fn the_wire_as_agreed() {
         assert_eq!(status, 400, "{content_type}");
         assert!(String::from_utf8_lossy(&body).contains("invalid_request"));
     }
-    let twice = format!(r#"{{"v": 1, "form": "manifests", "scopes": ["{h}"], "form": "names"}}"#);
+    let twice = format!(r#"{{"v": 1, "form": "manifests", "scopes": ["{h}"], "form": "value"}}"#);
     assert!(
         wire::parse_request(twice.as_bytes())
             .unwrap_err()

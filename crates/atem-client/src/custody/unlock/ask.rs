@@ -7,7 +7,6 @@
 //! |---|---|
 //! | `by` | `auto`: the host asks by itself after it starts. `person`: `atem cred unlock` in a terminal outside a session, or a manager's `unlock_begin`. `session`: a session needs a credential |
 //! | `session_id` | Exactly with `session`: the session the unlock is for |
-//! | `why` | Optional, by the rule of a request's `why` ([`why_ok`]) |
 //! | `machine` | The machine proof ([`MachineProof`]) |
 //!
 //! **The machine proof** ("The machine proof"): the host proves with it that
@@ -23,7 +22,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
-use crate::credentials::why_ok;
 use crate::domain::{SignLabel, SigningInput};
 use crate::encoding::Hash32;
 use crate::keys::{Alg, PublicKey, normalize_signature};
@@ -56,21 +54,16 @@ impl AskedBy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {
     pub by: AskedBy,
-    pub why: Option<String>,
     pub machine: Option<MachineProof>,
 }
 
 impl Ask {
-    /// The rules a value of this type can break: the session id's and
-    /// `why`'s.
+    /// The rule a value of this type can break: the session id's.
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         if let AskedBy::Session { session_id } = &self.by
             && !is_session_id(session_id)
         {
             return Err("session_id");
-        }
-        if !self.why.as_deref().is_none_or(why_ok) {
-            return Err("why");
         }
         Ok(())
     }
@@ -82,9 +75,6 @@ impl Ask {
         if let AskedBy::Session { session_id } = &self.by {
             ask.insert("session_id".into(), json!(session_id));
         }
-        if let Some(why) = &self.why {
-            ask.insert("why".into(), json!(why));
-        }
         if let Some(machine) = &self.machine {
             ask.insert("machine".into(), machine.to_json());
         }
@@ -92,12 +82,12 @@ impl Ask {
     }
 
     /// Reads one, strictly: `by` one of the three, `session_id` exactly
-    /// with `session`, `why` and `machine` optional, nothing else. `Err`
+    /// with `session`, `machine` optional, nothing else. `Err`
     /// names the member.
     pub fn from_json(value: &Value) -> Result<Ask, &'static str> {
         let o = value.as_object().ok_or("ask")?;
         if o.keys()
-            .any(|k| !["by", "session_id", "why", "machine"].contains(&k.as_str()))
+            .any(|k| !["by", "session_id", "machine"].contains(&k.as_str()))
         {
             return Err("ask");
         }
@@ -113,10 +103,6 @@ impl Ask {
         };
         let ask = Ask {
             by,
-            why: match o.get("why") {
-                None => None,
-                Some(why) => Some(why.as_str().ok_or("why")?.to_owned()),
-            },
             machine: match o.get("machine") {
                 None => None,
                 Some(machine) => Some(MachineProof::from_json(machine)?),
