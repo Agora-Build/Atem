@@ -142,8 +142,8 @@ fn who_may_cancel_an_item_at_another_host_and_when() {
     });
 }
 
-/// An item whose context is still being published is Cancelled here at once:
-/// nothing of it is on another host.
+/// An item whose context is still being published is Cancelled here at once,
+/// here by the owner's terminal, a session's: nothing of it is on another host.
 #[test]
 fn an_item_still_publishing_its_context_is_cancelled_here() {
     local_test(async |root| {
@@ -152,7 +152,7 @@ fn an_item_still_publishing_its_context_is_cancelled_here() {
         let _host = sp_host(&mut rig, root, &os);
         let id = sp_context_send(&mut rig, root);
         let item = rig.bridge.collab_cancel(None, &id).unwrap();
-        assert_eq!(item.hosts[0].state(), "cancelled (by sender)");
+        assert_eq!(item.hosts[0].state(), "cancelled (by owner)");
         assert!(!sp_publishing(&rig, &id));
         idle(&mut rig, 300).await;
         assert_eq!(rows(&rig, "mail_outbox"), 0);
