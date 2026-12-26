@@ -1004,22 +1004,20 @@ mod tests {
     #[test]
     #[ignore = "prints one JSON line of this host's readings (clock-real-os.yml)"]
     fn real_os_report_macos() {
-        let ntp = ntp_gettime_symbol().map(|ntp_gettime| {
-            // SAFETY: an all-zero `ntptimeval` is a valid value.
-            let mut ntv: libc::ntptimeval = unsafe { std::mem::zeroed() };
-            ntv.time_state = -1;
-            // SAFETY: `ntv` is a valid ntptimeval for the call to fill.
-            let rc = unsafe { ntp_gettime(&mut ntv) };
-            let errno = (rc == -1)
-                .then(|| std::io::Error::last_os_error().raw_os_error())
-                .flatten();
-            serde_json::json!({
-                "return": rc,
-                "errno": errno,
-                "time_state": ntv.time_state,
-                "maxerror": ntv.maxerror,
-                "esterror": ntv.esterror,
-            })
+        // SAFETY: an all-zero `ntptimeval` is a valid value.
+        let mut ntv: libc::ntptimeval = unsafe { std::mem::zeroed() };
+        ntv.time_state = -1;
+        // SAFETY: `ntv` is a valid ntptimeval for the call to fill.
+        let rc = unsafe { libc::ntp_gettime(&mut ntv) };
+        let errno = (rc == -1)
+            .then(|| std::io::Error::last_os_error().raw_os_error())
+            .flatten();
+        let ntp = serde_json::json!({
+            "return": rc,
+            "errno": errno,
+            "time_state": ntv.time_state,
+            "maxerror": ntv.maxerror,
+            "esterror": ntv.esterror,
         });
         let counter = i128::from(continuous_ns());
         let booted_at = kern_boottime_ns();
