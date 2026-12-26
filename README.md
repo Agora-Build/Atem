@@ -775,6 +775,7 @@ this link. How Atem connects to Astation and authenticates is described in
 
 | Mode | Description |
 |------|-------------|
+| **Credentials** | What `atem cred list` shows from this folder; Enter on one that doesn't work here asks for access |
 | **Agent Sessions** | The runtime's Claude/Codex sessions: launch or attach |
 | **Shell Command** | Run a command, such as `atem token rtc create` |
 

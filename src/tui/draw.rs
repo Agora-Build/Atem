@@ -42,6 +42,7 @@ pub(crate) fn draw_ui(frame: &mut Frame, app: &mut App) {
         AppMode::MainMenu => draw_main_menu(frame, chunks[1], app),
         AppMode::CommandExecution => draw_command_input(frame, chunks[1], app),
         AppMode::AgentPanel => draw_agent_panel(frame, chunks[1], app),
+        AppMode::Credentials => app.credentials.draw(frame, chunks[1]),
     }
 
     // Footer
@@ -50,6 +51,12 @@ pub(crate) fn draw_ui(frame: &mut Frame, app: &mut App) {
         AppMode::CommandExecution => "Type command + Enter | b: Back | q: Quit",
         AppMode::AgentPanel => {
             "\u{2191}\u{2193}/jk: Navigate | Enter: Open | r: Refresh | b: Back"
+        }
+        AppMode::Credentials if app.credentials.typing() => {
+            "Type the reason + Enter: Ask for access | Esc: Cancel"
+        }
+        AppMode::Credentials => {
+            "\u{2191}\u{2193}/jk: Navigate | Enter: Ask for access | r: Refresh | b: Back"
         }
     };
 

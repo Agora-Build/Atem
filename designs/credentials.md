@@ -155,6 +155,7 @@ A session runs in one workspace on one host. Its scopes, in order:
 | `atem cred default Service[:name]` | Sets a default on this host. With the service alone it shows the choices. `--clear` removes it |
 | `atem cred lock`, `atem cred unlock` | Locks this host, or asks its custodians to unlock it |
 
+- The **Credentials** page of the `atem` screen shows a person what `atem cred list` shows in that folder, and asks for one that can't be used there as `atem cred request` does.
 - An agent, or a person in a terminal, can't add, change, move or delete a credential.
 - To ask for something that has no name yet, an agent sends an ordinary message to `astation` ([messages-and-tasks.md](messages-and-tasks.md)).
 

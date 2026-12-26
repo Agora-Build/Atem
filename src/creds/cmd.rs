@@ -655,7 +655,7 @@ fn held_defaults(local: &Local) -> Result<Vec<HostDefault>, Failure> {
 }
 
 /// The list of names for `lookup`, and what of it that lookup can use: read
-/// fresh, or the copy this host last read, with a line on stderr, when the
+/// fresh, or the copy this host last read, with a note that says so, when the
 /// keys are locked or the Station can't be reached (which scopes are granted,
 /// and what is kept to a session, isn't known then). `kept`: with what is
 /// kept to the session ([`Reader::names`]).
@@ -664,11 +664,11 @@ fn names_from(
     local: &Local,
     lookup: &Lookup,
     kept: bool,
-) -> Result<(NamesList, Option<Usable>), Failure> {
+) -> Result<(NamesList, Option<Usable>, Option<String>), Failure> {
     let failure = match read_now(src, local, &lookup.place, |reader| {
         reader.names(&lookup.order, kept)
     }) {
-        Ok(listing) => return Ok((listing.list, Some(listing.usable))),
+        Ok(listing) => return Ok((listing.list, Some(listing.usable), None)),
         Err(failure) => failure,
     };
     let why = match failure.exit {
@@ -679,47 +679,64 @@ fn names_from(
     let Some(list) = names::kept(&local.cred, local.list.account_id()) else {
         return Err(failure);
     };
-    eprintln!("atem cred: {why}; this is the list as this host last read it");
-    Ok((list, None))
+    let note = format!("{why}; this is the list as this host last read it");
+    Ok((list, None, Some(note)))
 }
 
-/// `atem cred list [NAME or Service]`: what the list of names says, whether
-/// each can be used from here, and the defaults; never a value.
+/// A command's notes, on stderr.
+fn say(notes: impl IntoIterator<Item = String>) {
+    for note in notes {
+        eprintln!("atem cred: {note}");
+    }
+}
+
+/// `atem cred list [NAME or Service]`: [`listing`], printed.
 pub async fn list(word: Option<String>, told: Told) -> anyhow::Result<()> {
-    let (src, local, caller) = Lookups::default().started().await.map_err(exit)?;
+    let mut notes = Vec::new();
+    let listed = listing(word, told, &mut notes).await;
+    say(notes);
+    print!("{}", listed.map_err(exit)?.text);
+    Ok(())
+}
+
+/// What the list of names says, whether each can be used from here, and the
+/// defaults; never a value. For `atem cred list` and the `atem` screen
+/// (`tui::credentials`): nothing is printed, what there is to say beside the
+/// list goes to `notes`.
+pub async fn listing(
+    word: Option<String>,
+    told: Told,
+    notes: &mut Vec<String>,
+) -> Result<Listed, Failure> {
+    let (src, local, caller) = Lookups::default().started().await?;
     let lookup = match looked(&local, &caller, &told).await {
         Err(untold) if untold.code == UNTOLD => {
-            eprintln!(
-                "atem cred: {}; only this host's and every host's credentials are shown as usable",
+            notes.push(format!(
+                "{}; only this host's and every host's credentials are shown as usable",
                 message(&untold)
-            );
+            ));
             Lookup::from(caller.place.clone().unwrap_or_default(), &local)
         }
         lookup => lookup,
-    }
-    .map_err(exit)?;
-    let out = off_runtime(move || {
-        let (list, usable) = names_from(&src, &local, &lookup, true)?;
+    }?;
+    let (note, listed) = off_runtime(move || {
+        let (list, usable, note) = names_from(&src, &local, &lookup, true)?;
         let defaults = held_defaults(&local)?;
-        listed(
-            &list,
-            &defaults,
-            word.as_deref(),
-            &Here {
-                words: local.words(&lookup.place),
-                order: &lookup.order,
-                usable: usable.as_ref(),
-                denied: &caller.denied,
-            },
-        )
+        let here = Here {
+            words: local.words(&lookup.place),
+            order: &lookup.order,
+            usable: usable.as_ref(),
+            denied: &caller.denied,
+        };
+        Ok((note, listed(&list, &defaults, word.as_deref(), &here)))
     })
-    .await
-    .map_err(exit)?;
-    if out.is_empty() {
-        eprintln!("atem cred: no credentials");
+    .await?;
+    notes.extend(note);
+    let listed = listed?;
+    if listed.text.is_empty() {
+        notes.push("no credentials".into());
     }
-    print!("{out}");
-    Ok(())
+    Ok(listed)
 }
 
 /// The credentials a command here can use, by the list of names as
@@ -728,7 +745,8 @@ pub async fn usable_here() -> Result<Vec<Entry>, Failure> {
     let (src, local, caller) = Lookups::default().started().await?;
     let lookup = looked(&local, &caller, &Told::default()).await?;
     off_runtime(move || {
-        let (list, usable) = names_from(&src, &local, &lookup, true)?;
+        let (list, usable, note) = names_from(&src, &local, &lookup, true)?;
+        say(note);
         let here = Here {
             words: local.words(&lookup.place),
             order: &lookup.order,
@@ -831,14 +849,25 @@ impl Here<'_> {
     }
 }
 
-/// What `atem cred list` prints: the entries of `list`, narrowed to the name
-/// or the service `word`, then the defaults (exit 2 when nothing is it).
+/// What `atem cred list` prints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listed {
+    /// The columns' names and a line for each of `credentials`, when there
+    /// are any; then the defaults.
+    pub text: String,
+    /// The credentials by their references, and whether each can be used from
+    /// here.
+    pub credentials: Vec<(String, bool)>,
+}
+
+/// The entries of `list`, narrowed to the name or the service `word`, then
+/// the defaults (exit 2 when nothing is it).
 pub fn listed(
     list: &NamesList,
     defaults: &[HostDefault],
     word: Option<&str>,
     here: &Here<'_>,
-) -> Result<String, Failure> {
+) -> Result<Listed, Failure> {
     let of = |reference: &str, service: Option<&str>| match word {
         None => true,
         Some(word) => {
@@ -881,7 +910,11 @@ pub fn listed(
             out += &default_line(default.service(), reference, &whose);
         }
     }
-    Ok(out)
+    let credential = |e: &&Entry| (e.reference().as_str().to_owned(), here.has(e));
+    Ok(Listed {
+        text: out,
+        credentials: entries.iter().map(credential).collect(),
+    })
 }
 
 fn default_line(service: &str, reference: &str, whose: &str) -> String {
@@ -935,7 +968,8 @@ pub async fn default(word: String, clear: bool) -> anyhow::Result<()> {
         if clear {
             return cleared(&local, &at.place, &word);
         }
-        let (list, usable) = names_from(&src, &local, &at, false)?;
+        let (list, usable, note) = names_from(&src, &local, &at, false)?;
+        say(note);
         if word.contains(':') || list.has_name(&word) {
             return set(&local, &at.place, &list, &word);
         }
@@ -954,45 +988,50 @@ pub async fn default(word: String, clear: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `atem cred request NAME --why "…"`: asks the managers for access to the
-/// credential `word` means here ([`asked_as`]), and prints the id of the open
-/// request. In a session the answer comes as a line of Atem's into it.
+/// `atem cred request NAME --why "…"`: [`ask`], the open request's id printed.
 pub async fn request(word: String, why: String) -> anyhow::Result<()> {
+    let mut notes = Vec::new();
+    let asked = ask(word, why, &mut notes).await;
+    say(notes);
+    println!("{}", asked.map_err(exit)?);
+    Ok(())
+}
+
+/// Asks the managers for access to the credential `word` means here
+/// ([`asked_as`]): the id of the open request. In a session the answer comes
+/// as a line of Atem's into it. For `atem cred request` and the `atem`
+/// screen, as [`listing`].
+pub async fn ask(word: String, why: String, notes: &mut Vec<String>) -> Result<String, Failure> {
     if !why_ok(&why) {
-        return Err(Exit {
-            code: 1,
-            message:
-                "atem cred: --why is 1 to 256 bytes, not blank, with no control or format character"
-                    .into(),
-        }
-        .into());
+        return Err(Failure::new(
+            1,
+            "usage",
+            "--why is 1 to 256 bytes, not blank, with no control or format character",
+        ));
     }
-    let (src, local, caller) = Lookups::default().started().await.map_err(exit)?;
-    let lookup = looked(&local, &caller, &Told::default()).await;
-    let lookup = lookup.map_err(exit)?;
-    let reference = off_runtime(move || {
-        let (list, _) = names_from(&src, &local, &lookup, false)?;
+    let (src, local, caller) = Lookups::default().started().await?;
+    let lookup = looked(&local, &caller, &Told::default()).await?;
+    let (note, reference) = off_runtime(move || {
+        let (list, _, note) = names_from(&src, &local, &lookup, false)?;
         let place = &lookup.place;
-        asked_as(&list, &held_defaults(&local)?, &word, place, || {
+        let reference = asked_as(&list, &held_defaults(&local)?, &word, place, || {
             let of_app_id = |reader: &Reader<'_>| reader.of_app_id(None, &word);
             let found = read_now(&src, &local, place, of_app_id);
             found.ok().map(|found| found.reference)
-        })
+        });
+        Ok((note, reference))
     })
-    .await
-    .map_err(exit)?;
+    .await?;
+    notes.extend(note);
+    let reference = reference?;
     let asked = async {
         let mut runtime = RuntimeClient::reconnect().await?;
         crate::runtime::commands::cred_request(&mut runtime, reference.clone(), why).await
     };
-    let asked = asked.await.map_err(|e| {
-        exit(Failure::unavailable(format!(
-            "the request wasn't made: {e:#}"
-        )))
-    })?;
-    let request_id = asked.ok_or_else(|| exit(Failure::denied(&reference)))?;
-    println!("{request_id}");
-    Ok(())
+    let asked = asked
+        .await
+        .map_err(|e| Failure::unavailable(format!("the request wasn't made: {e:#}")))?;
+    asked.ok_or_else(|| Failure::denied(&reference))
 }
 
 /// What a request for `word` asks for: the credential `atem cred get` looks

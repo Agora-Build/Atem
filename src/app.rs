@@ -44,6 +44,7 @@ pub enum AppMode {
     MainMenu,
     CommandExecution,
     AgentPanel,
+    Credentials,
 }
 
 /// Actions available in the main menu. Agent entries launch and attach
@@ -54,6 +55,7 @@ pub enum MenuAction {
     LaunchCodex,
     ExecuteShell,
     AgentPanel,
+    Credentials,
     Help,
     Exit,
 }
@@ -163,6 +165,8 @@ pub struct App {
     pub runtime_note: Option<String>,
     /// Cursor position in the AgentPanel list.
     pub agent_panel_selected: usize,
+    /// The Credentials page.
+    pub credentials: crate::tui::credentials::Page,
     /// Background Astation connection result channel (set up at startup).
     pub astation_connect_rx: Option<tokio::sync::oneshot::Receiver<
         Result<(crate::websocket_client::AstationClient, Option<String>)>
@@ -246,6 +250,7 @@ impl App {
             runtime_sessions: Vec::new(),
             runtime_note: None,
             agent_panel_selected: 0,
+            credentials: Default::default(),
             astation_connect_rx: None,
             astation_reconnect_at: None,
             connect_retry: retry::ConnectRetry::default(),
@@ -284,10 +289,13 @@ impl App {
         }
     }
 
-    /// The menu: the agent entries (through the runtime), the shell, help. The agent panel lists the runtime's sessions.
+    /// The menu: the credentials, the agent entries (through the runtime), the shell, help. The agent panel lists the runtime's sessions.
     pub fn rebuild_menu(&mut self) {
         self.menu_actions.clear();
         self.main_menu_items.clear();
+
+        self.menu_actions.push(MenuAction::Credentials);
+        self.main_menu_items.push("\u{1f511} Credentials".to_string());
 
         self.menu_actions.push(MenuAction::LaunchClaude);
         self.main_menu_items.push("Launch Claude Code".into());
@@ -340,6 +348,10 @@ impl App {
                 self.mode = AppMode::AgentPanel;
                 self.agent_panel_selected = 0;
             }
+            Some(MenuAction::Credentials) => {
+                self.mode = AppMode::Credentials;
+                self.credentials.open();
+            }
             Some(MenuAction::Help) => {
                 // Help
                 self.show_help_popup();
@@ -360,6 +372,7 @@ impl App {
             \u{2022} b: Go back\n\
             \u{2022} q: Quit\n\n\
             Features:\n\
+            \u{2022} \u{1f511} Credentials: which work here; ask for one that doesn't\n\
             \u{2022} \u{1f916} Launch Claude Code or Codex (sessions run in the atem runtime)\n\
             \u{2022} \u{1f916} Agent Sessions: open a running session\n\
             \u{2022} \u{1f4bb} Execute shell commands\n\
@@ -1009,6 +1022,7 @@ mod tests {
         assert_eq!(
             app.menu_actions,
             [
+                MenuAction::Credentials,
                 MenuAction::LaunchClaude,
                 MenuAction::LaunchCodex,
                 MenuAction::AgentPanel,
@@ -1017,8 +1031,9 @@ mod tests {
                 MenuAction::Exit,
             ]
         );
-        assert_eq!(app.main_menu_items.len(), 6);
-        assert_eq!(app.main_menu_items[2], "\u{1f916} Agent Sessions (0 running)");
+        assert_eq!(app.main_menu_items.len(), 7);
+        assert_eq!(app.main_menu_items[0], "\u{1f511} Credentials");
+        assert_eq!(app.main_menu_items[3], "\u{1f916} Agent Sessions (0 running)");
     }
 
     #[test]
@@ -1047,8 +1062,8 @@ mod tests {
         ];
         app.selected_index = 99;
         app.rebuild_menu();
-        assert_eq!(app.main_menu_items[2], "\u{1f916} Agent Sessions (2 running)");
-        assert_eq!(app.selected_index, 5); // clamped to last valid index
+        assert_eq!(app.main_menu_items[3], "\u{1f916} Agent Sessions (2 running)");
+        assert_eq!(app.selected_index, 6); // clamped to last valid index
     }
 
 }
