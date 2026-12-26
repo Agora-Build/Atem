@@ -1493,7 +1493,7 @@ fn aa_a_claude_sign_in_takes_its_choice_then_its_code() {
         assert_eq!(report.auth.check, AuthCheck::SigningIn);
         assert_eq!(aa_sign_in_state(&report), Some(ao::SignInState::Verifying));
         let store = rig.bridge.work.store.as_ref().unwrap();
-        let stored = store.launch(&id).unwrap().unwrap().report.unwrap();
+        let stored = store.launch(&id).unwrap().unwrap().report;
         assert_eq!(stored.check, AuthCheck::Pending);
         assert_eq!(aa_state(&rig, &id), LaunchState::Starting);
         assert!(
@@ -1988,10 +1988,7 @@ fn aa_a_fenced_or_expired_launch_stops_waiting() {
             record.status.detail.as_deref(),
             Some(SIGN_IN_CONTROL_CHANGED)
         );
-        assert_eq!(
-            record.report.unwrap().refusal,
-            Some(Refusal::SignInCanceled)
-        );
+        assert_eq!(record.report.refusal, Some(Refusal::SignInCanceled));
         assert!(rig.bridge.work.sign_ins.is_empty());
     });
 }
@@ -2068,7 +2065,7 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         }
         assert!(rig.bridge.take_remote_launches().is_empty());
         let store = rig.bridge.work.store.as_ref().unwrap();
-        let stored = store.launch(&id).unwrap().unwrap().report.unwrap();
+        let stored = store.launch(&id).unwrap().unwrap().report;
         assert_eq!(stored.check, AuthCheck::SigningIn);
         assert_eq!(aa_state(&rig, &id), LaunchState::Starting);
         // A channel of the service opens: handed on over it.
@@ -2387,10 +2384,7 @@ fn aa_a_launch_fenced_by_its_closing_channel_still_signs_in() {
             record.status.detail.as_deref(),
             Some(SIGN_IN_CONTROL_CHANGED)
         );
-        assert_eq!(
-            record.report.unwrap().refusal,
-            Some(Refusal::SignInCanceled)
-        );
+        assert_eq!(record.report.refusal, Some(Refusal::SignInCanceled));
     });
 }
 

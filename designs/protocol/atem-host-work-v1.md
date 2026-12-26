@@ -660,8 +660,7 @@ forms, not these behaviours.
   pristine checkout at a tag on no branch is clean: it expires, and
   deletes without `discard`; a tag moved or deleted upstream leaves the
   rule without that commit. One made from a branch relies on the remote's
-  branches alone. A record from before that commit was kept is judged
-  without it.
+  branches alone.
 - **A cut listing.** More uncommitted entries than the host's output bound
   (or, for a plain workspace, more than 100,000 entries): never removed,
   `discard` or not (`busy`, "too much uncommitted work to list; delete with
@@ -6350,8 +6349,7 @@ it, `PushHint::task()`, `HintStateInfo::TaskStatus`,
 - **The `hint_id`.** A delegated native task (a native member's
   `work_enqueue`, by channel or from its native mailbox, its rollback
   tasks and closed records included) gets a fresh UUID v4 at its
-  admission, in its `work` row's `hint_id` column (added to an older table
-  when the store opens; its rows have none), never its task id. Every
+  admission, in its `work` row's `hint_id` column, never its task id. Every
   other task's is null.
 - **When a hint is owed**: at the task's admission (its insert) and at
   each change into Paused with its turn over, Completed or Cancelled

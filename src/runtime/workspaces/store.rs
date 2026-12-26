@@ -88,7 +88,7 @@ pub struct WorkspaceRow {
     /// The commit a created Git workspace's worktree started from (its ref
     /// as fetched then). For one made from a tag, what it reaches counts as
     /// pushed while that tag still names it (`TagStart`). None for one with
-    /// no repo, or recorded before it was kept.
+    /// no repo.
     pub start: Option<String>,
 }
 

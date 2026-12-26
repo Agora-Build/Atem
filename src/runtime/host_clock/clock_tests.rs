@@ -886,14 +886,10 @@ fn a_new_store_without_a_row_takes_the_retired_stores_record() {
     assert_eq!(clock.status_line().as_deref(), Some(DAMAGED));
     assert_eq!(new.load_clock().unwrap(), Some(torn.clone()));
     assert_eq!(aside(&new), vec![torn]);
-    // Retired stores with no record, or from before the `clock` table: a
-    // fresh clock.
+    // A retired store with no record: a fresh clock.
     let dir = tempfile::tempdir().unwrap();
     let old = Store::open(dir.path()).unwrap();
     old.retire(T).unwrap();
-    let older = Store::open(dir.path()).unwrap();
-    older.db.execute_batch("DROP TABLE clock").unwrap();
-    older.retire(T + 1).unwrap();
     let new = Store::open(dir.path()).unwrap();
     let clock = HostClock::with_reader(&new, os.reader());
     assert!(!clock.damaged());
