@@ -113,6 +113,7 @@ fn waiting_unlock(rig: &mut LocalRig) -> impl Fn() -> bool + use<> {
         uuid::Uuid::new_v4().to_string(),
         b"a request".to_vec(),
         [7; 64],
+        ask(Some("ses-1")),
         "0a1b2c3d".into(),
         300_000,
     );
@@ -125,7 +126,7 @@ fn waiting_unlock(rig: &mut LocalRig) -> impl Fn() -> bool + use<> {
             anyhow::bail!("no grant comes")
         }
     }
-    let run = unlocks.start(Arc::new(NoAgent), ask(Some("ses-1")), request);
+    let run = unlocks.start(Arc::new(NoAgent), request);
     move || matches!(unlocks.outcome(run), Some(Outcome::Withdrawn(_)))
 }
 
@@ -230,7 +231,7 @@ fn a_host_paired_again_during_a_recovery_keeps_its_new_keys() {
             .pairing;
         let (dir, seed) = (rig.bridge.dir.clone(), secret("delegated host"));
         let (list, held) = (&list.membership, Some(&held));
-        MembershipHost::pin_locked(&pairing, &dir, &pin, list, held, &seed, None).unwrap();
+        MembershipHost::pin_locked(&pairing, &dir, &pin, list, held, &seed, None, None).unwrap();
         rig.bridge.pairing = Some(pairing);
         rig.reopen_list();
         rig.bridge.pairing = None;

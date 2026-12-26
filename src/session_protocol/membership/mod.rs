@@ -114,12 +114,17 @@ const LEFTOVERS: [DlFile; 7] = [
 ];
 /// Files removed with a device list (`atem unpair`, its leftovers' removal;
 /// a pin replaces them with its ceremony's, a pin taken back removes the
-/// key and keeps the record of the id its reveal handed out) that are no
-/// leftover: the host encryption key and its record (`r9::host_enc`) grant
-/// nothing without the list, so ones left behind (by a build that doesn't
-/// know them, or an aborted ceremony's record) don't fail the list's start
-/// closed and count as no device-list file.
-pub(super) const DELETE_ONLY: [DlFile; 2] = [DlFile::HostEncKey, DlFile::HostEncGenerated];
+/// keys and keeps the record of the id its reveal handed out) that are no
+/// leftover: the host encryption key and its record (`r9::host_enc`), and a
+/// Mac's machine proof key (`machine_proof`), grant nothing without the
+/// list, so ones left behind (by a build that doesn't know them, or an
+/// aborted ceremony's record) don't fail the list's start closed and count
+/// as no device-list file.
+pub(super) const DELETE_ONLY: [DlFile; 3] = [
+    DlFile::HostEncKey,
+    DlFile::HostEncGenerated,
+    DlFile::EnclaveKey,
+];
 /// A device-list write fault is recorded: `membership.fault` or its mirror
 /// in the journal's directory, in any state.
 fn fault_recorded(store: &Store) -> bool {
@@ -1016,7 +1021,7 @@ impl MembershipHost {
     ) -> Result<(), String> {
         let store = Store::new(pairing, journal_dir);
         let _lock = store.lock().map_err(|e| e.to_string())?;
-        Self::pin_locked(pairing, journal_dir, pin, m, None, host_seed, None).map(|_| ())
+        Self::pin_locked(pairing, journal_dir, pin, m, None, host_seed, None, None).map(|_| ())
     }
 
     /// [`MembershipHost::pin`] for a caller already holding
@@ -1026,6 +1031,8 @@ impl MembershipHost {
     /// (`r9::host_enc::keep_at_pin`): the record of its id, written before
     /// the reveal, stays (rebuilt if it was lost meanwhile). Without one
     /// (tests) the key and its record go like every other earlier file.
+    /// `enclave_key` is the blob of the machine proof's key the ceremony
+    /// made on a Mac with a Secure Enclave (`machine_proof`).
     /// With `held` (a pairing during the account's pending recovery, #234
     /// item 2) the entries held behind it are kept in `membership.json` with
     /// the list (`RecoveryWait`); the recovery's wait started when the
@@ -1040,6 +1047,7 @@ impl MembershipHost {
         held: Option<&HeldTail>,
         host_seed: &[u8; 32],
         enc_key: Option<&crate::session_protocol::r9::host_enc::CeremonyKey>,
+        enclave_key: Option<&[u8]>,
     ) -> Result<Vec<String>, String> {
         let mut store = Store::new(pairing, journal_dir);
         #[cfg(test)]
@@ -1066,6 +1074,11 @@ impl MembershipHost {
                 .map_err(|e| format!("cannot keep the host encryption key: {e}"))?,
             None => Vec::new(),
         };
+        if let Some(blob) = enclave_key {
+            store
+                .replace(DlFile::EnclaveKey, blob)
+                .map_err(|e| e.to_string())?;
+        }
         let applied = Applied {
             head: m.head(),
             frozen: m.frozen().is_some(),
@@ -3637,14 +3650,17 @@ pub fn list_stamp(pairing: &PairingPaths) -> Vec<Option<(u64, u64, i64, i64)>> {
 
 /// Deletes `host_channel_key` of a host its account removed: every channel
 /// ended with the removal, it proves no route any more, and a pairing makes
-/// a new one. (`host_enc_key`'s keys went when the list voided them:
-/// `r9::host_enc`.)
+/// a new one. So does its machine proof's key on a Mac (`machine_proof`).
+/// (`host_enc_key`'s keys went when the list voided them: `r9::host_enc`.)
 pub fn forget_host_key(pairing: &PairingPaths) -> anyhow::Result<()> {
     let mut store = Store::new(pairing, &journal_of(pairing));
     let _lock = store.lock()?;
-    store
-        .remove(DlFile::HostChannelKey)
-        .map_err(|error| anyhow::anyhow!("{error}"))
+    for file in [DlFile::HostChannelKey, DlFile::EnclaveKey] {
+        store
+            .remove(file)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
+    Ok(())
 }
 
 /// Whether the profile holds a device list or any r9 leftover.
@@ -3654,7 +3670,8 @@ pub fn has_device_list_files(pairing: &PairingPaths) -> bool {
 }
 
 /// Whether the profile holds a file removed with a device list that is no
-/// leftover (`DELETE_ONLY`: the host encryption key, its record): only
+/// leftover (`DELETE_ONLY`: the host encryption key, its record, a Mac's
+/// machine proof key): only
 /// `atem unpair` asks, to remove them where nothing else would.
 pub fn has_delete_only_files(pairing: &PairingPaths) -> bool {
     let store = Store::new(pairing, &journal_of(pairing));

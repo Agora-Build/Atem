@@ -86,6 +86,9 @@ pub struct Passed {
     /// A manager, the removal or Station's refusal locked the host: no
     /// unlock that was open goes on.
     pub ends_unlocks: bool,
+    /// The host starts, Locked: the runtime did, or the cred agent lost its
+    /// keys.
+    pub started: bool,
 }
 
 /// The state and what began it.
@@ -222,6 +225,16 @@ impl Holder {
         self.standing.state == LockState::Unlocked
     }
 
+    /// The host may ask for its unlock by itself (designs/credentials.md
+    /// "Unlock", "Automatic unlock"): it is Locked since it started, known
+    /// from a look at the cred agent, and no lock forbids it.
+    pub fn may_ask(&self) -> bool {
+        !self.starting
+            && self.standing.state == LockState::Locked
+            && self.standing.cause == CredCause::Start
+            && self.kept.auto()
+    }
+
     /// The state as a native member reads it; a default of a session that
     /// doesn't run is left out.
     pub fn cred(&self, runs: &dyn Fn(&str) -> bool) -> CredState {
@@ -351,6 +364,9 @@ impl Holder {
         passed.ends_unlocks = locks || found.out;
         let next = self.after(&found, locks, now);
         passed.shut = !next.is_open() && (self.standing.is_open() || found.locked);
+        passed.started = !next.is_open()
+            && next.cause == CredCause::Start
+            && (self.starting || self.standing.is_open());
         self.starting = false;
         self.kept = found.kept;
         self.defaults = found.defaults;

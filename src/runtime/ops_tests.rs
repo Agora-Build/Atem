@@ -18,7 +18,7 @@ use crate::runtime::protocol::{
 };
 use crate::runtime::server::{Options, serve};
 use crate::runtime::test_r9::{ChannelPeer, Link, Next, client_ms, mac_identity, pin_list};
-use crate::session_protocol::membership::r9log::TestLog;
+use crate::session_protocol::membership::r9log::{MAC, TestLog};
 use crate::session_protocol::wire::Op as SessionOp;
 use crate::websocket_client::{AstationClient, AstationMessage};
 use atem_client::connect::Event;
@@ -533,6 +533,20 @@ impl Verifier {
         .unwrap_or_else(|e| panic!("Astation refuses the reveal: {e}"))
     }
 
+    /// This host as `reveal` names it, at `host_trust_gen`.
+    fn revealed_host(
+        &self,
+        reveal: &Value,
+        host_trust_gen: u64,
+    ) -> atem_client::membership::HostRecord {
+        crate::session_protocol::membership::r9log::revealed_host(
+            &reveal["data"],
+            &self.device_id,
+            host_trust_gen,
+        )
+        .unwrap_or_else(|e| panic!("Astation refuses the reveal: {e}"))
+    }
+
     /// Waits for `verifyReveal`; the signed `deviceVerified` for it, with
     /// the device list ending at this host's `add_host` (trust generation
     /// `host_trust_gen`, the revealed host channel key), or at the
@@ -544,12 +558,6 @@ impl Verifier {
 
     /// [`Verifier::certificate`] for the `verifyReveal` already read.
     fn certificate_with(&self, reveal: &Value, host_trust_gen: u64) -> AstationMessage {
-        let host_pub: [u8; 32] = atem_client::encoding::b64u_decode(
-            reveal["data"]["host_channel_pub"].as_str().unwrap(),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
         // Astation copies the advertised generation into the add_host.
         assert_eq!(self.advertised, host_trust_gen, "the binding's generation");
         let (enc_pub, enc_sig) = self.revealed_key(reveal);
@@ -560,9 +568,8 @@ impl Verifier {
         {
             self.log.borrow_mut().k_backup(&[KID]);
         }
-        self.log
-            .borrow_mut()
-            .add_host_pub(&self.device_id, self.advertised, &host_pub);
+        let host = self.revealed_host(reveal, self.advertised);
+        self.log.borrow_mut().add_host_as(MAC, host);
         // Under the same confirmation, the host's key right after it.
         if self.key_entry {
             self.log.borrow_mut().host_enc_key_entry(
@@ -995,10 +1002,8 @@ fn verifying_a_pairing_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         assert_eq!(refused["code"], "unsupported_version");
         assert_eq!(refused["revision"], 9);
         let mac = atem_client::connect::Identity::native(
-            crate::session_protocol::membership::r9log::MAC,
-            crate::session_protocol::membership::r9log::auth(
-                crate::session_protocol::membership::r9log::MAC,
-            ),
+            MAC,
+            crate::session_protocol::membership::r9log::auth(MAC),
         );
         let log = verifier.log.into_inner();
         let mut channels = ChannelPeer::default();
@@ -1531,8 +1536,11 @@ fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
             .subscribe_until(&mut peer, &session.id, &session.generation, "READY")
             .await;
 
+        // The one unlock: the host asked by itself as it started, or the
+        // command did.
         let mut op = Op::start(rt.client().await, OpKind::CredUnlock).await;
-        let request = peer.next("unlockRequest").await;
+        let at = peer.wait_from(0, |v| v["type"] == "unlockRequest").await;
+        let request = peer.seen[at].clone();
         // Unlock custody: every request names its unlock.
         assert!(request["data"]["unlock_id"].is_string(), "{request}");
         let grant = server.grant_unlock(&signed_request(&request)).unwrap();
@@ -4459,6 +4467,28 @@ fn the_runtime_is_not_replaced_while_an_operation_runs() {
     });
 }
 
+/// The unlock a locked host asks for by itself is in no person's way: it
+/// ends for `atem pair`, and the runtime can be replaced.
+#[test]
+fn the_hosts_own_unlock_holds_up_no_pairing_and_no_restart() {
+    local(async {
+        let mut c = Custody::start().await;
+        c.peer.wait_from(0, |v| v["type"] == "unlockRequest").await;
+        let mut other = c.rt.client().await;
+        other.send(&ClientMsg::Restart).await.unwrap();
+        expect(&mut other, |m| {
+            matches!(m, RuntimeMsg::Restarting).then_some(())
+        })
+        .await;
+
+        let mut c = Custody::start().await;
+        c.peer.wait_from(0, |v| v["type"] == "unlockRequest").await;
+        let _op = Op::start(c.rt.client().await, OpKind::Pair).await;
+        c.peer.next("verifyCommit").await;
+        c.rt.shutdown().await;
+    });
+}
+
 /// r9 (no compatibility): an Astation whose `verifyKeys` names no device
 /// list can't pair; Atem aborts the verification and pins nothing.
 #[test]
@@ -4707,16 +4737,8 @@ fn a_key_entry_for_another_key_fails_the_verification() {
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         let reveal = peer.next("verifyReveal").await;
         let (_, enc_sig) = verifier.revealed_key(&reveal);
-        let host_pub: [u8; 32] = atem_client::encoding::b64u_decode(
-            reveal["data"]["host_channel_pub"].as_str().unwrap(),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        verifier
-            .log
-            .borrow_mut()
-            .add_host_pub(&verifier.device_id, verifier.advertised, &host_pub);
+        let host = verifier.revealed_host(&reveal, verifier.advertised);
+        verifier.log.borrow_mut().add_host_as(MAC, host);
         // Another key under the reveal's enc_sig: the chain doesn't verify.
         let entry = crate::session_protocol::membership::r9log::secret("another enc key");
         let other: [u8; 32] =
@@ -4731,16 +4753,10 @@ fn a_key_entry_for_another_key_fails_the_verification() {
         )
         .unwrap();
         let mut wire = verifier.log.borrow().wire();
-        let body = verifier.log.borrow().log.draft(
-            crate::session_protocol::membership::r9log::MAC,
-            1,
-            &action,
-        );
+        let body = verifier.log.borrow().log.draft(MAC, 1, &action);
         let signed = atem_client::membership::sign_entry(
             &verifier.log.borrow().keys,
-            &crate::session_protocol::membership::r9log::auth(
-                crate::session_protocol::membership::r9log::MAC,
-            ),
+            &crate::session_protocol::membership::r9log::auth(MAC),
             body,
         )
         .unwrap();
@@ -4897,16 +4913,8 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
             verifier.advertised,
         )
         .expect("vouched for verifyKeys' account");
-        let host_pub: [u8; 32] = atem_client::encoding::b64u_decode(
-            reveal["data"]["host_channel_pub"].as_str().unwrap(),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        verifier
-            .log
-            .borrow_mut()
-            .add_host_pub(&verifier.device_id, verifier.advertised, &host_pub);
+        let host = verifier.revealed_host(&reveal, verifier.advertised);
+        verifier.log.borrow_mut().add_host_as(MAC, host);
         let certificate = verifier.certificate_for(&reveal);
         let (question, _, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
@@ -5113,7 +5121,36 @@ fn a_device_list_for_another_host_key_fails_the_verification() {
 /// mismatched) is refused; nothing is pinned or trusted.
 #[test]
 fn an_add_host_for_another_generation_fails_the_verification() {
-    local(async {
+    an_add_host_fails_the_verification(
+        |host| host.host_trust_gen += 1,
+        "host key or trust generation",
+    );
+}
+
+/// The `add_host` carries the machine `verifyReveal` named (designs/
+/// credentials.md "The machine proof"): another one, or none, is refused.
+#[test]
+fn an_add_host_for_another_machine_fails_the_verification() {
+    use atem_client::membership::Machine;
+    let value = atem_client::encoding::Hash32([9; 32]);
+    for machine in [Some(Machine::Fingerprint { value }), None] {
+        an_add_host_fails_the_verification(
+            move |host| {
+                assert!(matches!(host.machine, Some(Machine::Fingerprint { .. })));
+                host.machine = machine;
+            },
+            "the machine this ceremony revealed",
+        );
+    }
+}
+
+/// Astation changes this host's `add_host` from what the ceremony said:
+/// Atem aborts with a reason that contains `reason`, and pins nothing.
+fn an_add_host_fails_the_verification(
+    change: impl FnOnce(&mut atem_client::membership::HostRecord) + 'static,
+    reason: &'static str,
+) {
+    local(async move {
         let dir = Rc::new(short_dir());
         paired(&dir.path().join("profile"));
         let (url, mut peer) = Peer::listen().await;
@@ -5123,27 +5160,16 @@ fn an_add_host_for_another_generation_fails_the_verification() {
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         assert_eq!(verifier.advertised, trust_gen(&rt.profile));
         let reveal = peer.next("verifyReveal").await;
-        let host_pub: [u8; 32] = atem_client::encoding::b64u_decode(
-            reveal["data"]["host_channel_pub"].as_str().unwrap(),
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        verifier.log.borrow_mut().add_host_pub(
-            &verifier.device_id,
-            verifier.advertised + 1,
-            &host_pub,
-        );
+        let mut host = verifier.revealed_host(&reveal, verifier.advertised);
+        change(&mut host);
+        verifier.log.borrow_mut().add_host_as(MAC, host);
         let (question, _, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Astation device").await;
         peer.send(&verifier.certificate_for(&reveal));
         let abort = peer.next("verifyAbort").await;
         assert!(
-            abort["data"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("host key or trust generation"),
+            abort["data"]["reason"].as_str().unwrap().contains(reason),
             "{abort}"
         );
         assert_eq!(

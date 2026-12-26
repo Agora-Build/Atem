@@ -796,7 +796,7 @@ impl Ceremony {
         reveal: &Value,
         key_entry: bool,
     ) -> Result<(Value, [u8; 32]), String> {
-        use atem_client::encoding::{b64u_decode, enc, u64_field};
+        use atem_client::encoding::{enc, u64_field};
         use base64::Engine;
         let commit = self.commit.clone().ok_or("no verifyCommit")?;
         let host_id = commit["device_id"].as_str().ok_or("device_id")?.to_owned();
@@ -808,26 +808,21 @@ impl Ceremony {
             &host_id,
             host_trust_gen,
         )?;
-        let key32 = |name: &str, b64u: bool| -> Result<[u8; 32], String> {
+        let key32 = |name: &str| -> Result<[u8; 32], String> {
             let text = reveal[name].as_str().ok_or(name.to_string())?;
-            let bytes = if b64u {
-                b64u_decode(text).map_err(|e| e.to_string())?
-            } else {
-                base64::engine::general_purpose::STANDARD
-                    .decode(text)
-                    .map_err(|e| e.to_string())?
-            };
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(|e| e.to_string())?;
             bytes.try_into().map_err(|_| format!("{name} length"))
         };
-        let host_pub = key32("host_channel_pub", true)?;
+        let host = super::r9log::revealed_host(reveal, &host_id, host_trust_gen)?;
         let commitment: [u8; 32] = base64::engine::general_purpose::STANDARD
             .decode(commit["commitment"].as_str().ok_or("commitment")?)
             .map_err(|e| e.to_string())?
             .try_into()
             .map_err(|_| "commitment length")?;
         // One confirmation: the add_host, then the host's key right after.
-        self.log
-            .add_host_pub_by(&self.signer, &host_id, host_trust_gen, &host_pub);
+        self.log.add_host_as(&self.signer, host);
         if key_entry {
             self.log.host_enc_key_entry_by(
                 &self.signer,
@@ -840,7 +835,7 @@ impl Ceremony {
         let transcript: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(enc(&[
             b"atem-verify-transcript-v1",
             &commitment,
-            &key32("nonce", false)?,
+            &key32("nonce")?,
             &self.nonce_s,
         ]))
         .into();
@@ -849,9 +844,9 @@ impl Ceremony {
             self.account.as_bytes(),
             &u64_field(1),
             host_id.as_bytes(),
-            &key32("device_pub", false)?,
-            &key32("device_sign_pub", false)?,
-            &key32("unlock_auth_pub", false)?,
+            &key32("device_pub")?,
+            &key32("device_sign_pub")?,
+            &key32("unlock_auth_pub")?,
             &transcript,
             &u64_field(1),
         ]);

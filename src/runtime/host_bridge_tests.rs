@@ -5448,6 +5448,7 @@ fn a_host_paired_during_the_accounts_recovery_waits_with_no_route() {
         Some(&held),
         &secret("bridge host"),
         None,
+        None,
     )
     .unwrap();
     let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();

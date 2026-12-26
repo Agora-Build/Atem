@@ -28,6 +28,7 @@ mod pairing;
 mod pairing_wire;
 mod station_route;
 mod machine_key;
+mod machine_proof;
 mod paths;
 mod profile;
 mod records;

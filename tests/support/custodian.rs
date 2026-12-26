@@ -13,6 +13,7 @@
 //! is the caller's (`log`): its own view of the account's list.
 use super::astation::ASTATION;
 use super::custody::{ACCOUNT, HOST, Rig, Setup, Via};
+use super::delegated::private;
 use super::r9::{Router, client_ms};
 use super::r9log::{MAC, TestLog, auth, enc, secret};
 use atem_client::SignedObject;
@@ -24,7 +25,8 @@ use atem_client::connect::{Attached, Event as CEvent, Identity};
 use atem_client::credentials::CredRequest;
 use atem_client::custody::read_copy;
 use atem_client::custody::unlock::{
-    Confirmation, Mode, UnlockGrantRequest, check_request, sign_unlock_grant,
+    AskPerson, AutoEvidence, AutoUnlock, CheckedRequest, Confirmation, Mode, StationLock,
+    UnlockGrantRequest, check_request, check_request_auto, sign_unlock_grant,
 };
 use atem_client::push::{
     CredRequestHint, Episode, EpisodeHint, UnlockHint, UnlockHintState, UnlockPlain, UnlockReason,
@@ -143,18 +145,74 @@ impl Custodian {
             Err(refusal) => return AnswerBody::Denied(Denied::of(&refusal)),
         };
         let opened = opened.expect("a request that checked holds a copy");
-        let request = match UnlockGrantRequest::new(&log.log, &checked, &opened.storage_key, now) {
+        self.grant(
+            &checked,
+            &opened.storage_key,
+            &[Confirmation::Fresh],
+            log,
+            now,
+        )
+    }
+
+    /// Its answer with no person, as an app that is open gives it
+    /// (designs/credentials.md "Unlock", "Automatic unlock"): the grant when
+    /// the core releases the request, the Station saying that the host has
+    /// no lock statement, comes from the network of its last unlock and is
+    /// the only one that claims to be it; else the condition that failed.
+    pub fn answer_alone(
+        &self,
+        pending: &UnlockPending,
+        copy: &[u8],
+        log: &TestLog,
+        now: u64,
+    ) -> Result<AnswerBody, AskPerson> {
+        let device = self.device_id.as_str();
+        let opened = read_copy(copy, &log.log, device, None, now, &log.keys, &enc(device))
+            .unwrap_or_else(|refusal| panic!("{device} can't read its copy: {refusal:?}"));
+        let evidence = AutoEvidence {
+            own_channel: true,
+            lock: StationLock::HasNone,
+            highest_seen: 0,
+            same_network: true,
+            only_link: true,
+        };
+        let verdict = check_request_auto(
+            &log.log,
+            device,
+            Some(&opened.body),
+            &pending.request,
+            &pending.signature,
+            now,
+            &pending.ask,
+            &evidence,
+        );
+        match verdict.unwrap_or_else(|refusal| panic!("{device} refuses the request: {refusal:?}"))
+        {
+            AutoUnlock::Release(checked) => {
+                Ok(self.grant(&checked, &opened.storage_key, &[], log, now))
+            }
+            AutoUnlock::AskPerson(why) => Err(why),
+        }
+    }
+
+    /// The grant of `key` for `checked`, signed under what the owner
+    /// `confirmed`; or the refusal its last checks give.
+    fn grant(
+        &self,
+        checked: &CheckedRequest,
+        key: &[u8; 32],
+        confirmed: &[Confirmation],
+        log: &TestLog,
+        now: u64,
+    ) -> AnswerBody {
+        let device = self.device_id.as_str();
+        let request = match UnlockGrantRequest::new(&log.log, checked, key, now) {
             Ok(request) => request,
             Err(refusal) => return AnswerBody::Denied(Denied::of(&refusal)),
         };
-        let grant = sign_unlock_grant(
-            &log.keys,
-            &auth(device),
-            &request,
-            &[Confirmation::Fresh],
-            || (&log.log, now),
-        )
-        .unwrap_or_else(|refusal| panic!("{device} can't sign its grant: {refusal}"));
+        let after = || (&log.log, now);
+        let grant = sign_unlock_grant(&log.keys, &auth(device), &request, confirmed, after)
+            .unwrap_or_else(|refusal| panic!("{device} can't sign its grant: {refusal}"));
         AnswerBody::Grant(grant)
     }
 
@@ -187,7 +245,9 @@ pub fn unlock_seed() -> [u8; 32] {
 /// `managers` at the Station), its cred agent then locked; the files `atem
 /// cred unlock` reads written (the home Astation recorded, the unlock-auth
 /// key on disk). With `link`, the paired Astation pins the Mac's key: it is
-/// a custodian, so the command asks it on its link too.
+/// a custodian, so the command asks it on its link too. A lock statement (the
+/// Mac's, counter 1) switched the host's automatic unlock off: it asks for
+/// none by itself.
 pub fn locked_host(managers: Vec<&'static str>, link: bool) -> Rig {
     let mut rig = Rig::start(Setup {
         managers,
@@ -196,8 +256,13 @@ pub fn locked_host(managers: Vec<&'static str>, link: bool) -> Rig {
     rig.prove(&[]);
     rig.heads();
     rig.until_complete(1);
-    rig.stop_agent();
     let cred = rig.sandbox.config().join("cred");
+    let off = rig.log.host_lock(MAC, HOST, 1, (false, false));
+    private(
+        &cred.join("host_lock.json"),
+        &json!({"lock": off.to_json(), "applied_at": wall_ms()}).to_string(),
+    );
+    rig.stop_agent();
     let path = cred.join("state.json");
     let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     state["home_astation"] = json!(ASTATION);
@@ -219,6 +284,16 @@ pub fn locked_host(managers: Vec<&'static str>, link: bool) -> Rig {
         .unwrap();
     }
     rig.start_agent();
+    rig
+}
+
+/// [`locked_host`], its automatic unlock allowed (no lock statement), as it
+/// starts: the runtime just did.
+pub fn host_that_asks(managers: Vec<&'static str>) -> Rig {
+    let mut rig = locked_host(managers, false);
+    rig.stop_runtime();
+    std::fs::remove_file(rig.sandbox.config().join("cred/host_lock.json")).unwrap();
+    rig.start_runtime();
     rig
 }
 

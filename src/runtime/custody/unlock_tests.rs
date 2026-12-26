@@ -50,6 +50,7 @@ impl Rig {
             unlock_id.into(),
             format!("statement {unlock_id}").into_bytes(),
             [7; 64],
+            ask(None),
             kid.into(),
             TTL_MS,
         )
@@ -57,7 +58,7 @@ impl Rig {
 
     fn start(&self) -> RunId {
         self.unlocks
-            .start(Arc::new(NoAgent), ask(None), self.request(U1, "5c6d7e8f"))
+            .start(Arc::new(NoAgent), self.request(U1, "5c6d7e8f"))
     }
 }
 
@@ -382,7 +383,7 @@ fn a_cancelled_run_resolves_its_unlocks_and_a_new_run_starts_afresh() {
     );
     let next = rig
         .unlocks
-        .start(Arc::new(NoAgent), ask(None), rig.request(U2, "5c6d7e8f"));
+        .start(Arc::new(NoAgent), rig.request(U2, "5c6d7e8f"));
     assert_ne!(next, id);
     assert!(rig.unlocks.is_open(next, U2));
     assert!(rig.unlocks.knows(U1, rig.at()), "the memo outlives its run");
@@ -390,7 +391,7 @@ fn a_cancelled_run_resolves_its_unlocks_and_a_new_run_starts_afresh() {
     rig.unlocks.take_orders();
     let third = rig
         .unlocks
-        .start(Arc::new(NoAgent), ask(None), rig.request(U3, "5c6d7e8f"));
+        .start(Arc::new(NoAgent), rig.request(U3, "5c6d7e8f"));
     let orders = rig.unlocks.take_orders();
     assert_eq!(
         orders[0],
@@ -817,11 +818,11 @@ fn a_request_past_its_time_takes_no_new_grant_during_a_hold() {
 fn a_whole_host_grant_ends_every_sessions_unlock() {
     let rig = Rig::new();
     let start = |unlock_id: &str, session: Option<&str>| {
-        rig.unlocks.start(
-            Arc::new(NoAgent),
-            ask(session),
-            rig.request(unlock_id, "5c6d7e8f"),
-        )
+        let request = Request {
+            ask: ask(session),
+            ..rig.request(unlock_id, "5c6d7e8f")
+        };
+        rig.unlocks.start(Arc::new(NoAgent), request)
     };
     let one = start(U1, Some("ses-1"));
     let two = start(U2, Some("ses-2"));
@@ -873,11 +874,11 @@ fn a_whole_host_grant_ends_every_sessions_unlock() {
 fn the_host_withdraws_its_unlocks() {
     let rig = Rig::new();
     let host = rig.start();
-    let one = rig.unlocks.start(
-        Arc::new(NoAgent),
-        ask(Some("ses-1")),
-        rig.request(U2, "5c6d7e8f"),
-    );
+    let request = Request {
+        ask: ask(Some("ses-1")),
+        ..rig.request(U2, "5c6d7e8f")
+    };
+    let one = rig.unlocks.start(Arc::new(NoAgent), request);
     let of = |sid: &'static str| move |session: Option<&str>| session == Some(sid);
     rig.unlocks.withdraw(of("ses-2"), "the session ended");
     assert_eq!(rig.unlocks.open_runs(), 2, "another session's");

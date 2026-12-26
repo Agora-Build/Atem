@@ -6,8 +6,9 @@
 //! answered (after the pause of the other reads there); the projects the
 //! host left, and what it stores and may not hold any more
 //! (`memory::may_hold`); the sessions that ended; the holder's turn; and what
-//! that changed: the unlocks that end, the key proxies that drop what they
-//! hold, the state the r9 host gives its native members. The access requests'
+//! that changed: the unlocks that end, the unlock the host opens by itself
+//! ("Automatic unlock"), the key proxies that drop what they hold, the state
+//! the r9 host gives its native members. The access requests'
 //! pass goes with it (`cred_requests.rs`).
 use super::*;
 use crate::runtime::cred_launch;
@@ -18,6 +19,7 @@ use crate::runtime::lock_state::{Answer, Caller, Facts, Holder, LOOK_EVERY};
 use crate::runtime::protocol::LockedStatus;
 use atem_client::account_key::SignedStatement;
 use atem_client::credentials::CredRequest;
+use atem_client::custody::unlock::AskedBy;
 use atem_client::membership::{Head, Membership};
 use atem_client::session::agent_options::Refusal;
 use atem_client::session::creds::{CredsError, CredsRequest, HostLockResult, LockState};
@@ -97,8 +99,12 @@ pub struct Locks {
     /// `unlock_begin`s waiting for the unlock's request: the attachment and
     /// the `id` of each.
     begins: Vec<(String, String)>,
-    /// One of them came: the runtime opens the unlock.
-    wanted: bool,
+    /// The runtime opens an unlock of the whole host: a person's, once one
+    /// of them came, or the host's own.
+    wanted: Option<AskedBy>,
+    /// The owner denied an unlock of the whole host since the host started:
+    /// it asks for none by itself.
+    denied: bool,
     /// Local clients whose statement was judged.
     heeded: Vec<(u64, Result<(), String>)>,
 }
@@ -124,7 +130,8 @@ impl Locks {
             paths,
             ran: BTreeSet::new(),
             begins: Vec::new(),
-            wanted: false,
+            wanted: None,
+            denied: false,
             heeded: Vec::new(),
         }
     }
@@ -292,7 +299,7 @@ impl HostBridge {
                 }
                 CredsRequest::UnlockBegin { id } => {
                     self.locks.begins.push((call.attachment, id));
-                    self.locks.wanted = true;
+                    self.locks.wanted = Some(AskedBy::Person);
                 }
             }
         }
@@ -319,6 +326,13 @@ impl HostBridge {
                     },
                 )),
             }
+        }
+        // Automatic unlock: at the host's start, and again when a custodian
+        // comes, which may not have seen the one that ended.
+        self.locks.denied &= !passed.started;
+        let came = self.r9.take_custodian_came();
+        if (passed.started || came) && !self.locks.denied && self.locks.holder.may_ask() {
+            self.locks.wanted.get_or_insert(AskedBy::Auto);
         }
         let unlocks = &self.unlock.unlocks;
         if passed.ends_unlocks {
@@ -388,10 +402,16 @@ impl HostBridge {
         std::mem::take(&mut self.locks.heeded)
     }
 
-    /// Whether a custodian asked for an unlock of the whole host since the
-    /// last call (`unlock_begin`).
-    pub fn take_unlock_wanted(&mut self) -> bool {
-        std::mem::take(&mut self.locks.wanted)
+    /// Who asked for an unlock of the whole host since the last call: a
+    /// person in a custodian's app (`unlock_begin`), or this host by itself.
+    pub fn take_unlock_wanted(&mut self) -> Option<AskedBy> {
+        self.locks.wanted.take()
+    }
+
+    /// The owner denied an unlock of the whole host: the host asks for none
+    /// by itself until it starts again.
+    pub fn unlock_denied(&mut self) {
+        self.locks.denied = true;
     }
 
     /// The whole host's unlock ended, or couldn't start: an `unlock_begin`

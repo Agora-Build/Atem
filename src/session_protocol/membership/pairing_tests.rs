@@ -1,11 +1,13 @@
 //! The pairing pin (§R9.2 "Pairing"): what a ceremony's device list must
 //! hold, and what pinning writes and clears.
 use super::pairing::{PairingInputs, pin_at_pairing_locked, unpin_locked, verify_pairing_log};
-use super::r9log::{TestLog, secret};
+use super::r9log::{MAC, TestLog, secret};
 use super::store::{DlFile, Store};
 use super::*;
 use crate::paths::ProfilePaths;
 use crate::session_protocol::r9::host_enc::{CeremonyKey, Vouch, make_for_ceremony_locked};
+use atem_client::membership::Machine;
+use atem_client::{Alg, PublicKey};
 
 const HOST: &str = "host-x";
 
@@ -51,16 +53,36 @@ fn host_pub(seed: &[u8; 32]) -> [u8; 32] {
         .to_bytes()
 }
 
+/// What every ceremony here revealed of the machine.
+const MACHINE: Machine = Machine::Fingerprint {
+    value: Hash32([6; 32]),
+};
+
+/// This host at generation 2, as Astation copies it into the `add_host`.
+fn host(seed: &[u8; 32], machine: Option<Machine>) -> HostRecord {
+    HostRecord {
+        host_id: HOST.into(),
+        host_trust_gen: 2,
+        host_key: PublicKey::new(Alg::Ed25519, &host_pub(seed)).unwrap(),
+        machine,
+    }
+}
+
 impl Case {
     /// An account whose list ends at this host's `add_host` (gen 2).
     fn new() -> Case {
+        Case::of(Some(MACHINE))
+    }
+
+    /// [`Case::new`], its `add_host` with `machine`.
+    fn of(machine: Option<Machine>) -> Case {
         let dir = tempfile::tempdir().unwrap();
         let pairing = ProfilePaths::in_dir(dir.path()).pairing;
         let mac_secret = secret("astation");
         let host_seed = secret("host seed");
         let mut log = TestLog::genesis("acct-p", &mac_secret);
         log.add_native("dev-phone", &["control", "view"]);
-        log.add_host(HOST, 2, &host_seed);
+        log.add_host_as(MAC, host(&host_seed, machine));
         let enc = ceremony_key(&pairing, &log, &host_seed);
         Case {
             dir,
@@ -106,6 +128,7 @@ impl Case {
             host_pub: host_pub(&self.host_seed),
             enc_pub: *self.enc.enc_pub(),
             enc_sig: *self.enc.enc_sig(),
+            machine: &MACHINE,
         };
         f(&mut inputs);
         let sign_pub = inputs.astation_sign_pub.to_vec();
@@ -134,7 +157,7 @@ fn the_ceremonys_list_is_verified_then_pinned_with_its_host_key() {
     for file in LEFTOVERS {
         std::fs::write(store.path(file), b"old").unwrap();
     }
-    pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc).unwrap();
+    pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc, None).unwrap();
     for file in [
         DlFile::Carriage,
         DlFile::Intent,
@@ -175,6 +198,54 @@ fn the_ceremonys_list_is_verified_then_pinned_with_its_host_key() {
     );
     assert_eq!(recorded(&case.pairing), Some((2, vec![case.enc.enc_kid()])));
     drop(case.dir);
+}
+
+/// The `add_host` carries exactly the machine this ceremony revealed
+/// (designs/credentials.md, "The machine proof"): a list that dropped it or
+/// carries another is refused.
+#[test]
+fn a_list_with_another_machine_is_refused() {
+    let key = PublicKey::new(Alg::P256, &mac_pub(&secret("a TPM"))).unwrap();
+    for machine in [
+        None,
+        Some(Machine::Fingerprint {
+            value: Hash32([7; 32]),
+        }),
+        Some(Machine::Tpm2 { key }),
+    ] {
+        let case = Case::of(machine.clone()).with_key_entry();
+        let e = case.verify(Some(&case.membership()), |_| {}).unwrap_err();
+        assert_eq!(
+            e,
+            "the device list's add_host for this host doesn't carry the machine this ceremony revealed",
+            "{machine:?}"
+        );
+        assert!(!case.pairing.membership.exists());
+    }
+}
+
+/// The blob of a Mac's Secure Enclave key (`machine_proof`) goes with the
+/// pin: private, replaced by the next one's, gone with a pin taken back.
+#[test]
+fn the_enclave_keys_blob_is_kept_with_the_pin() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = Case::new();
+    let m = case.verify(Some(&case.membership()), |_| {}).unwrap();
+    store::private_dir(&journal_of(&case.pairing)).unwrap();
+    let blob = &case.pairing.enclave_key;
+    let pin = |enclave_key: Option<&[u8]>| {
+        let (pairing, seed) = (&case.pairing, &case.host_seed);
+        pin_at_pairing_locked(pairing, &m, None, HOST, 2, seed, &case.enc, enclave_key).unwrap();
+        std::fs::read(blob).ok()
+    };
+    assert_eq!(pin(Some(b"a blob")).as_deref(), Some(&b"a blob"[..]));
+    let mode = std::fs::metadata(blob).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(pin(Some(b"another")).as_deref(), Some(&b"another"[..]));
+    assert_eq!(pin(None), None, "a pin without one keeps no earlier one");
+    pin(Some(b"a blob"));
+    unpin_locked(&case.pairing);
+    assert!(!blob.exists());
 }
 
 /// `pairing/host_enc_key`'s generation and current key's public half, if
@@ -225,7 +296,7 @@ fn the_ceremonys_key_entry_may_retire_a_previous_key_it_doesnt_have() {
         1,
     )
     .unwrap();
-    case.log.append(super::r9log::MAC, action);
+    case.log.append(MAC, action);
     let m = case.verify(Some(&case.membership()), |_| {}).unwrap();
     let keys = m.host_enc_key(HOST).expect("the key entry");
     assert_eq!(keys.current.key.as_32(), Some(case.enc.enc_pub()));
@@ -244,7 +315,7 @@ fn the_list_may_end_at_the_ceremonys_own_host_enc_key() {
     assert_eq!(listed.key.as_32(), Some(case.enc.enc_pub()));
     assert_eq!(listed.seq, 4);
     store::private_dir(&journal_of(&case.pairing)).unwrap();
-    pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc).unwrap();
+    pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc, None).unwrap();
     assert_eq!(kept_key(&case.pairing), Some((2, *case.enc.enc_pub())));
     assert_eq!(recorded(&case.pairing), Some((2, vec![case.enc.enc_kid()])));
     let (host, _) = MembershipHost::open(
@@ -290,7 +361,7 @@ fn a_list_ending_anywhere_else_is_refused() {
     let mut log = TestLog::genesis("acct-p", &case.mac_secret);
     log.add_native("dev-phone", &["control", "view"]);
     log.add_host("host-o", 1, &other_seed);
-    log.add_host(HOST, 2, &case.host_seed);
+    log.add_host_as(MAC, host(&case.host_seed, Some(MACHINE)));
     let mut keys = atem_client::SoftwareKeys::new();
     keys.insert_ed25519(atem_client::KeyId::new("o"), &other_seed);
     let other_sig = atem_client::membership::sign_host_enc_key(
@@ -333,7 +404,7 @@ fn a_key_that_cant_be_kept_fails_the_pin() {
                 step: store::Step::TempFsync,
             }))
         });
-        let e = pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc)
+        let e = pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc, None)
             .unwrap_err();
         assert!(e.contains(file.name()), "{file:?}: {e}");
         assert!(!case.pairing.membership.exists(), "{file:?}: not pinned");
@@ -429,7 +500,7 @@ fn a_host_key_that_isnt_the_lists_fails() {
     let m = case.verify(Some(&case.membership()), |_| {}).unwrap();
     let journal = journal_of(&case.pairing);
     store::private_dir(&journal).unwrap();
-    pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &[3; 32], &case.enc).unwrap();
+    pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &[3; 32], &case.enc, None).unwrap();
     let e = host_channel_seed(&case.pairing, m.host(HOST), HOST).unwrap_err();
     assert!(e.contains("isn't the key the device list names"), "{e}");
     std::fs::remove_file(&case.pairing.host_channel_key).unwrap();
@@ -452,7 +523,7 @@ fn an_interrupted_pin_fails_closed() {
         }))
     });
     assert!(
-        pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc)
+        pin_at_pairing_locked(&case.pairing, &m, None, HOST, 2, &case.host_seed, &case.enc, None)
             .is_err()
     );
     let opened = MembershipHost::open(
@@ -556,7 +627,7 @@ fn recovering(before_add_host: impl FnOnce(&mut TestLog)) -> Case {
     log.add_native("dev-phone", &["control", "view"]);
     log.recovery_add_keyed(KIT, &mac_secret);
     before_add_host(&mut log);
-    log.add_host_pub_by(KIT, HOST, 2, &host_pub(&host_seed));
+    log.add_host_as(KIT, host(&host_seed, Some(MACHINE)));
     let enc = ceremony_key(&pairing, &log, &host_seed);
     let (enc_pub, enc_sig) = (*enc.enc_pub(), *enc.enc_sig());
     log.host_enc_key_entry_by(KIT, HOST, 2, &enc_pub, &enc_sig);
@@ -596,6 +667,7 @@ fn pin_held(case: &Case, now: &HostNow) -> MembershipHost {
         2,
         &case.host_seed,
         &case.enc,
+        None,
     )
     .unwrap();
     MembershipHost::open(
@@ -729,7 +801,7 @@ fn a_managers_approval_behind_the_held_entries_ends_the_wait() {
     let mut host = pin_held(&case, &now);
     let target = case.log.entries[2].hash();
     case.log
-        .append(super::r9log::MAC, Action::RecoveryApprove { target });
+        .append(MAC, Action::RecoveryApprove { target });
     let carried = strict_of(&case.log.wire()[3..]);
     let mut fences = super::tests::RecFences::default();
     let result = host.apply_carriage(&carried, &hours_later(&now, 1), &mut fences);
@@ -756,7 +828,7 @@ fn a_managers_veto_behind_the_held_entries_leaves_the_host_unusable() {
     let mut host = pin_held(&case, &now);
     let target = case.log.entries[2].hash();
     case.log
-        .append(super::r9log::MAC, Action::RecoveryVeto { target });
+        .append(MAC, Action::RecoveryVeto { target });
     let carried = strict_of(&case.log.wire()[3..]);
     let mut fences = super::tests::RecFences::default();
     let result = host.apply_carriage(&carried, &now, &mut fences);
@@ -800,7 +872,7 @@ fn a_decision_inside_the_pairings_list_pins_it_in_effect_or_refuses_it() {
             } else {
                 Action::RecoveryApprove { target }
             };
-            log.append(super::r9log::MAC, action);
+            log.append(MAC, action);
         });
         let verified = case.verify_log(Some(&case.membership()), |_| {});
         if veto {
@@ -828,7 +900,7 @@ fn a_deferral_on_a_kit_replacement_is_still_refused() {
     log.keys.insert_ed25519(kit2.clone(), &secret("kit 2"));
     let kit2_pub = atem_client::KeyProvider::public_key(&log.keys, &kit2).unwrap();
     log.append(
-        super::r9log::MAC,
+        MAC,
         Action::SetRecoveryKey {
             recovery_key: kit2_pub,
             kit: atem_client::membership::KitMode::Lost,
@@ -843,7 +915,7 @@ fn a_deferral_on_a_kit_replacement_is_still_refused() {
         }
     };
     log.append_with_key("recovery", &kit2, Action::RecoveryAdd { member });
-    log.add_host_pub_by(super::r9log::MAC, HOST, 2, &host_pub(&host_seed));
+    log.add_host_as(MAC, host(&host_seed, Some(MACHINE)));
     let enc = ceremony_key(&pairing, &log, &host_seed);
     let case = Case {
         dir,
@@ -953,7 +1025,7 @@ fn a_recovery_cancelled_by_a_kit_replacement_is_said_so() {
     };
     let body = host
         .membership()
-        .draft(super::r9log::MAC, now.wall_ms, &action);
+        .draft(MAC, now.wall_ms, &action);
     let entry = atem_client::membership::sign_entry_cosigned(
         &case.log.keys,
         &super::r9log::auth(super::r9log::MAC),

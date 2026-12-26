@@ -209,6 +209,7 @@ impl Rig {
                     Some(&held),
                     &host_seed,
                     None,
+                    None,
                 )
                 .unwrap();
             }

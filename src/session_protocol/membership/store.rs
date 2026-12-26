@@ -68,6 +68,8 @@ pub enum DlFile {
     HostEncKey,
     /// `host_enc_generated`: the ids of the host encryption keys made.
     HostEncGenerated,
+    /// `enclave_key`: the machine proof's key on a Mac (`machine_proof`).
+    EnclaveKey,
 }
 
 impl DlFile {
@@ -86,6 +88,7 @@ impl DlFile {
             DlFile::HostChannelKey => "host_channel_key",
             DlFile::HostEncKey => "host_enc_key",
             DlFile::HostEncGenerated => "host_enc_generated",
+            DlFile::EnclaveKey => "enclave_key",
         }
     }
 
@@ -323,6 +326,7 @@ impl Store {
             DlFile::HostChannelKey => self.pairing.host_channel_key.clone(),
             DlFile::HostEncKey => self.pairing.host_enc_key.clone(),
             DlFile::HostEncGenerated => self.pairing.host_enc_generated.clone(),
+            DlFile::EnclaveKey => self.pairing.enclave_key.clone(),
         }
     }
 

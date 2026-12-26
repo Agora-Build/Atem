@@ -41,7 +41,7 @@ fn derive_key(id: &str) -> [u8; 32] {
 ///   written uppercase with hyphens: one id on one Mac whichever reads;
 /// - else, or when those don't read, [`fallback_id`] from the system's
 ///   hostname and the real uid.
-fn machine_id() -> String {
+pub fn machine_id() -> String {
     #[cfg(target_os = "linux")]
     {
         // An empty or `uninitialized` machine-id (systemd before first boot

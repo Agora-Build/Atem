@@ -5,8 +5,8 @@
 //! cutover (row 13), on a host with a pinned list.
 //!
 //! At most one is open for the whole host and one for each session
-//! (designs/credentials.md "Unlock"): a [`Run`] each, with the [`Ask`] every
-//! custodian reads beside its requests. A grant for the whole host ends the
+//! (designs/credentials.md "Unlock"): a [`Run`] each, its requests with the
+//! [`Ask`] every custodian reads beside them. A grant for the whole host ends the
 //! sessions' as granted; a lock ends them all, and a session's end its own
 //! ([`Unlocks::withdraw`]).
 //!
@@ -91,13 +91,14 @@ pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// One request of the run: its `unlock_id`, the exact
 /// `atem-unlock-request-v1` statement and unlock-auth signature
-/// (`unlock_pending`'s, and the link's `unlockRequest`'s), the kid it asks
-/// for, and its window on the host clock.
+/// and the `ask` beside them (`unlock_pending`'s, and the link's
+/// `unlockRequest`'s), the kid it asks for, and its window on the host clock.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub unlock_id: String,
     pub statement: Vec<u8>,
     pub signature: [u8; 64],
+    pub ask: Ask,
     pub storage_kid: String,
     pub created_at: u64,
     pub expires_at: u64,
@@ -108,6 +109,17 @@ impl Request {
     /// grant names.
     pub fn request_hash(&self) -> Hash32 {
         request_hash(&self.statement)
+    }
+}
+
+impl From<&Request> for Asked {
+    fn from(request: &Request) -> Asked {
+        Asked {
+            unlock_id: request.unlock_id.clone(),
+            statement: request.statement.clone(),
+            signature: request.signature,
+            ask: request.ask.clone(),
+        }
     }
 }
 
@@ -216,9 +228,9 @@ impl Outcome {
 /// A run's id (one per unlock).
 pub type RunId = u64;
 
-/// The session `ask`'s unlock is for; none for the whole host.
-pub fn session_of(ask: &Ask) -> Option<&str> {
-    match &ask.by {
+/// The session an unlock asked for by `by` is for; none for the whole host.
+pub fn session_of(by: &AskedBy) -> Option<&str> {
+    match by {
         AskedBy::Session { session_id } => Some(session_id),
         AskedBy::Auto | AskedBy::Person => None,
     }
@@ -308,8 +320,8 @@ enum Pending {
 
 struct Run {
     id: RunId,
-    /// Who asks, for whom and why.
-    ask: Ask,
+    /// Who asks, and for whom.
+    by: AskedBy,
     run: UnlockRun,
     requests: Vec<Request>,
     /// The cred agent its grants go to (the operation's, bound to the
@@ -353,15 +365,6 @@ impl Run {
 
     fn holds(&self, unlock_id: &str) -> bool {
         self.requests.iter().any(|r| r.unlock_id == unlock_id)
-    }
-
-    fn asked(&self, request: &Request) -> Asked {
-        Asked {
-            unlock_id: request.unlock_id.clone(),
-            statement: request.statement.clone(),
-            signature: request.signature,
-            ask: self.ask.clone(),
-        }
     }
 
     /// The run ends with `outcome`: no end waits any more, and each held
@@ -505,14 +508,10 @@ impl State {
         self.runs.iter_mut().find(|r| r.holds(unlock_id))
     }
 
-    /// The run holding `unlock_id`, and that request while it is open at
-    /// `now`.
-    fn open_at(&self, unlock_id: &str, now: u64) -> Option<(&Run, &Request)> {
-        self.runs.iter().find_map(|run| {
-            run.open_requests()
-                .find(|r| r.unlock_id == unlock_id && now < r.expires_at)
-                .map(|request| (run, request))
-        })
+    /// The request `unlock_id` while it is open at `now`.
+    fn open_at(&self, unlock_id: &str, now: u64) -> Option<&Request> {
+        let mut open = self.runs.iter().flat_map(Run::open_requests);
+        open.find(|r| r.unlock_id == unlock_id && now < r.expires_at)
     }
 }
 
@@ -628,6 +627,7 @@ impl Unlocks {
         unlock_id: String,
         statement: Vec<u8>,
         signature: [u8; 64],
+        ask: Ask,
         storage_kid: String,
         ttl_ms: u64,
     ) -> Request {
@@ -636,6 +636,7 @@ impl Unlocks {
             unlock_id,
             statement,
             signature,
+            ask,
             storage_kid,
             created_at,
             expires_at: created_at.saturating_add(ttl_ms),
@@ -644,16 +645,17 @@ impl Unlocks {
 
     // ── The operation's side ──
 
-    /// A new run of one request, saying `ask`, its grants judged by `agent`.
+    /// A new run of one request, its grants judged by `agent`.
     /// One still open for the same session, or the whole host (none should
     /// be: one operation each), is cancelled first (at once: its grants out,
     /// if any, are judged for a run nobody waits for). Its hints are ordered
     /// and the memo knows it.
-    pub fn start(&self, agent: Arc<dyn CredAgentApi>, ask: Ask, request: Request) -> RunId {
+    pub fn start(&self, agent: Arc<dyn CredAgentApi>, request: Request) -> RunId {
+        let by = request.ask.by.clone();
         let mut state = self.state();
         let mut resolved = Vec::new();
         for run in &mut state.runs {
-            if run.outcome.is_none() && session_of(&run.ask) == session_of(&ask) {
+            if run.outcome.is_none() && session_of(&run.by) == session_of(&by) {
                 run.end(Outcome::Cancelled, &mut resolved);
             }
         }
@@ -669,7 +671,7 @@ impl Unlocks {
         });
         state.runs.push(Run {
             id,
-            ask,
+            by,
             run: UnlockRun::new(&request.unlock_id, &request.storage_kid),
             requests: vec![request],
             agent,
@@ -786,7 +788,7 @@ impl Unlocks {
         use base64::Engine;
         let (run, agent, request) = {
             let mut state = self.state();
-            let (_, request) = state.open_at(unlock_id, now)?;
+            let request = state.open_at(unlock_id, now)?;
             let request = base64::engine::general_purpose::STANDARD.encode(&request.statement);
             let run = state.run_of(unlock_id)?;
             run.out += 1;
@@ -825,7 +827,7 @@ impl Unlocks {
         let mut resolved = Vec::new();
         // The keys are open for everyone: every session's unlock ends as
         // granted, once its own grants out are judged.
-        let whole = matches!(end, GrantEnd::Unlocked { .. }) && session_of(&run.ask).is_none();
+        let whole = matches!(end, GrantEnd::Unlocked { .. }) && session_of(&run.by).is_none();
         let step = match &end {
             GrantEnd::Unlocked {
                 signer,
@@ -939,7 +941,7 @@ impl Unlocks {
         let mut state = self.state();
         let mut any = false;
         for run in &mut state.runs {
-            if run.live() && which(session_of(&run.ask)) {
+            if run.live() && which(session_of(&run.by)) {
                 run.pending = Some(Pending::Ends(Outcome::Withdrawn(why)));
                 any = true;
             }
@@ -1053,9 +1055,9 @@ impl Unlocks {
         let run = state
             .runs
             .iter()
-            .find(|run| run.live() && session_of(&run.ask).is_none())?;
+            .find(|run| run.live() && session_of(&run.by).is_none())?;
         let request = run.open_requests().filter(|r| now < r.expires_at).last()?;
-        Some(run.asked(request))
+        Some(request.into())
     }
 
     /// Hints went to `custodians` for `unlock_id`.
@@ -1110,9 +1112,7 @@ impl Unlocks {
     /// none for an unknown or ended `unlock_id`, one whose time has passed
     /// (during a hold), or a run that is ending (`stale_target`).
     pub fn pending(&self, unlock_id: &str, now: u64) -> Option<Asked> {
-        let state = self.state();
-        let (run, request) = state.open_at(unlock_id, now)?;
-        Some(run.asked(request))
+        self.state().open_at(unlock_id, now).map(Asked::from)
     }
 
     /// The outcome `custodian`'s first copy of `answer` got.

@@ -212,7 +212,11 @@ impl Rig {
 fn a_host_that_starts_is_locked_until_a_grant() {
     let mut rig = Rig::new();
     assert_eq!(rig.cred(), "locked start 100 - 0");
-    assert_eq!(rig.turn(), Passed::default());
+    let started = Passed {
+        started: true,
+        ..Passed::default()
+    };
+    assert_eq!(rig.turn(), started);
     assert_eq!(rig.cred(), "locked start 100 - 0");
     rig.grant(150, None);
     assert_eq!(rig.turn(), Passed::default());
@@ -225,6 +229,65 @@ fn a_host_that_starts_is_locked_until_a_grant() {
     assert!(rig.turn().shut, "the proxies drop what they hold");
     assert_eq!(rig.cred(), "locked start 200 - 0");
     assert_eq!(rig.asked(), Vec::<String>::new());
+}
+
+/// The host may ask for its unlock by itself once a look found it Locked
+/// since its start; it is told of each start.
+#[test]
+fn a_host_that_starts_may_ask_by_itself() {
+    let mut rig = Rig::new();
+    assert!(!rig.holder.may_ask(), "before its first look");
+    rig.agent.0.lock().unwrap().unreachable = true;
+    assert!(!rig.turn().started);
+    assert!(!rig.holder.may_ask(), "the look failed");
+    rig.agent.0.lock().unwrap().unreachable = false;
+    assert!(rig.turn().started);
+    assert!(rig.holder.may_ask());
+    assert!(!rig.turn().started, "told once");
+    assert!(rig.holder.may_ask(), "still Locked since its start");
+
+    rig.grant(150, None);
+    rig.turn();
+    assert!(!rig.holder.may_ask(), "unlocked");
+    rig.agent.0.lock().unwrap().open = None;
+    assert!(rig.turn().started, "the agent lost its keys");
+    assert!(rig.holder.may_ask());
+
+    rig.grant(160, Some(&[S1]));
+    rig.turn();
+    rig.running.remove(S1);
+    assert!(!rig.turn().started, "a session's end is no start");
+    assert!(!rig.holder.may_ask());
+
+    rig.restart(200);
+    assert!(rig.turn().started);
+    assert!(rig.holder.may_ask());
+}
+
+/// A lock by hand forbids it, over a restart too, and so does a statement
+/// that switches it off.
+#[test]
+fn a_lock_or_the_off_switch_keeps_the_host_from_asking() {
+    let mut rig = Rig::new();
+    let mut asks_with = |counter, flags| {
+        let lock = rig.log.host_lock(MAC, HOST, counter, flags);
+        assert_eq!(rig.give(lock), Answer::Counter(counter));
+        rig.restart(200 + counter);
+        rig.turn();
+        rig.holder.may_ask()
+    };
+    assert!(asks_with(1, (false, true)));
+    assert!(!asks_with(2, (true, true)));
+    assert!(!asks_with(3, (false, false)));
+    assert!(!asks_with(4, (true, false)));
+    assert!(asks_with(5, (false, true)));
+
+    rig.command(300);
+    rig.turn();
+    assert!(!rig.holder.may_ask());
+    rig.restart(400);
+    assert!(!rig.turn().started);
+    assert!(!rig.holder.may_ask());
 }
 
 #[test]

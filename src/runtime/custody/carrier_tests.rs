@@ -127,6 +127,7 @@ impl Rig {
                 .unwrap()
                 .try_into()
                 .unwrap(),
+            ask(None),
             challenge.storage_kid,
             TTL_MS,
         );
@@ -139,7 +140,7 @@ impl Rig {
         let id = self
             .carrier
             .unlocks
-            .start(self.gate.clone(), ask(None), request);
+            .start(self.gate.clone(), request);
         (id, wire)
     }
 
@@ -517,6 +518,7 @@ fn an_unlocks_first_hints_wait_for_the_link_within_120_s() {
         U2.into(),
         b"the retry's statement".to_vec(),
         [1; 64],
+        ask(None),
         "4e5f6a7b".into(),
         TTL_MS,
     );
@@ -659,6 +661,7 @@ fn a_request_whose_time_passes_while_its_grant_is_judged() {
                 U2.into(),
                 b"the retry's statement".to_vec(),
                 [1; 64],
+                ask(None),
                 "4e5f6a7b".into(),
                 TTL_MS,
             );

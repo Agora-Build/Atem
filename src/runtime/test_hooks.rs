@@ -69,6 +69,10 @@
 //!   verification, in place of 60 s
 //!   (`op_client::CUSTODY_WAIT`; the custody plan's row 12), so the binary
 //!   test of its "custody pending" path is short.
+//! - `<profile>/test_fingerprint`, a file the tests' sandbox writes, not a
+//!   variable (a client never passes those to a runtime it starts): the
+//!   machine proof is a fingerprint whatever hardware the machine has
+//!   (`machine_proof`), so no test opens its TPM or its Secure Enclave.
 //! - `ATEM_TEST_CRED_STATION=<file>`, read by `atem cred
 //!   get|list|default`: the Station's credentials API answered from `<file>`
 //!   (`creds::station::FileStation`, its requests appended to
@@ -850,6 +854,16 @@ pub fn cred_upstream() -> Option<String> {
     return imp::cred_upstream();
     #[cfg(not(debug_assertions))]
     None
+}
+
+/// The profile whose `pairing/` is `pairing` uses no hardware key for its
+/// machine proof (`<profile>/test_fingerprint`; every unit test's).
+pub fn fingerprint_only(pairing: &std::path::Path) -> bool {
+    cfg!(test)
+        || cfg!(debug_assertions)
+            && pairing
+                .parent()
+                .is_some_and(|profile| profile.join("test_fingerprint").exists())
 }
 
 /// The build this process reports instead of its own, when one is set.

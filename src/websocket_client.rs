@@ -480,6 +480,11 @@ pub enum AstationMessage {
         /// binds it to `host_channel_pub`, which the commitment covers);
         /// required.
         host_enc_key: crate::pair_verify::RevealHostEncKey,
+        /// designs/credentials.md "The machine proof": what this host
+        /// registers of its machine, in the form of `add_host`'s
+        /// `host.machine`, which Astation copies unchanged. Outside the
+        /// commitment and the safety code; required.
+        machine: serde_json::Value,
     },
 
     /// Astation → Atem: after Touch ID, the signed device certificate and,
