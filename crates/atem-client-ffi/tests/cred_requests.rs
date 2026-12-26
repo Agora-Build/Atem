@@ -320,10 +320,6 @@ fn what_an_unlock_says_of_itself() {
         };
         assert_eq!(by["by"], ask["by"]);
         assert_eq!(by.get("session_id"), ask.get("session_id"));
-        assert_eq!(
-            pending.ask.why.as_deref(),
-            ask.get("why").and_then(|w| w.as_str())
-        );
         assert_eq!(pending.ask.machine.is_some(), ask.get("machine").is_some());
         #[cfg(feature = "host")]
         same_message(

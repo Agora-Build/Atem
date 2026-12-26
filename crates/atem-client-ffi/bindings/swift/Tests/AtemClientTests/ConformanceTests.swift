@@ -6548,7 +6548,7 @@ final class ConformanceTests: XCTestCase {
                 case "person": by = .person
                 default: by = .session(sessionId: s(ask["session_id"]))
                 }
-                let want = UnlockAsk(by: by, why: ask["why"] as? String, machine: ask["machine"].map { cqProof($0) })
+                let want = UnlockAsk(by: by, machine: ask["machine"].map { cqProof($0) })
                 try eq(pending.ask, want, s(c["name"]))
                 try cqSame(c, try unlockPendingMessage(re: pending.re, unlockId: pending.unlockId, request: pending.request, signature: pending.signature,
                     ask: pending.ask))

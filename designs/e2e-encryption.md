@@ -2678,7 +2678,10 @@ state_hash, report)`: the kid and the statement's hash from `key_info.state`
 and the statement the custodian signed or read; a report of another kid or
 state is refused whatever its proof; the proof covers the report's own
 `remaining`, which the custodian takes as given) and, once it holds and
-`remaining` is 0, signs `on` for the kid. The book keeps a report only for the
+`remaining` is 0, signs `on` for the kid. When the host left rows, an app may
+seal or delete them itself and then sign `on` at once, without waiting for the
+host's next report: the Station's 409 below is the check that decides. The book
+keeps a report only for the
 counting `enabling` state (a pass under a replaced kid or state reports
 nothing), a later one replacing it, and `on` for its kid answers it.
 
@@ -3813,27 +3816,6 @@ withheld one). Never a 404 for it.
   "v": 1,
   "manifests": {
     "0742bd68d9c1d7178efa480b1b7f180aafd09f03b101ecfd1e75ace92f8a75ad": {"statement": "<base64: statement bytes>", "signature": "<base64: r‖s>"}
-  }
-}
-```
-
-- display names only, of 1 to 1,024 names of one scope (no fetch logged; no
-  host asks it: the list of names has them):
-
-```json
-{"v": 1, "form": "names", "scope": "0742bd68d9c1d7178efa480b1b7f180aafd09f03b101ecfd1e75ace92f8a75ad", "names": ["05257062f9b33f709e6a9d5c331507478b11a34d50dea4da084a7dbd460955df", "d57ab744d868130372b2509032e493ebc40f6a6fb2c99c5c23431d82c85a1046"]}
-```
-
-  answered with each row served, keyed by the name asked, without its value:
-
-```json
-{
-  "v": 1,
-  "rows": {
-    "05257062f9b33f709e6a9d5c331507478b11a34d50dea4da084a7dbd460955df": {
-      "row": {"statement": "<base64: statement bytes>", "signature": "<base64: r‖s>"},
-      "name": "c1.3c4d5e6f.srKysrKysrKysrKysrKysrKysrKysrKyAdlmpSs9vU/6Saw40wEz3xhORPvNv+UrCNkQAVXRj+SG"
-    }
   }
 }
 ```

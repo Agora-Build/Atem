@@ -1865,7 +1865,6 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         signature,
         ask: Ask {
             by: AskedBy::Person,
-            why: None,
             machine: None,
         },
     }
@@ -1881,7 +1880,6 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
             by: AskedBy::Session {
                 session_id: "ses-abcdefgh2345".into(),
             },
-            why: Some("A session needs FISH_AUDIO_DEMO_KEY".into()),
             machine: Some(MachineProof::Tpm2 { sig: [0x5a; 64] }),
         },
     }

@@ -65,7 +65,6 @@ fn request() -> Vec<u8> {
 fn person() -> Ask {
     Ask {
         by: AskedBy::Person,
-        why: None,
         machine: None,
     }
 }
@@ -206,29 +205,16 @@ fn unlock_pending_is_read_exactly() {
     assert!(UnlockPending::new(RE, V5, &request(), &[9; 64], person()).is_err());
     assert!(UnlockPending::new("re", UNLOCK_ID, &request(), &[9; 64], person()).is_err());
     // An `ask` its reader would refuse isn't written.
-    for (ask, field) in [
-        (
-            Ask {
-                by: AskedBy::Session {
-                    session_id: "ses-1".into(),
-                },
-                ..person()
-            },
-            "session_id",
-        ),
-        (
-            Ask {
-                why: Some(" ".into()),
-                ..person()
-            },
-            "why",
-        ),
-    ] {
-        assert_eq!(
-            UnlockPending::new(RE, UNLOCK_ID, &request(), &[9; 64], ask),
-            Err(field)
-        );
-    }
+    let ask = Ask {
+        by: AskedBy::Session {
+            session_id: "ses-1".into(),
+        },
+        ..person()
+    };
+    assert_eq!(
+        UnlockPending::new(RE, UNLOCK_ID, &request(), &[9; 64], ask),
+        Err("session_id")
+    );
     let at_bound = UnlockPending::new(RE, UNLOCK_ID, &[7; 1024], &[9; 64], person()).unwrap();
     assert!(UnlockPending::from_data(&at_bound.to_json()["data"]).is_ok());
     for (what, m) in [

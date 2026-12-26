@@ -220,9 +220,8 @@ impl std::fmt::Display for VaultStatus {
 impl std::error::Error for VaultStatus {}
 
 /// The most one call of a vault's migration rewrite (`POST
-/// /api/vault/{id}/encryption`) carries, as JSON: under the Station's 1 MiB
-/// proxy cap on the route today (Astation #402 raises it to 16 MiB). One
-/// entry version larger than that goes alone.
+/// /api/vault/{id}/encryption`) carries, as JSON: well under the Station's cap
+/// on the route. One entry version larger than that goes alone.
 pub(crate) const REWRITE_CALL_BYTES: usize = 768 << 10;
 
 pub struct VaultClient {

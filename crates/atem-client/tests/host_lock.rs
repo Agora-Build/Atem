@@ -18,12 +18,13 @@ mod support;
 
 use std::collections::BTreeSet;
 
+use atem_client::credentials::host_lock::LOCK_COUNTER_MAX;
 use atem_client::credentials::host_lock::{
     HostLock, HostLockRequest, host_lock_request, sign_host_lock, verify_host_lock,
     verify_host_lock_for_custodian, verify_host_lock_for_host,
 };
 use atem_client::credentials::read::Signed;
-use atem_client::credentials::{COUNTER_MAX, Confirmation, CredResult};
+use atem_client::credentials::{Confirmation, CredResult};
 use atem_client::encoding::{Hash32, hex};
 use atem_client::membership::{
     Action, Entry, HostNow, Member, MemberKind, Membership, Role, RolesChange, sign_entry,
@@ -51,7 +52,7 @@ fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
 }
 
-/// A counter or a time: a decimal string (a counter goes to 2^62).
+/// A counter or a time: a decimal string (a counter goes to 2^53-1).
 fn n(v: &Value) -> u64 {
     s(v).parse().unwrap_or_else(|_| panic!("not a u64: {v}"))
 }
@@ -164,7 +165,7 @@ fn statements_are_read_and_written_exactly() {
         assert_eq!(HostLock::new(lock.clone()).unwrap(), lock);
         assert_eq!(lock.signing_input().as_bytes(), bytes.as_slice());
     }
-    assert_eq!(n(&v["inputs"]["counter_max"]), COUNTER_MAX);
+    assert_eq!(n(&v["inputs"]["counter_max"]), LOCK_COUNTER_MAX);
 }
 
 /// What the reader refuses, every function that takes a statement
@@ -779,7 +780,7 @@ fn a_station_and_a_custodian_refuse_by_the_earlier_check() {
         assert_eq!(code(&list, &bytes, &signature, u64::MAX), "counter_refused");
     }
     let top = HostLock {
-        counter: COUNTER_MAX,
+        counter: LOCK_COUNTER_MAX,
         ..good.clone()
     };
     let (top_bytes, top_signature) = signed_by(&keys, "mgr-1", &top);
@@ -798,9 +799,9 @@ fn a_station_and_a_custodian_refuse_by_the_earlier_check() {
         station(&bytes, &signature, 1),
         Err("counter_refused".into())
     );
-    verify_host_lock(&list, &top_bytes, &top_signature, COUNTER_MAX - 1).unwrap();
+    verify_host_lock(&list, &top_bytes, &top_signature, LOCK_COUNTER_MAX - 1).unwrap();
     assert_eq!(
-        station(&top_bytes, &top_signature, COUNTER_MAX),
+        station(&top_bytes, &top_signature, LOCK_COUNTER_MAX),
         Err("counter_refused".into())
     );
     for held in [0, 7, 9, 10] {
@@ -837,11 +838,11 @@ fn a_station_and_a_custodian_refuse_by_the_earlier_check() {
         ))
     );
     assert_eq!(
-        custodian(&top_bytes, &top_signature, COUNTER_MAX),
+        custodian(&top_bytes, &top_signature, LOCK_COUNTER_MAX),
         Ok(top.clone())
     );
     assert_eq!(
-        custodian(&top_bytes, &top_signature, COUNTER_MAX + 1)
+        custodian(&top_bytes, &top_signature, LOCK_COUNTER_MAX + 1)
             .unwrap_err()
             .0,
         "counter_refused"
@@ -1038,7 +1039,7 @@ fn the_builder_refuses_by_the_earlier_check() {
         "mgr-1",
         &HostLock {
             host_id: "host-old".into(),
-            counter: COUNTER_MAX,
+            counter: LOCK_COUNTER_MAX,
             ..lock_by("mgr-1")
         },
     );
@@ -1046,7 +1047,7 @@ fn the_builder_refuses_by_the_earlier_check() {
         &keys,
         "mgr-1",
         &HostLock {
-            counter: COUNTER_MAX,
+            counter: LOCK_COUNTER_MAX,
             ..lock_by("mgr-1")
         },
     );
@@ -1213,13 +1214,13 @@ fn the_builder_refuses_by_the_earlier_check() {
         &keys,
         "mgr-1",
         &HostLock {
-            counter: COUNTER_MAX - 1,
+            counter: LOCK_COUNTER_MAX - 1,
             ..lock_by("mgr-1")
         },
     );
     let request =
         host_lock_request(&list, "mgr-1", "dev-1", true, true, 7, Some(&before_last)).unwrap();
-    assert_eq!(request.statement().counter, COUNTER_MAX);
+    assert_eq!(request.statement().counter, LOCK_COUNTER_MAX);
 }
 
 /// The fixture's list with two entries more, signed by `mgr-1`: `mgr-new`

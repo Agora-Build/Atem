@@ -3,9 +3,7 @@
 //! credentials read API", agreed with Astation, #236 7727695169):
 //! `GET /api/cred/v1/device` (the directory and this device's credential
 //! grants at current kids) and `POST /api/cred/v1/read` (manifests only, or
-//! one row with its value; the wire's third form, display names only, no
-//! host asks for since the list of names is a row of its own), with the
-//! host's pairing session (`Authorization: session <id>`) and, as `?id=`,
+//! one row with its value), with the host's pairing session (`Authorization: session <id>`) and, as `?id=`,
 //! the host's `atem_device_id`, percent-encoded (the Station compares it
 //! with the session's bound host).
 //!
@@ -134,7 +132,7 @@ pub mod wire {
     pub const VERSION: u64 = 1;
     /// `GET`, the directory and this device's grants.
     pub const DEVICE_PATH: &str = "/api/cred/v1/device";
-    /// `POST`, manifests, a value or display names.
+    /// `POST`, manifests or a value.
     pub const READ_PATH: &str = "/api/cred/v1/read";
     /// Every request's body type (a Station refuses any other with 400
     /// `invalid_request`).
@@ -174,8 +172,6 @@ pub mod wire {
 
     /// The most scopes one manifest-only read names.
     pub const MAX_SCOPES: usize = 64;
-    /// The most names one display-name-only read names (a manifest's most).
-    pub const MAX_NAMES: usize = 1024;
     /// The most grants a `GET device` carries.
     pub const MAX_GRANTS: usize = 2048;
     /// The largest request body a Station takes (413 above it).
@@ -211,15 +207,12 @@ pub mod wire {
     pub enum ReadForm {
         /// Manifests only, of 1 to 64 scopes (no fetch logged).
         Manifests { scopes: Vec<String> },
-        /// Display names only, of 1 to 1,024 names in one scope (no fetch
-        /// logged).
-        Names { scope: String, names: Vec<String> },
         /// One name's row with its value (one fetch logged per row served).
         Value { scope: String, name: String },
     }
 
     /// One row as `POST read` serves it: the signed row, its display name's
-    /// `c1.` text, and (the `value` form only) its value's.
+    /// `c1.` text, and its value's.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct RowWire {
         pub row: SignedWire,
@@ -229,8 +222,8 @@ pub mod wire {
     }
 
     /// `POST read`'s 200 body: `manifests` keyed by `scope_hmac` (the
-    /// `manifests` form), or `rows` keyed by `name_hmac` (the `names` and
-    /// `value` forms); what isn't served is left out.
+    /// `manifests` form), or `rows` keyed by `name_hmac` (the `value`
+    /// form); what isn't served is left out.
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ReadResponse {
         pub v: u64,
@@ -266,12 +259,6 @@ pub mod wire {
             }
             let (asked, most): (Vec<&String>, usize) = match &self.form {
                 ReadForm::Manifests { scopes } => (scopes.iter().collect(), MAX_SCOPES),
-                ReadForm::Names { scope, names } => {
-                    if !hmac_ok(scope) {
-                        return Err("scope isn't 64 lowercase hex characters".into());
-                    }
-                    (names.iter().collect(), MAX_NAMES)
-                }
                 ReadForm::Value { scope, name } => (vec![scope, name], 2),
             };
             if asked.is_empty() || asked.len() > most {
@@ -292,8 +279,7 @@ pub mod wire {
 
     /// A `POST read` body as a Station reads it: strict JSON (the core's
     /// reader: a duplicate key refused), an object of exactly its form's
-    /// fields (`v`, `form`, then `scopes`, `scope` and `names`, or `scope`
-    /// and `name`), then [`ReadRequest::check`]; the reason for a 400
+    /// fields (`v`, `form`, then `scopes`, or `scope` and `name`), then [`ReadRequest::check`]; the reason for a 400
     /// `invalid_request` otherwise.
     pub fn parse_request(body: &[u8]) -> Result<ReadRequest, String> {
         // The core's strict reader, as the Station's: no duplicate key, no
@@ -304,7 +290,6 @@ pub mod wire {
         let object = value.as_object().ok_or("not a JSON object")?;
         let fields: &[&str] = match object.get("form").and_then(|f| f.as_str()) {
             Some("manifests") => &["v", "form", "scopes"],
-            Some("names") => &["v", "form", "scope", "names"],
             Some("value") => &["v", "form", "scope", "name"],
             _ => return Err("an unknown form".into()),
         };
@@ -725,7 +710,6 @@ fn line_of(form: &wire::ReadForm) -> String {
     match form {
         wire::ReadForm::Manifests { scopes } => format!("manifests {}", scopes.join(",")),
         wire::ReadForm::Value { scope, name } => format!("row {scope} {name}"),
-        wire::ReadForm::Names { scope, names } => format!("names {scope} {}", names.len()),
     }
 }
 
@@ -749,7 +733,7 @@ fn line_of(form: &wire::ReadForm) -> String {
 /// served; `unreachable` fails every request with its text (no answer),
 /// `refuse` answers every one with its status and error body. Each request
 /// is recorded as a line: `device`, `manifests <hex>,…`, `row <scope hex>
-/// <name hex>` (a value fetched), `names <scope hex> <n>`.
+/// <name hex>` (a value fetched).
 ///
 /// A Station whose state moves on while a read runs (a manager's write, a
 /// delete, a kid rotation between two of its requests) is a document with
@@ -908,14 +892,6 @@ impl FileStation {
                         .map(|m| serde_json::from_value(m.clone()))
                     {
                         answer.manifests.insert(scope, m);
-                    }
-                }
-            }
-            wire::ReadForm::Names { scope, names } => {
-                for name in names {
-                    if let Some(mut served) = row(&scope, &name) {
-                        served.value = None;
-                        answer.rows.insert(name, served);
                     }
                 }
             }

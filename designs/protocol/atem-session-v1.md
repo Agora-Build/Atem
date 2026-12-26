@@ -5288,10 +5288,10 @@ atem-client-bindings.md "Unlock custody (#234)").
 - **`unlock_get{id, unlock_id}` → `unlock_pending{re, unlock_id, request,
   signature, ask}`**: the `atem-unlock-request-v1` statement's exact bytes
   (1 byte to 1 KiB) and its 64-byte unlock-auth signature, each standard
-  base64 with canonical padding, and `ask`, `{by, session_id?, why?,
+  base64 with canonical padding, and `ask`, `{by, session_id?,
   machine?}`: who asks for the unlock (`auto`, `person` or `session`), for
-  which session, why, and the machine proof (designs/credentials.md
-  "Unlock"). `ask` is required and isn't signed. `unlock_begin` (R9.17) is
+  which session, and the machine proof (designs/credentials.md "Unlock").
+  `ask` is required and isn't signed. `unlock_begin` (R9.17) is
   answered with the same message. The request's SHA-256 must be the hint's
   sealed `request_hash`: the client core checks it
   (`Attached::send_unlock_get` takes what the custodian opened from its

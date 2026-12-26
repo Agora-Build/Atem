@@ -1225,7 +1225,6 @@ pub fn ask(session: Option<&str>) -> Ask {
         by: session.map_or(AskedBy::Person, |session_id| AskedBy::Session {
             session_id: session_id.into(),
         }),
-        why: None,
         machine: None,
     }
 }

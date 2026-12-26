@@ -261,7 +261,6 @@ It is strict JSON with exactly these members, the optional ones absent when they
    |---|---|
    | `by` | `auto`: the host asks by itself after it starts. `person`: `atem cred unlock` in a terminal outside a session, or a manager's `unlock_begin`. `session`: a session needs a credential, or `atem cred unlock` was run in it |
    | `session_id` | With `session`: the session the unlock is for |
-   | `why` | Optional, by the rule of a request's `why` |
    | `machine` | The machine proof (below) |
 
 2. **`unlock_begin {id}`**, for Unlock Host in the apps. A custodian calls it, and the host opens an unlock for the whole host with `by: person`, or returns the one that is open, as `unlock_pending`. Who may call, and the refusals, are `unlock_get`'s. A host that is `unlocked` answers `stale_target`.
@@ -308,7 +307,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | Field | Rule |
 |---|---|
 | `signer` | A current manager with a P-256 `auth_key`, judged as a credential statement's signer is |
-| `counter` | 1 to 2^62. Each statement of a host is one above the last |
+| `counter` | 1 to 2^53-1. Each statement of a host is one above the last |
 | `locked` | One byte: `0x01` locked by hand, `0x00` not |
 | `auto` | One byte: `0x01` automatic unlock allowed, `0x00` switched off for this host |
 | `time` | The signing time, in ms. For display |

@@ -227,7 +227,6 @@ fn a_custodians_ops_reach_the_runtime_and_its_answers_reach_the_custodian() {
     );
     let ask = Ask {
         by: AskedBy::Person,
-        why: None,
         machine: None,
     };
     let pending = UnlockPending::new(&get.id, U1, &statement(), &[9; 64], ask).unwrap();

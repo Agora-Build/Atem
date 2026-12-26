@@ -4797,8 +4797,8 @@ check("unlock: what an unlock_pending says of itself", () => {
     const pending = cqRead(c, m.unlockPendingRead);
     if (pending === undefined) continue;
     const { ask } = JSON.parse(c.json).data;
-    eq([pending.ask.by.type, pending.ask.by.sessionId ?? null, pending.ask.why ?? null],
-      [ask.by, ask.session_id ?? null, ask.why ?? null], c.name);
+    eq([pending.ask.by.type, pending.ask.by.sessionId ?? null],
+      [ask.by, ask.session_id ?? null], c.name);
     eq(str(pending.ask.machine ?? null), str(ask.machine ? cqProof(ask.machine) : null), c.name);
     cqSame(c, m.unlockPendingMessage(pending.re, pending.unlockId, pending.request, pending.signature, pending.ask));
   }
