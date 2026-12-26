@@ -664,38 +664,20 @@ impl Rig {
             .map(str::to_owned)
     }
 
-    /// A round trip on the host's link that a release build observes too:
-    /// a session `hello` the host must answer (an r9 host with a pinned
-    /// list refuses it, `unsupported_version`), or on a routed link, which
-    /// carries no session message (r9 channels only, §R9.7b), a channel
-    /// `frame` for a handle the host doesn't hold, answered `close`
-    /// `unknown_channel` (§R9.7a); sent again each second, a new id or
-    /// handle each time, until its answer comes back. The link is one
-    /// ordered socket: what the host sent before that answer (a
-    /// `host_features` after a verdict) reached the fake Station's tap
-    /// first.
+    /// A round trip on the host's link that a release build observes too: a
+    /// channel `frame` for a handle the host doesn't hold, answered `close`
+    /// `unknown_channel` (§R9.7a), sent again each second (a new handle each
+    /// time) until its answer comes back. The link is one ordered socket:
+    /// what the host sent before that answer (a `host_features` after a
+    /// verdict) reached the fake Station's tap first.
     #[track_caller]
     fn round_trip(&self) {
         let deadline = Instant::now() + WAIT;
         loop {
-            let id = uuid::Uuid::new_v4().to_string();
-            let ask = if self.via == Via::Routed {
-                json!({"type": "channel", "event": "frame",
-                    "channel": format!("rt-{id}"), "frame": {}})
-            } else {
-                json!({"type": "session",
-                    "data": {"v": 1, "op": "hello", "id": id, "revision": 8}})
-            };
-            let answers = |reply: &Value| {
-                if self.via == Via::Routed {
-                    reply["type"] == "channel"
-                        && reply["event"] == "close"
-                        && reply["channel"] == format!("rt-{id}").as_str()
-                } else {
-                    reply["type"] == "session" && reply["data"]["re"] == id.as_str()
-                }
-            };
-            self.astation.send(self.link, ask.to_string());
+            let handle = format!("rt-{}", uuid::Uuid::new_v4());
+            let frame =
+                json!({"type": "channel", "event": "frame", "channel": handle, "frame": {}});
+            self.astation.send(self.link, frame.to_string());
             let answered = Instant::now() + Duration::from_secs(1);
             while let Ok(event) = self
                 .astation
@@ -704,8 +686,9 @@ impl Rig {
             {
                 if let Event::Message(link, reply) = event
                     && link == self.link
-                    && answers(&reply)
+                    && reply["channel"] == handle.as_str()
                 {
+                    assert_eq!(reply["reason"], "unknown_channel", "{reply}");
                     return;
                 }
             }

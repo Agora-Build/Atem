@@ -77,8 +77,7 @@ impl Rig {
         Self::unstarted_as(true)
     }
 
-    /// `pinned: false`: a host verified by an earlier build that never
-    /// pinned a device list, so its session host still serves r8.
+    /// `pinned: false`: a paired host with no device list.
     fn unstarted_as(pinned: bool) -> Self {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
@@ -733,9 +732,8 @@ fn a_message_reaches_each_other_agent_and_a_reply_comes_back() {
     );
 }
 
-/// Collaboration runs only where the remote properties hold: a host whose
-/// session host still serves r8 (no pinned device list) refuses sends and
-/// replies, and says how to pin one.
+/// Collaboration runs only where the remote properties hold: a host with no
+/// device list refuses sends and replies, and says how to pin one.
 #[test]
 fn collaboration_needs_a_pinned_device_list() {
     const NEEDS_LIST: &str = "collaboration needs a pinned device list: run `atem pair`";

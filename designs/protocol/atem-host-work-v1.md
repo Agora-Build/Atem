@@ -1191,10 +1191,6 @@ A task with a missing or incomplete upload waits, `waiting for attachments`.
 If the paths push the prompt over 32,768 bytes the task is Cancelled, `not
 accepted`.
 
-The ID-only `markTaskAssignment` on the Astation link is answered with
-`markTaskResult{success: false}` and a message to upgrade the sender. Atem
-reads no `.chisel/tasks/` file and writes no input for it.
-
 ## 7. Replies and errors
 
 Every success is a `host_work_result`:
@@ -3128,9 +3124,8 @@ messages, not these rules):
 **On the host** (**Atem's reading of "checked before any parse", for
 Astation's information**, step 4, 2026-11-13: no tree is built before the
 bound), the link's reader drops a relay message over 262,144 bytes before
-anything else reads it: past the two scans every message on the link gets
-(is it a channel envelope, a session family), the length comes first, then
-a scan of the top-level `type` that builds no tree. Such a message reaches
+anything else reads it: past the scan every message on the link gets (is
+it a channel envelope), the length comes first, then a scan of the top-level `type` that builds no tree. Such a message reaches
 no other check (not even `host_challenge`'s), no route check, no reader and
 no Station link; it is dropped, and counted while the link carries r9 (one
 over the link's 2 MiB bound is dropped earlier, from its first bytes, and

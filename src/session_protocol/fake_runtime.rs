@@ -5,8 +5,8 @@
 //!
 //! The fixtures describe clients that are already attached; the harness
 //! attaches each one as the runtime attaches an admitted r9 channel
-//! (`connect_welcomed`: `connect`, then `welcome_r9`; the session host
-//! admits no r8 `hello`, session-v1 "No r8 admission") and, for
+//! (`connect_welcomed`: `connect`, then `welcome_r9`; session-v1
+//! "Channels only") and, for
 //! `holds_lease_epoch`, sends a real `acquire`, so every lease and
 //! attachment comes from the host's own rules. Each client name is its own
 //! principal (r8 §H).
@@ -53,9 +53,8 @@ pub const AUTHORIZATION_MS: u64 = 24 * 60 * 60 * 1000;
 pub const DRAFT_REFUSAL: &str = "the terminal has unsent input; finish or clear it there";
 
 /// Attaches a client as the runtime attaches an admitted r9 channel:
-/// `connect`, then `welcome_r9` (session-v1 R9.8; the session host admits
-/// no r8 `hello`, "No r8 admission"). How the harness and the tests attach
-/// every client. Returns the effects of both, in order, and the welcome's
+/// `connect`, then `welcome_r9` (session-v1 R9.8, "Channels only").
+/// How the harness and the tests attach every client. Returns the effects of both, in order, and the welcome's
 /// refusal, if any (`busy` once the journal halted, r8 §I: the attachment
 /// then stays connected, unwelcomed). `Err`: the host refused the connect.
 pub fn connect_welcomed<J: Journal>(
@@ -489,13 +488,7 @@ impl<J: Journal> FakeRuntime<J> {
                     permissions: c.permissions.clone(),
                 },
             );
-            if c.welcome == Some(false) {
-                // Connected, never welcomed: nothing the steps send it is a
-                // request (no `hello` welcomes it).
-                rt.connect_unwelcomed(&c.name, &c.attachment_gen)?;
-            } else {
-                rt.attach(&c.name, &c.attachment_gen)?;
-            }
+            rt.attach(&c.name, &c.attachment_gen)?;
             if let Some(epoch) = c.holds_lease_epoch {
                 rt.setup_lease(&c.name, epoch)?;
             }
@@ -592,16 +585,6 @@ impl<J: Journal> FakeRuntime<J> {
             permissions: c.permissions.clone(),
             authorization_ms: AUTHORIZATION_MS,
         })
-    }
-
-    /// A new attachment for `client`, never welcomed (fencing the previous
-    /// one).
-    fn connect_unwelcomed(&mut self, client: &str, attachment_gen: &str) -> Result<(), String> {
-        let attach = self.reattach(client, attachment_gen)?;
-        let fx = self.host.connect(attach)?;
-        self.register(client, attachment_gen);
-        self.apply(fx);
-        Ok(())
     }
 
     /// A new attachment for `client`, connected and welcomed

@@ -468,19 +468,18 @@ fn natives_and_browser_grants_are_never_held() {
     rig.attached("browser-2");
 }
 
-/// session-v1 §0: a request of a retired family inside a channel is answered
-/// with a session `error` (`unsupported_version`, `removed in atem-session
-/// r6`, `re` the request's id) the client's session reader decodes, and has
-/// no effect.
+/// A request of a family the host doesn't know, inside a channel, is
+/// answered with a session `error` (`invalid_request`, `re` the request's
+/// id) the client's session reader decodes, and has no effect.
 #[test]
-fn a_retired_family_gets_a_decodable_unsupported_version() {
+fn an_unknown_family_gets_a_decodable_invalid_request() {
     let mut rig = Rig::new();
     rig.link_up();
     rig.connect("phone", phone());
     rig.attached("phone");
     let attachments = rig.engine.status().attachments;
     let phone_gen = rig.rt.host.control_gen("member:dev-phone");
-    for family in atem_client::session::wire::REMOVED_FAMILIES {
+    for family in ["agentInput", "warp"] {
         let id = uuid::Uuid::new_v4().to_string();
         rig.send(
             "phone",
@@ -494,12 +493,8 @@ fn a_retired_family_gets_a_decodable_unsupported_version() {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{family}: no session error: {events:?}"));
-        assert_eq!(err.code, "unsupported_version", "{family}");
-        assert_eq!(
-            err.detail.as_deref(),
-            Some("removed in atem-session r6"),
-            "{family}"
-        );
+        assert_eq!(err.code, "invalid_request", "{family}");
+        assert_eq!(err.detail, None, "{family}");
         assert_eq!(err.re.as_deref(), Some(id.as_str()), "{family}");
     }
     assert_eq!(rig.engine.status().attachments, attachments);
@@ -509,10 +504,10 @@ fn a_retired_family_gets_a_decodable_unsupported_version() {
     }
 }
 
-/// The hold's refusal stays first: a held service asking a retired family
+/// The hold's refusal stays first: a held service asking an unknown family
 /// is `busy`, `paused`.
 #[test]
-fn a_held_service_is_refused_paused_before_a_retired_family_check() {
+fn a_held_service_is_refused_paused_before_an_unknown_family_check() {
     let mut rig = ctl_rig();
     rig.link_up();
     rig.connect("ctl-1", ctl());
@@ -552,65 +547,19 @@ fn a_terminal_refusal_keeps_its_family_shape() {
     assert_eq!(d["terminal_id"], SID);
 }
 
-/// The other removed forms (§0), inside a channel: terminal-v1 `control`
-/// and chat-v1 `submit` without a binding get the same session error, and
-/// nothing runs.
+/// A terminal-v1 or chat-v1 request without its binding passes the authority
+/// check, so the host's own decoder refuses it: a session `error`,
+/// `unsupported_version`; nothing runs.
 #[test]
-fn removed_forms_of_live_families_get_unsupported_version() {
+fn an_unbound_request_gets_unsupported_version() {
     let mut rig = Rig::new();
     rig.link_up();
     rig.connect("phone", phone());
     rig.attached("phone");
-    const CONTROL_ID: &str = "11111111-1111-4111-8111-0000000000c1";
     let msgs = [
-        json!({"type": "terminal", "data": {"v": 1, "op": "control", "id": CONTROL_ID,
-            "terminal_id": SID, "generation": PGEN, "stream_id": "s", "take": true}}),
-        // Unbound chat `submit`: no authority gate stops it, so it reaches the
-        // host's own decoder (`host.receive`), which answers a session error
-        // without `re`; the fixture expects only `op: error` + the code.
         json!({"type": "agentChat", "data": {"v": 1, "op": "submit", "id": "c2",
             "conversationId": "c", "agentId": SID, "generation": PGEN,
             "requestId": uuid::Uuid::new_v4().to_string(), "text": "hi"}}),
-    ];
-    for m in &msgs {
-        rig.send("phone", m);
-        let events = rig.events("phone");
-        let e = Rig::last_error(&events).unwrap_or_else(|| panic!("{m}: {events:?}"));
-        assert_eq!(e.0, "unsupported_version", "{m}: {events:?}");
-    }
-    // The terminal `control` is the authority gate's: detail and `re` too.
-    let events = {
-        rig.send("phone", &msgs[0]);
-        rig.events("phone")
-    };
-    let err = events
-        .iter()
-        .find_map(|e| match e {
-            CEvent::Error(e) => Some(e.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("{events:?}"));
-    assert_eq!(err.detail.as_deref(), Some("removed in atem-session r6"));
-    assert_eq!(err.re.as_deref(), Some(CONTROL_ID));
-    for counter in ["dispatches", "pty_writes_remote", "resizes", "stops"] {
-        assert_eq!(rig.rt.counter(counter).unwrap(), json!(0), "{counter}");
-    }
-}
-
-/// Removed forms the authority check accepts (`lease_id` on `input`, a
-/// terminal request with no binding) reach the host's own decoder and get
-/// the same `unsupported_version` session error; nothing runs.
-#[test]
-fn accepted_removed_terminal_forms_get_unsupported_version() {
-    let mut rig = Rig::new();
-    rig.link_up();
-    rig.connect("phone", phone());
-    rig.attached("phone");
-    let read = rig.binding("phone", SID);
-    let msgs = [
-        json!({"type": "terminal", "data": {"v": 1, "op": "input", "terminal_id": SID,
-            "generation": PGEN, "stream_id": "s", "sequence": 1, "bytes": "eA==",
-            "lease_id": "l", "binding": read}}),
         json!({"type": "terminal", "data": {"v": 1, "op": "subscribe", "terminal_id": SID,
             "generation": PGEN}}),
     ];

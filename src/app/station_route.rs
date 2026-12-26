@@ -296,7 +296,7 @@ impl App {
             };
             if self
                 .astation_client
-                .try_send_wire(message.to_json(), false)
+                .try_send_wire(message.to_json())
                 .is_ok()
             {
                 self.station_routing.pending = Some((request, now + REFRESH));

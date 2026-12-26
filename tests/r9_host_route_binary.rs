@@ -9,9 +9,8 @@
 //!
 //! - `host_route_ok` holds the link with no Astation, well past the old
 //!   10 s authentication deadline, for r9 only: a phone is admitted over
-//!   it, an r8 `hello` and an Astation operation are not served, and a
-//!   later Astation `auth_required` makes it an authenticated link, its
-//!   channels kept;
+//!   it, and a later Astation `auth_required` makes it an authenticated
+//!   link, its channels kept;
 //! - an `ok` that isn't for this link's proof (before the challenge,
 //!   another host, a head the host doesn't hold, a late one on a retried
 //!   link) is ignored and never holds the link;
@@ -529,8 +528,7 @@ fn a_held_host_is_reconciled_over_carrier_a() {
 }
 
 /// (a), (d): routed with no Astation, held three times past the old
-/// deadline while a phone is admitted over it; r8 and an Astation
-/// operation are not served; Astation's later `auth_required` upgrades it,
+/// deadline while a phone is admitted over it; Astation's later `auth_required` upgrades it,
 /// and the phone's channel stays (session-v1 R9.7a item 6 as amended:
 /// Atem's amendment at Astation's request, #120 7669966860).
 #[test]
@@ -556,16 +554,6 @@ fn a_routed_host_is_held_for_r9_only_until_astation_authenticates_it() {
     let mut attached = router
         .connect("ph1", &rig.log, HOST, &phone)
         .unwrap_or_else(|e| panic!("{e:?}"));
-    // An r8 hello is not served on it.
-    router.send_raw(
-        json!({"type": "session", "data": {"v": 1, "op": "hello", "id": "r8-hello",
-                                          "revision": 8}})
-        .to_string(),
-    );
-    let until = Instant::now() + Duration::from_millis(1_500);
-    while let Some(v) = router.other_within(until.saturating_duration_since(Instant::now())) {
-        assert_ne!(v["type"], "session", "an r8 reply on the routed link: {v}");
-    }
     // Astation authenticates the same link later (granting a new session,
     // as on a connect): it becomes Astation's and the session is saved.
     // The host's identity is unchanged, so the channel opened while it was

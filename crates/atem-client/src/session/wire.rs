@@ -14,12 +14,9 @@
 //! representation); `DecodeError::id` carries the request id when it could be
 //! read, so the host can still answer with `re`.
 //!
-//! Contract r6 §0 has no legacy paths: the removed families (`agentInput`,
-//! `agentPrompt`, `voiceCommand`, `voiceToggle`, `userCommand`), terminal-v1
-//! `control`/`controller`/`list`/`sessions` and any terminal-v1 or chat-v1 request without its
-//! `binding` or with a `lease_id` fail with `DecodeError::removed` set, so the
-//! host answers `unsupported_version` and does nothing. terminal-v1 requests
-//! decode into `TerminalRequest` (terminal ids are session ids).
+//! terminal-v1 requests decode into `TerminalRequest` (terminal ids are
+//! session ids); a terminal-v1 or chat-v1 request without its `binding`
+//! doesn't decode.
 
 use crate::canonical::{self, MAX_SAFE_INTEGER, Numbers};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -43,8 +40,6 @@ pub const MAX_APPROVAL_MESSAGE_BYTES: usize = 512;
 pub const MAX_SESSION_RULES: usize = 32;
 /// In-flight requests per attachment (enforced by the host; excess → `busy`).
 pub const MAX_IN_FLIGHT: usize = 64;
-/// Names in `welcome.features` (r8).
-pub const MAX_FEATURES: usize = 64;
 /// The host-local principal that submits delegated tasks' prompts
 /// (delegated host-work design I.4.2, session-v1 R9.14): a bare word like
 /// `local`, so no principal a channel admits (`member:`, `service:`,
@@ -732,64 +727,11 @@ impl ApprovalRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Resume {
-    pub controller_session: String,
-}
-
 // ── Ops (§3–§7) ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    Hello {
-        /// r8: required, the JSON integer 8 (`revision::REVISION`). Decoded
-        /// optional so the host can refuse a `hello` without it explicitly.
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        revision: Option<u64>,
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        resume: Option<Resume>,
-    },
-    Challenge {
-        nonce: String,
-    },
-    ResumeProof {
-        proof: String,
-    },
-    Welcome {
-        account_id: String,
-        atem_device_id: String,
-        host_trust_gen: u64,
-        runtime_gen: String,
-        controller_session: String,
-        attachment_gen: String,
-        client_kind: ClientKind,
-        permissions: Vec<Permission>,
-        authorization_ms_left: u64,
-        server_time: u64,
-        /// r8: the host's revision and features. Decoded optional so a
-        /// client can refuse an older host's welcome explicitly.
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        revision: Option<u64>,
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        features: Option<Vec<String>>,
-    },
     List {},
     Sessions {
         runtime_gen: String,
@@ -894,14 +836,6 @@ pub enum Op {
             skip_serializing_if = "Option::is_none"
         )]
         detail: Option<String>,
-        /// r8: the host's revision, on the refusal of a `hello` that didn't
-        /// name it.
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        revision: Option<u64>,
         /// r8 §F: every `lease_held` names the current holder.
         #[serde(
             default,
@@ -920,7 +854,7 @@ pub struct SessionMessage {
     pub op: Op,
 }
 
-/// A message of another family (`terminal`, `agentChat`, `agentInput`, …).
+/// A message of another family (`terminal`, `agentChat`, …).
 /// `data` is kept as received minus `binding`, which is parsed and validated
 /// when present (§2: terminal-v1 and chat-v1 carry it as `data.binding`).
 #[derive(Debug, Clone, PartialEq)]
@@ -946,32 +880,10 @@ pub struct DecodeError {
     pub id: Option<String>,
     /// Internal reason, for logs only; never sent to a peer.
     pub reason: String,
-    /// Set when the message is a form the contract removed (r6 §0).
-    pub removed: Option<RemovedOp>,
-    /// The message was a session-v1 `hello` (an undecodable one is still
-    /// answered with the host's revision, r8 §A).
-    pub hello: bool,
 }
-
-/// A message type (and op) removed by contract r6 §0.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemovedOp {
-    pub family: String,
-    pub op: Option<String>,
-}
-
-/// Families removed outright (r6 §0): every remote mutation is session-v1.
-pub const REMOVED_FAMILIES: &[&str] = &[
-    "agentInput",
-    "agentPrompt",
-    "voiceCommand",
-    "voiceToggle",
-    "userCommand",
-];
 
 /// terminal-v1 requests from a client (§2). Each carries `data.binding`
-/// (read for subscribe/unsubscribe/ack, mutation for input/resize/stop);
-/// there is no `lease_id`.
+/// (read for subscribe/unsubscribe/ack, mutation for input/resize/stop).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TerminalRequest {
@@ -1274,42 +1186,6 @@ impl Op {
     fn validate(&self) -> Result<(), String> {
         use BindingUse::{Mutation, Read};
         match self {
-            Op::Hello { resume, .. } => resume.as_ref().map_or(Ok(()), |r| {
-                uuid(&r.controller_session, "controller_session")
-            }),
-            Op::Challenge { nonce } => {
-                use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-                let len = URL_SAFE_NO_PAD.decode(nonce).map(|b| b.len());
-                check(len == Ok(32), "nonce")
-            }
-            Op::ResumeProof { proof } => check(!proof.is_empty(), "proof"),
-            Op::Welcome {
-                account_id,
-                atem_device_id,
-                host_trust_gen,
-                runtime_gen,
-                controller_session,
-                attachment_gen,
-                authorization_ms_left,
-                server_time,
-                revision,
-                features,
-                ..
-            } => {
-                revision.map_or(Ok(()), |r| safe(r, "revision"))?;
-                if let Some(features) = features {
-                    check(features.len() <= MAX_FEATURES, "features count")?;
-                    check(features.iter().all(|f| is_opaque_id(f)), "feature")?;
-                }
-                check(is_opaque_id(account_id), "account_id")?;
-                check(is_opaque_id(atem_device_id), "atem_device_id")?;
-                safe(*host_trust_gen, "host_trust_gen")?;
-                uuid(runtime_gen, "runtime_gen")?;
-                uuid(controller_session, "controller_session")?;
-                uuid(attachment_gen, "attachment_gen")?;
-                safe(*authorization_ms_left, "authorization_ms_left")?;
-                safe(*server_time, "server_time")
-            }
             Op::List {} | Op::LeaseReleased {} => Ok(()),
             Op::Sessions {
                 runtime_gen,
@@ -1403,11 +1279,9 @@ impl Op {
             }
             Op::Error {
                 detail: d,
-                revision,
                 controller,
                 ..
             } => {
-                revision.map_or(Ok(()), |r| safe(r, "revision"))?;
                 controller.as_ref().map_or(Ok(()), Controller::validate)?;
                 detail(d)
             }
@@ -1443,18 +1317,6 @@ fn fail(id: Option<String>, reason: impl Into<String>) -> DecodeError {
         code: ErrorCode::UnsupportedVersion,
         id,
         reason: reason.into(),
-        removed: None,
-        hello: false,
-    }
-}
-
-fn removed(family: &str, op: Option<&str>) -> DecodeError {
-    DecodeError {
-        removed: Some(RemovedOp {
-            family: family.to_string(),
-            op: op.map(str::to_string),
-        }),
-        ..fail(None, "removed by contract r6")
     }
 }
 
@@ -1489,36 +1351,27 @@ fn decode_session(data: Map<String, Value>) -> Result<SessionMessage, DecodeErro
     if data.get("v").and_then(Value::as_u64) != Some(VERSION) {
         return Err(fail(id, "unsupported v"));
     }
-    let op_name = data.get("op").and_then(Value::as_str).map(str::to_string);
-    let with_op = |mut e: DecodeError| {
-        e.hello = op_name.as_deref() == Some("hello");
-        e
-    };
     let Some(id) = id else {
-        return Err(with_op(fail(None, "missing or invalid id")));
+        return Err(fail(None, "missing or invalid id"));
     };
     let re = match data.get("re") {
         None => None,
         Some(Value::String(s)) if is_uuid_v4(s) => Some(s.clone()),
-        Some(_) => return Err(with_op(fail(Some(id), "invalid re"))),
+        Some(_) => return Err(fail(Some(id), "invalid re")),
     };
-    if op_name.as_deref() == Some("submit")
+    if data.get("op").and_then(Value::as_str) == Some("submit")
         && data.get("kind").and_then(Value::as_str) == Some("approval")
         && SEND_ACQUIRE_FIELDS.iter().any(|f| data.contains_key(*f))
     {
-        return Err(with_op(fail(Some(id), REMOVED_IN_R8)));
+        return Err(fail(Some(id), REMOVED_IN_R8));
     }
     let op: Op = serde_json::from_value(Value::Object(data))
-        .map_err(|e| with_op(fail(Some(id.clone()), e.to_string())))?;
-    op.validate()
-        .map_err(|e| with_op(fail(Some(id.clone()), e)))?;
+        .map_err(|e| fail(Some(id.clone()), e.to_string()))?;
+    op.validate().map_err(|e| fail(Some(id.clone()), e))?;
     Ok(SessionMessage { id, re, op })
 }
 
 fn decode_family(family: String, mut data: Option<Value>) -> Result<FamilyMessage, DecodeError> {
-    if REMOVED_FAMILIES.contains(&family.as_str()) {
-        return Err(removed(&family, None));
-    }
     let binding = match data.as_mut() {
         Some(Value::Object(m)) => m
             .remove("binding")
@@ -1559,32 +1412,22 @@ fn family_head(data: Option<&Value>) -> Result<(&Map<String, Value>, &str), Deco
     }
 }
 
-/// The binding a terminal-v1/chat-v1 request must carry: absent is the
-/// removed unbound form; present, it must fit how the op uses it.
-fn require_binding(
-    family: &str,
-    op: &str,
-    binding: Option<&Binding>,
-    use_: BindingUse,
-) -> Result<(), DecodeError> {
-    let b = binding.ok_or_else(|| removed(family, Some(op)))?;
+/// The binding a terminal-v1/chat-v1 request must carry, fitting how the op
+/// uses it.
+fn require_binding(binding: Option<&Binding>, use_: BindingUse) -> Result<(), DecodeError> {
+    let b = binding.ok_or_else(|| fail(None, "missing binding"))?;
     b.validate(use_)
         .map_err(|e| fail(None, format!("binding: {e}")))
 }
 
 /// terminal-v1. Requests decode into `TerminalRequest` with their binding;
-/// host messages must decode with `terminal_share` types and carry none.
-/// terminal-v1 `list`/`sessions` are removed: session-v1 `list` is the only
-/// registry (r6 §0).
+/// host messages must decode as `terminal::Envelope` and carry none.
 fn check_terminal(
     data: Option<&Value>,
     binding: Option<&Binding>,
 ) -> Result<Option<TerminalRequest>, DecodeError> {
     let (m, op) = family_head(data)?;
     let use_ = match op {
-        "control" | "controller" | "list" | "sessions" => {
-            return Err(removed("terminal", Some(op)));
-        }
         "subscribe" | "unsubscribe" | "ack" => BindingUse::Read,
         "input" | "resize" | "stop" => BindingUse::Mutation,
         _ => {
@@ -1596,10 +1439,7 @@ fn check_terminal(
             return Ok(None);
         }
     };
-    if m.contains_key("lease_id") {
-        return Err(removed("terminal", Some(op)));
-    }
-    require_binding("terminal", op, binding, use_)?;
+    require_binding(binding, use_)?;
     let req: TerminalRequest = serde_json::from_value(Value::Object(m.clone()))
         .map_err(|e| fail(None, format!("terminal: {e}")))?;
     req.validate()
@@ -1647,7 +1487,7 @@ fn check_chat(data: Option<&Value>, binding: Option<&Binding>) -> Result<(), Dec
         }
         _ => return Ok(()),
     };
-    require_binding("agentChat", op, binding, use_)?;
+    require_binding(binding, use_)?;
     let bad = |e: String| fail(None, format!("agentChat: {e}"));
     if op == "history" {
         return check(is_session_id(&env.agent_id), "agentId").map_err(bad);

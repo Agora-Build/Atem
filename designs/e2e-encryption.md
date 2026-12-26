@@ -3358,8 +3358,7 @@ rotation (`remaining` 0) once every repo's name is recorded
 `atem-account-state-v1`, `atem-grant-v1` (and `atem-grant-info-v1`), the
 host's `astation_sign_pub`/`sign_gen`/epoch checks of states, the link's
 `encryptionMode`, `keyGrant`, `keyRequest` and
-`encryptionMigrationComplete` (an incoming one is dropped with one
-runtime.log line, as the removed ops), and `atem-migration-complete-v1`.
+`encryptionMigrationComplete`, and `atem-migration-complete-v1`.
 Their labels stay reserved in the shared core so no other statement takes
 them. Removed with the host's side (#234 PR B). With them went the
 `disabling` mode and a verified host's `off`: a verified host always
@@ -3407,9 +3406,6 @@ Also Atem's, from building the host's side (PR B):
   with no runtime `atem status` says the runtime migrates
   and asks the managers (`atem agent list` starts it), never that either
   is under way; at most 16 custodian calls wait for the agent, then `busy`;
-- an incoming v1 key message on the link (`encryptionMode`, `keyGrant`,
-  `keyRequest`, `encryptionMigrationComplete`) is dropped with one
-  runtime.log line per kind per socket, unanswered;
 - `atem status`'s `Memory key:` line says what counts (`<kid> (on)`,
   `<kid> (migrating to it)`, `waiting for a manager (this host lacks key
   <kid>; N managers asked)`, `waiting for a manager's signed state (key
@@ -5990,29 +5986,9 @@ binary values are base64. `SignedWire` is `{statement, signature}`;
 | `verifyReveal` | atem → Astation | `device_pub`, `device_sign_pub`, `unlock_auth_pub`, `nonce`; `machine` (credentials.md, "The machine proof") |
 | `deviceVerified` | Astation → atem | `device_verified: SignedWire`, `account_state: SignedWire`, `grants: [GrantWire]` (K rotation v2: `account_state` optional, a v2 state; `grants` v2 grants: "K rotation v2 (#234)", "`deviceVerified`") |
 | `verifyAbort` | either | `reason` |
-| `encryptionMode` | Astation → atem | **Retired (K rotation v2):** `account_state: SignedWire`; an incoming one is dropped with one runtime.log line |
-| `keyRequest` | atem → Astation | **Retired (K rotation v2: the runtime's `key_needed` hint):** `public_key` (the verified device key) |
-| `keyGrant` | Astation → atem | **Retired (K rotation v2: `key_put` over the host's channel):** `grant: GrantWire`; an incoming one is dropped with one runtime.log line |
-| `encryptionMigrationComplete` | atem → Astation | **Retired (K rotation v2: the migration report in `key_info`):** `mode`, `kid`, `completion: SignedWire` (`atem-migration-complete-v1`) |
-
-What follows is v1's handling of the four retired messages, kept as the
-design it was. atem applied `encryptionMode` and `keyGrant` whenever they arrived, also
-while it waits for another reply (`atem cred unlock`, a rotation, an
-escrow): Astation sends them right after connect. Ones that arrive before
-atem knows the Astation's id (`atem pair`'s pairing-code relay connection)
-or during device verification are held and applied after verification,
-still checked against the pinned keys. A grant that arrives while the key
-agent is locked is ignored; after the unlock atem sends `keyRequest` if the
-newest signed state still needs `K`.
-When the keys are already unlocked and the newest signed state is
-`enabling` or `disabling`, `atem cred unlock` still connects to the home
-Astation, applies the state it sends on connect, finishes this device's
-migration and sends the signed `encryptionMigrationComplete` (`atem sync`
-talks only to the relay, so it can't).
 
 Until Astation supports verification, atems stay unverified: they keep
-plain-text sync and ignore `encryptionMode` and `keyGrant` (decided
-2026-10-09, option A). Details:
+plain-text sync (decided 2026-10-09, option A). Details:
 
 - An unverified atem ignores any encryption mode or key stored before this
   change and syncs plain text.

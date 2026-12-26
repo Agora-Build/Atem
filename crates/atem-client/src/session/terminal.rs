@@ -1,8 +1,8 @@
-//! terminal-v1's wire types (`{"type":"terminal","data":{"v":1,"op":…}}`):
-//! requests from a viewer and the host's `attached`/`frame`/`written`/
-//! `exited`/`error` (designs/shared-terminal.md). The host's
-//! frame stream is the atem binary's (`src/terminal_share.rs`, which
-//! re-exports these).
+//! terminal-v1's host messages (`{"type":"terminal","data":{"v":1,"op":…}}`):
+//! `attached`/`frame`/`written`/`exited`/`error` (designs/shared-terminal.md).
+//! A viewer's requests are [`super::wire::TerminalRequest`]. The host's frame
+//! stream is the atem binary's (`src/terminal_share.rs`, which re-exports
+//! these).
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,40 +21,6 @@ impl From<Message> for Envelope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Message {
-    Subscribe {
-        terminal_id: String,
-        generation: String,
-    },
-    Unsubscribe {
-        terminal_id: String,
-        generation: String,
-        stream_id: String,
-    },
-    Ack {
-        terminal_id: String,
-        generation: String,
-        stream_id: String,
-        offset: u64,
-    },
-    Input {
-        terminal_id: String,
-        generation: String,
-        stream_id: String,
-        sequence: u64,
-        bytes: String,
-    },
-    Resize {
-        terminal_id: String,
-        generation: String,
-        stream_id: String,
-        rows: u16,
-        cols: u16,
-    },
-    Stop {
-        terminal_id: String,
-        generation: String,
-        stream_id: String,
-    },
     Attached {
         session: SessionInfo,
         stream_id: String,

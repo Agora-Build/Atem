@@ -40,7 +40,7 @@ setup messages is visible to the steps.
 | `{"fail_next_fsync": true}`, `{"change_trust_gen": n}` | durability and trust events |
 | `{"fail_next_pty_enqueue": true}` | the next dispatch fails before any byte reaches the PTY |
 | `{"fail_next_pty_write_after_partial": true}` | the next dispatch's writer fails after possibly writing some bytes |
-| `{"reconnect": client, "attachment_gen": uuid}` | a new attachment for the same client (no resume) |
+| `{"reconnect": client, "attachment_gen": uuid}` | a new attachment for the same client (no resume). Client side: the client's machines go on at that attachment, with an empty registry and no lease |
 | `{"close_session": session_id}` | the runtime closes the session (it no longer accepts work; the process may still run) |
 | `{"turn_complete": session_id, "turn_id": t}` | the provider reports that the session's executing prompt's turn `t` ended |
 | `{"hold_pty_writes": true}` / `{"flush_pty_writes": true}` | remote terminal writes queue at the PTY writer / the writer writes them now, each re-checked at the write boundary at the current clock (dropped ones count as `pty_writes_dropped`) |
@@ -96,16 +96,11 @@ lists it as not run.
 ## r8 fixture rules and r9 transport
 
 `r8-*.json` scenarios carry `"requires": "r8"` and exercise r8 in
-`../atem-session-v1.md` (appendix "r8"). Both runners
-(`src/session_protocol/fixtures.rs`, `tests/runtime_fixtures_binary.rs`)
-gate each one on the host work it needs (`R8_FIXTURE_NEEDS` in
-`src/session_protocol/revision.rs`); every r8 feature and the §H/§I work
-are implemented, so the core runner runs all of them but the four admission
-scenarios below (the host's outer admission and the client's, both retired).
-The real-runtime
-runner reports the ones it can't express as NOT RUN with the reason (more
-than one client, journal faults, `chat_evict`, `worker_gap`, …); see
-`../README.md` for where they run.
+`../atem-session-v1.md` (appendix "r8"). The core runner
+(`src/session_protocol/fixtures.rs`) runs all of them; the real-runtime
+runner (`tests/runtime_fixtures_binary.rs`) reports the ones it can't
+express as NOT RUN with the reason (more than one client, journal faults,
+`chat_evict`, `worker_gap`, …); see `../README.md` for where they run.
 
 - The in-process core harness creates fixture attachments through
   `SessionHost::welcome_r9` for the modeled principal. The real-runtime
@@ -114,23 +109,11 @@ than one client, journal faults, `chat_evict`, `worker_gap`, …); see
   `resume` create a fresh attachment for the same principal; the
   real-runtime runner's `reconnect` opens a fresh channel, and it doesn't
   run `resume` (no fixture uses it). The r8 session, chat and terminal
-  fixtures exercise the operations carried inside that channel. Both host
-  runners report
-  `r8-hello-without-revision-8-is-refused-before-any-attachment` and
-  `second-hello-replaces-the-attachment` as NOT RUN (retired outer
-  admission). A client with `clients[].welcome: false` is connected and
-  never welcomed (only the first of those uses it). The fixture files
-  remain historical. A core-harness attachment exercises the host state
-  machine; the real-runtime runner supplies the encrypted-handshake
-  evidence.
-- The client side's r8 revision admission (atem-client's
-  `AdmissionClient`) is retired too: an r9 client reads the channel's
-  welcome. The core runner reports
-  `r8-client-refuses-a-host-without-revision-8` and
-  `r8-client-enables-only-advertised-features` as NOT RUN (they exercised
-  only that admission); the other client scenarios run against the
-  registry, lease and chat machines, where a client `hello` starts a new
-  attachment and a `welcome` is that attachment's.
+  fixtures exercise the operations carried inside that channel. A
+  core-harness attachment exercises the host state machine; the
+  real-runtime runner supplies the encrypted-handshake evidence.
+- The client scenarios run against the registry, lease and chat machines,
+  which start on the setup's `attachment_gen`.
 - Each client `name` models one authenticated principal (§H). In the
   core harness, `reconnect`, `resume` and `set_permissions` preserve that
   principal across changes of `attachment_gen`.
@@ -154,11 +137,10 @@ than one client, journal faults, `chat_evict`, `worker_gap`, …); see
 | `{"open_approval": …, "turn_id": t}` | as before; `turn_id` is the card's `turnId` |
 | `{"expect_live": client, "message_ids": [id], "sequence_from": n}` | takes that many chat `message`s (no `history`), with those ids in order and consecutive sequences from `n` |
 | `{"recover": client, "request": msg, "message_ids": [id], "min_pages": n, "max_count": c, "max_content_bytes": b, "max_wire_bytes": w, "end": {path: value}}` | sends `request` (a chat `history` or `open`), takes its page (`opened` first for an `open`; `message{history:true}`s then `history_end`), and while `page.end` is false sends `history{next}` with the same binding and conversation (page id `<page_id>-2`, `<page_id>-3`, …; `open-2`, `open-3`, … after an `open`, which has no `page_id`) and takes the next page. Every page: consecutive sequences, ≤ `c` messages, ≤ `b` content bytes, ≤ `w` serialized bytes (the sum of its envelopes), and no `end: true` before the last. Newest-first selections are reassembled oldest first. The messages taken equal `message_ids` exactly (no gap, no duplicate); the last `history_end` matches `end`; at least `n` pages. A live `status` or `message` (not `history: true`) read before a page's first envelope is legal (r8 §B: the host builds a page in one step, so nothing comes inside one) when its `sequence` is below that envelope's: it is set aside and queued again after the pages, so the scenario must still expect it; any other message there, or one sequenced after the page's first envelope, fails |
-| `{"client_try": client, "json": msg, "refused": text}` | client side: the client is asked to send `msg` and must refuse locally with that reason (nothing is sent); retired with the client's r8 admission (only its NOT RUN scenario uses it) |
 | `{"client_open_chat": client, "conversation": id, "session_id": s}` | client side: the client opens a chat (its `open` is consumed by the fixture) |
 | `{"drop": {"to": client, "op": op}}` | the next matching host→client message is lost in transit: never delivered and not expected (repeat the step to lose several) |
 | `{"set_permissions": client, "permissions": [p], "attachment_gen": uuid}` | the client's principal re-authenticates with these permissions on a new attachment, whether or not its old one is still live (after `disconnect` too). Losing `control` follows §H: the fence is written, live attachments are fenced, a lease held by any of its attachments is revoked (`lease_changed{revoked}` to the other viewers) and its `accepted` work not yet executing, from any of its attachments, is rejected (`control revoked`); then the harness welcomes the new attachment. The permissions stay with the principal: later `reconnect`s use them |
-| `{"fail_next_fsync": true, "undo_fails"?: true}` | r8 (§I; for a revocation's writes §H, "A failed revocation write"): the next journal append fails and the journal halts until `restart_runtime` (every session request but `hello` is `busy`); its rollback succeeds (nothing of it is on disk) unless `undo_fails`, which leaves the record on disk (the worst case). The refusal list write succeeds |
+| `{"fail_next_fsync": true, "undo_fails"?: true}` | r8 (§I; for a revocation's writes §H, "A failed revocation write"): the next journal append fails and the journal halts until `restart_runtime` (every session request is `busy`); its rollback succeeds (nothing of it is on disk) unless `undo_fails`, which leaves the record on disk (the worst case). The refusal list write succeeds |
 | `{"fail_fsync_of": n}` | as `fail_next_fsync` for the `n`-th next journal append (1 = the next one); the earlier ones succeed |
 | `{"crash_after_accepted": {"runtime_gen": uuid, "runtime_epoch": n}}` | the next `accepted` record becomes durable, then the runtime crashes before acting on it (no lease change, no reply, no other message) and restarts with these values, as `crash_runtime` |
 | `{"crash_runtime": {"runtime_gen": uuid, "runtime_epoch": n}}` | the runtime is killed (no clean close) and restarts with these values; workers survive and are adopted; every link drops and clients `reconnect` |
@@ -177,12 +159,8 @@ appends until a restart, §I), `attachments` (live attachments on the host),
 `chat_opens` / `chat_closes` (`opened` / `close` the host sent, all
 conversations), `chat_conversations` (open conversations).
 
-New `assert_client` keys (r8): `admitted` (the welcome passed the
-revision check), `revision`, `features_enabled` (advertised features the
-client knows and enabled), `lookup_enabled`, `coverage_enabled`,
-`chat_enabled` (these six retired with the client's r8 admission: only its
-NOT RUN scenarios use them), `chat_loaded` (a `history_end` arrived), `chat_truncated`,
-`chat_messages` (ids in timeline order), `chat_reopens` (opens the client
+New `assert_client` keys (r8): `chat_loaded` (a `history_end` arrived),
+`chat_truncated`, `chat_messages` (ids in timeline order), `chat_reopens` (opens the client
 sent after the first), `sent` (messages sent since the last check).
 
 The `pushes` assertions in historical approval fixtures describe the core
@@ -195,9 +173,6 @@ The r8 scenarios:
 
 | fixture | side | checks |
 |---|---|---|
-| `r8-hello-without-revision-8-is-refused-before-any-attachment` | host | r7/missing/other revision refused `unsupported_version` before any attachment or session work (NOT RUN: retired outer admission) |
-| `r8-client-refuses-a-host-without-revision-8` | client | r8 client against an older host: no attachment, no feature (NOT RUN: retired client admission) |
-| `r8-client-enables-only-advertised-features` | client | a missing required feature is never used (NOT RUN: retired client admission) |
 | `r8-open-with-before-is-refused` | host | `open.before` refused explicitly, never read as a newest-page open |
 | `r8-history-page-and-live-events-share-one-ordered-stream` | host | page snapshot and enqueue are one step in the sequenced stream |
 | `r8-long-turn-is-recovered-in-bounded-pages` | host | > 50 messages / > 256 KiB / escaping overhead, bounded pages, `next` |
@@ -366,7 +341,6 @@ stand for the client's current read / lease binding. New:
 | `{"handshake": c, "vector": file, "tamper"?: {path: value}}` / `{"client_handshake": c, …, "client_log"?: [label], "accept_head"?: label, "init"?: {…}}` | drive the handshake from a vectors file (host side / client side), optionally changing one message field before it is sent |
 | `{"expect_record": c, "dir": d, "counter": n, "vector_record": i}`, `{"send_record": c, "vector_record": i, "as_counter"?: n, "ct_from"?: dir}` | records byte for byte against the vectors |
 | `{"expect_channel_error": c, "code": k, "at": "init"\|"finish"}`, `{"expect_client_refusal": c, "code": k, "sent_after_accept": n}`, `{"expect_closed": c, "reply": false}` | handshake errors (`at: "init"`: clear; `at: "finish"`: clear for a failed tag, else the host's first record, a session `error`); the client stops; a channel closed without a reply |
-| `{"plain_frame": c, "json": msg}` / `{"expect_plain": c, "match": {…}}` | a session message outside any channel and the host's answer |
 | `{"replay": {…}}` | resend an earlier handshake message into a new channel |
 | `{"fail_next_membership_write": true}`, `{"crash_after_membership_commit": {runtime_gen, runtime_epoch}}` | the next `membership.json` write fails / the runtime dies right after it is durable, before the fences |
 | `{"hold_dispatch": true}` | accepted work stays queued (not yet executing) until the end of the scenario |

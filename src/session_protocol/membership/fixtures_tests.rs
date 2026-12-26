@@ -33,7 +33,6 @@ use crate::session_protocol::r9::envelope::{self, Event as EnvEvent, Transport};
 use crate::session_protocol::r9::{
     DeviceList as R9List, HostKey, Limits, Now as R9Now, Parts as R9Parts, R9Host,
 };
-use crate::session_protocol::wire::Permission;
 use atem_client::channel::wire::{self as chwire, Frame};
 use atem_client::channel::{Channel, Initiator, Principal};
 use atem_client::encoding::b64u;
@@ -44,7 +43,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const CRATE: &str = "atem-client runners (keys, the client side, exact vector bytes)";
 const CHAIN_ONLY: &str = "the fixture's note: this host is outside the vectors (chain handling only; no atem-ch1 client can reach a host missing from its log)";
-const AUTH_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// A client's channel on one host.
 struct Chan {
@@ -79,8 +77,6 @@ struct HostRt {
     /// Client → its newest channel.
     chans: BTreeMap<String, Chan>,
     handles: u64,
-    /// The r8 attachment of the link itself (`plain_frame`).
-    link_attached: bool,
     /// Clients admitted on the device list only (a host outside the
     /// vectors: no channel can reach it).
     chain_only: BTreeSet<String>,
@@ -535,7 +531,6 @@ impl Runner {
                 host_id,
                 chans: BTreeMap::new(),
                 handles: 0,
-                link_attached: false,
                 chain_only: BTreeSet::new(),
                 relay: VecDeque::new(),
             };
@@ -1054,7 +1049,6 @@ impl Runner {
         host.engine = host_engine(&host.rig.pairing, &host.rig.journal);
         host.chans.clear();
         host.link += 1;
-        host.link_attached = false;
         let link = host.link;
         host.call(|e, p| ((), e.link_up(link, p)));
         self.inbox.clear();
@@ -1291,8 +1285,6 @@ impl Runner {
             "expect_none",
             "expect_record",
             "expect_closed",
-            "expect_plain",
-            "plain_frame",
             "send_record",
             "replay",
             "advance_ms",
@@ -1422,38 +1414,6 @@ impl Runner {
                 self.pass();
             }
             "replay" => self.replay(step),
-            "plain_frame" => {
-                let host = self.host();
-                if !host.link_attached {
-                    host.rt.connect_only(
-                        "link",
-                        "abcdef00-0000-4000-8000-0000000000ff",
-                        vec![Permission::View, Permission::Control],
-                        AUTH_MS,
-                    );
-                    host.link_attached = true;
-                }
-                host.rt.send("link", &step["json"]);
-                self.pass();
-            }
-            "expect_plain" => {
-                let want = step["match"].clone();
-                let host = self.host();
-                let got: Vec<Value> = host
-                    .rt
-                    .take("link")
-                    .into_iter()
-                    .map(|m| m["data"].clone())
-                    .collect();
-                let found = got.iter().any(|m| {
-                    want.as_object()
-                        .unwrap()
-                        .iter()
-                        .all(|(k, w)| get_path(m, k).as_ref() == Some(w))
-                });
-                assert!(found, "{}: expect_plain {want} in {got:?}", self.name);
-                self.pass();
-            }
             "advance_ms" => {
                 self.advance(step["advance_ms"].as_u64().unwrap(), false);
                 self.pass();

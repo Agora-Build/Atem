@@ -405,8 +405,7 @@ fn approval(
 /// genesis, host, trust generation, `created_at`/`expires_at` 600 s apart)
 /// and opens tool and summary with its `enc_key`; the Mac, another control
 /// device, opens its own part and not the phone's. The bot (no `approval`
-/// op) gets none, nothing is in clear on the wire, and no r8
-/// `push_approval` is ever sent.
+/// op) gets none, and nothing is in clear on the wire.
 #[test]
 fn an_approval_reaches_the_relay_sealed_for_the_phone_and_the_mac() {
     let rig = Rig::new(false, false);
@@ -455,7 +454,7 @@ fn an_approval_reaches_the_relay_sealed_for_the_phone_and_the_mac() {
     let mac_plain = hs[0].open(keys, &enc(MAC), MAC).unwrap();
     assert_eq!(mac_plain, phone_plain);
     assert!(hs[0].open(keys, &enc("dev-phone"), "dev-phone").is_err());
-    // The answer closes it: a resolved hint follows (and no r8 push).
+    // The answer closes it: a resolved hint follows.
     rig.answered_here(&sid, &fake, 1);
     let resolved = expect_relay(&mut router, WAIT);
     let r = rig.hints(&resolved);

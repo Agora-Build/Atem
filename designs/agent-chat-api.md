@@ -741,10 +741,8 @@ Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or sess
 - **Not implemented:** attachments or images in chat prompts (task screenshots
   reach agents through directed work since v0.8.2,
   [host work v1](protocol/atem-host-work-v1.md#6-attachments-and-mark)).
-- There is no r8 host any more (v0.9.0, #128): a host without a
-  pinned device list serves no chat at all. A host with a device list (r9,
-  v0.8.0; `designs/account-trust.md`)
-  admits several devices, services and browsers at once, each in its own
+- A host without a pinned device list serves no chat at all. A host with one
+  (`designs/account-trust.md`) admits several devices, services and browsers at once, each in its own
   end-to-end `atem-ch1` channel the relay can't read.
 - Remote session launch (v0.8.2) only from the host's profiles (the two
   built in, and `runtime.toml`'s), in a folder `runtime.toml` lists (contract

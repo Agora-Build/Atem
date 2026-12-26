@@ -160,7 +160,7 @@ pub struct Router<'a> {
     pub astation: &'a FakeAstation,
     pub link: u64,
     channels: HashMap<String, VecDeque<Out>>,
-    /// Link messages that aren't envelopes (r8 replies), in order.
+    /// Link messages that aren't envelopes, in order.
     pub other: VecDeque<Value>,
 }
 

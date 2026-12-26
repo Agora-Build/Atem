@@ -191,11 +191,11 @@ against the latest host screen. If a highly styled screen exceeds the restore
 limit, the host reports an error and revokes that subscription; use a smaller
 canonical terminal size before reattaching.
 
-The WebSocket terminal queue is separately bounded at 32 messages; the TUI's
-pending response/frame queue is bounded at 128. Overflow revokes subscriptions
-and asks the peer to resubscribe. It never replays input. PTY input and output
-queues have 64 slots each, and local diagnostic ANSI logs retain at most 1 MiB
-per provider. Sustained host overload applies bounded PTY backpressure.
+The TUI's pending response/frame queue is bounded at 128 messages. Overflow
+revokes subscriptions and asks the peer to resubscribe. It never replays
+input. PTY input and output queues have 64 slots each, and local diagnostic
+ANSI logs retain at most 1 MiB per provider. Sustained host overload applies
+bounded PTY backpressure.
 
 ## Control and lifetime
 

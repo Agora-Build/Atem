@@ -465,9 +465,10 @@ mod tests {
     #[test]
     fn wire_envelope_is_versioned_and_relay_compatible() {
         let outer = crate::websocket_client::AstationMessage::Terminal(
-            Message::Subscribe {
+            Message::Exited {
                 terminal_id: "ses-abcdefgh2345".into(),
                 generation: "g".into(),
+                status: "exit 0".into(),
             }
             .into(),
         );
@@ -475,7 +476,8 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({"type":"terminal","data":{
-                "v":1,"op":"subscribe","terminal_id":"ses-abcdefgh2345","generation":"g"}})
+                "v":1,"op":"exited","terminal_id":"ses-abcdefgh2345","generation":"g",
+                "status":"exit 0"}})
         );
         serde_json::from_value::<crate::websocket_client::AstationMessage>(json).unwrap();
     }

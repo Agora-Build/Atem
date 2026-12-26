@@ -129,12 +129,12 @@ Transport security:
 
 Atem serves remote sessions only over r9 (`atem-ch1`).
 
-- Every host refuses an r8 `hello` on the link (`unsupported_version`, `revision: 9`; any other session-family message too, on the Astation-authenticated link; a routed link drops them unanswered). The link has no session attachment, principal or 24 h authorization of its own.
+- The link carries no session message: text on it of a type Atem doesn't read is dropped unanswered. It has no session attachment, principal or 24 h authorization of its own.
 - A host without a pinned list serves no remote client until one is pinned. Local agents, the terminal and the Astation operations (`atem pair`, `atem cred …`, Station selection) are unaffected.
 - `atem pair` pins the list (see [Pairing](#pairing); `atem unpair`, then `atem pair`, also works).
-- `atem status` shows `Authorization: not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair)`, `r9 only (each client's channel is authorized by the device list)` with a list, or `not authorized (the device list failed to open; see Device list)` with one that failed to open. On a paired host runtime.log gets a line at start and when a list goes away (`atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair)`; an unpaired host says nothing: `atem pair` comes first), and one per refused `hello`.
+- `atem status` shows `Authorization: not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair)`, `r9 only (each client's channel is authorized by the device list)` with a list, or `not authorized (the device list failed to open; see Device list)` with one that failed to open. On a paired host runtime.log gets a line at start and when a list goes away (`atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair)`; an unpaired host says nothing: `atem pair` comes first).
 
-The wire rules are in the r9 appendix of [protocol/atem-session-v1.md](protocol/atem-session-v1.md) ("No r8 admission").
+The wire rules are in the r9 appendix of [protocol/atem-session-v1.md](protocol/atem-session-v1.md) ("Channels only").
 
 ## Station selection
 

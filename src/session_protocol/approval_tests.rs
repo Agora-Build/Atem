@@ -1204,17 +1204,6 @@ fn a_handed_off_answer_the_agent_never_confirms_ends_at_the_deadline() {
     assert!(rt.host.approval_applied(&id, true).is_empty());
 }
 
-#[test]
-fn welcome_permissions_have_no_approve() {
-    let m = msg(
-        "welcome",
-        json!({"account_id":"account-a","atem_device_id":"host-a","host_trust_gen":1,
-            "runtime_gen":P1,"controller_session":C1,"attachment_gen":C1,"client_kind":"native",
-            "permissions":["view","control","approve"],"authorization_ms_left":1,"server_time":1}),
-    );
-    assert!(!decodes(&m));
-}
-
 // ── Atem session rules (r7.2) ──
 
 fn session_rule(id: &str) -> AlwaysRule {

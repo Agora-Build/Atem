@@ -234,14 +234,6 @@ pub(crate) fn check_state(
     Ok(())
 }
 
-/// A builder's reason: one of the table's, never [`Reason::Unknown`].
-fn built(reason: &Option<Reason>) -> Result<(), &'static str> {
-    match reason {
-        Some(Reason::Unknown { .. }) => Err("reason"),
-        _ => Ok(()),
-    }
-}
-
 /// Which of two statuses of one item on one host a reader keeps (§7): the
 /// offered one replaces the one it holds only with a higher `n`.
 pub fn replaces(n: u64, held_n: u64) -> bool {
@@ -305,7 +297,8 @@ pub struct Item {
 
 impl Item {
     /// The item `id` (a UUID v4) of `kind`, `status` with `reason` at the
-    /// host's counter `n` and clock `at` (ms).
+    /// host's counter `n` and clock `at` (ms). A reason outside the table
+    /// ([`Reason::Unknown`]) is shown as it came: the target's, on a receipt.
     pub fn new(
         id: &str,
         kind: Kind,
@@ -314,7 +307,6 @@ impl Item {
         n: u64,
         at: u64,
     ) -> Result<Item, &'static str> {
-        built(&reason)?;
         let item = Item {
             id: id.to_owned(),
             kind,
@@ -483,6 +475,8 @@ pub struct Receipt {
 }
 
 impl Receipt {
+    /// A receipt. Its reason is one of the table's, never
+    /// [`Reason::Unknown`].
     pub fn new(
         id: &str,
         status: Status,
@@ -491,7 +485,9 @@ impl Receipt {
         n: u64,
         answer: Option<ResultReply>,
     ) -> Result<Receipt, &'static str> {
-        built(&reason)?;
+        if matches!(reason, Some(Reason::Unknown { .. })) {
+            return Err("reason");
+        }
         let receipt = Receipt {
             id: id.to_owned(),
             status,

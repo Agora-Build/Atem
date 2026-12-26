@@ -320,8 +320,6 @@ reads `ask` answers from `/dev/tty`, and exits with `done`.
   go to it, not to the general handler. When no operation is active, or after
   it ended (success, refusal, Touch ID timeout, client gone), such messages
   are dropped with a log line; a late `deviceVerified` is never applied.
-  The retired key messages (`encryptionMode`, `keyGrant`, K rotation v2)
-  are dropped with one runtime.log line per kind per socket.
 - **Client gone.** If the CLI disconnects or is interrupted mid-operation, the
   runtime ends it as a failure: device verification sends `verifyAbort`
   (as `atem pair` does today); the saved pairing stays.

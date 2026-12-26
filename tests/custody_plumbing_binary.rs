@@ -64,18 +64,18 @@ fn challenge_unanswered(rig: &Rig) {
     });
 }
 
-/// A round trip on the host's link: a session `hello` the host must answer
-/// (an r9 host refuses it, `unsupported_version`), sent again each second
-/// until its answer comes back. Whatever the host sent for an earlier
-/// message on the link came before that answer.
+/// A round trip on the host's link: a channel `frame` for a handle the host
+/// doesn't hold, answered `close` `unknown_channel` (§R9.7a), sent again
+/// each second (a new handle each time) until its answer comes back.
+/// Whatever the host sent for an earlier message on the link came before
+/// that answer.
 #[track_caller]
 fn round_trip(rig: &Rig) {
     let deadline = Instant::now() + WAIT;
     loop {
-        let id = uuid::Uuid::new_v4().to_string();
-        let hello = json!({"type": "session",
-            "data": {"v": 1, "op": "hello", "id": id, "revision": 8}});
-        rig.astation.send(rig.link, hello.to_string());
+        let handle = format!("rt-{}", uuid::Uuid::new_v4());
+        let frame = json!({"type": "channel", "event": "frame", "channel": handle, "frame": {}});
+        rig.astation.send(rig.link, frame.to_string());
         let answered = Instant::now() + Duration::from_secs(1);
         while let Ok(event) = rig
             .astation
@@ -84,15 +84,15 @@ fn round_trip(rig: &Rig) {
         {
             if let Event::Message(link, reply) = event
                 && link == rig.link
-                && reply["type"] == "session"
-                && reply["data"]["re"] == id.as_str()
+                && reply["channel"] == handle.as_str()
             {
+                assert_eq!(reply["reason"], "unknown_channel", "{reply}");
                 return;
             }
         }
         assert!(
             Instant::now() < deadline,
-            "the host never answered a hello\n{}",
+            "the host never answered the frame\n{}",
             rig.runtime_log()
         );
     }

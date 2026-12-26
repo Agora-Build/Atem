@@ -6,10 +6,9 @@
 //!   from the atem binary
 //!   (`src/session_protocol/`, which re-exports them) so apps and their
 //!   bindings run the same code inside the channel;
-//! - [`terminal`], [`chat`]: terminal-v1's wire types and chat-v1's inbound
-//!   envelope, which the decoder checks;
-//! - [`revision`]: r8's revision and feature names (and the r8 fixture
-//!   gating both runners share);
+//! - [`terminal`], [`chat`]: terminal-v1's messages from the host and
+//!   chat-v1's inbound envelope, which the decoder checks;
+//! - [`revision`]: r8's feature names;
 //! - [`r9`]: the r9 `hello` (built by the crate around `sig_c`, parsed by the
 //!   host), `welcome`, the r9 session errors and the new session ops of
 //!   §R9.8 (`membership`, `membership_head`, `revoke_grant`,
