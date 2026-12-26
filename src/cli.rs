@@ -1,5 +1,5 @@
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::creds::agora::Project;
 use crate::token::TokenSpec;
@@ -44,6 +44,42 @@ impl Cli {
     }
 }
 
+/// The commands as `atem --help` lists them, under four headings.
+const HEADINGS: [(&str, &[&str]); 4] = [
+    ("This host", &["status", "pair", "unpair", "cred", "config", "runtime", "repl"]),
+    ("Agents and messages", &["agent", "message"]),
+    ("Shared knowledge", &["memory", "skill", "vault", "sync"]),
+    ("Agora tools", &["token", "serv"]),
+];
+
+impl Cli {
+    /// This process's command line; ends the process where it is wrong or
+    /// asks for help.
+    pub fn read() -> Cli {
+        let matches = with_headings(Cli::command()).get_matches();
+        Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+    }
+}
+
+/// `cli` with its commands listed under [`HEADINGS`] in its help: clap has
+/// one heading for all of them.
+fn with_headings(cli: Command) -> Command {
+    let bold = *cli.get_styles().get_header();
+    let mut list = String::new();
+    for (heading, names) in HEADINGS {
+        list += &format!("{bold}{heading}:{bold:#}\n");
+        for name in names {
+            let about = cli.find_subcommand(name).and_then(Command::get_about);
+            let about = about.map(ToString::to_string).unwrap_or_default();
+            list += &format!("  {name:<8} {about}\n");
+        }
+        list.push('\n');
+    }
+    cli.help_template(format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{list}{bold}Options:{bold:#}\n{{options}}"
+    ))
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     /// Generate Agora RTC/RTM tokens
@@ -51,7 +87,7 @@ pub enum Commands {
         #[command(subcommand)]
         token_command: TokenCommands,
     },
-    /// Show resolved configuration
+    /// Show and set the configuration
     Config {
         #[command(subcommand)]
         config_command: ConfigCommands,
@@ -83,12 +119,12 @@ pub enum Commands {
         #[command(subcommand)]
         serv_command: ServCommands,
     },
-    /// Shared cross-agent context store (see designs/vault.md)
+    /// Shared cross-agent context store
     Vault {
         #[command(subcommand)]
         command: VaultCommands,
     },
-    /// Sync memory and skills across agents and machines (see designs/atem-memory.md)
+    /// Sync memory and skills across agents and machines
     Sync {
         /// Don't harvest Claude's saved memories this run
         #[arg(long)]
@@ -97,17 +133,17 @@ pub enum Commands {
         #[arg(long)]
         allow_tracked: bool,
     },
-    /// Shared memory for coding agents (see designs/atem-memory.md)
+    /// Shared memory for coding agents
     Memory {
         #[command(subcommand)]
         command: MemoryCommands,
     },
-    /// Shared skills for coding agents (see designs/atem-memory.md)
+    /// Shared skills for coding agents
     Skill {
         #[command(subcommand)]
         command: SkillCommands,
     },
-    /// This device's keys: unlock (approve on your Astation device), lock (status: `atem status`; see designs/e2e-encryption.md)
+    /// The account's credentials: list, use, ask for access; unlock and lock this device's keys
     Cred {
         #[command(subcommand)]
         command: CredCommands,
@@ -257,12 +293,12 @@ pub enum AgentCommands {
 
 #[derive(Subcommand)]
 pub enum MessageCommands {
-    /// Send a task to the agent an address leads to, from the calling session or your terminal; prints its id
+    /// Send a message to every agent an address leads to, or with --task a task to one, from the calling session or your terminal; prints its id
     Send {
-        /// Send a task
-        #[arg(long, required = true)]
+        /// Send a task: it goes to one agent, and its answer comes back
+        #[arg(long)]
         task: bool,
-        /// PROJECT[/HOST[/REPO[/SESSION]]], as `atem message directory` lists them
+        /// PROJECT[/HOST[/REPO[/SESSION]]], as `atem message directory` lists them, or `astation`: the people in Astation
         #[arg(long, value_name = "ADDRESS")]
         to: String,
         #[arg(long)]
@@ -273,9 +309,11 @@ pub enum MessageCommands {
         expires: String,
         text: String,
     },
-    /// Show an item's state and its answer (ID: its id, or the first 8 or more characters of it)
+    /// List the items the calling session sent and received, with their status; from your terminal, this host's
+    List,
+    /// Show an item's status on each host and its answer (ID: its id, or the first 8 or more characters of it)
     Status { id: String },
-    /// Reply to a task sent to the calling agent, from any sender (bound to its turn; the turn's end completes the task with it)
+    /// Reply to an item sent to the calling agent: a task's answer (bound to its turn; the turn's end completes the task with it), or a message back
     Reply {
         id: String,
         #[arg(long)] memory: Vec<String>,
@@ -285,6 +323,10 @@ pub enum MessageCommands {
     },
     /// Cancel an item; a task its agent is on is stopped first
     Cancel { id: String },
+    /// Resume a task that is paused with its turn over: one more attempt by the same agent, which gets the request again
+    Resume { id: String },
+    /// Complete a task that is paused with its turn over as it stands, with the agent's reply if it made one
+    Done { id: String },
     /// Show this host's projects with their hosts and repos, and the agents on this host
     Directory,
 }
@@ -1530,6 +1572,27 @@ mod tests {
         }
     }
 
+    /// Every command a person runs is under one heading of `atem --help`, and
+    /// a command's own help is clap's.
+    #[test]
+    fn help_lists_every_command_under_one_heading() {
+        let mut cli = with_headings(Cli::command());
+        let help = cli.render_help().to_string();
+        let headings: Vec<_> = help.lines().filter(|l| l.ends_with(':') && !l.starts_with(' ')).collect();
+        assert_eq!(
+            headings,
+            ["This host:", "Agents and messages:", "Shared knowledge:", "Agora tools:", "Options:"]
+        );
+        for command in Cli::command().get_subcommands().filter(|c| !c.is_hide_set()) {
+            let line = format!("  {:<8} {}", command.get_name(), command.get_about().unwrap());
+            assert_eq!(help.lines().filter(|l| *l == line).count(), 1, "{line}\n{help}");
+        }
+        let listed: usize = HEADINGS.iter().map(|(_, names)| names.len()).sum();
+        assert_eq!(listed, Cli::command().get_subcommands().filter(|c| !c.is_hide_set()).count());
+        let vault = cli.find_subcommand_mut("vault").unwrap().render_help().to_string();
+        assert!(vault.contains("Commands:") && !vault.contains("This host:"), "{vault}");
+    }
+
     #[test]
     fn cli_no_args_returns_none_command() {
         let cli = Cli::try_parse_from(["atem"]).unwrap();
@@ -2761,7 +2824,7 @@ mod tests {
     }
 
     #[test]
-    fn a_send_is_a_task_to_one_address() {
+    fn a_send_is_a_message_or_a_task_to_one_address() {
         let send = |args: &[&str]| Cli::try_parse_from([&["atem", "message", "send"], args].concat());
         let Ok(cli) = send(&["--task", "--to", "build/mac", "look"]) else { panic!("refused") };
         assert!(matches!(
@@ -2769,8 +2832,14 @@ mod tests {
             Some(Commands::Message { command: MessageCommands::Send { task: true, to, text, .. } })
                 if to == "build/mac" && text == "look"
         ));
+        let Ok(cli) = send(&["--to", "astation", "look"]) else { panic!("refused") };
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Message { command: MessageCommands::Send { task: false, to, .. } })
+                if to == "astation"
+        ));
         for bad in [
-            &["--to", "build", "look"][..],
+            &["look"][..],
             &["--task", "look"],
             &["--task", "--to", "build", "--to", "web", "look"],
         ] {

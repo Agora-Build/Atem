@@ -4101,16 +4101,16 @@ mod workspace_ops {
 /// v0.20.0's item requests (designs/messages-and-tasks.md §4.2, §9, §12):
 /// `work_resume`, `work_done` and `activity_list`, and `work_cancel`,
 /// `work_query`, `message_query` and `work_interrupt` sent by their own
-/// methods, go only to a host that lists their feature, each tracked until
-/// an answer bound to it comes; `activity_changed` is read once a list was
-/// answered on the attachment. The host's side is a later step: the
-/// stand-in's answers are the test's (`HostCore::items`).
+/// methods, `message_publish` sent by the generic `send`, go only to a host
+/// that lists their feature, each tracked until an answer bound to it
+/// comes; `activity_changed` is read once a list was answered on the
+/// attachment. The stand-in's answers are the test's (`HostCore::items`).
 mod item_ops {
     use super::*;
     use atem_client::session::host_work::{HostTarget, INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE};
     use atem_client::session::items::{
-        ACTIVITY_FEATURE, Activity, ActivityChanged, Content, Entry, EntryFrom, EntryTo, Item,
-        Kind, MESSAGES_FEATURE, Reason, Request, Response, ResultBody, Status,
+        ACTIVITY_FEATURE, Activity, ActivityChanged, Aim, Content, Entry, EntryFrom, EntryTo, Item,
+        Kind, MESSAGES_FEATURE, Message, Reason, Request, Response, ResultBody, Status, Target,
     };
 
     const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000a0";
@@ -4234,6 +4234,11 @@ mod item_ops {
             }
             Some("work_cancel") => reasoned(task, Status::Cancelled, Reason::ByOwner),
             Some("work_interrupt") => reasoned(task, Status::Paused, Reason::Interrupted),
+            Some("message_publish") => ResultBody::Item(message(
+                data["message"]["message_id"].as_str().unwrap(),
+                Status::Delivered,
+                None,
+            )),
             Some("message_query") => message_read(data["message_id"].as_str().unwrap()),
             _ => {
                 let after = data["after"].as_u64().unwrap();
@@ -4251,6 +4256,26 @@ mod item_ops {
             }
         };
         vec![answer(data, attachment_gen, channel_id, result)]
+    }
+
+    /// A message to the agents of a project.
+    fn publish(host: &HostTarget) -> Request {
+        let aim = Aim::Project {
+            project_id: PROJECT.into(),
+            repo: None,
+            session: None,
+        };
+        let message = Message {
+            message_id: MESSAGE.into(),
+            workflow_id: DECISION.into(),
+            sender: "member:dev-phone".into(),
+            created_at: AT,
+            expires_at: AT + 60_000,
+            target: Target::new(host.clone(), aim).unwrap(),
+            text: "The contract changed.".into(),
+            context: Vec::new(),
+        };
+        Request::message_publish(MINE, host, message)
     }
 
     /// The `session` message of `op` a family event carries, if any.
@@ -4285,6 +4310,7 @@ mod item_ops {
             Request::work_resume(MINE, &host, TASK, DECISION),
             Request::work_done(MINE, &host, TASK, DECISION),
             Request::activity_list(MINE, &host, Some(PROJECT), 0),
+            publish(&host),
         ] {
             assert_eq!(attached.send(&request.to_json(), now()).err(), none);
         }
@@ -4402,6 +4428,13 @@ mod item_ops {
         assert_eq!(
             (item.id(), item.kind(), item.status()),
             (TASK, Kind::Task, Status::Working)
+        );
+        let asked = publish(&host);
+        let sent = attached.send(&asked.to_json(), now()).unwrap();
+        let item = answered(&mut attached, &mut wire, (MINE.into(), sent), asked);
+        assert_eq!(
+            (item.id(), item.kind(), item.status(), item.content()),
+            (MESSAGE, Kind::Message, Status::Delivered, None)
         );
         let sent = attached.send_message_query(MESSAGE, now()).unwrap();
         let item = answered(

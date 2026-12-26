@@ -72,7 +72,7 @@ pub fn framing_folds_to_marker(line: String) -> bool {
 
 /// A task's rendered size, for a sender's preflight before it enqueues
 /// (`work_enqueue`): the exact size of the framed `text`, `mark` and
-/// `context` blocks with the longest first and last lines any sender gets,
+/// `context` blocks with the longest lines of Atem's any sender gets,
 /// and no screenshot lines. It calls the shared `framing::checked_len`, the
 /// calculation the host makes.
 ///
@@ -143,13 +143,13 @@ mod vectors {
 
     /// Renders one prompt of the vectors' `prompts[].input` shape
     /// (`header`, `text`, `mark`?, `context`, `snapshots`, `screenshots`?,
-    /// `closing`?) with the tag of `tag_bits` (its low 60 bits, most
+    /// `closing`?, `resume`?: a resumed task's id) with the tag of `tag_bits` (its low 60 bits, most
     /// significant first, as 12 Crockford base32 characters): the exact
     /// bytes the host would render, for the conformance suites. Never in a
     /// shipped package: a client never renders a prompt itself (III.2).
     ///
-    /// The header's `kind` is `task`, `result` (a principal and its
-    /// session) or `host_result` (another host's reply: `task_id` and
+    /// The header's `kind` is `task`, `message`, `result` (a principal and
+    /// its session) or `host_result` (another host's reply: `task_id` and
     /// `sender`, a `host:<host_id>` principal, and no `session`:
     /// `framing-host-result-v1.json`). What it refuses is `Invalid`
     /// `malformed`: a host result naming a session, and anything the core
@@ -163,6 +163,12 @@ mod vectors {
         let header = match string(h, "kind")? {
             "task" => Header::Task {
                 task_id: string(h, "task_id")?,
+                workflow_id: string(h, "workflow_id")?,
+                sender: string(h, "sender")?,
+                session: optional(h, "session")?,
+            },
+            "message" => Header::Message {
+                message_id: string(h, "message_id")?,
                 workflow_id: string(h, "workflow_id")?,
                 sender: string(h, "sender")?,
                 session: optional(h, "session")?,
@@ -181,7 +187,9 @@ mod vectors {
                 task_id: string(h, "task_id")?,
                 sender: string(h, "sender")?,
             },
-            _ => return Err(bad("header kind is task, result or host_result")),
+            _ => {
+                return Err(bad("header kind is task, message, result or host_result"));
+            }
         };
         let mark = input
             .get("mark")
@@ -234,6 +242,10 @@ mod vectors {
             closing,
         }
         .prompt()?;
+        let prompt = match optional(&input, "resume")? {
+            Some(task_id) => prompt.resumed(task_id),
+            None => prompt,
+        };
         Ok(prompt.render(&Tag::from_bits(tag_bits))?)
     }
 }

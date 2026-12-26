@@ -3775,7 +3775,7 @@ final class ConformanceTests: XCTestCase {
         check("framing: rendered prompts byte for byte, tags from their bits (vectors only)") {
             let tag = s(framing["tag"])
             let bits = tagBitsOf(tag)
-            try eq(framingPrompts.count, 9)
+            try eq(framingPrompts.count, 12)
             for p in framingPrompts {
                 let name = s(p["name"])
                 let rendered = try framingRenderForVectors(inputJson: js(p["input"]!), tagBits: bits)
@@ -4182,7 +4182,7 @@ final class ConformanceTests: XCTestCase {
         // hostWorkRollbackRefusalTexts' after its prefix.
         check("host work: rollback refusals") {
             let refusals = a(requests["rollback_refusals"]).map(o)
-            try eq(refusals.count, 10)
+            try eq(refusals.count, 9)
             for c in refusals {
                 try eq(hostWorkRollbackRefused(detail: s(c["detail"])), c["rollback_refused"] as! Bool, s(c["name"]))
             }
@@ -4192,17 +4192,16 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback")
             try eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back")
-            try eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused")
         }
 
         // Items of v0.20.0 (designs/messages-and-tasks.md) over
         // designs/protocol/fixtures/host-work/items-v1.json: a message or a
         // task, its eight statuses and their reasons, an item's status and
         // an activity entry as an app reads them, addresses, a channel
-        // request's target, and the seven requests (work_resume, work_done,
-        // work_cancel, work_query, message_query, work_interrupt and
-        // activity_list) with their results and activity_changed. No host
-        // serves them yet. A refused value is `malformed` with the core's
+        // request's target, and the eight requests (work_resume, work_done,
+        // work_cancel, work_query, message_publish, message_query,
+        // work_interrupt and activity_list) with their results and
+        // activity_changed. A refused value is `malformed` with the core's
         // reason (the vectors' `why`) as its detail.
         let items = try loadWork("items-v1")
         func refusedFor(_ why: String, _ what: String, _ f: () throws -> Void) throws {
@@ -4397,11 +4396,11 @@ final class ConformanceTests: XCTestCase {
         // `host.interrupt_rollback` beside its feature, and a gate names it
         // with `rollback: true`.
         func asksRollback(_ c: [String: Any]) -> Bool { o(o(c["message"])["data"])["rollback"] != nil }
-        check("items: the seven requests, their results and activity_changed (§4.2, §9, §12)") {
+        check("items: the eight requests, their results and activity_changed (§4.2, §9, §12)") {
             func session(_ data: Any) -> String { js(["type": "session", "data": data] as [String: Any]) }
             func dataOf(_ c: [String: Any]) -> [String: Any] { o(o(c["message"])["data"]) }
             let asked = a(items["requests"]).map(o)
-            try eq(asked.count, 11)
+            try eq(asked.count, 13)
             for c in asked {
                 let message = js(c["message"]!)
                 try itemRequestCheck(messageJson: message)
@@ -4410,14 +4409,14 @@ final class ConformanceTests: XCTestCase {
                 try eq(itemRequestAvailable(messageJson: message, features: []), false, "\(s(c["name"])): no feature")
             }
             let askedRefused = a(items["requests_refused"]).map(o)
-            try eq(askedRefused.count, 34)
+            try eq(askedRefused.count, 47)
             for c in askedRefused {
                 let message = js(c["message"]!)
                 try refusedFor(s(c["why"]), s(c["name"])) { try itemRequestCheck(messageJson: message) }
                 try eq(itemRequestAvailable(messageJson: message, features: ["host.work", "host.activity"]), false, s(c["name"]))
             }
             let gates = a(items["gates"]).map(o)
-            try eq(gates.count, 18)
+            try eq(gates.count, 20)
             for g in gates {
                 let rollback = (g["rollback"] as? Bool) == true
                 guard let request = asked.first(where: { s(dataOf($0)["op"]) == s(g["request"]) && asksRollback($0) == rollback }) else { throw Failure(description: "\(s(g["request"])): no request") }
@@ -4449,7 +4448,7 @@ final class ConformanceTests: XCTestCase {
             try eq(resultsRefused.count, 19)
             for c in resultsRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try itemResultRead(messageJson: session(c["result"]!)) } }
             let answers = a(items["answers"]).map(o)
-            try eq(answers.count, 44)
+            try eq(answers.count, 48)
             for c in answers { try eq(itemResultAnswers(requestJson: js(c["request"]!), resultJson: session(c["result"]!)), c["answers"] as! Bool, s(c["name"])) }
             let changes = a(items["activity_changed"]).map(o)
             try eq(changes.count, 3)

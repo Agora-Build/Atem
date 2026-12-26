@@ -1006,9 +1006,11 @@ fn make_room_takes_finished_then_unpublished_never_published() {
 
 // ── `task_status` hints (designs/offline-tasks.md §4.4; host.task_hints) ──
 
-use super::push::{MAX_TASK_FLOORS, MAX_TASKS, TASK_HINT_LIFETIME_MS, TaskStatusFact};
+use super::push::{HintFact, MAX_TASK_FLOORS, MAX_TASKS, TASK_HINT_LIFETIME_MS, Told};
 use atem_client::KeyProvider as _;
-use atem_client::push::{TaskHint, TaskHintKey, TaskPlain};
+use atem_client::push::{
+    AstationMessageHint, AstationMessagePlain, TaskHint, TaskHintKey, TaskPlain,
+};
 use atem_client::session::items::Status;
 
 /// The rig with hosting on (the welcome lists `host.task_hints`).
@@ -1021,18 +1023,20 @@ fn task_rig() -> Rig {
 const HINT_ID: &str = "0f1e2d3c-4b5a-4968-8778-a6b5c4d3e2f1";
 const TASK_ID: &str = "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a";
 
-fn task_fact(device: &str, status: Status) -> TaskStatusFact {
-    TaskStatusFact {
+fn task_fact(device: &str, status: Status) -> HintFact {
+    HintFact {
         hint_id: HINT_ID.into(),
         device_id: device.into(),
-        task_id: TASK_ID.into(),
-        status,
-        reason: None,
+        told: Told::Task(TaskPlain {
+            task_id: TASK_ID.into(),
+            status,
+            reason: None,
+        }),
     }
 }
 
 /// The record is committed: the bridge hands the fact to the engine.
-fn hint_task(rig: &mut Rig, fact: &TaskStatusFact) {
+fn hint_task(rig: &mut Rig, fact: &HintFact) {
     rig.with_parts(|e, p| e.task_status(fact, p));
 }
 
@@ -1566,13 +1570,15 @@ fn a_task_fact_while_the_link_is_down_is_signed_when_it_returns() {
 }
 
 /// Task `n`'s fact: its own `hint_id` and task.
-fn nth_fact(n: usize, device: &str, status: Status) -> TaskStatusFact {
-    TaskStatusFact {
+fn nth_fact(n: usize, device: &str, status: Status) -> HintFact {
+    HintFact {
         hint_id: format!("8c3e9d6b-1f40-4b52-8dae-{n:012x}"),
         device_id: device.into(),
-        task_id: format!("7d1c2b3a-4f5e-4d6c-8b7a-{n:012x}"),
-        status,
-        reason: None,
+        told: Told::Task(TaskPlain {
+            task_id: format!("7d1c2b3a-4f5e-4d6c-8b7a-{n:012x}"),
+            status,
+            reason: None,
+        }),
     }
 }
 
@@ -1756,4 +1762,80 @@ fn only_a_recipients_fact_waits() {
     rig.relay_in(&ack(&[first[0].identity()]));
     rig.advance(1_000);
     assert!(task_hints_out(&mut rig).is_empty());
+}
+
+// ── `astation_message` hints (designs/messages-and-tasks.md §4.3) ──
+
+/// The `astation_message` hints of a `push_hint`, verified as a client does.
+fn message_hints(rig: &Rig, message: &Value) -> Vec<AstationMessageHint> {
+    let (log, now) = (&rig.log.log, rig.now.host.wall_ms);
+    let hints = message["hints"].as_array().unwrap().iter();
+    hints
+        .map(|h| AstationMessageHint::verify(&object(h), log, now, Verifier::Client).unwrap())
+        .collect()
+}
+
+/// A message to the people in Astation sends one hint to each native member
+/// holding `manage` at the head (the Mac and the tablet; never the phone,
+/// which holds `control`), all of one `hint_id`, its id, session and text
+/// sealed to each. Each is resent with the same bytes until its own device's
+/// acknowledgment, as a task's hint is; a device that loses `manage`
+/// meanwhile isn't sent its hint again.
+#[test]
+fn a_message_to_astation_hints_each_manager_until_acknowledged() {
+    let mut rig = Rig::with(|log| {
+        log.add_native("dev-pad", &["control", "manage", "view"]);
+        log.add_native("dev-tablet", &["control", "manage", "view"]);
+    });
+    rig.engine.enable_host_work(true);
+    rig.link_up();
+    let plain = AstationMessagePlain {
+        message_id: TASK_ID.into(),
+        from_session: Some(SID.into()),
+        text: "the release is ready".into(),
+    };
+    rig.with_parts(|e, p| e.astation_message(&plain, p));
+    let sent = |rig: &mut Rig| -> Vec<AstationMessageHint> {
+        let out = rig.relay_out();
+        let mut hints: Vec<_> = out.iter().flat_map(|m| message_hints(rig, m)).collect();
+        hints.sort_by(|a, b| a.device_id().cmp(b.device_id()));
+        for text in out.iter().map(Value::to_string) {
+            assert!(
+                !text.contains(TASK_ID) && !text.contains("release"),
+                "{text}"
+            );
+        }
+        hints
+    };
+    let first = sent(&mut rig);
+    let to: Vec<&str> = first.iter().map(|h| h.device_id()).collect();
+    assert_eq!(to, [MAC, "dev-pad", "dev-tablet"]);
+    for hint in &first {
+        assert_eq!(hint.key(), first[0].key(), "one hint_id");
+        let device = hint.device_id();
+        assert_eq!(
+            hint.open(&rig.log.keys, &enc(device), device).unwrap(),
+            plain
+        );
+        assert_eq!(hint.expires_at() - hint.created_at(), TASK_HINT_LIFETIME_MS);
+    }
+    rig.relay_in(&ack(&[first[1].identity()]));
+    rig.advance(10_000);
+    assert_eq!(sent(&mut rig), [first[0].clone(), first[2].clone()]);
+    rig.connect(
+        "mac",
+        atem_client::connect::Identity::native(MAC, r9log::auth(MAC)),
+    );
+    let demotion = rig.log.set_native_roles("dev-tablet", &["control", "view"]);
+    carry(&mut rig, "mac", &demotion);
+    rig.advance(10_000);
+    assert_eq!(sent(&mut rig), [first[0].clone()]);
+    rig.relay_in(&ack(&[first[0].identity()]));
+    rig.advance(10_000);
+    assert!(rig.relay_out().is_empty());
+    // Another message has a hint_id of its own.
+    rig.with_parts(|e, p| e.astation_message(&plain, p));
+    let second = sent(&mut rig);
+    assert_eq!(second.len(), 2);
+    assert_ne!(second[0].key(), first[0].key());
 }

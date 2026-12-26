@@ -72,7 +72,11 @@ addresses the people in Astation (section 4.3).
 - **Which agents get it:** the live sessions on the target host that belong
   to that project, narrowed by the repo and session parts, never the sending
   session. The target host fixes the set the first time it isn't empty.
-  - A **message** goes to each of them, at most 32 on a host.
+  - A **message** goes to each of them, at most 32 on a host. One whose
+    process ends before it took the message is no longer one of them: the
+    message is Consumed once each of the others took it. With none left and
+    none that took it, the set is open again: the message waits, `no agent
+    running`, and an agent that comes gets it, as when there was none at first.
   - A **task** runs on exactly one agent. At send, its address must come down
     to one host, else the send fails with the hosts listed. On the target
     host, when several agents match, the task is Cancelled, `several agents
@@ -131,7 +135,7 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
 | Request | Fields | Answer | Rule |
 |---|---|---|---|
 | `work_enqueue` | `task` | status | The Task of host-work-v1 §4, with no `route_id` or `route_revision` beside it. `task_id` is the item's id, `prompt` its text. It may carry a `mark` (§6 "Mark") |
-| `message_publish` | `message` | status | The Message of host-work-v1 §5, with one `target` in place of `recipients` and no `mark`. `message_id` is the item's id |
+| `message_publish` | `message` | status | A message, below. `message_id` is the item's id |
 | `work_query`, `message_query` | `task_id`; `message_id` | status | The caller's own item; a message to `astation` (4.3) |
 | `reply_query` | `task_id` | `reply` | Unchanged (host-work-v1 §4 "Reply"). It reads a message's reply too (section 8) |
 | `work_cancel` | `task_id` | status | Section 10. The id of a task or of a message |
@@ -143,14 +147,35 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
   `session_id` and `process_gen` (one session, named directly) or
   `project_id` with optional `repo` and `session` (an address, resolved as
   an envelope's `project_id` and `target` are).
+- **`message`** has exactly these fields (host-work-v1 §1's formats):
+
+  | Field | Rule |
+  |---|---|
+  | `message_id`, `workflow_id` | UUID v4 |
+  | `sender` | `member:<device_id>` or `service:<id>`, equal to the channel's principal |
+  | `created_at`, `expires_at` | Ms since the epoch: `expires_at` after `created_at`, at most 24 hours later |
+  | `target` | As in a task, on this host |
+  | `text` | At most 16 KiB, no control character but a newline and a tab. Blank only when `context` has a snapshot |
+  | `context` | 0 to 8 context snapshots (host-work-v1 §4) |
+
+  Its rendered prompt is at most 32,768 bytes, checked as a task's is.
 - **Status** is one shape for both kinds, the fields of a receipt (section
   7): `{"kind":"item","item":{"id","kind","status","reason"?,"n","at"}}`.
   A sending host that answers for an item it sent, before the target's
   first receipt, answers the status it has (`sent`, `relayed`, or a
   `cancelled` it recorded itself) with `n` 0.
-- The op, scope and order of checks are unchanged (host-work-v1 §2, §4
-  "Enqueue", §5 "Publish"), less every route check. An accepted request
-  answers Delivered with `n` 1; a refused one an error, and no item is made.
+- The op, scope and order of checks of a task are unchanged (host-work-v1
+  §2, §4 "Enqueue"), less every route check. An accepted request answers
+  Delivered with `n` 1; a refused one an error, and no item is made.
+- **`message_publish`** needs the `message` op and is never a browser's. The
+  host checks, in order: `sender` is the channel's principal (`forbidden`);
+  an existing `message_id` (another principal's: `forbidden`; other content:
+  `request_id_reused`; else the status it has); who may send there, as for a
+  task (`forbidden`); the expiry, and `created_at` at most 60 s ahead of the
+  host's clock (`invalid_request`); storage (`busy`).
+- `message_query` names a message, `work_query`, `work_interrupt`,
+  `work_resume` and `work_done` a task: an id of the other kind is
+  `forbidden`.
 - **Offline host.** A member device seals a task into the host's native
   mailbox ([offline-tasks.md](offline-tasks.md)), unchanged but for its
   `task` plaintext (no `route_id` or `route_revision`) and its `complete`
@@ -195,8 +220,9 @@ own with its own rules ([credentials.md](credentials.md), "Requests").
 | 7 | **Completed** | Task only: the turn ended. The answer comes with it (section 8) | The target's Atem |
 | | **Cancelled** | Either kind: ended without finishing, with a reason (section 10) | Whoever saw it last |
 
-- A status moves forward only, except that Working and Paused alternate.
-  Completed and Cancelled are final. There is no Failed status.
+- A status moves forward only, except that Working and Paused alternate, and
+  a Resume makes a Paused task Delivered again (section 9). Completed and
+  Cancelled are final. There is no Failed status.
 - An item is **finished** when it is Completed or Cancelled, or, for a
   message, Consumed.
 - Waiting isn't a status: an item that waits keeps its status and carries
@@ -232,7 +258,7 @@ it and refuses nothing.
 | Paused, turn over | `needs a decision` | The host can't tell how the turn ended: the agent exited, or the host restarted, during it |
 | Paused, turn over | `answer not read` | The turn ended and the host couldn't read what the agent wrote |
 | Cancelled | `by sender` | The sender cancelled it |
-| Cancelled | `by owner` | A member device that isn't its sender, or the owner's terminal on the target host, cancelled it |
+| Cancelled | `by owner` | A member device that isn't its sender, or the owner's terminal, cancelled it on the host that has it: the target, or the sender's own while it is still there |
 | Cancelled | `expired` | It reached its expiry (section 10) |
 | Cancelled | `no decision` | It stayed Paused with its turn over for 7 days |
 | Cancelled | `several agents match: <session ids>` | A task whose target matches several agents; the ids ascending, `, ` between them, as many as fit |
@@ -289,11 +315,24 @@ A receipt tells the sender an item's status on one target host.
   "The delivery", without its last line); when that session is gone, the
   answer is kept for `atem message status <id>`.
 - A **reply to a message** that a session on a host sent is a new message to
-  that session, linked by `reply_to`. A member device or a service reads a
-  reply to its message with `reply_query`.
+  that session, linked by `reply_to`, of the same workflow and project. A
+  member device or a service reads a reply to its message with
+  `reply_query`: the first one an agent made, the message's one reply. A
+  message from an owner's terminal takes none.
+- **A task takes one reply in each turn.** One that was refused (its context
+  can't be published) is replaced by the next; a Resume (section 9) removes
+  an earlier turn's.
+- **An agent replies once to a message.** A reply that was refused or
+  cancelled never arrived, and the agent may make another. A message that is
+  itself a reply takes none. Anything further is a new message (`atem message
+  send`), which counts (section 13).
+- A message's expiry ends its delivery only: an agent that took it may reply
+  after it.
 - An item's prompt is rendered as host-work-v1 §4 "Rendering" says. Its
   first line names no route: `Atem task <id> / workflow <workflow_id> from
   <sender>`, or `Atem message <id> / workflow <workflow_id> from <sender>`.
+  A message whose sender can read a reply ends with how to make one, `Answer
+  with: atem message reply <id> <text>`, unless it is itself a reply.
 
 ## 9. Paused
 
@@ -306,7 +345,7 @@ A task is Paused in one of two ways; its reason says which (section 6).
 
 | Decision | Request | Effect |
 |---|---|---|
-| **Resume** | `work_resume {task_id, request_id}` | One more attempt on the same agent, queued as a new task is. The agent gets Atem's line `Resume task <id>; its request follows as data` and the original request again. The task's expiry becomes 24 hours after the resume |
+| **Resume** | `work_resume {task_id, request_id}` | One more attempt on the same agent, in the place its arrival gives it (section 11). The agent gets Atem's line `Resume task <id>; its request follows as data` and the original request again. The task's expiry becomes 24 hours after the resume |
 | **Done** | `work_done {task_id, request_id}` | Completed as it stands: with the agent's reply if it made one, else with no answer |
 | **Cancel** | `work_cancel {task_id}` | Cancelled |
 
@@ -354,8 +393,9 @@ and a `hold` keeps them Delivered (`sender on hold`).
 - Tasks for the same agent run in the order they arrived, one turn at a
   time; a rollback task runs next (`task-delete.md`). Tasks for different
   agents don't wait for each other.
-- A message goes ahead of every queued task. It waits for a running turn to
-  end (Delivered, `agent working`) and never enters a task's turn.
+- A message goes ahead of every queued task but a rollback task. It waits for
+  a running turn to end (Delivered, `agent working`) and never enters a task's
+  turn.
 - A task that is Paused with its turn over holds nothing behind it.
 - An item waits, Delivered with its reason, while the agent isn't ready, a
   person is typing in its terminal, or an approval is open there.

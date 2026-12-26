@@ -11,10 +11,9 @@
 //! the host on a link Astation authenticated; then the real runtime on the
 //! relay with Astation in the room and on a routed relay link (its debug
 //! state dump read, so debug builds only), and in every build: what a
-//! paired host runs from its start (the welcome's features,
-//! `host_senders_status`, the control feed and the native mailbox read, the
-//! host encryption key), across a restart, and a native member's tasks run
-//! with its channel closed.
+//! paired host runs from its start (the welcome's features, the control feed
+//! and the native mailbox read, the host encryption key), across a restart,
+//! and a native member's tasks run with its channel closed.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -733,10 +732,8 @@ fn never_read(rig: &Rig) -> Option<bool> {
 /// in full (a `control_sync`) and its native mailbox once it announced both
 /// names (once, the exact bytes) after its verified proof. Its welcome lists
 /// what every paired host does (designs/messages-and-tasks.md §4.2) and no
-/// feature a task's older states had, and `host_senders_status` answers
-/// `enabled`. The host
-/// encryption key, made at its start (pinned before the key existed), goes
-/// to a manager asking for it (its `enc_sig` verified with the host's
+/// feature a task's older states had. The host encryption key, made at its
+/// start (pinned before the key existed), goes to a manager asking for it (its `enc_sig` verified with the host's
 /// `host_key`), and `atem status` shows it as `Host key:`. A restart keeps
 /// all of it, the key too.
 #[test]
@@ -744,7 +741,6 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
     use atem_client::connect::{Event as ClientEvent, Identity};
     use atem_client::control::ToStation;
     use atem_client::host_mail::mailbox::MailboxToStation;
-    use atem_client::session::host_senders_status::{FEATURE, State};
     let mut rig = Rig::start(Via::Relay);
     rig.require();
     serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
@@ -796,10 +792,10 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
         assert_ne!(last_runtime, welcome.runtime_gen);
         last_runtime = welcome.runtime_gen.clone();
         let features = welcome.features.clone();
-        assert!(features.iter().any(|f| f == FEATURE), "{features:?}");
         for feature in [
             "host.work",
             "host.reply",
+            "host.messages",
             "host.attachments",
             "host.interrupt_rollback",
             "host.native_mail",
@@ -811,16 +807,14 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
                 "{feature}: {features:?}"
             );
         }
-        for gone in ["host.delegated", "host.turn_results", "host.alerts"] {
+        for gone in [
+            "host.delegated",
+            "host.turn_results",
+            "host.alerts",
+            "host.senders.status",
+        ] {
             assert!(!features.iter().any(|f| f == gone), "{gone}: {features:?}");
         }
-        let (id, frame) = manager.host_senders_status(client_ms()).unwrap();
-        let events = router.round("status", &mut manager, &frame).unwrap();
-        assert!(matches!(
-            &events[..],
-            [ClientEvent::HostSendersStatus(result)]
-                if result.re == id && result.state == State::Enabled
-        ));
         let (id, frame) = manager.send_host_enc_key_get(client_ms()).unwrap();
         let events = router.round("status", &mut manager, &frame).unwrap();
         let [ClientEvent::Family(family)] = &events[..] else {

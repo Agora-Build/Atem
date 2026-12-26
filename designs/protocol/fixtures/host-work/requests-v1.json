@@ -45026,13 +45026,6 @@
       "rollback_refused": true
     },
     {
-      "name": "hosting_paused",
-      "case": "A work_interrupt with rollback while hosting is paused (a stop alone is served then; a rollback task is a new task)",
-      "code": "busy",
-      "detail": "rollback task refused: hosting is paused",
-      "rollback_refused": true
-    },
-    {
       "name": "rollback_task_forbidden",
       "case": "The rollback task refused by a work_enqueue check with no detail of its own (the requester's scope, the session gone): its code",
       "code": "forbidden",

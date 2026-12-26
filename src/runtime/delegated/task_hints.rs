@@ -18,9 +18,15 @@
 //!   committed rows only (durable before visible): a task whose insert or
 //!   change rolled back tells nothing; an admission tells the task's status
 //!   when it is read (a task that settled meanwhile is hinted once, settled).
+//!
+//! A message to the people in Astation owes its one `astation_message` hint
+//! (designs/messages-and-tasks.md §4.3) from when it is recorded, in memory
+//! too ([`Store::owe_astation_hint`]).
 use crate::runtime::host_work::{State, Store, WorkRecord};
-use crate::session_protocol::r9::push::TaskStatusFact;
+use crate::session_protocol::r9::push::{HintFact, Told};
 use anyhow::Result;
+use atem_client::push::{AstationMessagePlain, TaskPlain, task_hint_detail};
+use atem_client::session::items::Kind;
 use rusqlite::OptionalExtension;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -28,7 +34,7 @@ use std::collections::BTreeMap;
 /// Why a task owes its sender a hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owed {
-    /// Admitted in this run: its hint tells whatever state it is in.
+    /// Admitted or resumed in this run: its hint tells whatever state it is in.
     Admitted,
     /// Its turn over, or it is finished, in this run: its hint tells that
     /// (nothing if that write rolled back).
@@ -40,6 +46,8 @@ enum Owed {
 #[derive(Debug, Default)]
 pub struct TaskHintWatch {
     owed: RefCell<BTreeMap<String, Owed>>,
+    /// The messages to the people in Astation owing theirs.
+    messages: RefCell<Vec<String>>,
 }
 
 impl TaskHintWatch {
@@ -61,8 +69,12 @@ fn settled(state: &State) -> bool {
 }
 
 /// The sender device of a native's task: a native member's (`member:<id>`).
+/// None of a message: no hint tells of one.
 pub fn native_sender(record: &WorkRecord) -> Option<&str> {
-    record.principal.strip_prefix("member:")
+    record
+        .principal
+        .strip_prefix("member:")
+        .filter(|_| record.state.kind == Kind::Task)
 }
 
 /// The `hint_id` a task being admitted gets: a fresh UUID v4 for a native's
@@ -72,8 +84,8 @@ pub(crate) fn hint_id_for(record: &WorkRecord) -> Option<String> {
 }
 
 impl Store {
-    /// `record`, just inserted, owes its sender a hint if it is a native's
-    /// task (its admission).
+    /// `record`, just inserted or resumed by a person, owes its sender a hint
+    /// if it is a native's task.
     pub(crate) fn owe_admission_hint(&self, record: &WorkRecord) {
         if native_sender(record).is_some() {
             self.task_hints.owe(&record.task.task_id, Owed::Admitted);
@@ -104,7 +116,7 @@ impl Store {
     /// the committed rows (see the module docs), in task order; nothing is
     /// read while nothing is owed. After a failed read the next look tries
     /// again.
-    pub fn task_hint_changes(&self) -> Result<Vec<TaskStatusFact>> {
+    pub fn task_hint_changes(&self) -> Result<Vec<HintFact>> {
         // Committed rows only: no transaction of this connection is open
         // (a pass step ends its own before the hint pass reads).
         debug_assert!(
@@ -137,12 +149,14 @@ impl Store {
             if *why == Owed::Settled && !settled(&record.state) {
                 continue;
             }
-            facts.push(TaskStatusFact {
+            facts.push(HintFact {
                 hint_id,
                 device_id: device_id.to_owned(),
-                task_id: task_id.clone(),
-                status: record.state.status,
-                reason: record.state.reason,
+                told: Told::Task(TaskPlain {
+                    task_id: task_id.clone(),
+                    status: record.state.status,
+                    reason: record.state.reason,
+                }),
             });
         }
         let mut now_owed = self.task_hints.owed.borrow_mut();
@@ -150,5 +164,29 @@ impl Store {
             now_owed.remove(task_id);
         }
         Ok(facts)
+    }
+
+    /// The message `id` to the people in Astation was just recorded: it owes
+    /// its hint.
+    pub fn owe_astation_hint(&self, id: &str) {
+        self.task_hints.messages.borrow_mut().push(id.to_owned());
+    }
+
+    /// What the `astation_message` hints owed since the last look tell, each
+    /// from its message as recorded.
+    pub fn astation_hints(&self) -> Result<Vec<AstationMessagePlain>> {
+        let mut told = Vec::new();
+        for id in self.task_hints.messages.borrow().iter() {
+            let Some(row) = crate::runtime::collab::sent(&self.db, id)? else {
+                continue;
+            };
+            told.push(AstationMessagePlain {
+                message_id: id.clone(),
+                from_session: row.sent.sender_session().map(str::to_owned),
+                text: task_hint_detail(&row.sent.text),
+            });
+        }
+        self.task_hints.messages.borrow_mut().clear();
+        Ok(told)
     }
 }

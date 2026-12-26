@@ -1,8 +1,8 @@
 //! Mail between hosts (delegated host-work design II.4.2, II.4.4;
 //! `designs/protocol/atem-host-work-v1.md` §11.5): the `atem-envelope` a host
-//! sender seals to the receiving host (a request or a cancel) and the
-//! `atem-result` the receiving host sends back: a receipt, the item's
-//! status with its reason and a completed task's answer
+//! sender seals to the receiving host (a request, or a decision about one)
+//! and the `atem-result` the receiving host sends back: a receipt, the
+//! item's status with its reason and a completed task's answer
 //! (`designs/messages-and-tasks.md` §7). Every paired host announces
 //! `host.senders`.
 //!
@@ -495,9 +495,9 @@ pub(crate) fn accept_result_with(
 }
 
 /// Seals `plain_json` (`{"kind":"request","target":…,"workflow_id":…,
-/// "from_session"?,"text":…,"context":…,"reply_to"?}` or `{"kind":"cancel",
-/// "id":…}`) to the recipient host's encryption key `recipient_enc` (its `enc_kid` must be
-/// `fields.enc_kid`) and signs the body with `host_key_id` (an Ed25519
+/// "from_session"?,"text":…,"context":…,"reply_to"?}` or `{"kind":…,"id":…}`,
+/// `kind` `cancel`, `resume` or `done`) to the recipient host's encryption key
+/// `recipient_enc` (its `enc_kid` must be `fields.enc_kid`) and signs the body with `host_key_id` (an Ed25519
 /// `host_key`, purpose `HostSigning`): the `atem-envelope`'s wire JSON.
 #[cfg(feature = "uniffi")]
 #[uniffi::export]

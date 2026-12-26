@@ -190,7 +190,7 @@ echo
 
 # ── Help ─────────────────────────────────────────────────────────────
 echo "$(yellow "Help")"
-run_contains "atem --help"             "Commands"        -- "$ATEM" --help
+run_contains "atem --help"             "Agora tools:"    -- "$ATEM" --help
 run_contains "atem --version"          "atem"            -- "$ATEM" --version
 run_contains "atem token --help"       "rtc"             -- "$ATEM" token --help
 run_contains "atem token rtc --help"   "create"          -- "$ATEM" token rtc --help

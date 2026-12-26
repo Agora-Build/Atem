@@ -114,7 +114,6 @@ use atem_client::host_mail::{
     parse_object,
 };
 use atem_client::membership::Membership;
-use atem_client::session::items::Kind;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 
@@ -126,8 +125,6 @@ pub const MAX_PENDING: usize = 256;
 /// The reason kept for the sender's id with another sealed part
 /// (§11.5, "Which copies claim an id"): evidence only, never on the wire.
 pub const ID_REUSED: &str = "id_reused";
-/// The reason kept for an item of a kind this host doesn't take.
-pub const KIND_NOT_ACCEPTED: &str = "kind_not_accepted";
 /// How long after its object's expiry a claim or a refusal is kept (24 h).
 /// A claim must outlive every copy of its object that can still arrive:
 /// the Station keeps an object until its `expires_at` on the Station's own
@@ -396,8 +393,8 @@ pub fn read_in(store: &Store, kind: MailboxKind, identity: &HostIdentity) -> Res
     // room among its sender's early stops included, ruling R47) holds its
     // own sender's task starts only, never another sender's (final
     // readings item 6's proviso): its senders, read from the rows
-    // themselves, so a restart has them again. A task held for room among
-    // the unfinished ones holds none: it waits for those very starts.
+    // themselves, so a restart has them again. Anything held but a stop
+    // holds none: it may wait for those very starts.
     let inbox = store
         .db
         .query_row(&t.sql("SELECT count(*) FROM {p}inbox"), [], |r| r.get(0))?;
@@ -410,9 +407,7 @@ pub fn read_in(store: &Store, kind: MailboxKind, identity: &HostIdentity) -> Res
     // has no task here. Host senders' waiting objects wait for a newer
     // sender generation and name no task here (ruling R39): none.
     let undecided_sql = match kind {
-        MailboxKind::Host => {
-            "SELECT DISTINCT {s} FROM {p}inbox WHERE NOT (held=1 AND kind='request')"
-        }
+        MailboxKind::Host => "SELECT DISTINCT {s} FROM {p}inbox WHERE held=0 OR kind='cancel'",
         MailboxKind::Native => {
             "SELECT {s} FROM {p}inbox WHERE NOT (held=1 AND kind='task')
             UNION SELECT {s} FROM {p}pending"
@@ -1189,19 +1184,6 @@ fn record(
         sealed_hash: &body.sealed_hash,
         expires_at: body.expires_at,
     };
-    // This host takes tasks only. No inbox row.
-    let verdict = match verdict {
-        EnvelopeVerdict::Open { .. }
-            if body.item.as_ref().is_some_and(|i| i.kind == Kind::Message) =>
-        {
-            EnvelopeVerdict::RefusedAuthenticated {
-                object_id: body.id.clone(),
-                reason: KIND_NOT_ACCEPTED,
-                sender: body.sender.clone(),
-            }
-        }
-        other => other,
-    };
     Ok(Some(match verdict {
         EnvelopeVerdict::Unavailable { .. } => return Ok(None),
         EnvelopeVerdict::Refused { reason, evidence } => {
@@ -1229,7 +1211,9 @@ fn record(
                 if new_copy {
                     let item = match &plain {
                         EnvelopePlain::Request(_) => &body.id,
-                        EnvelopePlain::Cancel { id } => id,
+                        EnvelopePlain::Cancel { id }
+                        | EnvelopePlain::Resume { id }
+                        | EnvelopePlain::Done { id } => id,
                     };
                     super::admit::owe_again(tx, &body.sender.host_id, item)?;
                 }
@@ -1244,7 +1228,7 @@ fn record(
             None => {
                 claim(tx, &book, &sender)?;
                 let mail = Mail::of(plain, &body)
-                    .ok_or_else(|| anyhow::anyhow!("an opened envelope names no task"))?;
+                    .ok_or_else(|| anyhow::anyhow!("an opened envelope names no item"))?;
                 inbox_row(
                     tx,
                     &book,

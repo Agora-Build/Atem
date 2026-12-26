@@ -40,7 +40,6 @@ pub mod chat;
 pub mod client;
 pub mod creds;
 pub mod framing;
-pub mod host_senders_status;
 pub mod host_work;
 pub mod items;
 pub mod keys;

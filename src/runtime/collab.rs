@@ -1,6 +1,6 @@
-//! The tasks this host's agents and its owner send with `atem message`
-//! (designs/messages-and-tasks.md): the durable outbox, the limits, and what
-//! an agent reads of a task.
+//! The messages and tasks this host's agents and its owner send with `atem
+//! message` (designs/messages-and-tasks.md): the durable outbox, the limits,
+//! and what an agent reads of an item.
 
 #[path = "collab_results.rs"]
 pub mod results;
@@ -12,7 +12,7 @@ use atem_client::host_mail::{HostRef, ItemRequest, SealedTarget};
 use atem_client::session::{
     framing::{Closing, Header, Screenshot, Snapshots, TaskPrompt},
     host_work::{ContextKind, ContextSnapshot, HostTarget, WorkTask},
-    items::{Aim, Reason, Receipt, Target},
+    items::{Aim, Kind, Reason, Receipt, Target},
     wire::MAX_PROMPT_BYTES,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -33,9 +33,11 @@ pub const LIMITS: Limits = Limits {
     per_workflow: 8,
 };
 
-/// `atem message send --task`.
+/// `atem message send`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendRequest {
+    /// `--task`; else a message.
+    pub kind: Kind,
     /// The address (designs/messages-and-tasks.md §3).
     pub to: String,
     pub text: String,
@@ -46,7 +48,7 @@ pub struct SendRequest {
     pub expires_ms: u64,
 }
 
-/// `atem message reply`: `id` is the task's id or a start of it.
+/// `atem message reply`: `id` is the item's id or a start of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyRequest {
     pub id: String,
@@ -55,6 +57,15 @@ pub struct ReplyRequest {
     pub memory: Vec<String>,
     #[serde(default)]
     pub vault: Vec<String>,
+}
+
+/// What `atem message reply` made.
+#[derive(Debug)]
+pub enum Replied {
+    /// The task's answer, or the reply a member device or a service reads.
+    Reply(Box<results::ResultRow>),
+    /// A message back, by its id.
+    Message(String),
 }
 
 /// What `atem message directory` prints: this host's projects, and the
@@ -84,22 +95,36 @@ pub struct DirectoryAgent {
     pub repo: Option<String>,
 }
 
-/// A task sent from this host, as the outbox keeps it.
+/// Whom an item sent from this host is for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum To {
+    /// Agents of a project, on the hosts its rows of `outbox_hosts` name.
+    Agents {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
+    /// The people in Astation (designs/messages-and-tasks.md §4.3): a
+    /// message, which stays on this host.
+    Astation,
+}
+
+/// An item sent from this host, as the outbox keeps it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sent {
+    pub kind: Kind,
     pub task_id: String,
     pub workflow_id: String,
-    pub project_id: String,
-    /// The host it goes to, this one included.
-    pub host_id: String,
-    pub host_trust_gen: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
+    pub to: To,
     /// The session that sent it; none from the owner's terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<results::Origin>,
+    /// The message this one answers (§8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
     pub created_at: u64,
     pub expires_at: u64,
     pub text: String,
@@ -115,24 +140,37 @@ impl Sent {
         self.origin.as_ref().map(|o| o.target.session_id.as_str())
     }
 
-    pub fn to(&self) -> HostRef {
-        HostRef {
-            host_id: self.host_id.clone(),
-            host_trust_gen: self.host_trust_gen,
+    /// The session that sent it when it counts (§13): a reply doesn't.
+    pub fn counted_session(&self) -> Option<&str> {
+        self.sender_session().filter(|_| self.reply_to.is_none())
+    }
+
+    /// The project it is sent under; none to the people in Astation.
+    pub fn project_id(&self) -> Option<&str> {
+        match &self.to {
+            To::Agents { project_id, .. } => Some(project_id),
+            To::Astation => None,
         }
     }
 
-    /// The task its host of `account` takes.
-    pub fn task(&self, account: &str) -> Result<WorkTask> {
-        let host = HostTarget {
-            account_id: account.to_owned(),
-            atem_device_id: self.host_id.clone(),
-            host_trust_gen: self.host_trust_gen,
-        };
-        let aim = Aim::Project {
-            project_id: self.project_id.clone(),
-            repo: self.repo.clone(),
-            session: self.session.clone(),
+    /// What `host` takes of it: the item as a task's fields. To the people in
+    /// Astation it has the target of no project: only its content counts.
+    pub fn task(&self, host: HostTarget) -> Result<WorkTask> {
+        let aim = match &self.to {
+            To::Agents {
+                project_id,
+                repo,
+                session,
+            } => Aim::Project {
+                project_id: project_id.clone(),
+                repo: repo.clone(),
+                session: session.clone(),
+            },
+            To::Astation => Aim::Project {
+                project_id: self.task_id.clone(),
+                repo: None,
+                session: None,
+            },
         };
         Ok(WorkTask {
             task_id: self.task_id.clone(),
@@ -146,19 +184,23 @@ impl Sent {
         })
     }
 
-    /// What another host's envelope carries of it.
-    pub fn request(&self) -> ItemRequest {
-        ItemRequest {
+    /// What another host's envelope carries of it; none to the people in
+    /// Astation.
+    pub fn request(&self) -> Option<ItemRequest> {
+        let To::Agents { repo, session, .. } = &self.to else {
+            return None;
+        };
+        Some(ItemRequest {
             target: SealedTarget {
-                repo: self.repo.clone(),
-                session: self.session.clone(),
+                repo: repo.clone(),
+                session: session.clone(),
             },
             workflow_id: self.workflow_id.clone(),
             from_session: self.sender_session().map(str::to_owned),
             text: self.text.clone(),
             context: self.context.clone(),
-            reply_to: None,
-        }
+            reply_to: self.reply_to.clone(),
+        })
     }
 
     /// Drops its text and its context's (`Store::drop_payloads`).
@@ -176,7 +218,8 @@ const HOUR_MS: u64 = 3_600_000;
 
 /// A workflow's row lasts two days from the latest item it counted: no
 /// item lives longer than a day, and a turn one of them started may
-/// outlast it. After that, nothing can send under the workflow any more.
+/// outlast it. After that, only a task of it that a person resumed sends
+/// under the workflow, and its items count from none.
 const WORKFLOW_WINDOW_MS: u64 = 2 * atem_client::session::host_work::MAX_LIFETIME_MS;
 
 /// Counts `amount` items in the row of `key` whose window starts at
@@ -311,6 +354,7 @@ pub(super) fn check_send(
         Ok(tx.query_row(
             &format!(
                 "SELECT count(*) FROM outbox WHERE publishing=1
+                AND json_extract(record,'$.reply_to') IS NULL
                 AND json_extract(record,'$.{field}')=?1"
             ),
             [value],
@@ -363,8 +407,9 @@ pub(super) enum Delivered {
 /// lines, built from the records only, and the sender's text, mark and
 /// context in counted blocks, then its verified `screenshots`. A delivered
 /// reply is the result of the task the session sent, as data, with no closing
-/// line; anything else is a task from the record's principal, one sent from
-/// this host with how to answer it.
+/// line; anything else is a task or a message from the record's principal,
+/// with how to answer it: a task sent from this host, and a message whose
+/// sender can read an answer ([`answers`]).
 pub(super) fn task_prompt<'a>(
     record: &'a WorkRecord,
     delivered: Option<&'a Delivered>,
@@ -382,12 +427,27 @@ pub(super) fn task_prompt<'a>(
             session: from_session,
         },
         Some(Delivered::HostResult { task_id, sender }) => Header::HostResult { task_id, sender },
-        None => Header::Task {
-            task_id: &task.task_id,
-            workflow_id: &task.workflow_id,
-            sender: &record.principal,
-            session: record.from_session.as_deref().filter(|_| local),
-        },
+        None => {
+            let session = record.from_session.as_deref().filter(|_| local);
+            match record.state.kind {
+                Kind::Task => Header::Task {
+                    task_id: &task.task_id,
+                    workflow_id: &task.workflow_id,
+                    sender: &record.principal,
+                    session,
+                },
+                Kind::Message => Header::Message {
+                    message_id: &task.task_id,
+                    workflow_id: &task.workflow_id,
+                    sender: &record.principal,
+                    session,
+                },
+            }
+        }
+    };
+    let answered = match record.state.kind {
+        Kind::Task => local && delivered.is_none(),
+        Kind::Message => answers(record).is_some() && record.reply_to.is_none(),
     };
     TaskPrompt {
         header,
@@ -405,13 +465,35 @@ pub(super) fn task_prompt<'a>(
             Snapshots::FromSender
         },
         screenshots,
-        closing: (local && delivered.is_none()).then_some(Closing::Answer {
+        closing: answered.then_some(Closing::Answer {
             task_id: &task.task_id,
         }),
     }
 }
 
-/// Why a task sent from this host could never be dispatched (the shared
+/// How a message's sender gets an agent's reply
+/// (designs/messages-and-tasks.md §8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Answers {
+    /// A message back, to the session that sent it.
+    Message,
+    /// The reply object, which a member device or a service reads
+    /// (`reply_query`).
+    Object,
+}
+
+/// How `message`'s sender gets a reply; none from an owner's terminal, which
+/// no reply goes to.
+pub(super) fn answers(message: &WorkRecord) -> Option<Answers> {
+    use super::delegated::DelegatedSender;
+    match &message.delegated.sender {
+        _ if message.from_session.is_some() => Some(Answers::Message),
+        DelegatedSender::Local | DelegatedSender::Host { .. } => None,
+        _ => Some(Answers::Object),
+    }
+}
+
+/// Why an item sent from this host could never be dispatched (the shared
 /// `WorkTask` bounds: the framed prompt within 32 KiB, no control characters
 /// other than newline and tab), so it is refused before anything is counted
 /// or stored.
@@ -443,20 +525,43 @@ pub(super) fn task_problem(task: &WorkTask) -> Option<&'static str> {
     )
 }
 
-/// One item as `atem message status` shows it.
+/// One item as `atem message status` and `atem message list` show it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemView {
-    pub task_id: String,
+    pub id: String,
+    pub kind: Kind,
+    /// The asking session sent it (from outside any session: this host did);
+    /// else it was sent to it.
+    pub sent: bool,
     pub workflow_id: String,
-    pub host_id: String,
-    /// The agent it runs on, when that is on this host.
-    pub session_id: Option<String>,
-    pub status: String,
-    pub reason: Option<String>,
+    /// The message this one answers.
+    pub reply_to: Option<String>,
+    /// Its status on each host it went to, by host id.
+    pub hosts: Vec<HostView>,
     pub reply: Option<ReplyView>,
 }
 
-impl ItemView {
+/// An item on one host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostView {
+    /// None for the people in Astation.
+    pub host_id: Option<String>,
+    /// The agents it reached, when that is this host.
+    pub sessions: Vec<String>,
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+impl HostView {
+    fn new(host_id: Option<String>, sessions: Vec<String>, state: &State) -> Self {
+        Self {
+            host_id,
+            sessions,
+            status: state.status.as_str().to_owned(),
+            reason: state.reason.as_ref().map(Reason::as_text),
+        }
+    }
+
     /// Its status, and its reason in brackets.
     pub fn state(&self) -> String {
         match &self.reason {
@@ -502,38 +607,67 @@ fn references(context: &[ContextSnapshot]) -> Vec<ContextReference> {
         .collect()
 }
 
-// The outbox: one row per item this host sent. `status`, `reason` and `n` are
-// this host's own record of an item on another host (Sent, Relayed, a
-// Cancelled it recorded itself, or the newest receipt's); an item of this
-// host's has none there once accepted: its task's row has its status.
+// The outbox: one row per item this host sent, and in `outbox_hosts` one for
+// each host it went to, with this host's own record of its status there (Sent,
+// Relayed, a Cancelled it recorded itself, or the newest receipt's). An item
+// to this host itself has none once accepted: its row of `work` has its
+// status. One to the people in Astation has one, for the host ''.
 
-/// `sent`'s row, Sent; `publishing`: its context still is. In the caller's
+/// `sent`'s rows, Sent, one for each of `hosts` (none: to the people in
+/// Astation); `publishing`: its context still is. In the caller's
 /// transaction.
-pub(super) fn record(tx: &Transaction<'_>, sent: &Sent, publishing: bool) -> Result<()> {
+pub(super) fn record(
+    tx: &Transaction<'_>,
+    sent: &Sent,
+    hosts: &[HostRef],
+    publishing: bool,
+) -> Result<()> {
     if super::host_work::open_records(tx, "outbox")? >= super::host_work::MAX_RECORDS {
         bail!("outbox capacity reached");
     }
     tx.execute(
-        "INSERT INTO outbox(id,record,status,at_ms,publishing,created_ms)
-        VALUES(?1,?2,'sent',?3,?4,?3)",
+        "INSERT INTO outbox(id,record,publishing,created_ms) VALUES(?1,?2,?3,?4)",
         params![
             sent.task_id,
             serde_json::to_string(sent)?,
-            sent.created_at,
-            publishing
+            publishing,
+            sent.created_at
         ],
     )?;
+    let astation = [HostRef {
+        host_id: String::new(),
+        host_trust_gen: 0,
+    }];
+    let hosts = match sent.to {
+        To::Agents { .. } => hosts,
+        To::Astation => &astation,
+    };
+    for host in hosts {
+        tx.execute(
+            "INSERT INTO outbox_hosts(id,host,host_gen,kind,status,at_ms)
+            VALUES(?1,?2,?3,?4,'sent',?5)",
+            params![
+                sent.task_id,
+                host.host_id,
+                host.host_trust_gen,
+                sent.kind.as_str(),
+                sent.created_at
+            ],
+        )?;
+    }
     Ok(())
 }
 
-/// `sent` accepted, its context as frozen; `own`: a task of this host's,
-/// which has its status from here on.
+/// `sent` accepted, its context as frozen; `own`: an item of this host's,
+/// whose row of `work` has its status from here on.
 pub(super) fn accepted(tx: &Transaction<'_>, sent: &Sent, own: bool) -> Result<()> {
     tx.execute(
-        "UPDATE outbox SET record=?2,publishing=0,status=CASE WHEN ?3 THEN NULL ELSE status END
-        WHERE id=?1",
-        params![sent.task_id, serde_json::to_string(sent)?, own],
+        "UPDATE outbox SET record=?2,publishing=0 WHERE id=?1",
+        params![sent.task_id, serde_json::to_string(sent)?],
     )?;
+    if own {
+        tx.execute("DELETE FROM outbox_hosts WHERE id=?1", [&sent.task_id])?;
+    }
     Ok(())
 }
 
@@ -562,39 +696,38 @@ pub(super) fn publication_failed(store: &Store, id: &str, retry: u64) -> Result<
     Ok(())
 }
 
-/// Station holds `id`'s envelope (its `mailbox_stored`): Relayed, `<host> is
-/// offline` unless its host is `online`. Nothing once a receipt came or this
-/// host ended the item itself (designs/messages-and-tasks.md §7).
-pub(super) fn relayed(tx: &Transaction<'_>, id: &str, online: bool) -> Result<()> {
-    let Some(row) = sent(tx, id)? else {
-        return Ok(());
-    };
-    let reason = (!online).then_some(Reason::HostOffline {
-        host: row.sent.host_id,
-    });
+/// Station holds `id`'s envelope to `host` (its `mailbox_stored`): Relayed
+/// there, `<host> is offline` unless it is `online`. Nothing once a receipt
+/// came or this host ended the item itself (designs/messages-and-tasks.md §7).
+pub(super) fn relayed(tx: &Transaction<'_>, id: &str, host: &str, online: bool) -> Result<()> {
+    let reason = (!online).then(|| Reason::HostOffline { host: host.into() });
     tx.execute(
-        "UPDATE outbox SET status='relayed',reason=?2,at_ms=?3
-        WHERE id=?1 AND n=0 AND status IN ('sent','relayed')",
-        params![id, reason.map(|r| r.as_text()), now_ms()],
+        "UPDATE outbox_hosts SET status='relayed',reason=?3,at_ms=?4
+        WHERE id=?1 AND host=?2 AND n=0 AND status IN ('sent','relayed')",
+        params![id, host, reason.map(|r| r.as_text()), now_ms()],
     )?;
     Ok(())
 }
 
-/// `receipt` of an item this host sent: kept when its `n` is higher than the
-/// one held (§7), over what this host recorded itself. Whether it was.
-pub(super) fn received(tx: &Transaction<'_>, receipt: &Receipt) -> Result<bool> {
+/// `receipt` from `host` of an item this host sent there: kept when its `n`
+/// is higher than the one held (§7), over what this host recorded itself.
+/// Whether it was.
+pub(super) fn received(tx: &Transaction<'_>, host: &str, receipt: &Receipt) -> Result<bool> {
     let held: Option<u64> = tx
-        .query_row("SELECT n FROM outbox WHERE id=?1", [receipt.id()], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT n FROM outbox_hosts WHERE id=?1 AND host=?2",
+            [receipt.id(), host],
+            |r| r.get(0),
+        )
         .optional()?;
     if !held.is_some_and(|held| atem_client::session::items::replaces(receipt.n(), held)) {
         return Ok(false);
     }
     tx.execute(
-        "UPDATE outbox SET status=?2,reason=?3,n=?4,at_ms=?5 WHERE id=?1",
+        "UPDATE outbox_hosts SET status=?3,reason=?4,n=?5,at_ms=?6 WHERE id=?1 AND host=?2",
         params![
             receipt.id(),
+            host,
             receipt.status().as_str(),
             receipt.reason().map(Reason::as_text),
             receipt.n(),
@@ -604,14 +737,36 @@ pub(super) fn received(tx: &Transaction<'_>, receipt: &Receipt) -> Result<bool> 
     Ok(true)
 }
 
-/// This host ends an item it sent, for the Cancelled `reason`, unless it is
-/// finished: whether it did.
-pub(super) fn cancelled(tx: &Transaction<'_>, id: &str, reason: &Reason) -> Result<bool> {
+/// The rows of `outbox_hosts` whose item isn't finished there.
+const UNFINISHED: &str = "(status IN ('sent','relayed','delivered','working','paused')
+    OR (status='consumed' AND kind='task'))";
+
+/// This host ends an item it sent on `host`, for the Cancelled `reason`,
+/// unless it is finished there: whether it did.
+pub(super) fn cancelled(
+    tx: &Transaction<'_>,
+    id: &str,
+    host: &str,
+    reason: &Reason,
+) -> Result<bool> {
     Ok(tx.execute(
-        "UPDATE outbox SET status='cancelled',reason=?2,at_ms=?3,publishing=0
-        WHERE id=?1 AND status NOT IN ('completed','cancelled')",
-        params![id, reason.as_text(), now_ms()],
+        &format!(
+            "UPDATE outbox_hosts SET status='cancelled',reason=?3,at_ms=?4
+            WHERE id=?1 AND host=?2 AND {UNFINISHED}"
+        ),
+        params![id, host, reason.as_text(), now_ms()],
     )? == 1)
+}
+
+/// The item `id`, which went nowhere yet (its context still being
+/// published), ends for the Cancelled `reason`.
+pub(super) fn never_sent(tx: &Transaction<'_>, id: &str, reason: &Reason) -> Result<()> {
+    tx.execute(
+        "UPDATE outbox_hosts SET status='cancelled',reason=?2,at_ms=?3 WHERE id=?1",
+        params![id, reason.as_text(), now_ms()],
+    )?;
+    tx.execute("UPDATE outbox SET publishing=0 WHERE id=?1", [id])?;
+    Ok(())
 }
 
 fn now_ms() -> u64 {
@@ -621,45 +776,122 @@ fn now_ms() -> u64 {
 /// An item this host sent, as its outbox has it.
 pub(super) struct SentRow {
     pub sent: Sent,
-    /// None for a task of this host's own, once accepted.
-    pub state: Option<State>,
+    /// The hosts it went to with its status there, by host id; none for an
+    /// item of this host's own, once accepted.
+    pub hosts: Vec<(HostRef, State)>,
     /// Its context is still being published.
     pub publishing: bool,
 }
 
-fn sent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Option<State>, bool)> {
-    let state = match r.get_ref(1)? {
-        rusqlite::types::ValueRef::Null => None,
-        _ => Some(State::read(r, 1)?),
-    };
-    Ok((r.get(0)?, state, r.get(5)?))
+impl SentRow {
+    /// Its one status, for a reader that asks this host about it
+    /// (designs/messages-and-tasks.md §9): on the first host where it isn't
+    /// finished, else on the first.
+    pub fn state(&self) -> Option<&State> {
+        let mut states = self.hosts.iter().map(|(_, state)| state);
+        states
+            .clone()
+            .find(|state| !state.finished())
+            .or_else(|| states.next())
+    }
 }
-
-const SENT: &str = "SELECT record,status,reason,n,at_ms,publishing FROM outbox";
 
 /// The item `id` this host sent.
 pub(super) fn sent(db: &rusqlite::Connection, id: &str) -> Result<Option<SentRow>> {
-    db.query_row(&format!("{SENT} WHERE id=?1"), [id], sent_row)
+    let Some((record, publishing)) = db
+        .query_row(
+            "SELECT record,publishing FROM outbox WHERE id=?1",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get(1)?)),
+        )
         .optional()?
-        .map(|(record, state, publishing)| {
-            Ok(SentRow {
-                sent: serde_json::from_str(&record)?,
-                state,
-                publishing,
-            })
-        })
-        .transpose()
+    else {
+        return Ok(None);
+    };
+    let mut q = db.prepare(
+        "SELECT host,host_gen,kind,status,reason,n,at_ms FROM outbox_hosts
+        WHERE id=?1 ORDER BY host",
+    )?;
+    let hosts = q
+        .query_map([id], |r| {
+            let host = HostRef {
+                host_id: r.get(0)?,
+                host_trust_gen: r.get(1)?,
+            };
+            Ok((host, State::read(r, 2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(SentRow {
+        sent: serde_json::from_str(&record)?,
+        hosts,
+        publishing,
+    }))
 }
 
-/// The items this host sent that aren't finished, those of its own tasks
-/// apart.
-pub(super) fn unfinished(db: &rusqlite::Connection) -> Result<Vec<Sent>> {
-    let mut q = db.prepare(
-        "SELECT record FROM outbox
-        WHERE status IN ('sent','relayed','delivered','consumed','working','paused')",
+/// The message back that a session sent in reply to a message
+/// ([`message_back_of`]), through the index on `reply_to`. One that ended
+/// Cancelled, on another host or here, never arrived and is none.
+pub(super) const MESSAGE_BACK_OF: &str = "SELECT o.id FROM outbox o
+    WHERE json_extract(o.record,'$.reply_to')=?1
+    AND json_extract(o.record,'$.origin.target.session_id')=?2
+    AND NOT EXISTS(SELECT 1 FROM outbox_hosts h WHERE h.id=o.id AND h.status='cancelled')
+    AND NOT EXISTS(SELECT 1 FROM work w WHERE w.id=o.id AND w.status='cancelled')";
+
+/// The id of the one message back that `session` sent in reply to the message
+/// `to`, if it did.
+pub(super) fn message_back_of(
+    db: &rusqlite::Connection,
+    to: &str,
+    session: &str,
+) -> Result<Option<String>> {
+    Ok(db
+        .query_row(MESSAGE_BACK_OF, [to, session], |r| r.get(0))
+        .optional()?)
+}
+
+/// A member device reads the message `id` to the people in Astation at `now`
+/// (designs/messages-and-tasks.md §4.3): Consumed, `n` 1, the first time, when
+/// it isn't expired. The message as it is then.
+pub(super) fn astation_read(store: &Store, id: &str, now: u64) -> Result<Option<SentRow>> {
+    let tx = store.immediate()?;
+    expire_astation(&tx, now)?;
+    tx.execute(
+        "UPDATE outbox_hosts SET status='consumed',n=1,at_ms=?2
+        WHERE id=?1 AND host='' AND status='sent'
+        AND EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND publishing=0)",
+        params![id, now],
     )?;
-    q.query_map([], |r| r.get::<_, String>(0))?
-        .map(|r| Ok(serde_json::from_str(&r?)?))
+    let row = sent(&tx, id)?;
+    tx.commit()?;
+    Ok(row)
+}
+
+/// The messages to the people in Astation that nobody read before their
+/// expiry end, `expired`.
+pub(super) fn expire_astation(db: &rusqlite::Connection, now: u64) -> Result<()> {
+    db.execute(
+        "UPDATE outbox_hosts INDEXED BY outbox_hosts_status
+        SET status='cancelled',reason=?2,at_ms=?1
+        WHERE status='sent' AND host='' AND EXISTS(SELECT 1 FROM outbox o
+        WHERE o.id=outbox_hosts.id AND o.publishing=0
+        AND json_extract(o.record,'$.expires_at')<=?1)",
+        params![now, Reason::Expired.as_text()],
+    )?;
+    Ok(())
+}
+
+/// The items this host sent to agents that aren't finished, those of its own
+/// apart: each with the host it isn't finished on.
+pub(super) fn unfinished(db: &rusqlite::Connection) -> Result<Vec<(Sent, String)>> {
+    let mut q = db.prepare(&format!(
+        "SELECT o.record,h.host FROM outbox_hosts h JOIN outbox o ON o.id=h.id
+        WHERE h.host!='' AND {UNFINISHED}"
+    ))?;
+    q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?
+        .map(|r| {
+            let (record, host) = r?;
+            Ok((serde_json::from_str(&record)?, host))
+        })
         .collect()
 }
 
@@ -687,25 +919,30 @@ pub(super) fn item_id(db: &rusqlite::Connection, id: &str) -> Result<String> {
 
 /// The item `id` ([`item_id`]'s): what this host sent, or runs. `me` is this
 /// host's id; `scope` the calling session, which sees what it sent and what
-/// was sent to it.
-pub(super) fn view(store: &Store, id: &str, me: &str, scope: Option<&str>) -> Result<ItemView> {
-    let sent = sent(&store.db, id)?;
+/// was sent to it: none for any other.
+pub(super) fn view(
+    store: &Store,
+    id: &str,
+    me: &str,
+    scope: Option<&str>,
+) -> Result<Option<ItemView>> {
+    let row = sent(&store.db, id)?;
     let work = store.work(id)?;
-    if let Some(scope) = scope
-        && sent.as_ref().and_then(|row| row.sent.sender_session()) != Some(scope)
-        && work.as_ref().map(WorkRecord::session_id) != Some(scope)
-    {
-        bail!("item {id} was neither sent by this session nor to it");
-    }
-    let of = |workflow_id, host_id, session_id, state: State, reply| ItemView {
-        task_id: id.to_owned(),
-        workflow_id,
-        host_id,
-        session_id,
-        status: state.status.as_str().to_owned(),
-        reason: state.reason.as_ref().map(Reason::as_text),
-        reply,
+    // A message a device sent to one session names it in its own row too.
+    let agents = store.agents_of(id)?;
+    let own = work.iter().filter(|_| agents.is_empty());
+    let sessions: Vec<String> = agents
+        .iter()
+        .chain(own)
+        .filter_map(|r| Some(r.agent.as_ref()?.session_id.clone()))
+        .collect();
+    let sent = match scope {
+        Some(_) => row.as_ref().and_then(|row| row.sent.sender_session()) == scope,
+        None => row.is_some(),
     };
+    if !sent && scope.is_some_and(|scope| !sessions.iter().any(|s| s == scope)) {
+        return Ok(None);
+    }
     if let Some(work) = work {
         let reply = results::load(&store.db, id)?.map(|row| ReplyView {
             context: references(&row.reply.context),
@@ -715,22 +952,18 @@ pub(super) fn view(store: &Store, id: &str, me: &str, scope: Option<&str>) -> Re
             text: row.reply.text,
             dropped: row.reply.dropped,
         });
-        let session = work.agent.map(|a| a.session_id);
-        return Ok(of(
-            work.task.workflow_id,
-            me.to_owned(),
-            session,
-            work.state,
+        return Ok(Some(ItemView {
+            id: id.to_owned(),
+            kind: work.state.kind,
+            sent,
+            workflow_id: work.task.workflow_id,
+            reply_to: work.reply_to,
+            hosts: vec![HostView::new(Some(me.to_owned()), sessions, &work.state)],
             reply,
-        ));
+        }));
     }
-    let Some(SentRow {
-        sent,
-        state: Some(state),
-        ..
-    }) = sent
-    else {
-        bail!("not found: {id}");
+    let Some(row) = row else {
+        return Ok(None);
     };
     // An answer that doesn't read shows as none.
     let reply = crate::runtime::delegated::results_back::answer(&store.db, id)
@@ -744,7 +977,53 @@ pub(super) fn view(store: &Store, id: &str, me: &str, scope: Option<&str>) -> Re
             text: reply.text,
             dropped: reply.dropped,
         });
-    Ok(of(sent.workflow_id, sent.host_id, None, state, reply))
+    Ok(Some(ItemView {
+        id: id.to_owned(),
+        kind: row.sent.kind,
+        sent,
+        workflow_id: row.sent.workflow_id,
+        reply_to: row.sent.reply_to,
+        hosts: row
+            .hosts
+            .iter()
+            .map(|(host, state)| {
+                let host = Some(host.host_id.clone()).filter(|id| !id.is_empty());
+                HostView::new(host, vec![], state)
+            })
+            .collect(),
+        reply,
+    }))
+}
+
+/// `atem message list`: the items `scope` sent and received, or this host's
+/// with none, whose content is still kept (`open_records`: until a day past
+/// their expiry): those sent from here first, then the others, each oldest
+/// first. No answer comes with them.
+pub(super) fn list(store: &Store, me: &str, scope: Option<&str>) -> Result<Vec<ItemView>> {
+    let mut items = Vec::new();
+    for ids in [
+        "SELECT x.id FROM open_records o JOIN outbox x ON x.id=o.id
+        WHERE o.kind='outbox' ORDER BY x.created_ms",
+        "SELECT w.id FROM open_records o JOIN work w ON w.id=o.id
+        WHERE o.kind='work' AND NOT EXISTS(SELECT 1 FROM outbox x WHERE x.id=w.id)
+        ORDER BY w.rowid",
+    ] {
+        let ids: Vec<String> = store
+            .db
+            .prepare(ids)?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in ids {
+            if store.delivers(&id)? {
+                continue;
+            }
+            items.extend(view(store, &id, me, scope)?.map(|item| ItemView {
+                reply: None,
+                ..item
+            }));
+        }
+    }
+    Ok(items)
 }
 
 #[cfg(test)]
@@ -812,7 +1091,7 @@ mod tests {
             store
                 .db
                 .execute(
-                    "INSERT INTO outbox(id,record,at_ms,publishing,created_ms) VALUES(?1,'{}',0,0,0)",
+                    "INSERT INTO outbox(id,record,publishing,created_ms) VALUES(?1,'{}',0,0)",
                     [id],
                 )
                 .unwrap();
@@ -916,8 +1195,7 @@ mod tests {
             store
                 .db
                 .execute(
-                    "INSERT INTO outbox(id,record,status,at_ms,publishing,created_ms)
-                    VALUES(?1,?2,'sent',0,?3,0)",
+                    "INSERT INTO outbox(id,record,publishing,created_ms) VALUES(?1,?2,?3,0)",
                     params![id, record.to_string(), publishing],
                 )
                 .unwrap();
@@ -1164,7 +1442,7 @@ mod tests {
         prune_counters(&store.db, t + 2 * DAY).unwrap();
         assert_eq!(counted(&store, "send:flow"), 2);
         assert_eq!(counted(&store, "receive:flow"), 2);
-        // Two days after the latest: the workflow can't send any more.
+        // Two days after the latest: the count ends.
         prune_counters(&store.db, t + 3 * DAY).unwrap();
         assert!(rows(&store).is_empty(), "{:?}", rows(&store));
         // Counting prunes too.

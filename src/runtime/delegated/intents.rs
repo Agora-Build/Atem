@@ -53,7 +53,7 @@ use crate::runtime::delegated::effects::Followup;
 use crate::runtime::host_bridge::InterruptReport;
 use crate::runtime::host_work::{Store, WorkRecord};
 use anyhow::Result;
-use atem_client::session::items::Reason;
+use atem_client::session::items::{Kind, Reason};
 use rusqlite::{Transaction, params};
 use std::collections::HashMap;
 
@@ -75,16 +75,22 @@ impl Store {
     /// turn over, is Cancelled at once. With a live attempt or its turn
     /// running it is Cancelled once that has stopped: its record keeps the
     /// reason (`WorkRecord::ending`, the first one), the attempt gets an
-    /// intent, and what must wait for the commit is returned. A finished task
-    /// is left as it is.
+    /// intent, and what must wait for the commit is returned. A message is
+    /// stopped on each of its agents (`message_agents`), whose attempts get no
+    /// intent: one that hasn't started is withdrawn (the start check refuses
+    /// it from here on), and a turn that took the message goes on. A finished
+    /// item is left as it is.
     pub fn stop_task(
         &self,
         tx: &Transaction,
         r: &mut WorkRecord,
         reason: Reason,
-    ) -> Result<Option<Followup>> {
+    ) -> Result<Vec<Followup>> {
         if r.state.finished() {
-            return Ok(None);
+            return Ok(vec![]);
+        }
+        if r.state.kind == Kind::Message && r.message.is_none() {
+            return self.stop_message(tx, r, reason);
         }
         let attempt = match self.live_attempt(&r.task.task_id)? {
             Some(live) => Some(live.attempt_id),
@@ -94,14 +100,16 @@ impl Store {
         let Some(attempt_id) = attempt else {
             r.state.set(reason);
             self.save_work(r)?;
-            return Ok(None);
+            return Ok(vec![]);
         };
         if r.ending.is_none() {
             r.ending = Some(reason.clone());
             self.save_work(r)?;
         }
-        self.write_intent(tx, &r.task.task_id, &attempt_id)?;
-        Ok(Some(Followup::Stop { attempt_id, reason }))
+        if r.message.is_none() {
+            self.write_intent(tx, &r.task.task_id, &attempt_id)?;
+        }
+        Ok(vec![Followup::Stop { attempt_id, reason }])
     }
 
     /// Writes the intent to stop attempt `attempt_id` of `task_id`, in `tx`
@@ -385,7 +393,7 @@ mod tests {
         r
     }
 
-    fn stop(store: &Store, r: &mut WorkRecord, reason: Reason) -> Option<Followup> {
+    fn stop(store: &Store, r: &mut WorkRecord, reason: Reason) -> Vec<Followup> {
         let tx = store.immediate().unwrap();
         let followup = store.stop_task(&tx, r, reason).unwrap();
         tx.commit().unwrap();
@@ -409,9 +417,9 @@ mod tests {
     fn what_ends_a_task_waits_only_for_what_runs() {
         let (dir, store) = store();
         let mut waiting = task(&store);
-        assert_eq!(stop(&store, &mut waiting, Reason::Expired), None);
+        assert_eq!(stop(&store, &mut waiting, Reason::Expired), []);
         assert_eq!(waiting.state.reason, Some(Reason::Expired));
-        assert_eq!(stop(&store, &mut waiting, Reason::BySender), None);
+        assert_eq!(stop(&store, &mut waiting, Reason::BySender), []);
         assert_eq!(waiting.state.reason, Some(Reason::Expired), "final");
         assert_eq!(waiting.state.n, 2);
 
@@ -430,10 +438,10 @@ mod tests {
         assert_eq!(count(), 0, "not before the commit");
         tx.commit().unwrap();
         let ends = |reason| {
-            Some(Followup::Stop {
+            [Followup::Stop {
                 attempt_id: attempt.clone(),
                 reason,
-            })
+            }]
         };
         assert_eq!(followup, ends(Reason::BySender));
         assert_eq!(live.state.status, Status::Delivered);
@@ -450,7 +458,7 @@ mod tests {
             r.attempt_id = Some(uuid());
             r.state.set(reason);
             store.save_work(&mut r).unwrap();
-            assert_eq!(stop(&store, &mut r, Reason::ByOwner).is_none(), over);
+            assert_eq!(stop(&store, &mut r, Reason::ByOwner).is_empty(), over);
             assert_eq!(r.state.finished(), over);
         }
     }

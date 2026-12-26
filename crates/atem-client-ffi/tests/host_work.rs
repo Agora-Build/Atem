@@ -559,7 +559,7 @@ fn an_app_reads_a_rollback_refusal() {
     };
     let file = vectors();
     let cases = file["rollback_refusals"].as_array().unwrap();
-    assert_eq!(cases.len(), 10);
+    assert_eq!(cases.len(), 9);
     for case in cases {
         assert_eq!(
             host_work_rollback_refused(case["detail"].as_str().unwrap().into()),
@@ -578,7 +578,6 @@ fn an_app_reads_a_rollback_refusal() {
     for (name, why) in [
         ("rollback_of_a_rollback", &texts.rollback_of_a_rollback),
         ("already_rolled_back", &texts.already_rolled_back),
-        ("hosting_paused", &texts.hosting_paused),
     ] {
         assert_eq!(detail(name), format!("{}{why}", texts.prefix), "{name}");
     }

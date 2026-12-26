@@ -1,6 +1,7 @@
 //! Host operations. Work reaches agents only through session-v1 receipts.
 use super::*;
 use crate::runtime::delegated::authority::Caller;
+use crate::runtime::delegated::decisions::{Decided, Decision};
 use crate::runtime::delegated::feeds::{FeedStore, Feeds, StandingsPublisher};
 use crate::runtime::delegated::start::{StartTask, StartView};
 use crate::runtime::delegated::{Admission, details};
@@ -37,6 +38,10 @@ pub(super) const STORE_RETRY: Duration = Duration::from_secs(60);
 /// deadline are dropped, and collaboration counters whose windows passed
 /// are pruned (counters also at each counted send).
 const CLEANUP_EVERY: Duration = Duration::from_secs(60);
+
+/// How far ahead of this host's clock a message's `created_at` may be
+/// (designs/messages-and-tasks.md §4.2).
+const CREATED_AHEAD_MS: u64 = 60_000;
 
 /// A task completed at its turn's end (host-work-v1 §4,
 /// [`HostBridge::reconcile`]): its record goes with its answer, the reply
@@ -1889,12 +1894,7 @@ impl HostBridge {
                     if old.principal != principal || old.digest != digest {
                         return Err("request_id_reused".into());
                     }
-                    // Its sender, with current authority (design I.4.5).
-                    return match self.delegated_caller(&a, &old) {
-                        Ok(Caller::Sender) => item(&old.task.task_id, &old.state),
-                        Ok(Caller::Owner) => Err("forbidden".into()),
-                        Err(refused) => Err(refused.code().into()),
-                    };
+                    return self.retried(&a, &old);
                 }
                 let mut record = self.new_work_record(&a, self.admission(&a)?, digest, task);
                 self.admit_new_task(&record, &a, cx.sessions, wall)?;
@@ -1903,7 +1903,50 @@ impl HostBridge {
                 self.store_enqueued_task(&mut record)?;
                 item(&record.task.task_id, &record.state)
             }
-            // The reply a task's agent submitted, to its sender with
+            // A message to this host's agents (designs/messages-and-tasks.md
+            // §4.2), its checks in that order.
+            Request::Item(items::Request::MessagePublish { message, .. }) => {
+                if a.is_browser() || message.sender != principal {
+                    return Err("forbidden".into());
+                }
+                let digest = hw::digest(
+                    &serde_json::to_vec(&(req.host(), message)).map_err(|_| "invalid_request")?,
+                );
+                if let Some(old) = store
+                    .work(&message.message_id)
+                    .map_err(crate::runtime::store_busy::store_busy("work"))?
+                {
+                    if old.principal != principal {
+                        return Err("forbidden".into());
+                    }
+                    if old.digest != digest {
+                        return Err("request_id_reused".into());
+                    }
+                    return self.retried(&a, &old);
+                }
+                let content = hw::WorkTask {
+                    task_id: message.message_id.clone(),
+                    workflow_id: message.workflow_id.clone(),
+                    target: message.target.clone(),
+                    expires_at: message.expires_at,
+                    prompt: message.text.clone(),
+                    context: message.context.clone(),
+                    attachments: vec![],
+                    mark: None,
+                };
+                let record = self
+                    .new_work_record(&a, self.admission(&a)?, digest, &content)
+                    .of_kind(Kind::Message);
+                // Its lifetime counts from its creation, which the sender's
+                // clock may put a minute ahead.
+                self.admit_new_task(&record, &a, cx.sessions, wall.max(message.created_at))?;
+                if message.created_at > wall.saturating_add(CREATED_AHEAD_MS) {
+                    return Err("invalid_request".into());
+                }
+                self.store_new_task(&record)?;
+                item(&record.task.task_id, &record.state)
+            }
+            // The reply an item's agent submitted, to its sender with
             // current authority (design I.4.5), or the owner.
             Request::ReplyQuery { task_id, .. } => {
                 let r = store
@@ -1919,10 +1962,31 @@ impl HostBridge {
                 })
             }
             Request::Item(items::Request::WorkQuery { task_id, .. }) => {
-                self.item_request(&a, task_id, false, cx)
+                self.item_request(&a, task_id, Some(Kind::Task), None, cx)
             }
             Request::Item(items::Request::WorkCancel { task_id, .. }) => {
-                self.item_request(&a, task_id, true, cx)
+                let request_id = uuid::Uuid::new_v4().to_string();
+                let cancel = (Decision::Cancel, request_id.as_str());
+                self.item_request(&a, task_id, None, Some(cancel), cx)
+            }
+            Request::Item(items::Request::MessageQuery { message_id, .. }) => {
+                self.item_request(&a, message_id, Some(Kind::Message), None, cx)
+            }
+            Request::Item(items::Request::WorkResume {
+                task_id,
+                request_id,
+                ..
+            }) => {
+                let resume = (Decision::Resume, request_id.as_str());
+                self.item_request(&a, task_id, Some(Kind::Task), Some(resume), cx)
+            }
+            Request::Item(items::Request::WorkDone {
+                task_id,
+                request_id,
+                ..
+            }) => {
+                let done = (Decision::Done, request_id.as_str());
+                self.item_request(&a, task_id, Some(Kind::Task), Some(done), cx)
             }
             Request::Item(items::Request::WorkInterrupt {
                 task_id, rollback, ..
@@ -1967,9 +2031,21 @@ impl HostBridge {
         }
     }
 
-    /// About once a minute, after a scheduling pass: the payloads of
-    /// host-work records settled a day past their deadline go, remote and
-    /// local alike (`Store::drop_payloads`; every record stays, one
+    /// The answer of an enqueue or a publish sent again, `old` the item it
+    /// made: its status, while its sender still has the authority for it
+    /// (design I.4.5).
+    fn retried(&self, a: &Sender, old: &WorkRecord) -> Result<ResultBody, HostWorkError> {
+        match self.delegated_caller(a, old) {
+            Ok(Caller::Sender) => item(&old.task.task_id, &old.state),
+            Ok(Caller::Owner) => Err("forbidden".into()),
+            Err(refused) => Err(refused.code().into()),
+        }
+    }
+
+    /// About once a minute, after a scheduling pass: the tasks no one decided
+    /// are Cancelled (`Store::never_decided`, on the delegated clock's `D`);
+    /// the payloads of host-work records settled a day past their deadline
+    /// go, remote and local alike (`Store::drop_payloads`; every record stays, one
     /// runtime.log line says how many), a task's reply, kept 30 days after
     /// its task settled, then goes (`Store::drop_kept_replies`;
     /// over the kept replies' budget the oldest go early, and one
@@ -1980,6 +2056,12 @@ impl HostBridge {
             return Ok(());
         }
         self.work.cleanup = Instant::now() + CLEANUP_EVERY;
+        if let Some(now_d) = self.take_reading() {
+            let store = self.work.store.as_ref().unwrap();
+            for mut r in store.never_decided(now_d)? {
+                self.stop_task(&mut r, Reason::NoDecision)?;
+            }
+        }
         let store = self.work.store.as_ref().unwrap();
         let now = host_now().wall_ms;
         let dropped = store.drop_payloads(now)?;
@@ -2016,15 +2098,21 @@ impl HostBridge {
         // What became of the interrupt intents' writes, before any receipt
         // is reconciled below (design I.4.4's detail; Task 26 review M1).
         self.take_interrupt_reports();
+        // The messages, their agents found (each has a row below).
+        let waiting = self.work.store.as_ref().unwrap().waiting_messages()?;
+        for mut r in waiting {
+            self.schedule_message(&mut r, now_d, cx)?;
+        }
         let store = self.work.store.as_ref().unwrap();
         let mut tasks = store.active_tasks()?;
         let live = store.live_tasks()?;
-        // FIFO per session, with one exception (owner decision 2026-12-15,
-        // for Astation's agreement): a rollback task runs next on its
-        // session, after the turn it follows and ahead of the tasks
-        // queued there. A stable sort: the tasks in flight first (their
-        // sessions held before anything waiting is looked at), then the
-        // waiting rollback tasks, then the rest, each in rowid order.
+        // FIFO per session, with two exceptions: a rollback task runs next on
+        // its session, after the turn it follows and ahead of all that waits
+        // there (owner decision 2026-12-15), and a message goes ahead of
+        // every other queued task (designs/messages-and-tasks.md §11). A
+        // stable sort: what is in flight first (its session held before
+        // anything waiting is looked at), then the waiting rollback tasks,
+        // the messages and the rest, each in rowid order.
         tasks.sort_by_key(|r| dispatch_rank(r, live.contains(&r.task.task_id)));
         // The principals of launches that wait for the workspace they create
         // or for their sign-in (their generation is compared until they are
@@ -2043,7 +2131,7 @@ impl HostBridge {
         // The interrupt intents (design I.5.7), after every task's record
         // was settled above: what they change, they read fresh.
         self.carry_out_intents(cx)?;
-        Ok(())
+        self.follow_messages(cx.sessions)
     }
 
     /// `r`'s prompt, rendered now from the records with a tag drawn for this
@@ -2081,12 +2169,13 @@ impl HostBridge {
             None => None,
         };
         let tag = framing::Tag::random();
+        let unrendered = |e| format!("the prompt could not be rendered: {e}");
         let paths: Option<Vec<String>> = paths
             .iter()
             .map(|p| p.to_str().map(str::to_string))
             .collect();
-        let prompt: Result<String, String> = match (&paths, rollback) {
-            (None, _) => Err("a screenshot path is not UTF-8".into()),
+        let prompt = match (&paths, rollback) {
+            (None, _) => Err("a screenshot path is not UTF-8".to_string()),
             // Atem's instruction, then the request as data (owner decision
             // 2026-12-15): its own first line names the rollback task and
             // its requester, as any task's.
@@ -2100,11 +2189,8 @@ impl HostBridge {
                 of,
                 &request,
             )
-            .and_then(|p| p.render(&tag))
-            .map_err(|e| format!("the prompt could not be rendered: {e}")),
-            (Some(_), None) if r.atem_line => framing::Prompt::new(&r.task.prompt)
-                .render(&tag)
-                .map_err(|e| format!("the prompt could not be rendered: {e}")),
+            .map_err(unrendered),
+            (Some(_), None) if r.atem_line => Ok(framing::Prompt::new(&r.task.prompt)),
             (Some(paths), None) => {
                 let screenshots: Vec<framing::Screenshot> = r
                     .task
@@ -2115,11 +2201,17 @@ impl HostBridge {
                     .collect();
                 crate::runtime::collab::task_prompt(r, delivered.as_ref(), &screenshots)
                     .prompt()
-                    .and_then(|p| p.render(&tag))
-                    .map_err(|e| format!("the prompt could not be rendered: {e}"))
+                    .map_err(unrendered)
             }
         };
-        let checked = prompt.and_then(|prompt| {
+        let rendered = prompt.and_then(|prompt| {
+            let prompt = match r.resumed() {
+                true => prompt.resumed(&r.task.task_id),
+                false => prompt,
+            };
+            prompt.render(&tag).map_err(unrendered)
+        });
+        let checked = rendered.and_then(|prompt| {
             if prompt.len() > wire::MAX_PROMPT_BYTES {
                 Err(if r.task.screenshots().is_empty() {
                     "the prompt is over 32 KiB once framed".into()
@@ -2137,7 +2229,8 @@ impl HostBridge {
         });
         if let Err(why) = &checked {
             eprintln!(
-                "atem runtime: host work: task {}: {why}; not accepted",
+                "atem runtime: host work: {} {}: {why}; not accepted",
+                r.state.kind.as_str(),
                 r.task.task_id
             );
         }
@@ -2209,7 +2302,7 @@ impl HostBridge {
     /// request for that task only (`attempt_receipt`).
     pub(super) fn task_receipt(&self, r: &WorkRecord) -> Option<wire::Receipt> {
         self.host
-            .attempt_receipt(r.attempt_id.as_deref()?, &r.task.task_id)
+            .attempt_receipt(r.attempt_id.as_deref()?, r.item_id())
     }
 
     /// `r`, whose attempt started, follows its receipt (designs/messages-and-
@@ -2220,7 +2313,8 @@ impl HostBridge {
     /// restarted), a person decides: what ends the task ends it only once its
     /// agent's process is gone, since its turn may go on. One that only hands
     /// its session something ([`Store::delivers`]) is Completed at its turn's
-    /// end, however that ended, nothing captured.
+    /// end, however that ended, nothing captured. A message ends with its
+    /// agent taking it: nothing follows from its turn.
     /// `Some` when it completed with an answer to store, written with the
     /// record by [`Self::save_turn_end`].
     pub(super) fn reconcile(
@@ -2229,6 +2323,9 @@ impl HostBridge {
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> anyhow::Result<Option<TurnEnd>> {
         use crate::session_protocol::wire::ReceiptState;
+        if r.state.kind == Kind::Message {
+            return Ok(None);
+        }
         let receipt = self
             .task_receipt(r)
             .filter(|rc| rc.state != ReceiptState::OutcomeUnknown);
@@ -2429,32 +2526,46 @@ impl HostBridge {
         }
     }
 
-    /// `a`'s `work_query` of the item `id`, or its `work_cancel`: a task here,
-    /// or one this host sent to another host, which a member device holding
-    /// `control` may ask the sending host about (designs/messages-and-tasks.md
-    /// §9). Its status as it is then, `n` 0 until its target's first receipt.
+    /// `a`'s request about the item `id` (designs/messages-and-tasks.md §4.2,
+    /// §9), which must be of `kind`, if one is named: `decision`, with the
+    /// `request_id` it is asked under, or, with none, its status. One this
+    /// host runs, by its sender with current authority (design I.4.5) or the
+    /// owner; one it sent to other hosts, by the owner; one to the people in
+    /// Astation, its [`Self::astation_read`]. The answer is its status as it
+    /// is then, `n` 0 until its target's first receipt; `busy` for a decision
+    /// that can't hold now.
     fn item_request(
         &mut self,
         a: &Sender,
         id: &str,
-        cancel: bool,
+        kind: Option<Kind>,
+        decision: Option<(Decision, &str)>,
         cx: &mut Cx,
     ) -> Result<ResultBody, HostWorkError> {
+        use crate::runtime::collab::{self, To};
+        use crate::runtime::delegated::authority;
         use crate::runtime::store_busy::store_busy;
+        let asked = |of: Kind| kind.is_none_or(|kind| kind == of);
         let store = self.work.store.as_ref().ok_or("busy")?;
         if let Some(mut r) = store.work(id).map_err(store_busy("work"))? {
-            // Its sender with current authority (design I.4.5), or the owner.
             let caller = self
                 .delegated_caller(a, &r)
                 .map_err(|refused| refused.code())?;
-            if cancel {
-                let reason = match caller {
+            if !asked(r.state.kind) {
+                return Err("forbidden".into());
+            }
+            if let Some((decision, request_id)) = decision {
+                let by = match caller {
                     Caller::Sender => Reason::BySender,
                     Caller::Owner => Reason::ByOwner,
                 };
-                self.stop_task(&mut r, reason)
-                    .map_err(store_busy("cancel"))?;
-                self.carry_out_intents(cx).map_err(store_busy("cancel"))?;
+                let decided = self
+                    .decide_task(&mut r, decision, by, request_id)
+                    .map_err(store_busy("decision"))?;
+                if !matches!(decided, Decided::Taken(_)) {
+                    return Err("busy".into());
+                }
+                self.carry_out_intents(cx).map_err(store_busy("decision"))?;
                 let store = self.work.store.as_ref().ok_or("busy")?;
                 r = store
                     .work(id)
@@ -2463,31 +2574,71 @@ impl HostBridge {
             }
             return item(id, &r.state);
         }
-        let row = crate::runtime::collab::sent(&store.db, id).map_err(store_busy("sent"))?;
-        let owner = a.remote().zip(self.open_list()).is_some_and(|(a, list)| {
-            crate::runtime::delegated::authority::owner(&a.name(), a.key.as_bytes(), list)
-        });
-        let row = row.filter(|_| owner).ok_or("forbidden")?;
-        if cancel {
-            self.cancel_sent(&row).map_err(store_busy("cancel"))?;
-        }
-        let store = self.work.store.as_ref().ok_or("busy")?;
-        let state = crate::runtime::collab::sent(&store.db, id)
+        let holds = |check: fn(&str, &[u8], &atem_client::membership::Membership) -> bool| {
+            a.remote()
+                .zip(self.open_list())
+                .is_some_and(|(a, list)| check(&a.name(), a.key.as_bytes(), list))
+        };
+        let row = collab::sent(&store.db, id)
             .map_err(store_busy("sent"))?
-            .and_then(|row| row.state)
+            .filter(|row| asked(row.sent.kind))
             .ok_or("forbidden")?;
-        item(id, &state)
+        if row.sent.to == To::Astation && decision.is_none() {
+            return match holds(authority::manager) {
+                true => self.astation_read(id),
+                false => Err("forbidden".into()),
+            };
+        }
+        if !holds(authority::owner) {
+            return Err("forbidden".into());
+        }
+        if let Some((decision, request_id)) = decision
+            && !self
+                .decide_sent(&row, decision, &Reason::ByOwner, request_id)
+                .map_err(store_busy("decision"))?
+        {
+            return Err("busy".into());
+        }
+        let row = collab::sent(&store.db, id).map_err(store_busy("sent"))?;
+        item(id, row.as_ref().and_then(|r| r.state()).ok_or("forbidden")?)
+    }
+
+    /// A member device holding `manage` reads the message `id` to the people
+    /// in Astation (designs/messages-and-tasks.md §4.3): the first read makes
+    /// it Consumed, `n` 1. The answer of one that is carries its text, its
+    /// context and its sending session, while they are kept.
+    fn astation_read(&self, id: &str) -> Result<ResultBody, HostWorkError> {
+        use crate::runtime::collab;
+        use crate::runtime::store_busy::store_busy;
+        let store = self.work.store.as_ref().ok_or("busy")?;
+        let row = collab::astation_read(store, id, host_now().wall_ms)
+            .map_err(store_busy("sent"))?
+            .ok_or("forbidden")?;
+        let state = row.state().ok_or("forbidden")?;
+        let ResultBody::Item { item } = item(id, state)? else {
+            return Err("busy".into());
+        };
+        let content = items::Content {
+            from_session: row.sent.sender_session().map(str::to_owned),
+            text: row.sent.text.clone(),
+            context: row.sent.context.clone(),
+        };
+        let item = match state.status == Status::Consumed && content.valid() {
+            true => item.with_content(content).map_err(|_| "busy")?,
+            false => item,
+        };
+        Ok(ResultBody::Item { item })
     }
 }
 
-/// The answer of a request about the task `id` (designs/messages-and-tasks.md
+/// The answer of a request about the item `id` (designs/messages-and-tasks.md
 /// §7): its status as it stands.
 fn item(id: &str, state: &host_work::State) -> Result<ResultBody, HostWorkError> {
     let reason = state.reason.clone();
-    match Item::new(id, Kind::Task, state.status, reason, state.n, state.at) {
+    match Item::new(id, state.kind, state.status, reason, state.n, state.at) {
         Ok(item) => Ok(ResultBody::Item { item }),
         Err(part) => {
-            eprintln!("atem runtime: host work: task {id}: no answer can be made of it ({part})");
+            eprintln!("atem runtime: host work: item {id}: no answer can be made of it ({part})");
             Err("busy".into())
         }
     }
@@ -2530,19 +2681,20 @@ fn projects_scoped(a: &Sender) -> bool {
         .is_some_and(|scope| scope.projects.is_some())
 }
 
-/// Where `schedule_work` looks at a task among the active ones (a stable
+/// Where `schedule_work` looks at a row among the active ones (a stable
 /// sort; each group in rowid order): 0 in flight (its attempt is `live`, or
 /// its turn runs), 1 a waiting rollback task (`work_interrupt` with
-/// `rollback`: it runs next on its session, ahead of the tasks queued
-/// there; owner decision 2026-12-15, for Astation's agreement), 2 every
-/// other waiting task.
+/// `rollback`: ahead of all that waits on its session), 2 a message's agent, 3
+/// every other waiting task.
 fn dispatch_rank(r: &WorkRecord, live: bool) -> u8 {
     if live || r.state.in_turn() {
         0
     } else if r.rollback_of.is_some() {
         1
-    } else {
+    } else if r.state.kind == Kind::Message {
         2
+    } else {
+        3
     }
 }
 
@@ -2576,6 +2728,8 @@ mod local_tests {
         include!("delegated/admit_tests.rs");
         include!("delegated/results_tests.rs");
         include!("delegated/remote_stops_tests.rs");
+        include!("delegated/decisions_tests.rs");
+        include!("delegated/messages_tests.rs");
         include!("delegated/needs_update_tests.rs");
         // Results at the turn's end (designs/task-results.md §1), on the
         // helpers above.
@@ -3342,7 +3496,6 @@ provider = "claude"
                 task_id: sent.task_id.clone(),
                 workflow_id: sent.workflow_id.clone(),
                 origin,
-                expires_at: sent.expires_at,
             },
         )
         .unwrap();
@@ -3361,7 +3514,10 @@ provider = "claude"
                 },
                 &rig.sessions,
             )
-            .map(|row| row.result_id)
+            .map(|made| match made {
+                crate::runtime::collab::Replied::Reply(row) => row.result_id,
+                crate::runtime::collab::Replied::Message(id) => id,
+            })
             .map_err(|e| e.to_string())
     }
 
@@ -3373,7 +3529,7 @@ provider = "claude"
     fn grants_are_written_on_change_only_and_a_gone_sender_keeps_its_task() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let sender = start_session(&mut rig, root, &root.join("project")).await;
+            let sender = start_session(&mut rig, &root.join("project")).await;
             let mut origin = origin_of(&rig);
             origin.target.session_id = sender.to_string();
             origin.target.process_gen = rig.sessions[&sender].process_gen.clone();
@@ -3423,10 +3579,12 @@ provider = "claude"
         store
             .db
             .execute(
-                "INSERT INTO work(id,record,status,reason,n,at_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO work(id,record,kind,status,reason,n,at_ms)
+                VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 rusqlite::params![
                     record.task.task_id,
                     serde_json::to_string(record).unwrap(),
+                    record.state.kind.as_str(),
                     record.state.status.as_str(),
                     record.state.reason.as_ref().map(Reason::as_text),
                     record.state.n,
@@ -3623,7 +3781,7 @@ provider = "claude"
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             // The agent the task goes to.
-            let other = start_session(&mut rig, root, &root.join("project")).await;
+            let other = start_session(&mut rig, &root.join("project")).await;
             rig.until(|r| {
                 r.sessions[&other].chat_v1
                     && r.sessions[&other].chat.status().state == ChatState::Ready
@@ -3860,29 +4018,39 @@ provider = "claude"
     /// entry) is still publishing; its id.
     fn publishing(rig: &LocalRig, origin: Origin) -> String {
         use crate::runtime::collab_context::{ContextSpec, VaultRef};
-        let mut sent = addressed(rig, Some(origin));
+        let mut sent = addressed(Some(origin));
         sent.specs = vec![ContextSpec::Vault {
             reference: VaultRef::parse("v-context:1@1").unwrap(),
         }];
         let store = rig.bridge.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction().unwrap();
-        crate::runtime::collab::record(&tx, &sent, true).unwrap();
+        crate::runtime::collab::record(&tx, &sent, &[here(rig)], true).unwrap();
         tx.commit().unwrap();
         sent.task_id
     }
 
-    /// A task to `build` on this host, as `collab_send` makes it of `origin`.
-    fn addressed(rig: &LocalRig, origin: Option<Origin>) -> crate::runtime::collab::Sent {
-        let now = host_now().wall_ms;
-        crate::runtime::collab::Sent {
-            task_id: uuid::Uuid::new_v4().to_string(),
-            workflow_id: uuid::Uuid::new_v4().to_string(),
-            project_id: crate::session_protocol::membership::r9log::project_id(PROJECT),
+    /// This host, as an item goes to it.
+    fn here(rig: &LocalRig) -> atem_client::host_mail::HostRef {
+        atem_client::host_mail::HostRef {
             host_id: rig.bridge.work_host().atem_device_id,
             host_trust_gen: 1,
-            repo: None,
-            session: None,
+        }
+    }
+
+    /// A task to `build` on this host, as `collab_send` makes it of `origin`.
+    fn addressed(origin: Option<Origin>) -> crate::runtime::collab::Sent {
+        let now = host_now().wall_ms;
+        crate::runtime::collab::Sent {
+            kind: Kind::Task,
+            task_id: uuid::Uuid::new_v4().to_string(),
+            workflow_id: uuid::Uuid::new_v4().to_string(),
+            to: crate::runtime::collab::To::Agents {
+                project_id: crate::session_protocol::membership::r9log::project_id(PROJECT),
+                repo: None,
+                session: None,
+            },
             origin,
+            reply_to: None,
             created_at: now,
             expires_at: now + 60_000,
             text: "check".into(),
@@ -4048,6 +4216,7 @@ provider = "claude"
             reason: item.reason().cloned(),
             n: item.n(),
             at: item.at(),
+            kind: item.kind(),
         }
     }
 
@@ -4275,6 +4444,7 @@ provider = "claude"
 
     fn send_request(to: &str) -> crate::runtime::collab::SendRequest {
         crate::runtime::collab::SendRequest {
+            kind: Kind::Task,
             to: to.into(),
             text: "check".into(),
             memory: vec![],
@@ -4291,6 +4461,7 @@ provider = "claude"
         let sid = rig.sid.clone();
         rig.bridge
             .collab_send(Some(&sid), request, &rig.sessions)
+            .map(|(id, _)| id)
             .map_err(|e| e.to_string())
     }
 
@@ -4334,7 +4505,8 @@ provider = "claude"
     fn a_task_that_could_never_dispatch_is_refused_before_anything_is_counted() {
         local_test(async |root| {
             let rig = LocalRig::new(root).await;
-            let mut sent = addressed(&rig, Some(origin_of(&rig)));
+            let mut sent = addressed(Some(origin_of(&rig)));
+            let here = [here(&rig)];
             for (text, problem) in [
                 (
                     "x".repeat(40_000),
@@ -4346,14 +4518,14 @@ provider = "claude"
                 ),
             ] {
                 sent.context = vec![snapshot(&text)];
-                let error = rig.bridge.collab_accept(&sent, false).unwrap_err();
+                let error = rig.bridge.collab_accept(&sent, &here, false).unwrap_err();
                 assert_eq!(error.to_string(), problem);
                 assert_eq!(rows(&rig, "counters"), 0, "{problem}");
                 assert_eq!(rows(&rig, "outbox"), 0, "{problem}");
             }
             // The same task without the problem is accepted, and counts once.
             sent.context = vec![snapshot("fits")];
-            rig.bridge.collab_accept(&sent, false).unwrap();
+            rig.bridge.collab_accept(&sent, &here, false).unwrap();
             assert_eq!(counted(&rig, &format!("send:{}", sent.workflow_id)), 1);
             assert_eq!(counted(&rig, &format!("hour:{}", rig.sid)), 1);
             assert_eq!(rows(&rig, "outbox"), 1);
@@ -4557,24 +4729,33 @@ provider = "claude"
     fn sent_state(rig: &LocalRig, id: &str) -> String {
         let store = rig.bridge.work.store.as_ref().unwrap();
         let row = crate::runtime::collab::sent(&store.db, id).unwrap();
-        row.unwrap()
-            .state
-            .map_or("its task's".into(), |s| s.to_string())
+        let row = row.unwrap();
+        row.state().map_or("its task's".into(), ToString::to_string)
     }
 
     /// Another Claude session in `cwd`, added to the rig's sessions as the
     /// launcher would, its launch project not read yet.
-    async fn start_session(rig: &mut LocalRig, root: &Path, cwd: &Path) -> SessionId {
+    async fn start_session(rig: &mut LocalRig, cwd: &Path) -> SessionId {
+        start_agent(rig, cwd, &fake_agent(), "fake-added").await
+    }
+
+    /// The rig's Claude Code stand-in.
+    fn fake_agent() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/approvals/fake-agent.py")
+    }
+
+    /// [`start_session`] with `bin` as the agent, its `FAKE_DIR` `fake` under
+    /// the rig's root.
+    async fn start_agent(rig: &mut LocalRig, cwd: &Path, bin: &Path, fake: &str) -> SessionId {
+        let root = rig.root.clone();
         let launcher = Launcher::InProcess(InProcess {
             state: root.join("runtime"),
             socket_dir: root.join("ws"),
             chat_root: root.join("chat"),
         });
         let request = rig.request_in(cwd);
-        let fake = root.join("fake-added");
+        let fake = root.join(fake);
         std::fs::create_dir_all(&fake).unwrap();
-        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/approvals/fake-agent.py");
         let (handle, created) = launcher
             .spawn(
                 request.clone(),
@@ -4602,7 +4783,7 @@ provider = "claude"
     fn a_session_added_since_the_last_pass_has_its_repo_at_once() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let sid = start_session(&mut rig, root, &root.join("project")).await;
+            let sid = start_session(&mut rig, &root.join("project")).await;
             assert_eq!(rig.bridge.repos.key_of(sid.as_str()), None);
             rig.bridge.session_added(&sid);
             assert_eq!(rig.bridge.repos.key_of(sid.as_str()), Some("local:project"));
@@ -4641,7 +4822,7 @@ provider = "claude"
             // A second session, so a send has an agent to reach: one before
             // it belongs to the project, one after.
             let cwd = root.join("project");
-            let other = start_session(&mut rig, root, &cwd).await;
+            let other = start_session(&mut rig, &cwd).await;
             send(&mut rig, send_request("build/host")).unwrap();
             idle(&mut rig, 300).await;
             rig.joins(&other).await;
@@ -4658,7 +4839,7 @@ provider = "claude"
             let sid = rig.sid.clone();
             for caller in [Some(&sid), None] {
                 let shown = rig.bridge.collab_status(caller, &item[..8]).unwrap();
-                assert_eq!(shown.task_id, item);
+                assert_eq!(shown.id, item);
             }
             idle(&mut rig, 300).await;
             rig.bridge.work.store.as_mut().unwrap().db.trace(None);
@@ -4809,7 +4990,6 @@ provider = "claude"
                     task_id: record.task.task_id,
                     workflow_id: record.task.workflow_id,
                     origin: origin.clone(),
-                    expires_at: record.task.expires_at,
                 },
             )
             .unwrap();
@@ -4955,8 +5135,8 @@ provider = "claude"
             let session = sessions[i % sessions.len()];
             for (sql, state) in [
                 (
-                    "INSERT INTO work(id,record,status,n,at_ms)
-                    VALUES(?1,json_object('agent',json_object('session_id',?3)),?2,1,0)",
+                    "INSERT INTO work(id,record,kind,status,n,at_ms)
+                    VALUES(?1,json_object('agent',json_object('session_id',?3)),'task',?2,1,0)",
                     finished,
                 ),
                 (
@@ -4969,8 +5149,12 @@ provider = "claude"
                     replied,
                 ),
                 (
-                    "INSERT INTO outbox(id,record,status,n,at_ms,publishing,created_ms)
-                    VALUES(?1,'{}',?2,1,0,0,0)",
+                    "INSERT INTO outbox(id,record,publishing,created_ms) VALUES(?1,?2,0,0)",
+                    "{}",
+                ),
+                (
+                    "INSERT INTO outbox_hosts(id,host,host_gen,kind,status,n,at_ms)
+                    VALUES(?1,'host-b',1,'task',?2,1,0)",
                     finished,
                 ),
                 ("INSERT INTO launches(id,record) VALUES(?1,?2)", "{}"),
@@ -4990,11 +5174,11 @@ provider = "claude"
 
     /// The task `id` as one sent from here, by the rig's session.
     fn sent_from_here(rig: &LocalRig, id: &str) {
-        let mut sent = addressed(rig, Some(origin_of(rig)));
+        let mut sent = addressed(Some(origin_of(rig)));
         sent.task_id = id.into();
         let store = rig.bridge.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction().unwrap();
-        crate::runtime::collab::record(&tx, &sent, false).unwrap();
+        crate::runtime::collab::record(&tx, &sent, &[here(rig)], false).unwrap();
         crate::runtime::collab::accepted(&tx, &sent, true).unwrap();
         tx.commit().unwrap();
     }
@@ -5056,6 +5240,18 @@ provider = "claude"
             .unwrap()
     }
 
+    /// `atem message cancel id`, from the session `caller` or the owner's
+    /// terminal.
+    fn collab_cancel(
+        rig: &mut LocalRig,
+        caller: Option<&SessionId>,
+        id: &str,
+    ) -> Result<crate::runtime::collab::ItemView, String> {
+        rig.bridge
+            .collab_decide(caller, id, Decision::Cancel)
+            .map_err(|e| e.to_string())
+    }
+
     fn grant_state(rig: &LocalRig, id: &str) -> String {
         rig.bridge
             .work
@@ -5080,7 +5276,7 @@ provider = "claude"
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let id = queued_with_grant(&rig);
-            rig.bridge.collab_cancel(None, &id).unwrap();
+            collab_cancel(&mut rig, None, &id).unwrap();
             let task = stored_record(&rig, &id);
             // The terminal didn't send it.
             assert_eq!(task.state.to_string(), "cancelled (by owner)");
@@ -5088,7 +5284,7 @@ provider = "claude"
 
             let id = queued_with_grant(&rig);
             rig.bridge.work.error = true;
-            let refused = rig.bridge.collab_cancel(None, &id).unwrap_err().to_string();
+            let refused = collab_cancel(&mut rig, None, &id).unwrap_err();
             assert!(
                 refused.contains("agent hosting records are unavailable"),
                 "{refused}"
@@ -5108,7 +5304,7 @@ provider = "claude"
                     BEGIN SELECT RAISE(FAIL,'injected write failure'); END;",
                 )
                 .unwrap();
-            assert!(rig.bridge.collab_cancel(None, &id).is_err());
+            assert!(collab_cancel(&mut rig, None, &id).is_err());
             assert!(rig.bridge.work.error, "hosting stopped");
             assert_eq!(grant_state(&rig, &id), "open", "nothing half-written");
         });
@@ -5140,7 +5336,7 @@ provider = "claude"
             assert!(!rig.bridge.work.error, "hosting goes on");
             for id in [&waiting, &queued] {
                 let state = rig.bridge.work.store.as_ref().unwrap().db.query_row(
-                    "SELECT status,reason,n,at_ms FROM work WHERE id=?1",
+                    "SELECT kind,status,reason,n,at_ms FROM work WHERE id=?1",
                     [id],
                     |r| host_work::State::read(r, 0),
                 );

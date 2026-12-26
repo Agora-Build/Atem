@@ -256,13 +256,17 @@ fn the_store_owes_a_hint_from_committed_rows_only() {
                 .into_iter()
                 .map(|f| {
                     assert_eq!(f.device_id, "dev-phone");
-                    assert_eq!(store.task_hint_id(&f.task_id).unwrap(), Some(f.hint_id));
+                    let crate::session_protocol::r9::push::Told::Task(plain) = f.told else {
+                        panic!("a task's");
+                    };
+                    let hint_id = store.task_hint_id(&plain.task_id).unwrap();
+                    assert_eq!(hint_id, Some(f.hint_id));
                     let state = host_work::State {
-                        status: f.status,
-                        reason: f.reason,
+                        status: plain.status,
+                        reason: plain.reason,
                         ..Default::default()
                     };
-                    (f.task_id, state.to_string())
+                    (plain.task_id, state.to_string())
                 })
                 .collect()
         };

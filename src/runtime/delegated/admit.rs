@@ -24,11 +24,13 @@
 //!   row of the receipt sent last. A newer one supersedes it while the
 //!   Station hasn't stored it (the engine settles it: never put again):
 //!   each is its own object with its own id.
+use super::decisions::Decision;
 use super::outbox;
 use crate::runtime::host_work::{Store, WorkRecord};
 use anyhow::Result;
 use atem_client::host_mail::{EnvelopePlain, MailBody};
 use atem_client::session::host_work::{WorkTask, digest};
+use atem_client::session::items::Kind;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
@@ -47,37 +49,50 @@ pub(crate) const TABLES: &str = "
         task_id TEXT PRIMARY KEY, outbox_n INTEGER NOT NULL) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS mailbox_refused_report ON mailbox_refused(n) WHERE report=1;";
 
-/// What an inbox row holds of an opened envelope: the task its item is, or
-/// the id of the item it cancels.
+/// What an inbox row holds of an opened envelope: its item, or its sender's
+/// decision about the item `id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mail {
     Request {
+        kind: Kind,
+        /// What it asks: a message's id and text are its `task_id` and
+        /// `prompt`.
         task: Box<WorkTask>,
         from_session: Option<String>,
+        /// The message it answers.
+        reply_to: Option<String>,
     },
-    Cancel {
+    Decision {
+        decision: Decision,
         id: String,
     },
 }
 
 impl Mail {
-    /// What `plain`, opened under `body`, asks; none when it names no task.
+    /// What `plain`, opened under `body`, asks; none when it names no item.
     pub fn of(plain: EnvelopePlain, body: &MailBody) -> Option<Mail> {
-        Some(match plain {
-            EnvelopePlain::Request(request) => Mail::Request {
-                task: Box::new(request.task(body)?),
-                from_session: request.from_session,
-            },
-            EnvelopePlain::Cancel { id } => Mail::Cancel { id },
-        })
+        let (decision, id) = match plain {
+            EnvelopePlain::Request(request) => {
+                return Some(Mail::Request {
+                    kind: body.item.as_ref()?.kind,
+                    task: Box::new(request.task(body)?),
+                    from_session: request.from_session,
+                    reply_to: request.reply_to,
+                });
+            }
+            EnvelopePlain::Cancel { id } => (Decision::Cancel, id),
+            EnvelopePlain::Resume { id } => (Decision::Resume, id),
+            EnvelopePlain::Done { id } => (Decision::Done, id),
+        };
+        Some(Mail::Decision { decision, id })
     }
 
     /// Its row's `kind`.
     pub fn kind(&self) -> &'static str {
         match self {
             Mail::Request { .. } => "request",
-            Mail::Cancel { .. } => "cancel",
+            Mail::Decision { decision, .. } => decision.as_str(),
         }
     }
 }
@@ -97,8 +112,9 @@ pub struct InboxRow {
     /// Its object's expiry and `signed_at_head.seq`.
     pub expires_at: u64,
     pub signed_seq: u64,
-    /// Held (ruling R47): a stop waiting for room among its sender's early
-    /// stops.
+    /// Held (ruling R47): one that couldn't be decided yet (a stop waits for
+    /// room among its sender's early stops; a request, a Resume or a Done,
+    /// for what [`Decided::NotYet`](super::decisions::Decided) says).
     pub held: bool,
 }
 
@@ -150,8 +166,8 @@ pub fn refuse_unreadable(tx: &Transaction, row: &InboxRow, now_ms: u64) -> Resul
     Ok(())
 }
 
-/// Inbox row `n` held (ruling R47): a stop waiting for room, holding its
-/// own sender's task starts only, as every inbox row does.
+/// Inbox row `n` held (ruling R47): it waits. A stop holds its own sender's
+/// task starts, as every row not looked at yet does; anything else, none.
 pub fn hold_row(tx: &Transaction, n: i64) -> Result<()> {
     tx.execute("UPDATE mailbox_inbox SET held=1 WHERE n=?1", [n])?;
     Ok(())
@@ -213,10 +229,11 @@ pub fn stops(db: &Connection) -> Result<Vec<(String, String)>> {
 
 impl Store {
     /// `record`'s status was just written (its row made, or its status or
-    /// reason changed): a host sender's task owes it a receipt, in the
-    /// caller's transaction.
+    /// reason changed): a host sender's item owes it a receipt, in the
+    /// caller's transaction. None for one agent of a message: the message's
+    /// receipt tells of them all.
     pub(crate) fn owe_receipt(&self, record: &WorkRecord) -> Result<()> {
-        if record.delegated.host_admitted().is_some() {
+        if record.delegated.host_admitted().is_some() && record.message.is_none() {
             self.db.execute(
                 "INSERT OR IGNORE INTO receipts_owed(task_id) VALUES(?1)",
                 [&record.task.task_id],
@@ -262,8 +279,8 @@ pub fn sent(tx: &Transaction, task_id: &str, n: i64) -> Result<()> {
     clear(tx, task_id)
 }
 
-/// `sender_host` puts its item `item_id`, or a cancel of it, again: it may
-/// not have the item's receipt (ruling R45), which is owed again, but only
+/// `sender_host` puts its item `item_id`, or a decision about it, again: it
+/// may not have the item's receipt (ruling R45), which is owed again, but only
 /// once the latest was stored (review L7): one still waiting to be stored is
 /// put again anyway, the same object, never superseded by a copy of itself
 /// (whose first might be stored already, its answer lost). Nothing for an

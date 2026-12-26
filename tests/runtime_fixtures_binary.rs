@@ -1032,12 +1032,12 @@ impl<'a> Host<'a> {
             .iter()
             .chain(r9::R9_FEATURES)
             .copied()
-            .chain([atem_client::session::host_senders_status::FEATURE])
             // Host work's: every pinned host hosts.
             .chain([
                 hw::LAUNCH_FEATURE,
                 hw::WORK_FEATURE,
                 hw::REPLY_FEATURE,
+                atem_client::session::items::MESSAGES_FEATURE,
                 atem_client::session::attachments::FEATURE,
                 atem_client::session::workspace::WORKSPACES_FEATURE,
                 hw::AGENT_OPTIONS_FEATURE,

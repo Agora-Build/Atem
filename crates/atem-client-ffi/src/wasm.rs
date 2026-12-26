@@ -2112,7 +2112,7 @@ pub fn host_work_rollback_refused(detail: String) -> bool {
 }
 
 /// The contract texts of a `work_interrupt` refused for its `rollback`
-/// part: `{prefix, rollbackOfARollback, alreadyRolledBack, hostingPaused}`.
+/// part: `{prefix, rollbackOfARollback, alreadyRolledBack}`.
 #[wasm_bindgen(js_name = hostWorkRollbackRefusalTexts)]
 pub fn host_work_rollback_refusal_texts() -> JsResult<JsValue> {
     to_js(&crate::host_work::host_work_rollback_refusal_texts())
@@ -2175,27 +2175,27 @@ pub fn item_replaces(n: f64, held_n: f64) -> JsResult<bool> {
     ))
 }
 
-/// Checks a whole `work_resume`, `work_done`, `work_cancel`, `work_query`,
-/// `message_query`, `work_interrupt` or `activity_list` request by the
-/// shared core's reader: throws `malformed`, its `detail` why, for one the
-/// reader refuses.
+/// Checks a whole `work_resume`, `work_done`, `message_publish`,
+/// `work_cancel`, `work_query`, `message_query`, `work_interrupt` or
+/// `activity_list` request by the shared core's reader: throws `malformed`,
+/// its `detail` why, for one the reader refuses.
 #[wasm_bindgen(js_name = itemRequestCheck)]
 pub fn item_request_check(message_json: String) -> JsResult<()> {
     err(crate::items::item_request_check(message_json))
 }
 
 /// Whether a host listing `features` is sent that request, one of the
-/// seven: false when the reader refuses it, else whether its feature is
+/// eight: false when the reader refuses it, else whether its feature is
 /// listed: `host.work` for `work_resume`, `work_done`, `work_cancel`,
-/// `work_query` and `work_interrupt`, `host.messages` for `message_query`,
-/// `host.activity` for `activity_list`; a `work_interrupt` with `rollback`
+/// `work_query` and `work_interrupt`, `host.messages` for `message_publish`
+/// and `message_query`, `host.activity` for `activity_list`; a `work_interrupt` with `rollback`
 /// needs `host.interrupt_rollback` too.
 #[wasm_bindgen(js_name = itemRequestAvailable)]
 pub fn item_request_available(message_json: String, features: Vec<String>) -> bool {
     crate::items::item_request_available(message_json, features)
 }
 
-/// The answer to one of the seven requests, from a `Family` event's
+/// The answer to one of the eight requests, from a `Family` event's
 /// message: `{id, re, result}`, `result` `{type: "item", item}` (every
 /// request but `activity_list`: the status of the item it named, a
 /// `message_query`'s with the message's content when the host sends it) or
@@ -2205,7 +2205,7 @@ pub fn item_result_read(message_json: String) -> JsResult<JsValue> {
     ok(crate::items::item_result_read(message_json))
 }
 
-/// Whether a `host_work_result` message reads and answers one of the seven
+/// Whether a `host_work_result` message reads and answers one of the eight
 /// requests (both whole messages): the connection's reader and request
 /// correlation, not its channel binding.
 #[wasm_bindgen(js_name = itemResultAnswers)]
@@ -4736,10 +4736,6 @@ impl ClientConnection {
     #[wasm_bindgen(js_name = revokeGrant)]
     pub fn revoke_grant(&self, grant_id: String, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.revoke_grant(grant_id, ms(now_ms)?))
-    }
-    #[wasm_bindgen(js_name = hostSendersStatus)]
-    pub fn host_senders_status(&self, now_ms: f64) -> JsResult<JsValue> {
-        ok(self.0.host_senders_status(ms(now_ms)?))
     }
     #[wasm_bindgen(js_name = sendHostEncKeyNew)]
     pub fn send_host_enc_key_new(&self, request_id: String, now_ms: f64) -> JsResult<JsValue> {

@@ -72,6 +72,64 @@
         "sender": "host:host-a",
         "verdict": "open"
       },
+      "label": "resume_opens",
+      "note": "checks 1 to 6 pass",
+      "now": 1793620801000,
+      "object": "resume",
+      "receiver": {
+        "generated": [
+          "host-b-enc-1",
+          "host-b-enc-2"
+        ],
+        "host_id": "host-b",
+        "host_trust_gen": 1,
+        "keys": [
+          "host-b-enc-1"
+        ]
+      }
+    },
+    {
+      "call": "open_envelope",
+      "chain": [
+        "M7_add_host_b",
+        "M8_enc_a",
+        "M9_enc_b",
+        "M10_add_host_evil",
+        "M11_project"
+      ],
+      "expect": {
+        "sender": "host:host-a",
+        "verdict": "open"
+      },
+      "label": "done_opens",
+      "note": "checks 1 to 6 pass",
+      "now": 1793620801000,
+      "object": "done",
+      "receiver": {
+        "generated": [
+          "host-b-enc-1",
+          "host-b-enc-2"
+        ],
+        "host_id": "host-b",
+        "host_trust_gen": 1,
+        "keys": [
+          "host-b-enc-1"
+        ]
+      }
+    },
+    {
+      "call": "open_envelope",
+      "chain": [
+        "M7_add_host_b",
+        "M8_enc_a",
+        "M9_enc_b",
+        "M10_add_host_evil",
+        "M11_project"
+      ],
+      "expect": {
+        "sender": "host:host-a",
+        "verdict": "open"
+      },
       "label": "request_to_a_session_opens",
       "note": "checks 1 to 6 pass",
       "now": 1793620801000,
@@ -127,11 +185,16 @@
         "M11_project"
       ],
       "expect": {
-        "sender": "host:host-a",
-        "verdict": "open"
+        "object_id": "95c590e0-7d72-41c0-9a26-ab61f550bf6d",
+        "reason": "invalid_item",
+        "sender": {
+          "host_id": "host-a",
+          "host_trust_gen": 1
+        },
+        "verdict": "refused_authenticated"
       },
-      "label": "request_max_opens",
-      "note": "checks 1 to 6 pass",
+      "label": "request_max_reads",
+      "note": "the plaintext at its bound reads, but no prompt holds the item",
       "now": 1793620801000,
       "object": "request_max",
       "receiver": {
@@ -3616,6 +3679,100 @@
       },
       "signed_with": "host-a",
       "signing_input_hex": "000000106174656d2d656e76656c6f70652d7631000002687b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2235373038656362342d633139302d346262322d623938642d633337353265383539666664222c226b696e64223a227461736b222c2270726f6a6563745f6964223a2235643261376331342d396533622d346636382d613163302d366238653464326637613933222c22726563697069656e74223a7b22656e635f6b6964223a2235313131616161323537383930396538222c22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2230326635653563363765616332383834613865616465343166376432386166313835336335316130643466633339613262326462626232613264313838363532222c2273656e646572223a7b22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d656e76656c6f7065222c2276223a317d"
+    },
+    {
+      "built": true,
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"7fa9fe2d-669c-44e0-9cc2-131d390978ed\",\"kind\":\"task\",\"project_id\":\"5d2a7c14-9e3b-4f68-a1c0-6b8e4d2f7a93\",\"recipient\":{\"enc_kid\":\"5111aaa2578909e8\",\"host_id\":\"host-b\",\"host_trust_gen\":1},\"sealed_hash\":\"0549097217cc7c3ac8c76215514466a8a6426b26f805fe71e88c8908bb7fb224\",\"sender\":{\"host_id\":\"host-a\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-envelope\",\"v\":1}",
+      "kind": "envelope",
+      "label": "resume",
+      "note": "a person's decision to resume the request's task, Paused with its turn over: a fresh id of its own, as a cancel",
+      "object": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793620800000,
+          "expires_at": 1793624400000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "id": "7fa9fe2d-669c-44e0-9cc2-131d390978ed",
+          "kind": "task",
+          "project_id": "5d2a7c14-9e3b-4f68-a1c0-6b8e4d2f7a93",
+          "recipient": {
+            "enc_kid": "5111aaa2578909e8",
+            "host_id": "host-b",
+            "host_trust_gen": 1
+          },
+          "sealed_hash": "0549097217cc7c3ac8c76215514466a8a6426b26f805fe71e88c8908bb7fb224",
+          "sender": {
+            "host_id": "host-a",
+            "host_trust_gen": 1
+          },
+          "signed_at_head": {
+            "hash": "b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a",
+            "seq": 11
+          },
+          "type": "atem-envelope",
+          "v": 1
+        },
+        "ct": "u0vIrpp2Tyncv26CFM4YSEJ8oxQ912vkxSm8Ptd8de1mE5b7TPP89-CcAAKfCa1p1vcN-4XxCtkvUUIfMShNpHmq9kGr36xxGeFKmKg",
+        "enc": "xmcSmJ2neUCAtwdgGGGwCaOPwMW3wT6Q1fRJoQYALjg",
+        "sig": "-vzCfDGnO4CoeATaceKDuPjyo3H9hInzUtNVZDmdeZ6iq-4ULU1afBOXSJkD3RIH5J-38WuDxRASq7kGr-qsDw"
+      },
+      "sealed": {
+        "ikmE_hex": "6db0a3f8c1f940c260a2a8025dc535a73500d2c608ab01856e3d5fa260946663",
+        "ikm_label": "host-envelope resume",
+        "info_hex": "000000156174656d2d656e76656c6f70652d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6100000008000000000000000100000006686f73742d6200000008000000000000000100000010353131316161613235373839303965380000002437666139666532642d363639632d343465302d396363322d31333164333930393738656400000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"resume\"}",
+        "sealed_hash": "0549097217cc7c3ac8c76215514466a8a6426b26f805fe71e88c8908bb7fb224",
+        "to": "host-b-enc-1"
+      },
+      "signed_with": "host-a",
+      "signing_input_hex": "000000106174656d2d656e76656c6f70652d7631000002687b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2237666139666532642d363639632d343465302d396363322d313331643339303937386564222c226b696e64223a227461736b222c2270726f6a6563745f6964223a2235643261376331342d396533622d346636382d613163302d366238653464326637613933222c22726563697069656e74223a7b22656e635f6b6964223a2235313131616161323537383930396538222c22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2230353439303937323137636337633361633863373632313535313434363661386136343236623236663830356665373165383863383930386262376662323234222c2273656e646572223a7b22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d656e76656c6f7065222c2276223a317d"
+    },
+    {
+      "built": true,
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"e10b1f2c-f0e6-4888-95d2-7945d798a8a1\",\"kind\":\"task\",\"project_id\":\"5d2a7c14-9e3b-4f68-a1c0-6b8e4d2f7a93\",\"recipient\":{\"enc_kid\":\"5111aaa2578909e8\",\"host_id\":\"host-b\",\"host_trust_gen\":1},\"sealed_hash\":\"64b3f0e191be12857c1d315dd93a25eeaef5354cf4c5a4a49f4d85e375283ac2\",\"sender\":{\"host_id\":\"host-a\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-envelope\",\"v\":1}",
+      "kind": "envelope",
+      "label": "done",
+      "note": "a person's decision that the request's task is done as it stands: a fresh id of its own, as a cancel",
+      "object": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793620800000,
+          "expires_at": 1793624400000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "id": "e10b1f2c-f0e6-4888-95d2-7945d798a8a1",
+          "kind": "task",
+          "project_id": "5d2a7c14-9e3b-4f68-a1c0-6b8e4d2f7a93",
+          "recipient": {
+            "enc_kid": "5111aaa2578909e8",
+            "host_id": "host-b",
+            "host_trust_gen": 1
+          },
+          "sealed_hash": "64b3f0e191be12857c1d315dd93a25eeaef5354cf4c5a4a49f4d85e375283ac2",
+          "sender": {
+            "host_id": "host-a",
+            "host_trust_gen": 1
+          },
+          "signed_at_head": {
+            "hash": "b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a",
+            "seq": 11
+          },
+          "type": "atem-envelope",
+          "v": 1
+        },
+        "ct": "FnTttaQxkczBZcg_A-xdPjCbBzVBH5oVyT0G9HtxiJ4HRg7pCoPKnhNcBoNr9rKOPPXBEpgkhpa_bWinnkwTsuxxiydGb-a5K0K3",
+        "enc": "xHXF4qWGsJQjuPINf-ahHxR_gAKExAqbAwHD108SqlI",
+        "sig": "bux5VGa_DrLVo9PBaKoVRRmurXQK-OUVi5Dijf2ikExuomUc6NUxoT29bya8DwcUda6tIRdqeQZJmVXj4YyNDA"
+      },
+      "sealed": {
+        "ikmE_hex": "a2dfd99e150da07624239536fca60dfb2016dac898ccac14505234dcccda7127",
+        "ikm_label": "host-envelope done",
+        "info_hex": "000000156174656d2d656e76656c6f70652d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6100000008000000000000000100000006686f73742d6200000008000000000000000100000010353131316161613235373839303965380000002465313062316632632d663065362d343838382d393564322d37393435643739386138613100000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"done\"}",
+        "sealed_hash": "64b3f0e191be12857c1d315dd93a25eeaef5354cf4c5a4a49f4d85e375283ac2",
+        "to": "host-b-enc-1"
+      },
+      "signed_with": "host-a",
+      "signing_input_hex": "000000106174656d2d656e76656c6f70652d7631000002687b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2265313062316632632d663065362d343838382d393564322d373934356437393861386131222c226b696e64223a227461736b222c2270726f6a6563745f6964223a2235643261376331342d396533622d346636382d613163302d366238653464326637613933222c22726563697069656e74223a7b22656e635f6b6964223a2235313131616161323537383930396538222c22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2236346233663065313931626531323835376331643331356464393361323565656165663533353463663463356134613439663464383565333735323833616332222c2273656e646572223a7b22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d656e76656c6f7065222c2276223a317d"
     },
     {
       "built": true,

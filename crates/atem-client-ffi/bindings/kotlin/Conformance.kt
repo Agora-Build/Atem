@@ -3209,7 +3209,7 @@ fun main(args: Array<String>) {
         val tag = framing["tag"].s()
         val bits = tagBitsOf(tag)
         val prompts = framing["prompts"].arr()
-        eq(prompts.size, 9)
+        eq(prompts.size, 12)
         for (p in prompts) {
             val name = p["name"].s()
             val rendered = framingRenderForVectors(Json.write(p["input"]), bits)
@@ -3554,7 +3554,7 @@ fun main(args: Array<String>) {
     // prefix.
     check("host work: rollback refusals") {
         val refusals = requests["rollback_refusals"].arr()
-        eq(refusals.size, 10)
+        eq(refusals.size, 9)
         for (c in refusals) {
             eq(hostWorkRollbackRefused(c["detail"].s()), c["rollback_refused"] as Boolean, c["name"].s())
         }
@@ -3562,7 +3562,6 @@ fun main(args: Array<String>) {
         fun detail(name: String) = refusals.first { it["name"] == name }["detail"].s()
         eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback")
         eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back")
-        eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused")
     }
 
     // ----------------------------------------------------------------- items
@@ -3570,9 +3569,9 @@ fun main(args: Array<String>) {
     // designs/protocol/fixtures/host-work/items-v1.json: a message or a
     // task, its eight statuses and their reasons, an item's status and an
     // activity entry as an app reads them, addresses, a channel request's
-    // target, and the seven requests (work_resume, work_done, work_cancel,
-    // work_query, message_query, work_interrupt and activity_list) with their
-    // results and activity_changed. No host serves them yet. A refused value
+    // target, and the eight requests (work_resume, work_done, work_cancel,
+    // work_query, message_publish, message_query, work_interrupt and
+    // activity_list) with their results and activity_changed. A refused value
     // is `malformed` with the core's reason (the vectors' `why`) as its
     // detail.
     val items = loadWork("items-v1")
@@ -3759,10 +3758,10 @@ fun main(args: Array<String>) {
     // `host.interrupt_rollback` beside its feature, and a gate names it
     // with `rollback: true`.
     fun asksRollback(c: Any?) = c["message"]["data"].obj().containsKey("rollback")
-    check("items: the seven requests, their results and activity_changed (§4.2, §9, §12)") {
+    check("items: the eight requests, their results and activity_changed (§4.2, §9, §12)") {
         fun session(data: Any?) = Json.write(mapOf("type" to "session", "data" to data))
         val asked = items["requests"].arr()
-        eq(asked.size, 11)
+        eq(asked.size, 13)
         for (c in asked) {
             val message = Json.write(c["message"])
             itemRequestCheck(message)
@@ -3771,14 +3770,14 @@ fun main(args: Array<String>) {
             eq(itemRequestAvailable(message, listOf()), false, "${c["name"]}: no feature")
         }
         val askedRefused = items["requests_refused"].arr()
-        eq(askedRefused.size, 34)
+        eq(askedRefused.size, 47)
         for (c in askedRefused) {
             val message = Json.write(c["message"])
             refusedFor(c["why"].s(), c["name"].s()) { itemRequestCheck(message) }
             eq(itemRequestAvailable(message, listOf("host.work", "host.activity")), false, c["name"].s())
         }
         val gates = items["gates"].arr()
-        eq(gates.size, 18)
+        eq(gates.size, 20)
         for (g in gates) {
             val rollback = g.obj()["rollback"] == true
             val request = asked.first { it["message"]["data"]["op"] == g["request"] && asksRollback(it) == rollback }
@@ -3814,7 +3813,7 @@ fun main(args: Array<String>) {
         eq(resultsRefused.size, 19)
         for (c in resultsRefused) refusedFor(c["why"].s(), c["name"].s()) { itemResultRead(session(c["result"])) }
         val answers = items["answers"].arr()
-        eq(answers.size, 44)
+        eq(answers.size, 48)
         for (c in answers) eq(itemResultAnswers(Json.write(c["request"]), session(c["result"])), c["answers"] as Boolean, c["name"].s())
         val changes = items["activity_changed"].arr()
         eq(changes.size, 3)

@@ -2,7 +2,9 @@
 //! R9.14): every task's prompt goes in under the session host's `host-work`
 //! principal, never on the sender's channel.
 //!
-//! In each scheduling pass, a task:
+//! In each scheduling pass, a task, and a message on each of its agents
+//! (`message_agents.rs`, `target.rs`: ahead of every queued task but a
+//! rollback task):
 //!
 //! - **with a live attempt** is settled from the session host's receipt of
 //!   it (`attempt_receipt`: only host-work's request for that task): still
@@ -180,12 +182,12 @@ impl HostBridge {
         if let Some(reason) = blocker {
             return self.give(r, reason);
         }
-        let paths = self
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .attachment_paths(&r.attachment_owner, &r.task.screenshots());
+        // A message's text is in its own record, not its agents'.
+        let store = self.work.store.as_ref().unwrap();
+        let Some(item) = store.content_of(r)? else {
+            return self.give(r, Reason::NotAccepted);
+        };
+        let paths = store.attachment_paths(&item.attachment_owner, &item.task.screenshots());
         let Ok(paths) = paths else {
             return self.give(r, Reason::WaitingForAttachments);
         };
@@ -203,12 +205,11 @@ impl HostBridge {
             return self.give(r, Reason::HostNotReady);
         }
         // A fresh tag for this attempt, drawn after its input is fixed.
-        let Some((prompt, tag)) = self.render_task_prompt(r, &paths)? else {
+        let Some((prompt, tag)) = self.render_task_prompt(&item, &paths)? else {
             return self.give(r, Reason::NotAccepted);
         };
         // One `BEGIN IMMEDIATE` transaction: the task still waits, and its
-        // attempt (no earlier one live, none started); committed before the
-        // submit.
+        // attempt (no earlier one live); committed before the submit.
         let attempt = {
             let store = self.work.store.as_ref().unwrap();
             let tx = store.immediate()?;
@@ -218,7 +219,7 @@ impl HostBridge {
             let made = store.new_attempt(&tx, &mut fresh);
             let attempt = match made {
                 Ok(attempt) => attempt,
-                // Refused (it started, one is live, it ended): nothing made.
+                // Refused (one is live, it no longer waits): nothing made.
                 Err(e) if e.is::<crate::runtime::delegated::attempts::AttemptRefused>() => {
                     *r = fresh;
                     return Ok(());
@@ -268,7 +269,7 @@ impl HostBridge {
         let effects = self.host.submit_host_work(&att, data, self.provenance(r));
         // Its user message carries the task's mark (designs/task-results.md
         // §3.2): only once admitted.
-        self.note_task_prompt(&attempt.attempt_id, r);
+        self.note_task_prompt(&attempt.attempt_id, &item);
         let refused = effects.iter().find_map(|e| match e {
             Effect::Send {
                 attachment,
@@ -283,18 +284,20 @@ impl HostBridge {
         match refused {
             // Refused before anything was recorded: never admitted (or its
             // id another submitter's). A request the session host can never
-            // take is Paused, `failed` (one that only hands the session
-            // something, which no command shows, Cancelled); any other is
-            // tried again with a fresh id.
+            // take is Paused, `failed` (a message, or one that only hands the
+            // session something, which no command shows, Cancelled); any other
+            // is tried again with a fresh id.
             Some(code)
                 if self
                     .host
-                    .attempt_receipt(&attempt.attempt_id, &r.task.task_id)
+                    .attempt_receipt(&attempt.attempt_id, r.item_id())
                     .is_none() =>
             {
                 let store = self.work.store.as_ref().unwrap();
                 let reason = match code {
-                    ErrorCode::InvalidRequest if store.delivers(&r.task.task_id)? => {
+                    ErrorCode::InvalidRequest
+                        if r.state.kind == Kind::Message || store.delivers(&r.task.task_id)? =>
+                    {
                         Reason::NotAccepted
                     }
                     ErrorCode::InvalidRequest => Reason::Failed,
@@ -322,7 +325,7 @@ impl HostBridge {
         now_d: Option<u64>,
         cx: &mut Cx,
     ) -> anyhow::Result<bool> {
-        let receipt = self.host.attempt_receipt(&a.attempt_id, &r.task.task_id);
+        let receipt = self.host.attempt_receipt(&a.attempt_id, r.item_id());
         if self.prompt_unanswered(&a.attempt_id) {
             return Ok(true);
         }
@@ -449,7 +452,7 @@ impl HostBridge {
     /// ([`wire_sender`]).
     pub(super) fn provenance(&self, r: &WorkRecord) -> Provenance {
         Provenance {
-            task_id: r.task.task_id.clone(),
+            task_id: r.item_id().to_owned(),
             sender: wire_sender(&r.principal, &self.host.context().atem_device_id),
         }
     }
@@ -549,14 +552,14 @@ impl HostBridge {
 /// host still has to read. (Each change of a reason is a receipt, itself such
 /// an object for its reader: two hosts with a waiting task of each other's
 /// would never stop.)
-fn before_the_host(reason: Reason, agent: Option<Reason>) -> Reason {
+pub(super) fn before_the_host(reason: Reason, agent: Option<Reason>) -> Reason {
     match reason {
         Reason::HostNotReady => agent.unwrap_or(reason),
         _ => reason,
     }
 }
 
-/// Whether `reason` ends a task: a Cancelled one's.
-fn ends(reason: &Reason) -> bool {
+/// Whether `reason` ends an item: a Cancelled one's.
+pub(super) fn ends(reason: &Reason) -> bool {
     reason.status() == Some(Status::Cancelled)
 }

@@ -415,7 +415,7 @@ fn a_task_to_another_host_runs_there_and_its_reply_comes_back() {
     let tid = task.as_str().unwrap().to_owned();
     support::delegated::in_turn(&pair.b, &task, "HS_HELLO");
     pair.a
-        .message_status(&id, &[format!("{tid}  working"), format!("  host {B}")]);
+        .message_status(&id, &[format!("  host {B}: working")]);
     let out = pair.b.agent(1, &["message", "reply", &tid, "HS_REPLY"]);
     assert_eq!(out["code"], 0, "{out}");
     let queued = pair.send(3, TO_B, "HS_WAITING");
@@ -456,7 +456,7 @@ fn a_task_to_another_host_runs_there_and_its_reply_comes_back() {
     pair.a.message_status(
         &id,
         &[
-            format!("{tid}  completed"),
+            format!("  host {B}: completed"),
             format!("  reply {result_id} (submitted): HS_REPLY"),
         ],
     );
@@ -493,7 +493,7 @@ fn a_task_on_another_host_completes_at_its_turns_end_and_its_answer_comes_back()
     pair.a.message_status(
         &id,
         &[
-            format!("{tid}  completed"),
+            format!("  host {B}: completed"),
             format!("  reply {result_id} (submitted): HS_LAST_TEXT"),
         ],
     );
@@ -517,7 +517,7 @@ fn a_queued_task_on_another_host_is_cancelled() {
     let t2 = pair.b.task_of(&second);
     let tid = t2.as_str().unwrap().to_owned();
     pair.a
-        .message_status(&second, &[format!("{tid}  delivered (agent working)")]);
+        .message_status(&second, &[format!("  host {B}: delivered (agent working)")]);
     let (out, err, ok) = pair.a.sandbox.atem(&["message", "cancel", &tid]);
     assert!(ok, "{out}{err}");
     assert_eq!(
@@ -526,7 +526,7 @@ fn a_queued_task_on_another_host_is_cancelled() {
     );
     support::delegated::wait_stored(&pair.b, &t2, "cancelled", "by sender");
     pair.a
-        .message_status(&second, &[format!("{tid}  cancelled (by sender)")]);
+        .message_status(&second, &[format!("  host {B}: cancelled (by sender)")]);
     support::delegated::complete_turn(&pair.b, &t1);
     // A later task of A's runs on that session: the cancelled one, ahead
     // of it in the queue, never did (review L7: an anchor, no fixed wait).
@@ -534,6 +534,59 @@ fn a_queued_task_on_another_host_is_cancelled() {
     let t3 = pair.b.task_of(&third);
     support::delegated::in_turn(&pair.b, &t3, "HS_THIRD");
     support::delegated::never_ran(&pair.b, &t2, "HS_SECOND");
+}
+
+/// A person on A decides a task whose turn a person on B stopped: the
+/// decision reaches B as an envelope of its own. A resume (`atem message
+/// resume`) runs it once more on B's agent, which gets its request again,
+/// and that turn's answer comes back; `atem message done` completes one as
+/// it stands (designs/messages-and-tasks.md §10).
+#[test]
+fn a_paused_task_on_another_host_is_resumed_or_completed_as_it_stands() {
+    let pair = Pair::start();
+    let pause = |task: &Value| {
+        std::fs::write(pair.b.fake_dir().join("interrupt"), "").unwrap();
+        support::delegated::wait_stored(&pair.b, task, "paused", "interrupted");
+    };
+    let id = pair.send(1, TO_B, "HS_STOPPED");
+    let task = pair.b.task_of(&id);
+    let tid = task.as_str().unwrap().to_owned();
+    support::delegated::in_turn(&pair.b, &task, "HS_STOPPED");
+    pause(&task);
+    pair.a
+        .message_status(&id, &[format!("  host {B}: paused (interrupted)")]);
+    let (out, err, ok) = pair.a.sandbox.atem(&["message", "resume", &tid]);
+    assert!(ok, "{out}{err}");
+    assert_eq!(
+        out,
+        format!("{tid}: resume asked; paused (interrupted) until it takes effect\n")
+    );
+    let line = format!("Resume task {tid}; its request follows as data");
+    support::delegated::in_turn(&pair.b, &task, &line);
+    let input = support::delegated::input(&pair.b);
+    assert_eq!(input.matches("HS_STOPPED").count(), 2, "{input}");
+    support::delegated::complete_turn_with(
+        &pair.b,
+        &task,
+        &json!([{"type": "text", "text": "HS_RESUMED"}]),
+    );
+    pair.a.within("the resumed turn's answer in A's agent", || {
+        support::delegated::input(&pair.a).contains("HS_RESUMED")
+    });
+    std::fs::write(pair.a.fake_dir().join("complete"), "").unwrap();
+
+    let id = pair.send(2, TO_B, "HS_LEFT");
+    let task = pair.b.task_of(&id);
+    let tid = task.as_str().unwrap().to_owned();
+    support::delegated::in_turn(&pair.b, &task, "HS_LEFT");
+    pause(&task);
+    pair.a
+        .message_status(&id, &[format!("  host {B}: paused (interrupted)")]);
+    let (out, err, ok) = pair.a.sandbox.atem(&["message", "done", &tid]);
+    assert!(ok, "{out}{err}");
+    support::delegated::wait_stored(&pair.b, &task, "completed", "");
+    pair.a
+        .message_status(&id, &[format!("  host {B}: completed")]);
 }
 
 /// A lost `mailbox_stored` on either side: A's envelope and B's receipt are
@@ -569,7 +622,7 @@ fn a_lost_stored_on_either_side_is_put_again_and_applied_once() {
     pair.b
         .within("B's receipt put again", || twice(&pair.b, &receipt));
     pair.a
-        .message_status(&id, &[format!("{id}  delivered (no agent running)")]);
+        .message_status(&id, &[format!("  host {B}: delivered (no agent running)")]);
     assert_eq!(
         pair.b.count("work", &format!("id='{id}'")),
         1,
@@ -629,9 +682,9 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
         pair.b.count("mailbox_dones", "1") == 0
     });
     let task = pair.b.task_of(&id);
-    let tid = task.as_str().unwrap().to_owned();
     support::delegated::in_turn(&pair.b, &task, "HS_ONCE");
-    pair.a.message_status(&id, &[format!("{tid}  working")]);
+    pair.a
+        .message_status(&id, &[format!("  host {B}: working")]);
     assert_eq!(pair.b.count("work", &format!("id='{id}'")), 1);
     let mut puts = pair.b.put_ids();
     let all = puts.len();
@@ -675,15 +728,53 @@ fn a_sender_whose_project_stops_messaging_is_refused_and_its_tasks_stopped() {
     });
     assert_eq!(pair.b.count("work", &format!("id='{third}'")), 0);
     pair.a
-        .message_status(&first, &[format!("{first}  working")]);
+        .message_status(&first, &[format!("  host {B}: working")]);
     pair.a.station().set_log(&pair.log);
     for id in [&first, &second, &third] {
         pair.a
-            .message_status(id, &[format!("{id}  cancelled (messaging off)")]);
+            .message_status(id, &[format!("  host {B}: cancelled (messaging off)")]);
     }
     support::delegated::never_ran(&pair.b, &t2, "HS_UNSTARTED");
     assert_eq!(support::delegated::escs(&pair.b), 1, "one Esc");
     pair.b.gone();
+}
+
+/// A message with no host part goes to the project's other hosts
+/// (designs/messages-and-tasks.md §3): B's agent takes it, which A's status
+/// shows, never A's own. Its reply comes back as B's message to the session
+/// that sent the first (§8).
+#[test]
+fn a_message_reaches_the_other_host_and_its_reply_comes_back() {
+    let pair = Pair::start();
+    let send = ["message", "send", "--to", PROJECT, "HS_NOTE"];
+    let out = pair.a.agent(1, &send);
+    assert_eq!(out["code"], 0, "{out}");
+    let id = out["stdout"].as_str().unwrap().trim();
+    let input = support::delegated::input;
+    pair.b.within("A's message in B's agent", || {
+        input(&pair.b).contains("HS_NOTE")
+    });
+    assert!(input(&pair.b).contains(&format!("Atem message {id} / workflow ")));
+    pair.a.message_status(
+        id,
+        &[
+            format!("{id}  message sent"),
+            format!("  host {B}: consumed"),
+        ],
+    );
+    let reply = pair.b.agent(1, &["message", "reply", id, "HS_ANSWERED"]);
+    assert_eq!(reply["code"], 0, "{reply}");
+    pair.a.within("B's reply in A's agent", || {
+        input(&pair.a).contains("HS_ANSWERED")
+    });
+    assert!(!input(&pair.a).contains("HS_NOTE"), "its own message");
+    let list = pair.a.agent(2, &["message", "list"]);
+    let shown = list["stdout"].as_str().unwrap();
+    assert!(shown.contains("  message received\n"), "{list}");
+    assert!(shown.contains(&format!("\n  reply to {id}\n")), "{list}");
+    for host in [&pair.a, &pair.b] {
+        std::fs::write(host.fake_dir().join("complete"), "").unwrap();
+    }
 }
 
 /// The built-in limit of 8 items per workflow bounds a chain across

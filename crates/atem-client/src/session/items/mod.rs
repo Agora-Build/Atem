@@ -5,9 +5,10 @@
 //! status shape a channel request is answered with ([`Item`], §4.2) and the
 //! receipt between hosts ([`Receipt`], §7), an address ([`Address`], §3),
 //! a channel request's target ([`Target`], §4.2), and the requests
-//! `work_resume`, `work_done`, `work_cancel`, `work_query`, `message_query`,
-//! `work_interrupt` and `activity_list` with their answers and
-//! `activity_changed` ([`Request`], [`Response`], §4.2, §9, §12).
+//! `work_resume`, `work_done`, `message_publish` with its [`Message`],
+//! `work_cancel`, `work_query`, `message_query`, `work_interrupt` and
+//! `activity_list` with their answers and `activity_changed` ([`Request`],
+//! [`Response`], §4.2, §9, §12).
 //!
 //! Every reader is strict: exactly its members, no `null`, each value
 //! within its rule. A builder makes nothing a reader refuses.
@@ -15,13 +16,16 @@
 //! A host answers `work_enqueue` with an [`Item`] too
 //! ([`crate::session::host_work::ResultBody::Item`]).
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::canonical::{MAX_SAFE_INTEGER, Numbers, jcs, parse_strict};
+use crate::session::framing;
 use crate::session::host_work::{ContextSnapshot, ReplyState, ResultReply, result_id};
-use crate::session::wire::{is_session_id, is_uuid_v4};
+use crate::session::wire::{MAX_PROMPT_BYTES, is_session_id, is_uuid_v4};
 
 mod address;
+mod message;
 mod reason;
 mod requests;
 mod target;
@@ -30,6 +34,7 @@ pub use address::{
     Address, MAX_ADDRESS_BYTES, MAX_PROJECT_ADDRESS_BYTES, MAX_REPO_PART_BYTES, ProjectAddress,
     project_address_ok, repo_part_ok,
 };
+pub use message::Message;
 pub use reason::{MAX_REASON_BYTES, Reason};
 pub use requests::{
     ACTIVITY_FEATURE, Activity, ActivityChanged, Entry, EntryFrom, EntryTo, MAX_ACTIVITY_ENTRIES,
@@ -38,7 +43,8 @@ pub use requests::{
 pub use target::{Aim, Target};
 
 /// What an item is (§1): a task asks for a result, a message doesn't.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     Message,
     Task,
@@ -247,9 +253,9 @@ pub const MAX_MESSAGE_TEXT_BYTES: usize = 16 * 1024;
 /// The agents one message reaches on a host (§13).
 pub const MAX_AGENTS: usize = 32;
 
-/// What a message to `astation` also carries when a member device holding
-/// `manage` reads it (§4.3): its text, its context snapshots and the session
-/// that sent it (none from the owner's terminal).
+/// What a message holds: its text, its context snapshots and the session
+/// that sent it (none from the owner's terminal). A message to `astation` is
+/// answered with it when a member device holding `manage` reads it (§4.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Content {
     pub text: String,
@@ -258,19 +264,24 @@ pub struct Content {
 }
 
 impl Content {
-    /// A message's text (at most 16 KiB, no control character but a line
-    /// feed or a tab), 0 to 8 valid context snapshots, a session id; text
-    /// that isn't blank, or at least one snapshot (§1).
+    /// A message's text (at most 16 KiB), 0 to 8 valid context snapshots, a
+    /// session id; text that isn't blank, or at least one snapshot (§1); no
+    /// control character but a line feed or a tab in a text; and a prompt
+    /// within 32,768 bytes, as a task's is checked (§13,
+    /// [`framing::checked_len`]).
     pub fn valid(&self) -> bool {
-        self.text.len() <= MAX_MESSAGE_TEXT_BYTES
-            && (!self.text.trim().is_empty() || !self.context.is_empty())
-            && !self
-                .text
+        let clean = |text: &str| {
+            !text
                 .chars()
                 .any(|c| c.is_control() && c != '\n' && c != '\t')
+        };
+        self.text.len() <= MAX_MESSAGE_TEXT_BYTES
+            && (!self.text.trim().is_empty() || !self.context.is_empty())
+            && clean(&self.text)
             && self.context.len() <= 8
-            && self.context.iter().all(ContextSnapshot::valid)
+            && self.context.iter().all(|c| c.valid() && clean(&c.text))
             && self.from_session.as_deref().is_none_or(is_session_id)
+            && framing::checked_len(&self.text, None, &self.context) <= MAX_PROMPT_BYTES
     }
 }
 

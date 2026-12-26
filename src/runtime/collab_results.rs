@@ -27,7 +27,6 @@ pub struct ReturnGrant {
     pub task_id: String,
     pub workflow_id: String,
     pub origin: Origin,
-    pub expires_at: u64,
 }
 
 /// A new grant, due at once (`grant_dues`, `collab_result_pass`).
@@ -741,7 +740,7 @@ mod tests {
         store
             .db
             .execute(
-                "INSERT INTO work(id,record,status,n,at_ms) VALUES(?1,?2,'working',1,0)",
+                "INSERT INTO work(id,record,kind,status,n,at_ms) VALUES(?1,?2,'task','working',1,0)",
                 params![
                     row.task_id(),
                     serde_json::json!({ "principal": principal }).to_string()

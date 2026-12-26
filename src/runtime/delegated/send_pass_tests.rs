@@ -117,8 +117,8 @@ fn a_send_to_another_host_commits_its_sealed_envelope_before_any_put() {
         let committed: (String, Vec<u8>) = other
             .db
             .query_row(
-                "SELECT i.status, o.bytes FROM outbox i JOIN item_envelopes e ON e.task_id=i.id
-                JOIN mail_outbox o ON o.n=e.outbox_n WHERE i.id=?1 AND NOT e.cancel",
+                "SELECT i.status, o.bytes FROM outbox_hosts i JOIN item_envelopes e ON e.task_id=i.id
+                JOIN mail_outbox o ON o.n=e.outbox_n WHERE i.id=?1 AND e.decision IS NULL",
                 [&id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -162,7 +162,7 @@ fn an_addresss_repo_and_session_go_to_its_host() {
         );
         let id = sp_send(&mut rig, "build").unwrap();
         let item = rig.bridge.collab_status(None, &id).unwrap();
-        assert_eq!(item.host_id, "host-b");
+        assert_eq!(item.hosts[0].host_id.as_deref(), Some("host-b"));
         // What names no host or repo makes no item, with the choices (the
         // repos once the host read the project's document).
         rig.until(|r| **r.bridge.documents.held() != Default::default())

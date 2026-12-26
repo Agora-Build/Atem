@@ -427,52 +427,64 @@ set `hooks = false` under `[codex]` in `~/.config/atem/config.toml` — the next
 
 ### Agents asking agents
 
-An agent Atem launched can send a task to another agent, on another host of
-the account or on its own, and gets the answer back in its session. The two
-hosts must be in one project whose messaging is on (a manager sets that in
-Astation); nothing is configured on a host. The address is
+An agent Atem launched can send a message to other agents, on other hosts of
+the account or on its own, or a task to one agent, whose answer comes back in
+its session. The two hosts must be in one project whose messaging is on (a
+manager sets that in Astation); nothing is configured on a host. The address is
 `project[/host[/repo[/session]]]`: a project's address, a host id or any start
-of it that one host of the project has, a repo's short name, a session id.
-From inside an agent, or from your own terminal:
+of it that one host of the project has, a repo's short name, a session id. From
+inside an agent, or from your own terminal:
 
 ```bash
 atem message directory
+atem message send --to build "The API contract changed"
 atem message send --task --to build/laptop/api "Review the API contract"
+atem message send --to astation "The release is ready"
+atem message list
 atem message status ID
 atem message cancel ID
-# From the receiving agent, using the task ID in its prompt:
+atem message resume ID   # or: done ID, for a task paused with its turn over
+# From the receiving agent, using the ID in its prompt:
 atem message reply ID "Contract verified"
 ```
 
-An `ID` is the task's id or its first 8 or more characters. A task goes to one
-host: with no host in the address, the project's one other host (your own host
-only when you name it). There it runs on the one agent whose session belongs to
-the project and matches the rest of the address: with none it waits until its
-expiry, with several it ends and says which.
+An `ID` is the item's id or its first 8 or more characters. A message goes to
+every agent the address leads to (with no host in it, on every other host of
+the project), at most 32 on a host, each as its next prompt ahead of the tasks
+queued there. A reply to it is a message back to the session that sent it: each
+agent replies once, and a reply takes no reply.
+`--to astation` writes to the people in Astation: their manager devices get a
+notification and read it there. A task goes to one host: with no host in the
+address, the project's one other host (your own host only when you name it).
+There it runs on the one agent whose session belongs to the project and matches
+the rest of the address: with none it waits until its expiry, with several it
+ends and says which.
 
-`atem message status` shows where a task is: Sent, Relayed, Delivered, Consumed,
-Working, Paused, Completed or Cancelled, and why it waits or ended. `atem
-message cancel` ends one that isn't Completed, its running turn interrupted. A
-task Paused because its turn was interrupted or failed waits for your decision;
-`atem status` counts those.
+`atem message status` shows where an item is on each host: Sent, Relayed,
+Delivered, Consumed (the end of a message: each agent took it), Working,
+Paused, Completed or Cancelled, and why it waits or ended. `atem message
+cancel` ends a message until each agent took it, and a task that isn't
+Completed, its running turn interrupted. A task Paused because its turn was
+interrupted or failed waits for your decision: `atem message resume` gives the
+same agent the request again, for 24 hours more, `atem message done` completes
+it as it stands, and with neither it is Cancelled after 7 days. `atem status`
+counts those that wait.
 
 Tasks use the normal per-session queue and wait for readiness, drafts,
-approvals and control leases. A task completes when its agent's turn ends:
-its answer is the reply the agent made with `atem message reply` (for a task
-from any sender: another agent, Astation's apps, an integration), else the
-last text the agent wrote in that turn. Atem gives the answer to the session
-that asked, as data; when that session is gone, or you asked from your
-terminal, `atem message status` shows it.
-Remote senders read the answer with `reply_query`. A session sends at most 30
-tasks in an hour, and a workflow (the chain of tasks one request starts) at
-most 8; replies count against
-nothing. `--memory ID` and
-`--vault ID[:ENTRY]@VERSION` attach exact context to a task (a reply names
-its vault entry: `ID:ENTRY@VERSION`). A vault entry's text comes from the
-relay, so `--vault` works only while your account's end-to-end encryption is
-on, and an entry holding a credential value is refused. The `atem message`
-commands only connect to the running runtime: they never start
-or replace one.
+approvals and control leases. A task completes when its agent's turn ends: its
+answer is the reply the agent made with `atem message reply` (for a task from
+any sender: another agent, Astation's apps, an integration), else the last text
+the agent wrote in that turn. Atem gives the answer to the session that asked,
+as data; when that session is gone, or you asked from your terminal, `atem
+message status` shows it. Remote senders read the answer with `reply_query`. A
+session sends at most 30 messages and tasks in an hour, and a workflow (the
+chain of them one request starts) at most 8; replies count against nothing.
+`--memory ID` and `--vault ID[:ENTRY]@VERSION` attach exact context to one (a
+reply names its vault entry: `ID:ENTRY@VERSION`). A vault entry's text comes
+from the relay, so `--vault` works only while your account's end-to-end
+encryption is on, and an entry holding a credential value is refused. The `atem
+message` commands only connect to the running runtime: they never start or
+replace one.
 
 Security is at user authentication. Remotely, only the members of your signed
 device list (devices, services, and browser grants your devices issue) reach

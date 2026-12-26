@@ -469,7 +469,6 @@ impl AwaitWelcome {
             keys: HashMap::new(),
             items: HashMap::new(),
             activity: false,
-            host_senders_status: None,
             channel: self.channel,
             authorization_deadline: now_ms + lifetime,
             head: welcome.head,
@@ -567,7 +566,6 @@ pub enum Event {
     Seen {
         re: String,
     },
-    HostSendersStatus(crate::session::host_senders_status::Status),
     /// The host's lock state changed (`cred_changed`): it replaces the
     /// welcome's [`Welcome::cred`].
     CredChanged(Box<crate::session::creds::CredState>),
@@ -621,7 +619,6 @@ pub struct Attached {
     /// An `activity_list` was answered on this attachment: the host may
     /// send `activity_changed`.
     activity: bool,
-    host_senders_status: Option<String>,
     channel: Channel,
     welcome: Welcome,
     host_head: HostHead,
@@ -745,7 +742,7 @@ impl Attached {
     /// Test-only (feature `test-vectors`, never in the bindings): `message`
     /// sealed as it is, with none of [`Attached::send`]'s checks and no
     /// request tracked, so a host's tests can send what a conforming client
-    /// refuses to (a service's or a browser's `host_senders_status`).
+    /// refuses to (a service's or a browser's `host_enc_key_get`).
     #[cfg(feature = "test-vectors")]
     pub fn seal_unchecked(
         &mut self,
@@ -767,13 +764,11 @@ impl Attached {
     /// Any session-family message the app built (terminal-v1, chat-v1). Host
     /// work ops, `host_enc_key_get`, `host_enc_key_new`,
     /// `unlock_get` and `unlock_answer`, `key_get` and `key_put`, the
-    /// `host.creds` requests, and `work_resume`, `work_done` and
-    /// `activity_list`, are checked first, as their own methods check them: against the features the host advertised, with
-    /// their request tracked until the host answers. A `work_cancel`,
-    /// `work_query`, `message_query` or `work_interrupt` sent here is host
-    /// work's request, its answer read in host work's shape; their own
-    /// methods ([`Attached::send_work_cancel`] and the three beside it)
-    /// expect the one status shape.
+    /// `host.creds` requests, and the requests of
+    /// [`crate::session::items::Request`] (`message_publish` among them,
+    /// which has no method of its own), are checked first, as their own
+    /// methods check them: against the features the host advertised, with
+    /// their request tracked until the host answers.
     pub fn send(&mut self, message: &Value, now_ms: u64) -> Result<Vec<u8>, ConnectError> {
         let data = &message["data"];
         if message["type"] == "session" && data["op"] == "unlock_get" {
@@ -806,17 +801,13 @@ impl Attached {
             return self.send_host_enc_key_new_message(message, now_ms);
         }
         if message["type"] == "session"
-            && data["op"] == crate::session::host_senders_status::REQUEST
-        {
-            return self.send_host_senders_status_message(message, now_ms);
-        }
-        if message["type"] == "session"
             && matches!(
                 data["op"].as_str(),
                 Some(
                     "work_resume"
                         | "work_done"
                         | "activity_list"
+                        | "message_publish"
                         | "work_cancel"
                         | "work_query"
                         | "message_query"
@@ -1129,34 +1120,6 @@ impl Attached {
         let message = crate::session::r9::approval_seen(&id, &binding, approval_id);
         let frame = self.seal(&message, now_ms)?;
         Ok((id, frame))
-    }
-
-    /// Ask the current host for its effective host-sender state. Repeating
-    /// a lost query replaces the outstanding ID on this attachment.
-    pub fn host_senders_status(&mut self, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
-        let id = new_id();
-        let frame = self.send_host_senders_status_message(
-            &crate::session::host_senders_status::request(&id),
-            now_ms,
-        )?;
-        Ok((id, frame))
-    }
-
-    fn send_host_senders_status_message(
-        &mut self,
-        message: &Value,
-        now_ms: u64,
-    ) -> Result<Vec<u8>, ConnectError> {
-        use crate::session::host_senders_status::{FEATURE, request_id};
-        if self.welcome.client_kind != ClientKind::Native
-            || !self.welcome.features.iter().any(|f| f == FEATURE)
-        {
-            return Err(ConnectError::Request("host senders status unavailable"));
-        }
-        let id = request_id(message).map_err(ConnectError::Request)?;
-        let frame = self.seal(message, now_ms)?;
-        self.host_senders_status = Some(id.to_owned());
-        Ok(frame)
     }
 
     /// `revoke_grant` (the issuer, or a native member with `control`).
@@ -1774,14 +1737,6 @@ impl Attached {
             }
             Incoming::GrantRevoked { re } => return Ok(vec![Event::GrantRevoked { re }]),
             Incoming::Seen { re } => return Ok(vec![Event::Seen { re }]),
-            Incoming::HostSendersStatus(result) => {
-                // An answer to a superseded query is possible on an open link.
-                if self.host_senders_status.as_deref() != Some(result.re.as_str()) {
-                    return Ok(Vec::new());
-                }
-                self.host_senders_status = None;
-                return Ok(vec![Event::HostSendersStatus(result)]);
-            }
             Incoming::HostWorkResult(response) => {
                 let bound = response.attachment_gen == self.welcome.attachment_gen
                     && response.channel_id == self.channel_id()
@@ -1941,9 +1896,6 @@ impl Attached {
                     self.keys.remove(re);
                     self.creds.remove(re);
                     self.items.remove(re);
-                    if self.host_senders_status.as_ref() == Some(re) {
-                        self.host_senders_status = None;
-                    }
                 }
                 // r8's machines see r8's errors (a lease request's refusal).
                 if let Ok(Envelope::Session(msg)) = wire::decode(&plain) {

@@ -120,6 +120,8 @@ pub enum ClientMsg {
     MessageSend {
         request: super::collab::SendRequest,
     },
+    /// → `message_items`
+    MessageList,
     MessageReply {
         request: super::collab::ReplyRequest,
     },
@@ -127,8 +129,11 @@ pub enum ClientMsg {
     MessageStatus {
         id: String,
     },
-    MessageCancel {
+    /// A person's decision about an item (`atem message cancel`, `resume`,
+    /// `done`).
+    MessageDecide {
         id: String,
+        decision: super::delegated::decisions::Decision,
     },
     MessageDirectory,
     Stop {
@@ -243,9 +248,10 @@ impl ClientMsg {
             ClientMsg::ApprovalsAnswered { .. } => "approvals_answered",
             ClientMsg::List => "list",
             ClientMsg::MessageSend { .. } => "message_send",
+            ClientMsg::MessageList => "message_list",
             ClientMsg::MessageReply { .. } => "message_reply",
             ClientMsg::MessageStatus { .. } => "message_status",
-            ClientMsg::MessageCancel { .. } => "message_cancel",
+            ClientMsg::MessageDecide { .. } => "message_decide",
             ClientMsg::MessageDirectory => "message_directory",
             ClientMsg::Stop { .. } => "stop",
             ClientMsg::Reload => "reload",
@@ -596,10 +602,17 @@ pub enum RuntimeMsg {
     Sessions {
         sessions: Vec<SessionSummary>,
     },
+    /// The item a send, or a reply to a session's message, made; `left_out`:
+    /// the project's hosts it doesn't go to, for they have no encryption key.
     MessageSent {
-        task_id: String,
+        id: String,
+        left_out: Vec<String>,
     },
-    /// The task's one reply as recorded: `publishing`, `submitted`, or
+    /// `message_list`'s answer.
+    MessageItems {
+        items: Vec<super::collab::ItemView>,
+    },
+    /// The item's one reply as recorded: `publishing`, `submitted`, or
     /// `refused` (`detail` says why; a corrected reply replaces it).
     MessageReplied {
         task_id: String,
@@ -610,9 +623,9 @@ pub enum RuntimeMsg {
     MessageStatus {
         item: super::collab::ItemView,
     },
-    /// The item as the cancel left it: Cancelled, or still what it was
-    /// until its turn, or its host, has stopped it.
-    MessageCancelled {
+    /// The item as the decision left it: decided, or still what it was until
+    /// its turn has stopped, or its host says so.
+    MessageDecided {
         item: super::collab::ItemView,
     },
     MessageDirectory {

@@ -5,9 +5,10 @@
 //! rulings T15a, T15c).
 //!
 //! - **What ends a task** ([`HostBridge::stop_task`]): its sender's or its
-//!   owner's cancel, and its expiry on the delegated clock's `D` (I.4.4);
-//!   a control record's and a device-list entry's are written in those
-//!   records' own transactions (`effects`, `host_senders`).
+//!   owner's cancel, its expiry on the delegated clock's `D` (I.4.4), and 7
+//!   days Paused with no decision; a control record's and a device-list
+//!   entry's are written in those records' own transactions (`effects`,
+//!   `host_senders`).
 //! - **Each scheduling pass** (after the task loop, so the records it acts
 //!   on are fresh) and the start's recovery, step 3, carry out the pending
 //!   intents, after the session host's `advance` (a lease past its deadline
@@ -35,13 +36,16 @@
 //!   nothing is dispatched, reconciled or launched, so host-work starts
 //!   nothing new. No request is served meanwhile (no channel is open
 //!   without a pinned list), and both mailboxes' stops wait: no list says
-//!   who sent them. Two residuals:
+//!   who sent them. Three residuals:
 //!   - a **receipt-database fault** holds the intents in that database
 //!     until the restart it asks for (`atem runtime restart`); recovery's
 //!     step 3 and the first pass carry them out then;
 //!   - a **runtime started without a pinned list** opens and recovers its
 //!     store only once one is pinned: its pending intents (step 3) and
-//!     deadlines wait for that.
+//!     deadlines wait for that;
+//!   - a **message's attempt that waits behind a turn** has no intent: the
+//!     start check refuses it from the message's end on, and the first
+//!     scheduling pass with a list writes both ends.
 //! - **The reports** of host interrupt writes are taken by
 //!   `carry_out_intents`, and by `work_interrupt` before it decides (Task 27
 //!   review m3): the stream never grows. The drive hook reads a copy of its
@@ -75,6 +79,7 @@
 use super::*;
 use crate::runtime::delegated::attempts::AttemptEnd;
 use crate::runtime::delegated::authority::interrupter;
+use crate::runtime::delegated::decisions::{self, Decided};
 use crate::runtime::delegated::effects::Followup;
 use crate::runtime::delegated::intents::{AttemptNow, Decision, Intent, decide};
 use crate::session_protocol::host::HostInterrupt;
@@ -184,7 +189,7 @@ impl HostBridge {
 
     /// Ruling T26a: the host's device list stopped being pinned while it
     /// ran, and the stops still run (see the module doc): a fresh `D`, every
-    /// task past its expiry stopped, every pending intent carried out. Only
+    /// item past its expiry stopped, every pending intent carried out. Only
     /// once the store was recovered, with no receipt-database fault; on the
     /// scheduling pass's cadence, whose time the caller took.
     pub(super) fn stops_without_a_list(&mut self, cx: &mut Cx) {
@@ -202,9 +207,14 @@ impl HostBridge {
         }
         let now_d = self.take_reading();
         let stopped = (|| -> anyhow::Result<()> {
-            for mut r in self.work.store.as_ref().unwrap().active_tasks()? {
-                if r.ending.is_none() && now_d.is_some_and(|d| d >= r.task.expires_at) {
-                    self.stop_task(&mut r, Reason::Expired)?;
+            // The tasks are read once the messages past their expiry are
+            // stopped, as a scheduling pass does: the agents' rows of those
+            // are gone then.
+            for read in [Store::waiting_messages, Store::active_tasks] {
+                for mut r in read(self.work.store.as_ref().unwrap())? {
+                    if r.ending.is_none() && now_d.is_some_and(|d| d >= r.task.expires_at) {
+                        self.stop_task(&mut r, Reason::Expired)?;
+                    }
                 }
             }
             self.carry_out_intents(cx).map(|_| ())
@@ -219,14 +229,34 @@ impl HostBridge {
     /// turn has stopped, which the session host's start check knows from
     /// here on and the next [`HostBridge::carry_out_intents`] carries out.
     pub(super) fn stop_task(&self, r: &mut WorkRecord, reason: Reason) -> anyhow::Result<()> {
+        self.decide_task(r, decisions::Decision::Cancel, reason, "")?;
+        Ok(())
+    }
+
+    /// `decision` about the task `r` of this host, asked under `request_id`,
+    /// in its own `BEGIN IMMEDIATE` transaction (`Store::decide`); a cancel is
+    /// followed up as [`HostBridge::stop_task`] says.
+    pub(super) fn decide_task(
+        &self,
+        r: &mut WorkRecord,
+        decision: decisions::Decision,
+        by: Reason,
+        request_id: &str,
+    ) -> anyhow::Result<Decided> {
+        let now_d = self.start_view().now_d_ms.unwrap_or(0);
+        let now = host_now().wall_ms.max(now_d);
         let store = self.work.store.as_ref().unwrap();
         let tx = store.immediate()?;
-        let stopping = store.stop_task(&tx, r, reason)?;
+        let decided = store.decide(&tx, r, decision, by, request_id, now)?;
         tx.commit()?;
-        if let Some(Followup::Stop { attempt_id, reason }) = stopping {
-            self.start_view().stop(&attempt_id, reason);
+        if let Decided::Taken(stopping) = &decided {
+            for followup in stopping {
+                if let Followup::Stop { attempt_id, reason } = followup {
+                    self.start_view().stop(attempt_id, reason.clone());
+                }
+            }
         }
-        Ok(())
+        Ok(decided)
     }
 
     /// One pass of the pending interrupt intents (see the module doc): the
@@ -392,7 +422,7 @@ impl HostBridge {
     /// - **A task that never started** (no attempt of it reached
     ///   `executing`) gets nothing; no task is stored.
     /// - **A task that started** gets a rollback task, which runs next on
-    ///   its session, after the stopped turn and ahead of the tasks queued
+    ///   its session, after the stopped turn and ahead of all that waits
     ///   there (`schedule_work`'s order): checked first as a `work_enqueue`
     ///   of the requester ([`HostBridge::rollback_task`]; any refusal
     ///   refuses the whole request before anything is written, `rollback
@@ -423,6 +453,7 @@ impl HostBridge {
             .ok_or("busy")?
             .work(task_id)
             .map_err(crate::runtime::store_busy::store_busy("work"))?
+            .filter(|r| r.state.kind == Kind::Task)
             .ok_or("forbidden")?;
         let answer = item(task_id, &r.state)?;
         let plan = match self
@@ -520,7 +551,7 @@ impl HostBridge {
         // nothing.
         let planned = match rollback {
             Some((rb, digest)) => {
-                if !self.task_started(&task_id, &now)? {
+                if !self.task_started(&r, &now)? {
                     return Ok(Interrupt::NotRunning);
                 }
                 // Refused, it is the rollback's (`rollback task refused:
@@ -693,28 +724,30 @@ impl HostBridge {
         }
     }
 
-    /// Whether `task_id` started: an attempt of it reached `executing`
+    /// Whether the task `r` started: an attempt of it reached `executing`
     /// (its row ended `started`), or its current attempt is past
     /// `accepted` now (`now`: running, shown or not, reconciled after a
-    /// restart, or its receipt ended). A task that waits, and one whose
-    /// attempt waits `accepted`, never did.
-    fn task_started(&self, task_id: &str, now: &AttemptNow) -> Result<bool, HostWorkError> {
-        if matches!(
+    /// restart, or its receipt ended). A task that waits (Delivered) and one
+    /// whose attempt waits `accepted` never did, or a person resumed them:
+    /// whatever ran before, nothing of them runs now.
+    fn task_started(&self, r: &WorkRecord, now: &AttemptNow) -> Result<bool, HostWorkError> {
+        let task_id = &r.task.task_id;
+        let store = self.work.store.as_ref().ok_or("busy")?;
+        let runs_or_ran = matches!(
             now,
             AttemptNow::Running { .. }
                 | AttemptNow::NotShown
                 | AttemptNow::Reconciling
                 | AttemptNow::Ended
-        ) {
-            return Ok(true);
-        }
-        Ok(self
-            .work
-            .store
-            .as_ref()
-            .ok_or("busy")?
-            .attempt_started(task_id)
-            .map_err(crate::runtime::store_busy::store_busy("attempts"))?)
+        );
+        let started = match (r.state.status, runs_or_ran) {
+            (Status::Delivered, false) => Ok(false),
+            // An attempt a person's Resume followed has its end.
+            (Status::Delivered, true) => store.live_attempt(task_id).map(|live| live.is_some()),
+            (_, true) => Ok(true),
+            (_, false) => store.attempt_started(task_id),
+        };
+        Ok(started.map_err(crate::runtime::store_busy::store_busy("attempts"))?)
     }
 
     /// The rollback task `rb` of the started task `of`, from `a` (owner

@@ -563,8 +563,9 @@ impl ItemRequest {
 
 /// The plaintext of an envelope (designs/messages-and-tasks.md §4.1):
 /// `{"kind":"request","target","workflow_id","from_session"?,"text",
-/// "context","reply_to"?}` or `{"kind":"cancel","id"}`, as `jcs`, at most
-/// [`MAX_PLAINTEXT_BYTES`].
+/// "context","reply_to"?}`, or a decision `{"kind":"cancel"|"resume"|"done",
+/// "id"}` about an item this sender sent (its body's `id` is fresh), as
+/// `jcs`, at most [`MAX_PLAINTEXT_BYTES`].
 // A plaintext lives only while it is sealed or just opened, so the size gap
 // costs nothing.
 #[allow(clippy::large_enum_variant)]
@@ -572,8 +573,12 @@ impl ItemRequest {
 pub enum EnvelopePlain {
     /// The item itself: the body's `id` is its id.
     Request(ItemRequest),
-    /// Cancel the item `id` this sender sent; the body's `id` is fresh.
+    /// Cancel the item `id`.
     Cancel { id: String },
+    /// Resume the task `id`, Paused with its turn over (§9).
+    Resume { id: String },
+    /// The task `id`, Paused with its turn over, is done as it stands (§9).
+    Done { id: String },
 }
 
 impl EnvelopePlain {
@@ -582,7 +587,13 @@ impl EnvelopePlain {
     fn check(&self) -> Result<()> {
         match self {
             EnvelopePlain::Request(request) if !request.check() => Err(Error::Malformed("request")),
-            EnvelopePlain::Cancel { id } if !is_uuid_v4(id) => Err(Error::Malformed("id")),
+            EnvelopePlain::Cancel { id }
+            | EnvelopePlain::Resume { id }
+            | EnvelopePlain::Done { id }
+                if !is_uuid_v4(id) =>
+            {
+                Err(Error::Malformed("id"))
+            }
             _ => Ok(()),
         }
     }
@@ -595,6 +606,8 @@ impl EnvelopePlain {
                 o
             }
             EnvelopePlain::Cancel { id } => json!({"kind": "cancel", "id": id}),
+            EnvelopePlain::Resume { id } => json!({"kind": "resume", "id": id}),
+            EnvelopePlain::Done { id } => json!({"kind": "done", "id": id}),
         })
     }
 
@@ -610,7 +623,7 @@ impl EnvelopePlain {
     }
 
     /// Exactly what [`to_bytes`](Self::to_bytes) writes (II.4.2, step 6):
-    /// strict I-JSON with no `null`, one of the two shapes with exactly its
+    /// strict I-JSON with no `null`, one of the four shapes with exactly its
     /// fields, and nothing but the canonical form.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut o = plain_object(bytes, MAX_PLAINTEXT_BYTES)?;
@@ -620,10 +633,13 @@ impl EnvelopePlain {
                 serde_json::from_value(Value::Object(o))
                     .map_err(|_| Error::Malformed("request"))?,
             ),
-            "cancel" => {
+            "cancel" | "resume" | "done" => {
                 exact(&o, &["id"])?;
-                EnvelopePlain::Cancel {
-                    id: take(&mut o, "id")?,
+                let id = take(&mut o, "id")?;
+                match kind.as_str() {
+                    "cancel" => EnvelopePlain::Cancel { id },
+                    "resume" => EnvelopePlain::Resume { id },
+                    _ => EnvelopePlain::Done { id },
                 }
             }
             _ => return Err(Error::Malformed("kind")),
@@ -857,6 +873,8 @@ mod tests {
                 ..request()
             }),
             EnvelopePlain::Cancel { id: ID2.into() },
+            EnvelopePlain::Resume { id: ID2.into() },
+            EnvelopePlain::Done { id: ID2.into() },
         ]
     }
 
@@ -868,11 +886,13 @@ mod tests {
             assert_eq!(jcs(&value).unwrap().as_bytes(), &bytes[..]);
             assert_eq!(EnvelopePlain::parse(&bytes).unwrap(), plain);
         }
-        let [request, _, cancel] = envelope_plains().try_into().unwrap();
-        assert_eq!(
-            &cancel.to_bytes().unwrap()[..],
-            format!(r#"{{"id":"{ID2}","kind":"cancel"}}"#).as_bytes()
-        );
+        let [request, _, cancel, resume, done] = envelope_plains().try_into().unwrap();
+        for (decision, kind) in [(cancel, "cancel"), (resume, "resume"), (done, "done")] {
+            assert_eq!(
+                &decision.to_bytes().unwrap()[..],
+                format!(r#"{{"id":"{ID2}","kind":"{kind}"}}"#).as_bytes()
+            );
+        }
         assert_eq!(
             &request.to_bytes().unwrap()[..],
             format!(
@@ -902,6 +922,15 @@ mod tests {
         };
         let cases: Vec<(&str, String)> = vec![
             ("extra field", cancel(r#","x":1"#)),
+            (
+                "a resume with a request_id: its envelope's id is that",
+                format!(r#"{{"id":"{ID2}","kind":"resume","request_id":"{ID}"}}"#),
+            ),
+            ("a done with no id", r#"{"kind":"done"}"#.into()),
+            (
+                "a done whose id isn't a v4",
+                format!(r#"{{"id":"{V5}","kind":"done"}}"#),
+            ),
             ("not canonical: spaces", cancel("").replace(':', ": ")),
             (
                 "not canonical: order",
@@ -954,7 +983,13 @@ mod tests {
             assert!(got.is_err(), "{name}: {got:?}");
         }
         // The same rules apply when building.
-        assert!(EnvelopePlain::Cancel { id: "x".into() }.to_bytes().is_err());
+        for bad in [
+            EnvelopePlain::Cancel { id: "x".into() },
+            EnvelopePlain::Resume { id: "x".into() },
+            EnvelopePlain::Done { id: "x".into() },
+        ] {
+            assert!(bad.to_bytes().is_err(), "{bad:?}");
+        }
     }
 
     /// What a request may hold is judged with its body: a task as host work
@@ -1000,11 +1035,11 @@ mod tests {
             (with(&|r| r.text = "bell \u{7}".into()), false, false),
             // Only a message answers one.
             (with(&|r| r.reply_to = Some(ID2.into())), false, true),
-            // A task's prompt is bounded as rendered.
+            // Either one's prompt is bounded as rendered.
             (
                 with(&|r| r.context = vec![snapshot(0, 40 * 1024)]),
                 false,
-                true,
+                false,
             ),
             (
                 with(&|r| r.context = (0..9).map(|i| snapshot(i, 1)).collect()),

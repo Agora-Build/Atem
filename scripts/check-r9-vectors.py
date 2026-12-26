@@ -5027,10 +5027,8 @@ def check_delegated_wire(file, data, report, context):
     """Delegated host work's session-v1 shapes (R9.14): host_enc_key_get, its
     host_enc_key answer, host_enc_key_new and its pending answer (the routine
     rotation, agreed with Astation 2026-11-23, #120 comment 7089435308), and
-    receipts with and without provenance; host_senders_status and its result
-    (host-work-v1 §11.5 "Host sender status", the request's 512-byte bound
-    as received); and the r9 welcome's optional verifier (R9.2, R9.8; Atem's
-    proposal). Each case's verdict is recomputed
+    receipts with and without provenance; and the r9 welcome's optional
+    verifier (R9.2, R9.8; Atem's proposal). Each case's verdict is recomputed
     here from the rules as R9.14, R9.8 and R9.2 write them, the valid
     answers' enc_sig is verified with host-a's host_key of log L over the
     enc() input built here, every exchange of host_enc_key_new gets the one
@@ -5116,28 +5114,6 @@ def check_delegated_wire(file, data, report, context):
     def nat(v):
         return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2**53
 
-    def one(v):
-        return isinstance(v, int) and not isinstance(v, bool) and v == 1
-
-    def status_request_ok(case):
-        # host-work-v1 §11.5 "Host sender status": strict JSON of at most
-        # 512 bytes as received, exactly v (1), op and a lowercase UUID v4 id.
-        text = case["raw"] if "raw" in case else json.dumps(case["message"], separators=(",", ":"))
-        if len(text.encode()) > 512:
-            return False
-        data_ = session_data(whole(case), ["v", "op", "id"])
-        return data_ is not None and one(data_["v"]) and data_["op"] == "host_senders_status" and uuid4(data_["id"])
-
-    def status_result_ok(case):
-        # Its answer: exactly v (1), op, id and re (lowercase UUID v4s) and
-        # state, one of three words.
-        data_ = session_data(whole(case), ["v", "op", "id", "re", "state"])
-        return (
-            data_ is not None and one(data_["v"]) and data_["op"] == "host_senders_status_result"
-            and uuid4(data_["id"]) and uuid4(data_["re"])
-            and data_["state"] in ("disabled", "paused", "enabled")
-        )
-
     def welcome_ok(case):
         # R9.8's welcome as a client reads it: its fields (unknown ones
         # ignored), and `verifier` either absent or exactly as R9.2 says.
@@ -5199,20 +5175,12 @@ def check_delegated_wire(file, data, report, context):
         ("host_enc_key_pending", pending_ok, "R9.14's"),
         ("receipt", receipt_ok, "R9.14's"),
         ("welcome", welcome_ok, "R9.8's and R9.2's"),
-        ("host_senders_status", status_request_ok, "host-work-v1 §11.5's"),
-        ("host_senders_status_result", status_result_ok, "host-work-v1 §11.5's"),
     ):
         with report.case(file, section) as case:
             cases = data[section]
             case.check(any(c["valid"] for c in cases) and any(not c["valid"] for c in cases), "valid and refused cases")
             for c in cases:
                 case.equal(rule(c), c["valid"], f"{c['name']}: {'valid' if c['valid'] else 'refused'} by {rules} rules")
-
-    with report.case(file, "host_senders_status coverage") as case:
-        bound = sorted(len(c["raw"].encode()) for c in data["host_senders_status"] if c["name"].endswith("_512_bytes"))
-        case.equal(bound, [512, 513], "a request at the bound and one byte over it")
-        states = {c["message"]["data"]["state"] for c in data["host_senders_status_result"] if c["valid"]}
-        case.equal(states, {"disabled", "paused", "enabled"}, "each state read")
 
     keys = context["keys"]
     mlog = context["membership_log"]
@@ -5495,7 +5463,7 @@ def mail_plaintext(kind, plain):
     shape = sorted(value)
     k = value["kind"]
     if kind == "atem-envelope":
-        ok = k == "request" and item_request_shape_ok(value) or k == "cancel" and shape == ["id", "kind"] and is_uuid(value["id"], 4)
+        ok = k == "request" and item_request_shape_ok(value) or k in ("cancel", "resume", "done") and shape == ["id", "kind"] and is_uuid(value["id"], 4)
     else:
         ok = receipt_why(text) is None
     if not ok or jcs(value) != text:
@@ -5948,12 +5916,18 @@ def work_task_valid(t):
     context = t["context"]
     if len(context) > 8 or not all(task_snapshot_ok(s) and _clean(s["text"]) for s in context):
         return False
-    raw = len(prompt.encode()) + sum(len(s["text"].encode()) for s in context)
+    return framed_ok(prompt, context)
+
+
+def framed_ok(text, context):
+    """Whether a text and its snapshots render to a prompt within 32,768
+    bytes, where the raw sizes alone decide it."""
+    raw = len(text.encode()) + sum(len(s["text"].encode()) for s in context)
     if raw > MAX_FRAMED_PROMPT_BYTES:
         return False
-    lines = prompt.count("\n") + sum(s["text"].count("\n") for s in context) + 1 + len(context)
+    lines = text.count("\n") + sum(s["text"].count("\n") for s in context) + 1 + len(context)
     if raw > FRAMED_SAFE_RAW_BYTES or lines > FRAMED_SAFE_LINES:
-        raise NotDerivable("a task near the framed bound: the framing vectors' checker decides it")
+        raise NotDerivable("an item near the framed bound: the framing vectors' checker decides it")
     return True
 
 
@@ -10110,7 +10084,6 @@ ROLLBACK_REFUSED_PREFIX = "rollback task refused: "
 ROLLBACK_REASONS = [
     "a rollback task can't be rolled back",
     "the task already has a rollback task",
-    "hosting is paused",
 ]
 # (case name, code, detail, whether the reader takes it as a rollback
 # refusal): the host's rollback refusals, then the stop's own and near
@@ -10118,7 +10091,6 @@ ROLLBACK_REASONS = [
 ROLLBACK_REFUSALS = [
     ("rollback_of_a_rollback", "forbidden", ROLLBACK_REFUSED_PREFIX + ROLLBACK_REASONS[0], True),
     ("already_rolled_back", "forbidden", ROLLBACK_REFUSED_PREFIX + ROLLBACK_REASONS[1], True),
-    ("hosting_paused", "busy", ROLLBACK_REFUSED_PREFIX + ROLLBACK_REASONS[2], True),
     ("rollback_task_forbidden", "forbidden", ROLLBACK_REFUSED_PREFIX + "forbidden", True),
     ("queue_full", "busy", ROLLBACK_REFUSED_PREFIX + "the task queue is full", True),
     ("stop_refused_journal_halted", "busy", "journal halted; restart Atem", False),
@@ -11137,7 +11109,8 @@ ITEM_KINDS = ("message", "task")
 # for them already.
 ITEM_FEATURES = {
     "work_resume": "host.work", "work_done": "host.work", "activity_list": "host.activity",
-    "work_cancel": "host.work", "work_query": "host.work", "message_query": "host.messages",
+    "work_cancel": "host.work", "work_query": "host.work",
+    "message_publish": "host.messages", "message_query": "host.messages",
     "work_interrupt": "host.work",
 }
 # A `work_interrupt` with `rollback` goes only to a host listing this too
@@ -11278,14 +11251,16 @@ def _snapshots_shaped(value):
 
 def content_ok(text, context):
     """A message's text and context (§1): at most 16 KiB with no control
-    character but a line feed or a tab, 0 to 8 memory or vault snapshots,
-    and text that isn't blank or at least one snapshot."""
+    character but a line feed or a tab, 0 to 8 memory or vault snapshots
+    with such a text, text that isn't blank or at least one snapshot, and a
+    framed prompt within 32,768 bytes (§13)."""
     return (
         len(text.encode()) <= 16 * 1024
         and (any(c not in WHITE_SPACE for c in text) or len(context) >= 1)
-        and not any(is_control(c) and c not in "\n\t" for c in text)
+        and _clean(text)
         and len(context) <= 8
-        and all(task_snapshot_ok(s) for s in context)
+        and all(task_snapshot_ok(s) and _clean(s["text"]) for s in context)
+        and framed_ok(text, context)
     )
 
 
@@ -11458,11 +11433,36 @@ def item_target_why(value):
     return None
 
 
+def item_message_ok(m, host):
+    """`message_publish`'s `message` (§4.2): exactly its eight members, UUID
+    v4 `message_id` and `workflow_id`, a member's or a service's principal
+    as `sender`, its times (the expiry after the creation, at most 24 hours
+    later), a target on the request's host, and a message's content."""
+    if _item_members(m, ["message_id", "workflow_id", "sender", "created_at", "expires_at", "target", "text", "context"]):
+        return False
+    return (
+        is_uuid(m["message_id"], 4)
+        and is_uuid(m["workflow_id"], 4)
+        and isinstance(m["sender"], str)
+        and m["sender"].partition(":")[0] in ("member", "service")
+        and _opaque_id(m["sender"].partition(":")[2])
+        and safe_int(m["created_at"])
+        and safe_int(m["expires_at"])
+        and 0 < m["expires_at"] - m["created_at"] <= 24 * 60 * 60 * 1000
+        and item_target_why(m["target"]) is None
+        and all(m["target"][k] == host[k] for k in ("account_id", "atem_device_id", "host_trust_gen"))
+        and isinstance(m["text"], str)
+        and _snapshots_shaped(m["context"])
+        and content_ok(m["text"], m["context"])
+    )
+
+
 def item_request_why(message):
-    """A whole `work_resume`, `work_done`, `activity_list`, `work_cancel`,
-    `work_query`, `message_query` or `work_interrupt` request (§4.2, §9,
-    §12), `{"type":"session","data":{...}}`: why its `data` is refused, or
-    None. Within a request's bound, one of the seven ops, the op's exact
+    """A whole `work_resume`, `work_done`, `activity_list`,
+    `message_publish`, `work_cancel`, `work_query`, `message_query` or
+    `work_interrupt` request (§4.2, §9, §12),
+    `{"type":"session","data":{...}}`: why its `data` is refused, or
+    None. Within a request's bound, one of the eight ops, the op's exact
     members (never null), v 1, a UUID v4 id, the host triple; a decision
     names its task and its `request_id` (UUID v4s), a list optionally one
     project and its cursor `after`; a cancel, a query and an interrupt name
@@ -11482,6 +11482,8 @@ def item_request_why(message):
         why = _item_members(d, ["v", "op", "id", "host", "after"], ["project_id"])
     elif op in ("work_cancel", "work_query"):
         why = _item_members(d, ["v", "op", "id", "host", "task_id"])
+    elif op == "message_publish":
+        why = _item_members(d, ["v", "op", "id", "host", "message"])
     elif op == "message_query":
         why = _item_members(d, ["v", "op", "id", "host", "message_id"])
     elif op == "work_interrupt":
@@ -11500,6 +11502,8 @@ def item_request_why(message):
         if "project_id" in d and not is_uuid(d["project_id"], 4):
             return "project_id"
         return None if safe_int(d["after"]) else "after"
+    if op == "message_publish":
+        return None if item_message_ok(d["message"], d["host"]) else "message"
     if op == "message_query":
         return None if is_uuid(d["message_id"], 4) else "message_id"
     if not is_uuid(d["task_id"], 4):
@@ -11619,7 +11623,7 @@ def item_result_why(value):
 
 
 def item_response_why(data):
-    """A `host_work_result` (its data) answering one of the seven requests:
+    """A `host_work_result` (its data) answering one of the eight requests:
     exactly `v` 1, `op`, `id`, `re`, `host`, `attachment_gen`, `channel_id`
     and `result`."""
     bad = "invalid host work result"
@@ -11648,8 +11652,8 @@ def item_result_answers(request, result):
     message, read): its `re` and host triple; then the status of the item
     the request names: a task's for a decision, a `work_query` and a
     `work_interrupt` (never its rollback task's), a task's or a message's
-    for a `work_cancel`, a message's for a `message_query`, which alone may
-    come with the message's content (§4.3); or a page that follows the
+    for a `work_cancel`, a message's for a `message_publish` and a
+    `message_query`, which alone may come with the message's content (§4.3); or a page that follows the
     cursor asked with: every entry after it, `next` never behind it and
     ahead of it when `more`, and with a project asked for only that
     project's entries."""
@@ -11660,6 +11664,8 @@ def item_result_answers(request, result):
         item, op = body["item"], d["op"]
         if op == "message_query":
             return item["id"] == d["message_id"] and item["kind"] == "message"
+        if op == "message_publish":
+            return item["id"] == d["message"]["message_id"] and item["kind"] == "message" and "text" not in item
         if op == "work_cancel":
             return item["id"] == d["task_id"] and "text" not in item
         return op in ("work_resume", "work_done", "work_query", "work_interrupt") and item["id"] == d["task_id"] and item["kind"] == "task"
@@ -11786,7 +11792,7 @@ def check_items(file, data, report):
         for c in data["requests"]:
             case.equal(item_request_why(c["message"]), None, f"{c['name']}: read")
             case.equal(ITEM_FEATURES[c["message"]["data"]["op"]], c["feature"], f"{c['name']}: its feature")
-        case.equal({c["message"]["data"]["op"] for c in data["requests"]}, set(ITEM_FEATURES), "each of the seven requests")
+        case.equal({c["message"]["data"]["op"] for c in data["requests"]}, set(ITEM_FEATURES), "each of the eight requests")
         asked = {(c["message"]["data"]["task_id"], "rollback" in c["message"]["data"]) for c in data["requests"] if c["message"]["data"]["op"] == "work_interrupt"}
         case.equal({rollback for _, rollback in asked}, {True, False}, "an interrupt with a rollback, and one without")
         cancelled = {c["message"]["data"]["task_id"] for c in data["requests"] if c["message"]["data"]["op"] == "work_cancel"}

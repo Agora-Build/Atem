@@ -1288,9 +1288,9 @@ marks a task turn:
  "task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}}}
 ```
 
-- `task_id`: the task's id (a `work_enqueue` task's `task_id`, a message's
-  agent recipient's `recipient_id`, a host sender's task id, a local
-  collaboration task's). A result delivery (a reply delivered as data to the
+- `task_id`: the item's id (a `work_enqueue` task's `task_id`, a message's
+  id, the same for each agent that took it, a host sender's item's, a local
+  one's). A result delivery (a reply delivered as data to the
   session that sent its task, local or another host's) is no task turn and
   carries none (the coordinator's ruling on the task-6 review; outside what
   was agreed with Astation). `prompt`: the sender's own text as the host
@@ -2232,7 +2232,7 @@ What it does now:
 | `atem-membership-entry` | `atem-membership-entry-v1` | a manager at `seq-1`, or the current recovery key (R9.5) |
 | (`kit_sig` beside a `set_recovery_key` entry with `kit: "current"`) | `atem-recovery-cosign-v1` over the same `jcs(body)` | the current recovery key (R9.5) |
 | `atem-browser-grant` | `atem-browser-grant-v1` | a native member with `control` (R9.6) |
-| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent by every host listing `host.task_hints`, R9.9; and, agreed for Atem #234 (K rotation v2), the `key_needed` kind, open and resolved: e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.16; and the `cred_requested` kind, open and resolved: designs/credentials.md "Requests"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list, R9.17) |
+| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent by every host listing `host.task_hints`, R9.9; and the `astation_message` kind, designs/messages-and-tasks.md §4.3, sent by the same hosts, R9.9; and, agreed for Atem #234 (K rotation v2), the `key_needed` kind, open and resolved: e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.16; and the `cred_requested` kind, open and resolved: designs/credentials.md "Requests"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list, R9.17) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
 | (retired) `atem-host-route-proxy` | `atem-host-route-proxy-v1` | none: the local route proof through Astation's `:8080` proxy is removed (owner decision 2026-12-20, R9.7b); the label is never used again |
@@ -3533,7 +3533,7 @@ substitute chain `SUB1`–`SUB3`) and the kits in `r9-vectors-keys`
 
 | kind | proof | principal | permissions |
 |---|---|---|---|
-| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15, and, the same custodian, `key_get` and `key_put`, R9.16, and the four requests of `host.creds`, R9.17) |
+| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15, and, the same custodian, `key_get` and `key_put`, R9.16, and the four requests of `host.creds`, R9.17) |
 | `service` | member of kind `service`, not expired, host in `scope.hosts`; `sig_c` by its `auth_key` | `service:<device_id>` | `view`; `control` if `scope.ops` has any of `prompt`, `interrupt`, `stop`, `terminal`, `approval`, `rule_revoke`; each op checked separately |
 | `browser` | grant (below) whose issuer is a native member with `control` at Atem's head; `sig_c` by the grant's `browser_key` | `browser:<grant_id>` (issuer recorded) | `view`; `control` if the grant's `ops` have a control op; never more than the issuer |
 | `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work: `host:<host_id>`, a sender in envelopes only | — |
@@ -4489,8 +4489,6 @@ readers of its own.
 | `approval_seen` | C→H | `binding` (read form: target + `attachment_gen`), `approval_id` → `seen{re}` (R9.9) |
 | `host_enc_key_get` | C→H | `id` → `host_enc_key{re}` (feature `host.senders`, listed only with hosting on; native members holding `manage`, checked by the host on every request; R9.14) |
 | `host_enc_key` | H→C | `re`, `host_id`, `host_trust_gen`, `enc_key{alg:"x25519",pub}`, `enc_sig`: the host's encryption key and its binding, what a manager drafts the `host_enc_key` entry from (R9.14) |
-| `host_senders_status` | C→H | `id` → `host_senders_status_result{re}` (feature `host.senders.status`, listed in every r9 welcome, hosting on or off; strict JSON of at most 512 bytes; native members holding `manage` at the head, checked by the host on every request, any other caller `forbidden`; a held list `busy`; host-work-v1 §11.5 "Host sender status") |
-| `host_senders_status_result` | H→C | `re`, `state`: `paused` (the host can't offer host work now) or `enabled`; no paired host answers `disabled` (host-work-v1 §11.5) |
 | `unlock_get` | C→H | `id`, `unlock_id` → `unlock_pending{re}` (feature `host.unlock`; an unlock custodian at the host's committed head; R9.15) |
 | `unlock_pending` | H→C | `re`, `unlock_id`, `request` (the `atem-unlock-request-v1` statement's bytes, 1 byte to 1 KiB), `signature` (its 64-byte unlock-auth signature), each standard base64, `ask` (who asks for the unlock, and the machine proof) (R9.15) |
 | `unlock_answer` | C→H | `id`, `unlock_id`, and exactly one of `grant` (today's `unlockGrant` shape) and `denied{code, reason, revoked?, held?}` → `unlock_result{re}` (feature `host.unlock`; an unlock custodian; R9.15) |
@@ -4515,10 +4513,9 @@ readers of its own.
   isn't r9's.
 - `features`: the nine r8 features, `session.model`,
   `session.last_message`, `chat.force_send` and `chat.task_turns`, plus
-  `membership.carry`, `push.sealed`, `approval.seen`, `grant.revoke`,
-  `recovery.wait`, and `host.senders.status` (every r9
-  welcome, hosting on or off; host-work-v1 §11.5 "Host sender status");
-  with hosting on, host-work-v1's features too (host-work-v1 §11).
+  `membership.carry`, `push.sealed`, `approval.seen`, `grant.revoke` and
+  `recovery.wait`; with hosting on, host-work-v1's features too
+  (host-work-v1 §11).
 - An r9 session op of a feature the host doesn't advertise is refused
   `unsupported_version` with no effect (as §A refuses an op of a feature
   it doesn't list; **Atem's choice of code, agreed with Astation (2026-11-11,
@@ -4785,6 +4782,15 @@ an unlock's ids:
     the head moves.
 
   The same suppression and message bounds.
+
+**`astation_message` hint** (designs/messages-and-tasks.md §4.3, which
+fixes its recipients and its sealed part; `R9Host::astation_message`). A
+message a session sends to the people in Astation is hinted to every native
+member holding `manage` at the committed head, once, when it is recorded.
+It is built, signed, verified and carried as the `task_status` hint above
+is, on the same feature and within the same bounds, each recipient's hint
+tracked as one task is there; a fact waits only for a device that still
+holds `manage`. No later hint follows for the same message.
 
 **`key_needed` hint** (K rotation v2, e2e-encryption.md "K rotation v2
 (#234)", "The `key_needed` push hint"; **agreed with Astation on #234**
@@ -5132,9 +5138,8 @@ the crate's own dependencies and cross-checked independently):
 `r9-vectors-host-route` (with the Station's `service_suspended`: its
 route refusal among `relay_replies`, and the open link's notice,
 `service_suspended`; R9.7b), `r9-vectors-delegated-wire` (R9.14's
-shapes, `host_enc_key_get`, `host_enc_key`, receipts with and without
-provenance, `host_senders_status` and its result; and the r9 welcome's
-`verifier`, R9.2 and R9.8, with this release's own inventory), `r9-vectors-host-work-control`
+shapes, `host_enc_key_get`, `host_enc_key` and receipts with and without
+provenance; and the r9 welcome's `verifier`, R9.2 and R9.8, with this release's own inventory), `r9-vectors-host-work-control`
 (control records, host-work-v1 §11.1: service records for each action,
 native managers' records, a record signed by a
 manager removed before the host received it, every verification reason
@@ -5537,8 +5542,8 @@ task's `task_status` push hints to its sender (R9.9) come with
 
    | Field | Value |
    |---|---|
-   | `task_id` | the task this attempt runs (host-work-v1 §11.6): a UUID v4 |
-   | `sender` | the principal that sent the task: `member:<device_id>`, `service:<device_id>`, `browser:<grant_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]`. A task of the host's own (its agents, its terminal) is from `host:<its own host_id>` |
+   | `task_id` | the item this attempt runs (host-work-v1 §11.6): a task's id, or a message's, the same on each of its agents; a UUID v4 |
+   | `sender` | the principal that sent the item: `member:<device_id>`, `service:<device_id>`, `browser:<grant_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]`. An item of the host's own (its agents, its terminal) is from `host:<its own host_id>` |
 
    - **Both or neither, and only on a `prompt` receipt**, the one kind the
      host-work principal submits. They are omitted otherwise, never `null`.

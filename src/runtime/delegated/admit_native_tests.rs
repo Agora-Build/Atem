@@ -615,7 +615,7 @@ fn an_a_refused_tasks_closed_row_becomes_not_accepted() {
         assert_eq!(r.delegated.mailbox.unwrap().object_id, row.id);
         // It reached no agent: `atem message status` names none.
         let shown = rig.bridge.collab_status(None, &task).unwrap();
-        assert_eq!((r.agent, shown.session_id), (None, None));
+        assert!(r.agent.is_none() && shown.hosts[0].sessions.is_empty());
         let read = status(ask(&mut rig, &host.s.phone, Q::Query(&task)));
         assert_eq!(read.to_string(), "cancelled (not accepted)");
         // The same refusal again: nothing more.
