@@ -1288,9 +1288,9 @@ marks a task turn:
  "task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}}}
 ```
 
-- `task_id`: the task's id (a `work_enqueue` task's `task_id`, a message's
-  agent recipient's `recipient_id`, a host sender's task id, a local
-  collaboration task's). A result delivery (a reply delivered as data to the
+- `task_id`: the item's id (a `work_enqueue` task's `task_id`, a message's
+  id, the same for each agent that took it, a host sender's item's, a local
+  one's). A result delivery (a reply delivered as data to the
   session that sent its task, local or another host's) is no task turn and
   carries none (the coordinator's ruling on the task-6 review; outside what
   was agreed with Astation). `prompt`: the sender's own text as the host
@@ -5544,8 +5544,8 @@ task's `task_status` push hints to its sender (R9.9) come with
 
    | Field | Value |
    |---|---|
-   | `task_id` | the task this attempt runs (host-work-v1 §11.6): a UUID v4 |
-   | `sender` | the principal that sent the task: `member:<device_id>`, `service:<device_id>`, `browser:<grant_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]`. A task of the host's own (its agents, its terminal) is from `host:<its own host_id>` |
+   | `task_id` | the item this attempt runs (host-work-v1 §11.6): a task's id, or a message's, the same on each of its agents; a UUID v4 |
+   | `sender` | the principal that sent the item: `member:<device_id>`, `service:<device_id>`, `browser:<grant_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]`. An item of the host's own (its agents, its terminal) is from `host:<its own host_id>` |
 
    - **Both or neither, and only on a `prompt` receipt**, the one kind the
      host-work principal submits. They are omitted otherwise, never `null`.

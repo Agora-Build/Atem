@@ -221,9 +221,9 @@ Reply, in order: `opened` (sequence 0), the newest page as
 - **Task turns** (`chat.task_turns`; agreed with Astation, #120 7689758065):
   the user message of a task's prompt carries
   `"task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}`, live, recovered
-  and in every page, for view-only attachments too. `task_id` is the task's
-  id (a `work_enqueue` task's `task_id`, a message's agent recipient's
-  `recipient_id`, a host sender's, a local collaboration task's; a result
+  and in every page, for view-only attachments too. `task_id` is the item's
+  id (a `work_enqueue` task's `task_id`, a message's id, the same for each
+  agent that took it, a host sender's item's, a local one's; a result
   delivery, a reply delivered as data, carries none); `prompt` is the
   sender's own text, redacted, without Atem's framing, absent when blank or
   no longer kept (a day after the task settled past its deadline). The

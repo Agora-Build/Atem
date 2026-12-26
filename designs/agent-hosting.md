@@ -527,21 +527,20 @@ survive a runtime restart in the worker record.
 
 An agent on a paired host sends other agents a message with `atem message send
 --to ADDRESS TEXT`, or one agent a task with `--task`
-([messages-and-tasks.md](messages-and-tasks.md) §3,
-§14): on this host the item is `local`, on another host it goes, as a host
-sender's, through that host's mailbox on the Station (section 14, "Host
-senders on a dev host"). Its context is
-published and frozen before the item is made. The agent that got one may
+([messages-and-tasks.md](messages-and-tasks.md) §3, §14): on this host the item
+is `local`, on another host it goes, as a host sender's, through that host's
+mailbox on the Station (section 14, "Host senders on a dev host"). Its context
+is published and frozen before the item is made. The agent that got one may
 answer it with `atem message reply`: a reply to a session's message is a
 message back to that session, any other the item's one reply (section 7). A
 task completes when its turn ends, its answer that reply or else the turn's
 last text, delivered once, as data, into the session that sent it, when that
-session is still there. `atem message` connects only
-to the running runtime (it never starts or replaces one). An agent's sends are
-`local` whoever prompted it (section 4). A database fault pauses local work without fencing it (sends, a
-reply and a cancel are refused until `atem runtime restart`,
-tasks that haven't started wait); a halted session journal holds local tasks
-the same way until that restart; a mistake in `runtime.toml` pauses nothing.
+session is still there. `atem message` connects only to the running runtime (it
+never starts or replaces one). An agent's sends are `local` whoever prompted it
+(section 4). A database fault pauses local work without fencing it (sends, a
+reply and a cancel are refused until `atem runtime restart`, tasks that haven't
+started wait); a halted session journal holds local tasks the same way until
+that restart; a mistake in `runtime.toml` pauses nothing.
 
 ## 7. Directed work
 
@@ -558,10 +557,11 @@ context snapshot (version and digest), and adds verified screenshot paths.
 
 **Scheduling.** The runtime looks at the tasks every 100 ms; no model call or
 agent polling is involved. A session's tasks run in the order they arrived,
-mark tasks included; a message goes ahead of them, after the running turn. A task that waits there or whose turn is alive holds the
-later ones of its session, but not one that waits for its sender or its host
-(section 4), nor one Paused with its turn over; other sessions go on. A task
-waits, Delivered, with the first of these reasons that holds
+mark tasks included; a message goes ahead of them, after the running turn. A
+task that waits there or whose turn is alive holds the later ones of its
+session, but not one that waits for its sender or its host (section 4), nor one
+Paused with its turn over; other sessions go on. A task waits, Delivered, with
+the first of these reasons that holds
 ([messages-and-tasks.md](messages-and-tasks.md) §6):
 
 - `sender on hold`, `host not ready`: its sender may not start it now

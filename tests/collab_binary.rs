@@ -44,6 +44,16 @@ struct Rig {
     log: Option<TestLog>,
 }
 
+/// `item` with its status on the one host it went to beside its other fields.
+fn on_its_host(item: &Value) -> Value {
+    assert_eq!(item["hosts"].as_array().map(Vec::len), Some(1), "{item}");
+    let mut flat = item.clone();
+    for (name, value) in item["hosts"][0].as_object().unwrap() {
+        flat[name] = value.clone();
+    }
+    flat
+}
+
 /// `runtime.toml`'s `folders` with the sandbox's home (canonical) as its
 /// one folder.
 fn home_root(sandbox: &Sandbox) -> String {
@@ -235,11 +245,11 @@ impl Rig {
     }
 
     /// The item `id`, as `atem message status` gets it from the owner's
-    /// terminal.
+    /// terminal, with its status on the one host it went to.
     fn status(&self, id: &str) -> Value {
         let reply = self.request(json!({"op":"message_status","id":id}), "message_status");
         assert_eq!(reply["op"], "message_status", "{reply}");
-        reply["item"].clone()
+        on_its_host(&reply["item"])
     }
 
     /// `local`'s durable control generation (the session journal's
@@ -295,7 +305,7 @@ fn a_task_runs_on_the_one_agent_its_address_leads_to() {
     // The project's only other agent.
     let id = rig.send(&a, 1, "COLLAB/collab-h", "Review the API contract");
     await_task(&rig, &id, &b1);
-    assert_eq!(rig.status(&id)["session_id"], first.as_str());
+    assert_eq!(rig.status(&id)["sessions"], json!([first]));
     end_turn(&rig, &id, &b1);
     let input = std::fs::read_to_string(b1.join("input")).unwrap();
     assert_eq!(
@@ -319,14 +329,14 @@ fn a_task_runs_on_the_one_agent_its_address_leads_to() {
     assert_eq!(ids, both);
     let named = rig.send(&a, 3, &format!("{B}/{second}"), "the second one");
     await_task(&rig, &named, &b2);
-    assert_eq!(rig.status(&named)["session_id"], second.as_str());
+    assert_eq!(rig.status(&named)["sessions"], json!([second]));
 
     let waiting = rig.send(&a, 4, C, "nobody is there yet");
     waits(&rig, &waiting, "no agent running");
-    assert!(rig.status(&waiting)["session_id"].is_null());
+    assert_eq!(rig.status(&waiting)["sessions"], json!([]));
     let (third, c) = rig.launch("c", "third");
     await_task(&rig, &waiting, &c);
-    assert_eq!(rig.status(&waiting)["session_id"], third.as_str());
+    assert_eq!(rig.status(&waiting)["sessions"], json!([third]));
 
     let own = std::fs::read_to_string(a.join("input")).unwrap();
     assert!(own.matches("Atem task ").count() == 0, "{own}");
@@ -624,8 +634,7 @@ fn a_reply_that_could_never_be_delivered_is_refused_and_can_be_corrected() {
 }
 
 /// An address that leads nowhere fails the send with what was wrong and,
-/// for a part that names nothing, the choices; no item is made. A send
-/// without `--task` is no command yet.
+/// for a part that names nothing, the choices; no item is made.
 #[test]
 fn a_bad_address_reports_its_own_reason() {
     let rig = Rig::new();
@@ -648,8 +657,80 @@ fn a_bad_address_reports_its_own_reason() {
         let error = refused(n, &["--task", "--to", to, "work"]);
         assert!(error.contains(why), "{to}: {error}");
     }
-    let error = refused(5, &["--to", B, "work"]);
-    assert!(error.contains("--task"), "{error}");
+    let error = refused(5, &["--task", "--to", "astation", "work"]);
+    assert!(
+        error.contains("a task goes to an agent, not to astation"),
+        "{error}"
+    );
+}
+
+/// A message sent to this host by its name (designs/messages-and-tasks.md
+/// §1, §3) reaches each other agent of the project here once, never the one
+/// that sent it, and is Consumed once each took it. An agent's reply is a
+/// message back to the sender's session. `atem message list` shows a session
+/// the items it sent and received; a consumed message can't be cancelled.
+#[test]
+fn a_message_reaches_each_other_agent_and_a_reply_comes_back() {
+    let rig = Rig::new();
+    let (sender, a) = rig.launch("a", "sender");
+    let (one, b) = rig.launch("b", "one");
+    let (two, c) = rig.launch("c", "two");
+    let run = |fake: &Path, n: u32, args: &[&str]| {
+        let output = rig.agent(fake, n, args);
+        assert_eq!(output["code"], 0, "{output}");
+        output["stdout"].as_str().unwrap().to_string()
+    };
+    let text = "The schema moved to v2";
+    let to = "collab/collab-host";
+    let id = run(&a, 1, &["message", "send", "--to", to, text]);
+    let id = id.trim();
+    within("the message taken", || {
+        rig.status(id)["status"] == "consumed"
+    });
+    let input = |fake: &Path| std::fs::read_to_string(fake.join("input")).unwrap_or_default();
+    for fake in [&b, &c] {
+        within("the message's prompt", || input(fake).contains(text));
+        assert_eq!(input(fake).matches(text).count(), 1);
+        assert!(input(fake).contains(&format!("from local session {sender}")));
+    }
+    assert!(!input(&a).contains(text));
+    let mut reached = [one.as_str(), two.as_str()];
+    reached.sort();
+    let shown = run(&a, 2, &["message", "status", &id[..8]]);
+    let workflow = rig.status(id)["workflow_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        shown,
+        format!(
+            "{id}  message sent\n  workflow {workflow}\n  host {HOST}: consumed\n    {}\n    {}\n",
+            reached[0], reached[1]
+        )
+    );
+    let late = rig.agent(&a, 3, &["message", "cancel", id]);
+    assert_ne!(late["code"], 0, "{late}");
+
+    run(&b, 1, &["message", "reply", id, "noted, moving over"]);
+    within("the reply's prompt", || {
+        input(&a).contains("noted, moving over")
+    });
+    let listed = |fake: &Path, n: u32| {
+        let out = run(fake, n, &["message", "list"]);
+        let heads = out.lines().filter(|l| !l.starts_with(' '));
+        heads.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let back = listed(&b, 2)[1].split(' ').next().unwrap().to_owned();
+    assert_ne!(back, id);
+    assert_eq!(rig.status(&back)["reply_to"], id);
+    assert_eq!(rig.status(&back)["sessions"], json!([sender]));
+    let received = format!("{id}  message received");
+    assert_eq!(listed(&c, 1), [received.as_str()]);
+    assert_eq!(listed(&b, 3), [received, format!("{back}  message sent")]);
+    assert_eq!(
+        listed(&a, 4),
+        [
+            format!("{id}  message sent"),
+            format!("{back}  message received")
+        ]
+    );
 }
 
 /// Collaboration runs only where the remote properties hold: a host whose
@@ -692,7 +773,7 @@ fn a_tasks_agent_is_chosen_once_and_kept() {
     // Another session its address leads to, launched after the choice.
     let (_, c) = rig.launch("b", "new-match");
     let after = rig.status(&id);
-    assert_eq!(before["session_id"], after["session_id"]);
+    assert_eq!(before["sessions"], after["sessions"]);
     assert!(std::fs::read(c.join("input")).unwrap().is_empty());
     assert_eq!(
         std::fs::read_to_string(b.join("input"))
@@ -715,7 +796,7 @@ fn cancel_ends_a_waiting_task_at_once_and_a_running_one_when_its_turn_stops() {
     let cancel = |id: &str| {
         let reply = rig.request(json!({"op":"message_cancel","id":id}), "message_cancelled");
         assert_eq!(reply["op"], "message_cancelled", "{reply}");
-        reply["item"].clone()
+        on_its_host(&reply["item"])
     };
     let first = rig.send(&a, 1, B, "first task");
     await_task(&rig, &first, &b);
@@ -1541,7 +1622,9 @@ fn a_task_whose_sender_is_gone_completes_and_keeps_its_answer() {
     assert_eq!(status["reply"]["text"], "kept anyway", "{status}");
     let shown = owner_status(&rig, &id);
     assert!(
-        shown.lines().any(|l| l == format!("{task}  completed")),
+        shown
+            .lines()
+            .any(|l| l == format!("  host {HOST}: completed")),
         "{shown}"
     );
     assert!(shown.contains(" (submitted): kept anyway"), "{shown}");
@@ -1571,7 +1654,7 @@ fn a_task_whose_sender_left_while_it_waited_still_runs_and_keeps_its_reply() {
     });
     let id = rig.send(&a, 1, B, "queued while its sender leaves");
     waits(&rig, &id, "agent working");
-    let task = rig.status(&id)["task_id"].as_str().unwrap().to_string();
+    let task = id.clone();
     let stopped = rig.request(json!({"op":"stop","session_id":sender}), "stopped");
     assert_eq!(stopped["op"], "stopped", "{stopped}");
     std::thread::sleep(Duration::from_millis(1_000));
@@ -1751,12 +1834,14 @@ fn inside_a_session_status_and_cancel_cover_its_own_items() {
         waits(&rig, id, "agent working");
     }
 
-    for (fake, n) in [(&a, 3), (&b, 1)] {
+    for (fake, n, way) in [(&a, 3, "sent"), (&b, 1, "received")] {
         let shown = status_text(&rig, fake, n, &mine[..8]).unwrap();
         assert!(
-            shown.starts_with(&format!("{mine}  delivered (agent working)\n")),
+            shown.starts_with(&format!("{mine}  task {way}\n")),
             "{shown}"
         );
+        let line = format!("\n  host {HOST}: delivered (agent working)\n");
+        assert!(shown.contains(&line), "{shown}");
     }
     let hidden = status_text(&rig, &c, 2, &mine).unwrap_err();
     assert!(hidden.contains("neither sent by this session"), "{hidden}");
@@ -1894,7 +1979,7 @@ fn a_reply_whose_context_publishes_after_the_next_turn_began_is_kept() {
         rig.status(&first)["status"] == "completed"
     });
     let status = &rig.status(&first);
-    assert_eq!(status["task_id"], task.as_str());
+    assert_eq!(status["id"], task.as_str());
     assert_eq!(status["reply"]["context"][0]["digest"], digest, "{status}");
     within("the reply delivered with its context", || {
         if !a.join("complete").exists() {
@@ -2151,7 +2236,7 @@ fn a_ready_codex_session_still_receives_local_tasks() {
         events("queued for the ready codex")
     });
     let task = &rig.status(&id);
-    assert_eq!(task["session_id"], codex.as_str(), "{task}");
+    assert_eq!(task["sessions"], json!([codex]), "{task}");
 }
 
 /// `runtime.toml` that stops being TOML changes nothing for a running
