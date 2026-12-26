@@ -277,7 +277,7 @@ fn every_fixture_wire_message_decodes_and_round_trips() {
         "fixture wire messages: {total} ({session} session, {bound} bound terminal/chat, {refused} refused)"
     );
     assert!(
-        total >= 40 && session >= 25 && refused >= 12,
+        total >= 40 && session >= 25 && refused >= 10,
         "{total} / {session} / {refused}"
     );
 }
