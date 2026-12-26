@@ -365,9 +365,10 @@ Two equivalent forms; the chat form answers in chat ops.
   `the agent is asking a question in the terminal; answer it there, then
   send` (while the agent works; at any time for Codex's plan and rate-limit
   prompts, which refuse every prompt, section 3.4), `a task is running;
-  send when it ends` (Atem's readings, for Astation's agreement). A chat-v1 `submit` carrying `deliver` is refused
-  `invalid_request`. A host from before the feature reads `deliver` as a
-  plain prompt (its decoder ignores unknown fields).
+  send when it ends` (Atem's readings, for Astation's agreement). A chat-v1
+  `submit` carrying `deliver` is refused `invalid_request`. A host from
+  before the feature reads `deliver` as a plain prompt (its decoder ignores
+  unknown fields).
 
 ### 3.3 Receipt states and their chat form
 

@@ -661,10 +661,10 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   Astation again. `atem cred lock` stops the agent too: it wipes its keys
   at once, stops listening, removes its socket and `agent.socket`, gives
   requests already in flight up to a second to finish, clears its pid and
-  exits (`Lock` with `stop: true`). `loginctl enable-linger <user>` keeps the runtime dir,
-  and so the agent, across logouts. Nothing is lost when the agent stops:
-  the keys stay sealed on disk (or in the plain file before the first
-  escrow).
+  exits (`Lock` with `stop: true`). `loginctl enable-linger <user>` keeps
+  the runtime dir, and so the agent, across logouts. Nothing is lost when
+  the agent stops: the keys stay sealed on disk (or in the plain file before
+  the first escrow).
 - **One agent per key directory.** The agent takes an exclusive `flock` on
   `~/.config/atem/cred/agent.lock` for its whole life and exits if another
   agent holds it, so two login sessions with different `$XDG_RUNTIME_DIR`s
@@ -691,11 +691,11 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   `build` (the version plus the executable's mtime and size when it
   started). A command that may start the agent compares it with its own
   build once: a locked agent of another build holds no keys, so it is asked
-  to stop and this build's agent started. An unlocked one is never restarted silently: the command warns that `atem
-  cred lock`, then `atem cred unlock` switches to the new agent, keeps
-  using the old one, and turns its rejection of a request it doesn't know
-  into the same hint. `atem status` marks it "(started by another atem
-  build; …)". Builds are compared for equality only: a dev build and the
+  to stop and this build's agent started. An unlocked one is never
+  restarted silently: the command warns that `atem cred lock`, then `atem
+  cred unlock` switches to the new agent, keeps using the old one, and turns
+  its rejection of a request it doesn't know into the same hint. `atem
+  status` marks it "(started by another atem build; …)". Builds are compared for equality only: a dev build and the
   npm release of the same version differ, and neither counts as newer.
 - **Home Astation.** One storage key per device, held by the device's first
   verified Astation and recorded as `home_astation` in `cred/state.json`;
