@@ -161,6 +161,9 @@ pub struct Holder {
     /// What a removed host deletes is deleted, since the runtime started.
     deleted: bool,
     statements: Vec<(SignedStatement, Option<Caller>)>,
+    /// One was given, and no turn has judged them all and looked since:
+    /// `kept` may not have it.
+    judging: bool,
     /// Of statements judged: given once the cred agent is known to hold
     /// what they allow.
     answers: Vec<(Caller, Answer)>,
@@ -187,6 +190,7 @@ impl Holder {
             starting: true,
             deleted: false,
             statements: Vec::new(),
+            judging: false,
             answers: Vec::new(),
             wants: Wants::default(),
             turn: None,
@@ -199,6 +203,7 @@ impl Holder {
     /// Station keeps it.
     pub fn statement(&mut self, signed: SignedStatement, from: Option<Caller>) {
         self.statements.push((signed, from));
+        self.judging = true;
         self.look_now();
     }
 
@@ -227,12 +232,20 @@ impl Holder {
 
     /// The host may ask for its unlock by itself (designs/credentials.md
     /// "Unlock", "Automatic unlock"): it is Locked since it started, known
-    /// from a look at the cred agent, and no lock forbids it.
+    /// from a look at the cred agent, and no lock forbids it, nor may a
+    /// statement that is being judged.
     pub fn may_ask(&self) -> bool {
         !self.starting
+            && !self.judging
             && self.standing.state == LockState::Locked
             && self.standing.cause == CredCause::Start
-            && self.kept.auto()
+            && self.auto()
+    }
+
+    /// No lock by hand, nor the off switch, keeps the host from asking for
+    /// its unlock by itself.
+    pub fn auto(&self) -> bool {
+        self.kept.auto()
     }
 
     /// The state as a native member reads it; a default of a session that
@@ -368,6 +381,7 @@ impl Holder {
             && next.cause == CredCause::Start
             && (self.starting || self.standing.is_open());
         self.starting = false;
+        self.judging = !self.statements.is_empty();
         self.kept = found.kept;
         self.defaults = found.defaults;
         self.deleted |= matches!(found.deletion, Some(Ok(())));

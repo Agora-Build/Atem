@@ -21,6 +21,7 @@ use super::host_clock::HostClock;
 use super::r9::write_pin;
 use super::r9log::{TestLog, secret};
 use super::station::FakeStation;
+use atem_client::account_key::SignedStatement;
 use atem_client::custody::CustodyObject;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -360,8 +361,33 @@ impl Rig {
 
     /// Starts the runtime (after `stop_runtime`) and waits for its link.
     pub fn start_runtime(&mut self) {
+        self.start_without_link();
+        self.until_linked();
+    }
+
+    /// Starts the runtime alone: Astation can't be reached
+    /// ([`FakeAstation::reachable`]).
+    pub fn start_without_link(&mut self) {
         self.runtime = Some(self.spawn());
+    }
+
+    /// Waits for the runtime's new link.
+    pub fn until_linked(&mut self) {
         self.link = self.next_link(self.link);
+    }
+
+    /// What the Station answers this host of itself from now on: no
+    /// credential, and `lock` as its newest lock statement. For a runtime that
+    /// starts after the first one.
+    pub fn station_has(&self, lock: Option<&SignedStatement>) {
+        let mut device = json!({"v": 1, "directory": null, "grants": []});
+        if let Some(lock) = lock {
+            device["lock"] = lock.to_json();
+        }
+        replace(
+            &self.sandbox.config().join("station.json"),
+            &json!({"device": [device]}).to_string(),
+        );
     }
 
     /// Writes a plain `device_keys` file (a fresh pairing's, before its

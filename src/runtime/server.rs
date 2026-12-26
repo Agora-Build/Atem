@@ -282,20 +282,24 @@ struct ActiveOp {
     id: OpId,
     op: Op,
     waiters: Waiters,
-    /// An app asked for the unlock too (`unlock_begin`), or this host did by
-    /// itself: it goes on with no command waiting.
-    kept: bool,
+    /// A manager's app asked for the unlock too (`unlock_begin`).
+    by_app: bool,
     answers: mpsc::UnboundedSender<(u64, super::protocol::AnswerValue)>,
     /// Set when the client went away.
     gone: tokio::sync::watch::Sender<bool>,
 }
 
 impl ActiveOp {
-    /// The unlock this host asked for by itself, and no command waits for:
-    /// one is open for a while at each start of a locked host, and is in no
-    /// person's way.
+    /// The unlock this host asked for by itself, and neither a command nor an
+    /// app waits for: it is in no person's way.
     fn by_itself(&self) -> bool {
-        self.op == Op::Unlock(AskedBy::Auto) && self.waiters.is_empty()
+        self.op == Op::Unlock(AskedBy::Auto) && !self.by_app && self.waiters.is_empty()
+    }
+
+    /// It goes on with no command waiting: an app or this host itself asked
+    /// for it.
+    fn kept(&self) -> bool {
+        self.by_app || self.op == Op::Unlock(AskedBy::Auto)
     }
 }
 
@@ -750,7 +754,7 @@ impl Server {
         // An operation nobody else waits for ends as a failure (verification
         // tells Astation).
         for op in &self.ops {
-            if op.waiters.leave(id) && !op.kept {
+            if op.waiters.leave(id) && !op.kept() {
                 let _ = op.gone.send(true);
             }
         }
@@ -2096,9 +2100,14 @@ impl Server {
         let Some(client) = self.clients.get(&id) else {
             return;
         };
-        if op == Op::Pair {
-            for own in self.ops.iter().filter(|running| running.by_itself()) {
-                let _ = own.gone.send(true);
+        // Only the host's own unlock can run now. It ends for the pairing,
+        // and is due again after one that made no new pairing.
+        if op == Op::Pair
+            && let Some(own) = self.ops.first()
+        {
+            let _ = own.gone.send(true);
+            if let Some(bridge) = self.bridge.as_mut() {
+                bridge.unlock_due();
             }
         }
         let tx = client.tx.clone();
@@ -2142,10 +2151,13 @@ impl Server {
         };
         let auto = by == AskedBy::Auto;
         let op = Op::Unlock(by);
-        if let Some(running) = self.ops.iter_mut().find(|running| running.op.serves(&op)) {
-            running.kept |= !auto;
-        } else if self.op_blocked(&op) {
-            self.unlock_not_open();
+        if self.op_blocked(&op) {
+            match self.bridge.as_mut() {
+                Some(bridge) if auto => bridge.unlock_due(),
+                _ => self.unlock_not_open(),
+            }
+        } else if let Some(running) = self.ops.iter_mut().find(|running| running.op.serves(&op)) {
+            running.by_app |= !auto;
         } else {
             let asks = if auto {
                 "this host, by itself"
@@ -2153,7 +2165,7 @@ impl Server {
                 "a manager's app"
             };
             eprintln!("atem runtime: atem cred unlock for {asks}");
-            self.run_op(op, true);
+            self.run_op(op, !auto);
         }
     }
 
@@ -2172,9 +2184,9 @@ impl Server {
             .any(|running| (*op == Op::Pair && !running.by_itself()) || running.op == Op::Pair)
     }
 
-    /// Starts `op`; `kept`: an app or this host asked for it. The commands
+    /// Starts `op`; `by_app`: a manager's app asked for it. The commands
     /// waiting for it (none yet).
-    fn run_op(&mut self, op: Op, kept: bool) -> Waiters {
+    fn run_op(&mut self, op: Op, by_app: bool) -> Waiters {
         let waiters = Waiters::default();
         let (answers, answered) = mpsc::unbounded_channel();
         let (gone, gone_rx) = tokio::sync::watch::channel(false);
@@ -2184,7 +2196,7 @@ impl Server {
             id,
             op: op.clone(),
             waiters: waiters.clone(),
-            kept,
+            by_app,
             answers,
             gone,
         });

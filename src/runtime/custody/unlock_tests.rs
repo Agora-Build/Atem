@@ -879,7 +879,7 @@ fn the_host_withdraws_its_unlocks() {
         ..rig.request(U2, "5c6d7e8f")
     };
     let one = rig.unlocks.start(Arc::new(NoAgent), request);
-    let of = |sid: &'static str| move |session: Option<&str>| session == Some(sid);
+    let of = |sid: &'static str| move |by: &AskedBy| session_of(by) == Some(sid);
     rig.unlocks.withdraw(of("ses-2"), "the session ended");
     assert_eq!(rig.unlocks.open_runs(), 2, "another session's");
     rig.unlocks.withdraw(of("ses-1"), "the session ended");

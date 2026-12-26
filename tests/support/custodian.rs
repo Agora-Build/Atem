@@ -286,13 +286,14 @@ pub fn locked_host(managers: Vec<&'static str>, link: bool) -> Rig {
     rig
 }
 
-/// [`locked_host`], its automatic unlock allowed (no lock statement), as it
-/// starts: the runtime just did.
+/// [`locked_host`] with no lock statement, on the host nor at the Station
+/// (its automatic unlock is on), and its runtime not running: it asks by
+/// itself once that starts.
 pub fn host_that_asks(managers: Vec<&'static str>) -> Rig {
     let mut rig = locked_host(managers, false);
     rig.stop_runtime();
     std::fs::remove_file(rig.sandbox.config().join("cred/host_lock.json")).unwrap();
-    rig.start_runtime();
+    rig.station_has(None);
     rig
 }
 

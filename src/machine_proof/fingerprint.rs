@@ -22,7 +22,7 @@ pub fn value() -> Hash32 {
 /// A Linux machine's, `/sys` and `/proc` read under `root`: the machine id,
 /// the DMI names an ordinary user can read, the board's serial number in the
 /// device tree, each empty where there is none, then the wired cards'
-/// addresses.
+/// permanent addresses, each once.
 fn linux(root: &Path, machine_id: &str) -> Hash32 {
     let read = |path: String| {
         let text = std::fs::read_to_string(root.join(path)).unwrap_or_default();
@@ -48,13 +48,16 @@ fn linux(root: &Path, machine_id: &str) -> Hash32 {
         })
         .collect();
     addresses.sort();
+    addresses.dedup();
     fields.extend(addresses);
     let fields: Vec<&[u8]> = fields.iter().map(String::as_bytes).collect();
     Hash32::of_enc(&fields)
 }
 
 /// A network card of the machine itself: with a device (a bridge or a tunnel
-/// has none), not wireless, and not on USB.
+/// has none), not wireless, and not on USB. Its address is the one it was
+/// made with (`NET_ADDR_PERM`): not drawn at each boot, nor given to it, as a
+/// bond does.
 fn is_wired(card: &Path) -> bool {
     let on_usb = |device: std::path::PathBuf| {
         device.iter().any(|part| {
@@ -63,7 +66,9 @@ fn is_wired(card: &Path) -> bool {
             bus.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         })
     };
-    !card.join("wireless").exists()
+    let permanent = std::fs::read_to_string(card.join("addr_assign_type"));
+    permanent.is_ok_and(|kind| kind.trim() == "0")
+        && !card.join("wireless").exists()
         && card
             .join("device")
             .canonicalize()
@@ -106,6 +111,7 @@ mod tests {
                 symlink("../..", card.join("device")).unwrap();
             }
             write(card.join("address"), format!("{address}\n")).unwrap();
+            write(card.join("addr_assign_type"), "0\n").unwrap();
             create_dir_all(sys.join("class/net")).unwrap();
             symlink(&card, sys.join("class/net").join(name)).unwrap();
             card
@@ -174,6 +180,15 @@ mod tests {
         machine.card("docker0", None, "dd:00:00:00:00:01");
         let wifi = machine.card("wlo1", Some("pci0000:00/0000:00:14.3"), "ee:00:00:00:00:01");
         create_dir_all(wifi.join("wireless")).unwrap();
+        // One that draws its address at each boot, one a bond gave its own.
+        for (slot, kind) in [("0000:02:00.0", "1\n"), ("0000:03:00.0", "3\n")] {
+            let device = format!("pci0000:00/{slot}");
+            let card = machine.card(slot, Some(&device), "ff:00:00:00:00:01");
+            write(card.join("addr_assign_type"), kind).unwrap();
+        }
+        // A virtual machine's second card with the first one's address.
+        let twin = Some("pci0001:00/0001:00:02.0");
+        machine.card("enP1s1", twin, "aa:00:00:00:00:02");
         assert_eq!(machine.fingerprint(), before);
     }
 

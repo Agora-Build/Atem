@@ -72,7 +72,9 @@
 //! - `<profile>/test_fingerprint`, a file the tests' sandbox writes, not a
 //!   variable (a client never passes those to a runtime it starts): the
 //!   machine proof is a fingerprint whatever hardware the machine has
-//!   (`machine_proof`), so no test opens its TPM or its Secure Enclave.
+//!   (`machine_proof`). Debug builds only: in a release build the binary
+//!   tests that pair register the machine's real key (CI's Macs' Secure
+//!   Enclave, a TPM the user may open). Unit tests never do.
 //! - `ATEM_TEST_CRED_STATION=<file>`, read by `atem cred
 //!   get|list|default`: the Station's credentials API answered from `<file>`
 //!   (`creds::station::FileStation`, its requests appended to

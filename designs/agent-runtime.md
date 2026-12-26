@@ -331,9 +331,9 @@ exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
   one for each agent session; a second request for the same joins the running
   one, and an unlock ends when its last client leaves, unless a manager's app
   began it (session-v1 R9.17) or the host did by itself (`credentials.md`,
-  "Automatic unlock"). The host's own holds nothing up while no client waits
-  for it: it ends for a pairing, and doesn't keep the runtime from being
-  replaced.
+  "Automatic unlock"). The host's own holds nothing up while no client and no
+  app waits for it: it ends for a pairing, and opens again if that made no
+  new one, and it doesn't keep the runtime from being replaced.
 - **Reply routing.** While an operation is active, the handshake and key
   messages (`verifyKeys`, `deviceVerified`, `verifyAbort`, `unlockGrant`,
   `unlockDenied`, and pairing replies; the `storageKey*` messages are gone

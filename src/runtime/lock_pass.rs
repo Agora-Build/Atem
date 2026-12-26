@@ -14,6 +14,7 @@ use super::*;
 use crate::runtime::cred_launch;
 use crate::runtime::custody::carrier::pending_bytes;
 use crate::runtime::custody::jobs::AgentSource;
+use crate::runtime::custody::unlock::session_of;
 use crate::runtime::delegated::fetch::REFUSAL_BACKOFF_MS;
 use crate::runtime::lock_state::{Answer, Caller, Facts, Holder, LOOK_EVERY};
 use crate::runtime::protocol::LockedStatus;
@@ -29,6 +30,7 @@ use std::thread::JoinHandle;
 /// Why an unlock ended without a grant, as its command says it.
 const HOST_LOCKED: &str = "this host was locked";
 const SESSION_ENDED: &str = "the session it was for ended";
+const AUTO_OFF: &str = "automatic unlock is off for this host";
 
 /// What the bridge reads of this host's credentials at the Station.
 /// Blocking.
@@ -102,6 +104,9 @@ pub struct Locks {
     /// The runtime opens an unlock of the whole host: a person's, once one
     /// of them came, or the host's own.
     wanted: Option<AskedBy>,
+    /// The host's own unlock is due: the host started, or a custodian came,
+    /// and none was opened since. It stays due until it can be opened.
+    due: bool,
     /// The owner denied an unlock of the whole host since the host started:
     /// it asks for none by itself.
     denied: bool,
@@ -131,6 +136,7 @@ impl Locks {
             ran: BTreeSet::new(),
             begins: Vec::new(),
             wanted: None,
+            due: false,
             denied: false,
             heeded: Vec::new(),
         }
@@ -176,6 +182,13 @@ impl Locks {
                 Some(format!("{error:#}"))
             }));
         }
+    }
+
+    /// Whether the Station's newest statement was read on the link that is up
+    /// now. A read that failed is asked again, so this comes with one that
+    /// succeeds.
+    fn newest_read(&self) -> bool {
+        self.link.is_some() && self.ask.is_none() && self.asking.is_none()
     }
 
     /// The Station's statement, when it was asked for and has come.
@@ -327,19 +340,30 @@ impl HostBridge {
                 )),
             }
         }
-        // Automatic unlock: at the host's start, and again when a custodian
-        // comes, which may not have seen the one that ended.
+        // Automatic unlock: due at the host's start, and again when a
+        // custodian comes, which may not have seen the one that ended. It
+        // opens once the host has the newest lock statement: before Atem's
+        // link is up no custodian could be told of it, and a manager may have
+        // switched it off while the host was away.
         self.locks.denied &= !passed.started;
-        let came = self.r9.take_custodian_came();
-        if (passed.started || came) && !self.locks.denied && self.locks.holder.may_ask() {
+        self.locks.due |= passed.started | self.r9.take_custodian_came();
+        if self.locks.due
+            && !self.locks.denied
+            && self.locks.newest_read()
+            && self.locks.holder.may_ask()
+        {
+            self.locks.due = false;
             self.locks.wanted.get_or_insert(AskedBy::Auto);
         }
         let unlocks = &self.unlock.unlocks;
         if passed.ends_unlocks {
             unlocks.withdraw(|_| true, HOST_LOCKED);
         }
+        if !self.locks.holder.auto() {
+            unlocks.withdraw(|by| *by == AskedBy::Auto, AUTO_OFF);
+        }
         unlocks.withdraw(
-            |session| session.is_some_and(|sid| !runs(sid)),
+            |by| session_of(by).is_some_and(|sid| !runs(sid)),
             SESSION_ENDED,
         );
         if !self.locks.begins.is_empty()
@@ -406,6 +430,12 @@ impl HostBridge {
     /// person in a custodian's app (`unlock_begin`), or this host by itself.
     pub fn take_unlock_wanted(&mut self) -> Option<AskedBy> {
         self.locks.wanted.take()
+    }
+
+    /// The host's own unlock didn't open, or ended for a pairing: it is due
+    /// still.
+    pub fn unlock_due(&mut self) {
+        self.locks.due = true;
     }
 
     /// The owner denied an unlock of the whole host: the host asks for none

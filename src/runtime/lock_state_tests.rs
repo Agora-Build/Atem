@@ -290,6 +290,29 @@ fn a_lock_or_the_off_switch_keeps_the_host_from_asking() {
     assert!(!rig.holder.may_ask());
 }
 
+/// Nor does it ask while a statement is being judged, which may forbid it.
+#[test]
+fn a_host_does_not_ask_before_a_statement_is_judged() {
+    let mut rig = Rig::new();
+    rig.turn();
+    assert!(rig.holder.may_ask());
+    let given = |rig: &mut Rig, counter, auto| {
+        let statement = rig.log.host_lock(MAC, HOST, counter, (false, auto));
+        rig.holder.statement(statement, None);
+        assert!(!rig.holder.may_ask());
+    };
+    given(&mut rig, 1, true);
+    rig.agent.0.lock().unwrap().unreachable = true;
+    rig.turn();
+    assert!(!rig.holder.may_ask(), "the look failed");
+    rig.agent.0.lock().unwrap().unreachable = false;
+    rig.turn();
+    assert!(rig.holder.may_ask());
+    given(&mut rig, 2, false);
+    rig.turn();
+    assert!(!rig.holder.may_ask() && !rig.holder.auto());
+}
+
 #[test]
 fn a_managers_statement_locks_at_once_and_only_a_newer_one_clears_it() {
     let mut rig = Rig::new();

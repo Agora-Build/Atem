@@ -17,7 +17,8 @@
 //! first grant wins; a resend gets its first outcome; a frozen list, the
 //! link path only; the retry's two `unlock_id`s both resolved. The
 //! automatic unlock of a host that starts (designs/credentials.md "Unlock"),
-//! released by the core's own check for a host that `atem pair` paired. And
+//! released by the core's own check for a host that `atem pair` paired,
+//! asked for once its network is up and never when it is told not to. And
 //! the host's lock state (session-v1 R9.17, designs/credentials.md "Unlock") as
 //! a manager's app reads it: `unlock_begin`; `host_lock`, in force over a
 //! restart and until a statement clears it; `atem cred lock`; the unlock an
@@ -549,6 +550,7 @@ fn a_paired_host_that_starts_is_unlocked_with_no_person() {
 
     rig.stop_runtime();
     rig.stop_agent();
+    rig.station_has(None);
     rig.start_agent();
     rig.start_runtime();
     let mut router = Router::on(&rig.astation, rig.link);
@@ -589,6 +591,7 @@ fn a_host_asks_by_itself_until_it_is_told_no() {
         asked
     };
     let mut rig = host_that_asks(vec![KEEPER]);
+    rig.start_runtime();
     let mut router = Router::on(&rig.astation, rig.link);
     let mut link = Link::default();
     let hint = link.open_for(&mut router, &rig, KEEPER, &[]);
@@ -597,6 +600,10 @@ fn a_host_asks_by_itself_until_it_is_told_no() {
     assert_eq!(first.unlock_id, hint.key().id);
     assert_eq!(first.ask.machine, None, "this list names no machine");
     assert!(rig.runtime_log().contains("goes without a machine proof"));
+    // The keeper's app has it now: the runtime can't be replaced under it.
+    let (out, err, ok) = rig.sandbox.atem(&["runtime", "restart"]);
+    assert!(!ok, "{out}{err}");
+    assert!(err.contains("an Astation operation runs"), "{out}{err}");
 
     rig.clock.advance(300_001);
     let ended = link.resolved(&mut router, &rig, &first.unlock_id);
@@ -634,6 +641,84 @@ fn a_host_asks_by_itself_until_it_is_told_no() {
     let mut router = Router::on(&rig.astation, rig.link);
     let mut keeper = Channel::open(&mut router, &rig, KEEPER);
     begun(&mut router, &mut keeper, AskedBy::Person);
+}
+
+/// A host that starts before its network is up asks by itself once it reaches
+/// Astation, however long that took: the notices of an unlock opened before
+/// would have ended (they go for 120 s), and nobody would have heard of it.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_CRED_STATION hooks"
+)]
+fn a_host_whose_network_comes_late_asks_once_it_is_there() {
+    let mut rig = host_that_asks(vec![KEEPER]);
+    rig.astation.reachable(false);
+    rig.start_without_link();
+    let looks = |rig: &Rig| {
+        support::within("the runtime's look at its locked keys", || {
+            let (status, _, _) = rig.sandbox.atem(&["status"]);
+            status.contains("Atem's runtime started")
+        });
+    };
+    looks(&rig);
+    rig.clock.advance(130_000);
+    looks(&rig);
+    assert!(!asked_by_itself(&rig), "{}", rig.runtime_log());
+
+    rig.astation.reachable(true);
+    rig.until_linked();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let hint = Link::default().open_for(&mut router, &rig, KEEPER, &[]);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(asked.unlock_id, hint.key().id);
+    assert_eq!(asked.ask.by, AskedBy::Auto);
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+    keeper.cred_when(&mut router, is(LockState::Unlocked));
+}
+
+/// A host whose automatic unlock a manager switched off while the host was
+/// away asks for none: it reads the Station's newest lock statement first.
+/// One that comes over a channel ends the unlock the host opened by itself.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_CRED_STATION hooks"
+)]
+fn a_host_told_not_to_asks_for_no_unlock_by_itself() {
+    let mut rig = host_that_asks(vec![KEEPER]);
+    rig.start_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut link = Link::default();
+    let hint = link.open_for(&mut router, &rig, KEEPER, &[]);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let off = rig.log.host_lock(MAC, HOST, 1, (false, false));
+    assert_eq!(keeper.host_lock(&mut router, &off), 1);
+    let ended = link.resolved(&mut router, &rig, &hint.key().id);
+    assert_eq!(ended, UnlockReason::Expired, "withdrawn");
+    let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(asked.ask.by, AskedBy::Person);
+    assert_eq!(rig.runtime_log().matches(BY_ITSELF).count(), 1);
+
+    // The same statement at the Station, none on the host.
+    let mut rig = host_that_asks(vec![KEEPER]);
+    rig.station_has(Some(&off));
+    rig.start_runtime();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let locked = keeper.cred_when(&mut router, |cred| cred.lock == 1);
+    assert_eq!(why(&locked), (CredCause::Start, None, 1));
+    let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(asked.ask.by, AskedBy::Person, "none was open");
+    assert!(!asked_by_itself(&rig), "{}", rig.runtime_log());
+}
+
+/// The runtime.log text of an unlock the host opens by itself.
+const BY_ITSELF: &str = "atem cred unlock for this host, by itself";
+
+fn asked_by_itself(rig: &Rig) -> bool {
+    rig.runtime_log().contains(BY_ITSELF)
 }
 
 /// How many unlocks ended without a grant.
