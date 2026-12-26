@@ -6,16 +6,13 @@
 //!   from the atem binary
 //!   (`src/session_protocol/`, which re-exports them) so apps and their
 //!   bindings run the same code inside the channel;
-//! - [`terminal`], [`chat`]: terminal-v1's wire types and chat-v1's inbound
-//!   envelope, which the decoder checks;
-//! - [`revision`]: r8's revision and feature names (and the r8 fixture
-//!   gating both runners share);
+//! - [`terminal`], [`chat`]: terminal-v1's messages from the host and
+//!   chat-v1's inbound envelope, which the decoder checks;
+//! - [`revision`]: r8's feature names;
 //! - [`r9`]: the r9 `hello` (built by the crate around `sig_c`, parsed by the
 //!   host), `welcome`, the r9 session errors and the new session ops of
 //!   §R9.8 (`membership`, `membership_head`, `revoke_grant`,
-//!   `grant_revoked`, `approval_seen`, `seen`) and delegated host work's
-//!   `control_records` and `control_records_result` (feature `host.senders`,
-//!   not advertised yet);
+//!   `grant_revoked`, `approval_seen`, `seen`);
 //! - [`framing`]: the prompt framing sender text can't imitate (delegated
 //!   host-work design III.2): per-prompt tags, counted blocks, escaping;
 //! - [`workspace`]: agent workspaces' wire types and validators
@@ -28,23 +25,26 @@
 //!   outcomes a resend gets again;
 //! - [`keys`]: K delivery's ops (`key_get`, `key_info`, `key_put`,
 //!   `key_put_result`; e2e-encryption.md "K rotation v2 (#234)",
-//!   `host.keys`) and who may call them.
+//!   `host.keys`) and who may call them;
+//! - [`creds`]: a host's credentials' ops (`cred_requests`, `cred_answer`,
+//!   `host_lock`, `unlock_begin`; designs/credentials.md, `host.creds`);
+//! - [`items`]: v0.20.0's items (designs/messages-and-tasks.md): kinds,
+//!   statuses, reasons, the status shape and the receipt, addresses, the
+//!   channel target, `work_resume`, `work_done` and the activity list.
 use rand_core::{OsRng, RngCore};
 
 pub mod agent_options;
-pub mod alerts;
 pub mod attachments;
 pub mod chat;
 pub mod client;
+pub mod creds;
 pub mod framing;
-pub mod host_senders_status;
 pub mod host_work;
+pub mod items;
 pub mod keys;
 pub mod mark;
-pub mod messages;
 pub mod r9;
 pub mod revision;
-pub mod select;
 pub mod terminal;
 pub mod unlock;
 pub mod wire;

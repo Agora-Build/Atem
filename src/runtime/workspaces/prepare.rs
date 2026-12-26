@@ -96,8 +96,6 @@ pub const REF_NOT_ALLOWED: &str = "the ref isn't one its repo's patterns allow";
 const REPO_GONE: &str = "its repo is no longer one this host may clone";
 /// `runtime.toml` lists its repo at another URL now.
 const REPO_MOVED: &str = "its repo's URL changed in runtime.toml";
-/// `runtime.toml` doesn't load, so its repo can't be checked again.
-const CONFIG_UNREAD: &str = "runtime.toml doesn't load";
 /// Git doesn't take the ref's or the branch's name.
 const BAD_REF: &str = "not a branch or tag name Git takes";
 /// Atem's store of bare clones can't be made or read.
@@ -230,11 +228,7 @@ impl CreatePlan {
 #[derive(Debug)]
 pub enum Prepared {
     /// Its record `ready`: the directory as checked, and its facts.
-    Ready {
-        id: String,
-        at: Resolved,
-        facts: DirFacts,
-    },
+    Ready { at: Resolved, facts: DirFacts },
     /// Nothing left of it (but a directory not proven its own, kept), its
     /// record (if any) `failed` with `reason` (its `runtime.log` line, with
     /// Git's words, written already).
@@ -292,7 +286,7 @@ pub fn free_gb(dir: &Path) -> std::io::Result<u64> {
 
 /// `plan` prepared ([`Prepared`]): every step in the module's order, and
 /// one `runtime.log` line naming the workspace, its place, repo, ref and the
-/// principal that asked (designs/agent-workspaces.md §7, "Who did what").
+/// principal that asked (designs/agent-workspaces.md §6, "Who did what").
 /// Blocking (the disk, Git and the records).
 pub fn run(plan: &CreatePlan) -> Prepared {
     match prepare(plan) {
@@ -302,11 +296,7 @@ pub fn run(plan: &CreatePlan) -> Prepared {
                 plan.described(),
                 super::one_line(&plan.created_by)
             );
-            Prepared::Ready {
-                id: plan.id.clone(),
-                at,
-                facts,
-            }
+            Prepared::Ready { at, facts }
         }
         Err(Failure { reason, cause }) => {
             // Git's words (paths, a URL) for runtime.log only.
@@ -472,10 +462,10 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
 
 /// Step 2: `planned`, the repo as `[[repos]]` named it when the launch was
 /// accepted, as `runtime.toml` lists it now: still listed, at the same URL,
-/// with `r` one its patterns allow (each refusal its own reason; a file
-/// that doesn't load refuses too). That entry.
+/// with `r` one its patterns allow (each refusal its own reason; a repo
+/// whose entry is skipped now is not listed). That entry.
 fn repo_now(plan: &CreatePlan, planned: &RepoConfig, r: &RefName) -> Result<RepoConfig, Failure> {
-    let config = Config::load(&plan.config_dir).map_err(because(CONFIG_UNREAD))?;
+    let config = Config::load(&plan.config_dir).config;
     let now = config
         .repos
         .into_iter()
@@ -727,26 +717,12 @@ pub fn settle(state: &Path, roots: &Roots, git: &Git, holds: &Holds) {
         }
         let removed = match recorded {
             Ok(at) if at.id().same(&row.dir_id) => {
-                // The commit its worktree started from: as recorded, else
-                // as the clone holds its ref now (a record from before it
-                // was kept).
-                let start = match (&row.start, &row.repo, &row.git_ref) {
-                    (Some(start), _, _) => Some(start.clone()),
-                    (None, Some(repo), Some(r)) => {
-                        let bare = repos.join(bare_name(repo));
-                        git.is_bare(&bare)
-                            .unwrap_or(false)
-                            .then(|| git.commit_of(&bare, r).ok().flatten())
-                            .flatten()
-                    }
-                    _ => None,
-                };
                 let made = Made {
                     at: &at,
                     id: &row.id,
                     repo: row.repo.as_deref(),
                     branch: row.branch.as_deref(),
-                    start: start.as_deref(),
+                    start: row.start.as_deref(),
                     tag_start: TagStart::of(&row),
                 };
                 remove_made(git, &repos, &made, true)

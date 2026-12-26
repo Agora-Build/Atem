@@ -25,46 +25,39 @@
 //!   one taken from a page or a record (§11.1's host rule, which bounds a
 //!   part's `order`). Any other position is refused ([`NotOwnStation`]).
 //!   One feed per origin is kept: another feed of the origin (a reset's
-//!   new one, or one a carrier minted) replaces the old one's cursor in the
+//!   new one) replaces the old one's cursor in the
 //!   transaction that reads it. A reset the sync found is marked per origin
 //!   (`control_resets`, [`FeedStore::mark_reset`]) before anything is asked
 //!   for it, and cleared only by the commit that reads the feed from 0 up
 //!   to the announced head: a start with the mark reads the feed from 0
-//!   again (ruling T33c). Records carried over a channel
-//!   ([`FeedStore::apply_carried`]) have no position.
+//!   again (ruling T33c).
 //! - **Loading** ([`FeedStore::load`]) reads the parts of the host's pinned
 //!   device list ([`ControlState::from_parts`]): a part of another list (an
 //!   unexpected mismatch under this pairing), or a part of the current list
-//!   that doesn't read, fails the load, and the caller keeps delegated work
-//!   stopped (never an empty state in its place: [`Feeds::Damaged`]). A
-//!   store starts empty only when it is new, which a new host identity (a
-//!   new pairing or verification, the only pairing change that permits a
-//!   fresh state: Astation on #120, 2026-11-13) makes it: the old one is
-//!   moved aside.
-//!   The `control_*` tables are made by a hosting host's first load (and by a
-//!   new identity's store replacing one that kept a control state); with
-//!   hosting off only a store that has them is loaded (its load adds a later
-//!   build's tables beside them).
+//!   that doesn't read, fails the load, and the caller keeps remote senders'
+//!   work stopped (never an empty state in its place: [`Feeds::Damaged`]). A
+//!   store starts empty only when it is new, which a new host identity (a new
+//!   pairing or verification, the only pairing change that permits a fresh
+//!   state: Astation on #120, 2026-11-13) makes it: the old one is moved aside.
 //! - **Pending records** (I.5.4) wait, written with the record's
 //!   transaction (a stop past the cursor survives a crash), and are applied
 //!   again by [`FeedStore::reverify_pending`] after every device-list
-//!   advance, every advance of host-work's applied device-list `seq`, and
-//!   every revocation applied. **Evidence** (a record that failed
+//!   advance and every revocation applied. **Evidence** (a record that failed
 //!   verification, another body under a counted `record_id`, a possible
 //!   replay, a record that doesn't parse) is kept and alerted. Both keep a
 //!   count and the [`KEPT`] most recent; evidence is written at most once a
 //!   minute ([`PERSIST_EVERY_MS`], as R9.3 bounds device-list evidence),
 //!   counted in memory in between and written by [`FeedStore::tick`].
 //! - **Alerts** (Decision 12: local, `runtime.log`) after the commit, at
-//!   most one line an hour per source ([`ALERT_EVERY_MS`]): per origin for
-//!   a feed, per carrying principal for a channel; what came within the
-//!   hour is reported with its count when the hour has passed.
-//! - **The standings** ([`ControlView`]) are the committed state's, and go
-//!   to the start view's publisher at each commit (Decision 16), whatever
+//!   most one line an hour per source ([`ALERT_EVERY_MS`]), a feed's
+//!   origin; what came within the hour is reported with its count when the
+//!   hour has passed.
+//! - **The standings** ([`FeedStore::standing`]) are the committed state's, and
+//!   go to the start view's publisher at each commit (Decision 16), whatever
 //!   host-work's pass does.
 use super::acks::{AckBook, Acked, Claim, DueAck};
 use super::station::StationLink;
-use super::{ControlView, FeedRef, SenderStanding};
+use super::{FeedRef, SenderStanding};
 use crate::runtime::host_work::Store;
 use crate::session_protocol::membership::ListState;
 use anyhow::{Context, Result, anyhow, bail};
@@ -93,9 +86,7 @@ pub const ACK_RETRY_MS: u64 = 10_000;
 const MAX_PART_BYTES: usize = 1 << 20;
 /// A record kept as evidence keeps at most this much of its text.
 const MAX_KEPT_TEXT: usize = 16 * 1024;
-/// The feeds' tables, made by their first load (Task 32 review m8): a store
-/// whose feeds never load (hosting never on) has none. Additive, as every
-/// host-work table.
+/// The feeds' tables ([`make_tables`]).
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS control_feeds (
         origin TEXT NOT NULL, feed_id TEXT NOT NULL, cursor INTEGER NOT NULL,
@@ -115,6 +106,23 @@ const TABLES: &str = "
         origin TEXT PRIMARY KEY, restarted TEXT NOT NULL) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS control_unread (
         one INTEGER PRIMARY KEY CHECK (one = 1)) WITHOUT ROWID;";
+
+/// The feeds' tables, made if missing in `tx`, the transaction that makes
+/// the store's. A store that had none is marked "never read" with them
+/// (ruling T35d, B): its control state is unchecked until its first complete
+/// read.
+pub(crate) fn make_tables(tx: &Transaction) -> Result<()> {
+    let marked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='control_unread')",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute_batch(TABLES)?;
+    if !marked {
+        tx.execute("INSERT INTO control_unread(one) VALUES(1)", [])?;
+    }
+    Ok(())
+}
 
 /// A run's count of control alerts and the latest one's text with when it
 /// came, shared by whatever counts into it (`atem status`).
@@ -176,60 +184,40 @@ impl std::fmt::Display for NotOwnStation {
 impl std::error::Error for NotOwnStation {}
 
 /// A pending record applied again ([`FeedStore::reverify_pending`]): the
-/// record, where it was read, what it did now, and whether a channel
-/// carried it.
+/// record, where it was read and what it did now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reapplied {
     pub record: ControlRecord,
-    pub pos: Option<FeedPos>,
+    pub pos: FeedPos,
     pub applied: Applied,
-    /// A native member's channel carried it (`control_records`, design
-    /// II.3.1): its result is reported on that channel only, never
-    /// acknowledged to the Station ([`Reapplied::acked`]).
-    pub carried: bool,
 }
 
 impl Reapplied {
-    /// Its result owed the host's own Station (§11.4 "Acknowledgments":
-    /// what that Station's feed delivered): none for a record a channel
-    /// carried, whose result goes on its channel only (if the Station
-    /// delivers the same record later, that delivery's ack reports it).
-    pub fn acked(&self) -> Option<super::acks::Acked> {
-        (!self.carried)
-            .then(|| super::acks::Acked::of(&self.record, &self.applied, self.pos.as_ref()))
+    /// Its result owed the host's own Station (§11.4 "Acknowledgments").
+    pub fn acked(&self) -> super::acks::Acked {
+        super::acks::Acked::of(&self.record, &self.applied, &self.pos)
     }
 }
 
-/// Where records come from: what alerts are rate-limited by (I.5.4).
+/// Where records come from, a feed of this Station origin: what alerts are
+/// rate-limited by (I.5.4).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Source {
-    /// A feed of this Station origin.
-    Feed(String),
-    /// Records carried over a channel by this principal.
-    Carrier(String),
-}
+struct Source(String);
 
 impl Source {
     fn stored(&self) -> String {
-        match self {
-            Source::Feed(origin) => format!("feed:{origin}"),
-            Source::Carrier(principal) => format!("carrier:{principal}"),
-        }
+        format!("feed:{}", self.0)
     }
 
     fn read(text: &str) -> Option<Source> {
         match text.split_once(':')? {
-            ("feed", origin) => Some(Source::Feed(origin.to_string())),
-            ("carrier", principal) => Some(Source::Carrier(principal.to_string())),
+            ("feed", origin) => Some(Source(origin.to_string())),
             _ => None,
         }
     }
 
     fn label(&self) -> String {
-        match self {
-            Source::Feed(origin) => format!("the feed of {origin}"),
-            Source::Carrier(principal) => format!("records carried by {principal}"),
-        }
+        format!("the feed of {}", self.0)
     }
 }
 
@@ -241,7 +229,7 @@ struct Pending {
     record: ControlRecord,
     /// Its wire text, as stored.
     text: String,
-    pos: Option<FeedPos>,
+    pos: FeedPos,
     source: Source,
 }
 
@@ -422,10 +410,9 @@ impl FeedStore {
     /// The control feeds `store` holds for `list`, the host's pinned device
     /// list (see the module docs). Parts of another list are logged and
     /// deleted; anything of the current list that doesn't read is an
-    /// error: the caller keeps delegated work stopped.
+    /// error: the caller keeps remote senders' work stopped.
     pub fn load(store: &Store, list: &Membership) -> Result<FeedStore> {
         let db = &store.db;
-        Self::prepare(store)?;
         let rows: Vec<(String, String)> = {
             let mut st = db.prepare("SELECT principal, part FROM control_principals")?;
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -484,7 +471,11 @@ impl FeedStore {
                 let (n, text, pos, source) = row?;
                 let record = ControlRecord::parse(text.as_bytes())
                     .map_err(|e| anyhow!("a pending control record doesn't read: {}", e.code()))?;
-                let pos = pos.as_deref().map(read_pos).transpose()?;
+                let pos = pos
+                    .as_deref()
+                    .map(read_pos)
+                    .transpose()?
+                    .ok_or_else(|| anyhow!("a pending control record has no position"))?;
                 let source = Source::read(&source)
                     .ok_or_else(|| anyhow!("a pending control record's source doesn't read"))?;
                 pending.push(Pending {
@@ -537,38 +528,7 @@ impl FeedStore {
         })
     }
 
-    /// The control tables of `store`, made if it has none yet, in one
-    /// transaction with the durable "never read" mark (ruling T35d, B): a
-    /// fresh store's control state is unchecked until its first complete
-    /// read. A store that has them keeps its mark as it is (one from before
-    /// the mark existed reads as read).
-    pub fn prepare(store: &Store) -> Result<()> {
-        let tx = store.immediate()?;
-        let fresh = !Self::kept_in_db(&tx)?;
-        tx.execute_batch(TABLES)?;
-        if fresh {
-            tx.execute("INSERT INTO control_unread(one) VALUES(1)", [])?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Whether `store` keeps a control state: its control tables exist
-    /// (ruling T35d, A). Read only.
-    pub fn kept_in(store: &Store) -> Result<bool> {
-        Self::kept_in_db(&store.db)
-    }
-
-    fn kept_in_db(db: &Connection) -> Result<bool> {
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_principals')",
-            [],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// The store's acknowledgments (Task 36): its
-    /// table made if missing, the results it holds read.
+    /// The store's acknowledgments (Task 36): the results it holds read.
     pub fn with_acks(mut self, store: &Store) -> Result<FeedStore> {
         self.mem.acks = Some(AckBook::load(&store.db)?);
         Ok(self)
@@ -598,23 +558,6 @@ impl FeedStore {
         let mut mem = self.staged.take().unwrap_or_else(|| self.mem.clone());
         let out = match mem.acks.as_mut() {
             Some(book) => book.on_committed(tx, results),
-            None => Ok(()),
-        };
-        self.stage(mem, out)
-    }
-
-    /// `readmits`, host senders' readmits applied in `tx` (the transaction
-    /// of their effects), lift the entry results written before them
-    /// ([`AckBook::on_readmitted`]): in `tx`, held once it committed;
-    /// before [`FeedStore::acknowledge`] of the same transaction's results.
-    pub fn readmitted(&mut self, tx: &FeedTx, readmits: &[(String, u64)]) -> Result<()> {
-        self.ours(tx)?;
-        if self.mem.acks.is_none() || readmits.is_empty() {
-            return Ok(());
-        }
-        let mut mem = self.staged.take().unwrap_or_else(|| self.mem.clone());
-        let out = match mem.acks.as_mut() {
-            Some(book) => book.on_readmitted(tx, readmits),
             None => Ok(()),
         };
         self.stage(mem, out)
@@ -778,9 +721,8 @@ impl FeedStore {
     }
 
     /// Applies `rec`, read at `pos` of the host's own Station's feed, in
-    /// `tx`, verified against `list` as it is now; `applied_seq` is
-    /// host-work's applied device-list `seq`. Writes the touched parts, the
-    /// cursor, a pending record and evidence when due; adopted at
+    /// `tx`, verified against `list` as it is now. Writes the touched parts,
+    /// the cursor, a pending record and evidence when due; adopted at
     /// [`FeedStore::commit`]. After a record whose revocation applied, call
     /// [`FeedStore::reverify_pending`] (`interrupt`s may wait for it).
     /// Refused, with nothing written: [`ListNotServing`],
@@ -792,50 +734,13 @@ impl FeedStore {
         rec: &ControlRecord,
         list: &ListState,
         pos: FeedPos,
-        applied_seq: u64,
-    ) -> Result<Applied> {
-        let source = Source::Feed(pos.origin.clone());
-        self.apply_from(tx, rec, list, Some(pos), source, applied_seq)
-    }
-
-    /// [`FeedStore::apply`] for a record `carrier` brought over a channel
-    /// (no position): its alerts are rate-limited per carrier. Channels carry
-    /// host principals' records only (`HostBridge::apply_carried_records`).
-    pub fn apply_carried(
-        &mut self,
-        tx: &FeedTx,
-        rec: &ControlRecord,
-        list: &ListState,
-        carrier: &str,
-        applied_seq: u64,
-    ) -> Result<Applied> {
-        self.apply_from(
-            tx,
-            rec,
-            list,
-            None,
-            Source::Carrier(carrier.to_string()),
-            applied_seq,
-        )
-    }
-
-    fn apply_from(
-        &mut self,
-        tx: &FeedTx,
-        rec: &ControlRecord,
-        list: &ListState,
-        pos: Option<FeedPos>,
-        source: Source,
-        applied_seq: u64,
     ) -> Result<Applied> {
         self.ours(tx)?;
         serving(list)?;
-        if let Some(p) = &pos {
-            self.own_position(p)?;
-        }
+        self.own_position(&pos)?;
         let now = (self.clock)();
         let mut mem = self.staged.take().unwrap_or_else(|| self.mem.clone());
-        let out = mem.apply(tx, rec, list, pos, &source, applied_seq, &now);
+        let out = mem.apply(tx, rec, list, pos, &now);
         self.stage(mem, out)
     }
 
@@ -924,29 +829,23 @@ impl FeedStore {
         let out = (|| {
             mem.advance(tx, &pos)?;
             let what = format!("{code}, a record that doesn't parse");
-            mem.keep_evidence(tx, Source::Feed(pos.origin.clone()), text, code, what, &now)
+            mem.keep_evidence(tx, Source(pos.origin.clone()), text, code, what, &now)
         })();
         self.stage(mem, out)
     }
 
     /// The pending records applied again, oldest first, in `tx`, against
-    /// `list` as it is now (I.5.4: after every device-list advance, every
-    /// advance of host-work's applied `seq` and every revocation applied),
-    /// until none changes: those no longer pending leave the store and are
+    /// `list` as it is now (I.5.4: after every device-list advance and
+    /// every revocation applied), until none changes: those no longer pending leave the store and are
     /// returned with what they did. Nothing while the list doesn't serve.
-    pub fn reverify_pending(
-        &mut self,
-        tx: &FeedTx,
-        list: &ListState,
-        applied_seq: u64,
-    ) -> Result<Vec<Reapplied>> {
+    pub fn reverify_pending(&mut self, tx: &FeedTx, list: &ListState) -> Result<Vec<Reapplied>> {
         self.ours(tx)?;
         if serving(list).is_err() {
             return Ok(Vec::new());
         }
         let now = (self.clock)();
         let mut mem = self.staged.take().unwrap_or_else(|| self.mem.clone());
-        let out = mem.reverify(tx, list, applied_seq, &now);
+        let out = mem.reverify(tx, list, &now);
         self.stage(mem, out)
     }
 
@@ -1050,17 +949,13 @@ impl FeedStore {
 
     /// The feed of `origin` the host reads, as committed: its `feed_id`
     /// and cursor (one feed per origin, Task 32 review m4). None when it has
-    /// read none, or holds more than one (a store from before m4): unknown,
-    /// so the feed is read from its start.
+    /// read none.
     pub fn current_feed(&self, origin: &str) -> Option<(String, u64)> {
-        let mut of = self
-            .mem
+        self.mem
             .cursors
             .iter()
-            .filter(|((o, _), _)| o == origin)
-            .map(|((_, feed_id), cursor)| (feed_id.clone(), *cursor));
-        let one = of.next()?;
-        of.next().is_none().then_some(one)
+            .find(|((o, _), _)| o == origin)
+            .map(|((_, feed_id), cursor)| (feed_id.clone(), *cursor))
     }
 
     /// Whether it was loaded for `list` (its account and genesis): the
@@ -1176,9 +1071,9 @@ impl FeedStore {
     }
 }
 
-impl ControlView for FeedStore {
-    /// As committed.
-    fn standing(&self, principal: &str) -> SenderStanding {
+impl FeedStore {
+    /// What the control state says of `principal`, as committed.
+    pub fn standing(&self, principal: &str) -> SenderStanding {
         let s = self.mem.state.standing(principal);
         SenderStanding {
             revoked: s.revoked,
@@ -1192,33 +1087,27 @@ impl ControlView for FeedStore {
 }
 
 impl Mem {
-    #[allow(clippy::too_many_arguments)]
     fn apply(
         &mut self,
         tx: &Transaction,
         rec: &ControlRecord,
         list: &ListState,
-        pos: Option<FeedPos>,
-        source: &Source,
-        applied_seq: u64,
+        pos: FeedPos,
         now: &HostNow,
     ) -> Result<Applied> {
-        let t = self
-            .state
-            .apply(rec, &list.membership, pos.clone(), applied_seq);
+        let source = Source(pos.origin.clone());
+        let t = self.state.apply(rec, &list.membership, Some(pos.clone()));
         write_parts(tx, &t.next, &t.touched())?;
-        if let Some(p) = &pos {
-            self.advance(tx, p)?;
-        }
+        self.advance(tx, &pos)?;
         let applied = t.applied.clone();
         self.state = t.next;
         if applied.record_result == ApplicationResult::Pending {
-            self.keep_pending(tx, rec, pos, source, &applied, now)?;
+            self.keep_pending(tx, rec, pos, &source, &applied, now)?;
         }
         if applied.evidence {
             let what = what(rec, &applied);
             let reason = why_code(&applied);
-            self.keep_evidence(tx, source.clone(), &record_text(rec), reason, what, now)?;
+            self.keep_evidence(tx, source, &record_text(rec), reason, what, now)?;
         }
         Ok(applied)
     }
@@ -1227,7 +1116,6 @@ impl Mem {
         &mut self,
         tx: &Transaction,
         list: &ListState,
-        applied_seq: u64,
         now: &HostNow,
     ) -> Result<Vec<Reapplied>> {
         let mut out = Vec::new();
@@ -1238,7 +1126,7 @@ impl Mem {
                 let p = self.pending[i].clone();
                 let t = self
                     .state
-                    .apply(&p.record, &list.membership, p.pos.clone(), applied_seq);
+                    .apply(&p.record, &list.membership, Some(p.pos.clone()));
                 write_parts(tx, &t.next, &t.touched())?;
                 self.state = t.next;
                 if t.applied.record_result == ApplicationResult::Pending {
@@ -1256,7 +1144,6 @@ impl Mem {
                     record: p.record,
                     pos: p.pos,
                     applied: t.applied,
-                    carried: matches!(p.source, Source::Carrier(_)),
                 });
                 changed = true;
             }
@@ -1268,8 +1155,8 @@ impl Mem {
 
     /// The feed's cursor past `pos` (it never goes back). One feed per
     /// origin is kept (Task 32 review m4): another feed of the origin (the
-    /// one a reset replaced, or one a carrier minted) goes in the same
-    /// transaction, so feed ids never add rows.
+    /// one a reset replaced) goes in the same transaction, so feed ids never
+    /// add rows.
     fn advance(&mut self, tx: &Connection, pos: &FeedPos) -> Result<()> {
         let key = (pos.origin.clone(), pos.feed_id.clone());
         let cursor = self
@@ -1321,31 +1208,19 @@ impl Mem {
     }
 
     /// `rec` kept pending (once: the same record again is the one kept),
-    /// the oldest beyond [`KEPT`] dropped, the count raised. A record a
-    /// channel carried that a feed now delivers is adopted by the feed: the
-    /// one kept takes the feed's source and position, so its final result
-    /// is acknowledged to the Station as any feed record's is (host-work-v1
-    /// §11.1 "Carriage"; the channel had its answer).
+    /// the oldest beyond [`KEPT`] dropped, the count raised.
     fn keep_pending(
         &mut self,
         tx: &Connection,
         rec: &ControlRecord,
-        pos: Option<FeedPos>,
+        pos: FeedPos,
         source: &Source,
         applied: &Applied,
         now: &HostNow,
     ) -> Result<()> {
         let text = record_text(rec);
         let principal = rec.principal().name();
-        if let Some(kept) = self.pending.iter_mut().find(|p| p.text == text) {
-            if matches!(kept.source, Source::Carrier(_)) && matches!(source, Source::Feed(_)) {
-                tx.execute(
-                    "UPDATE control_pending SET pos=?2, source=?3 WHERE n=?1",
-                    params![kept.n, pos.as_ref().map(pos_text), source.stored()],
-                )?;
-                kept.pos = pos;
-                kept.source = source.clone();
-            }
+        if self.pending.iter().any(|p| p.text == text) {
             return Ok(());
         }
         tx.execute(
@@ -1355,7 +1230,7 @@ impl Mem {
                 principal,
                 rec.record_id(),
                 text,
-                pos.as_ref().map(pos_text),
+                pos_text(&pos),
                 source.stored(),
                 why_code(applied),
                 i64::try_from(now.wall_ms)?,
@@ -1543,6 +1418,7 @@ fn what(rec: &ControlRecord, applied: &Applied) -> String {
 fn serving(list: &ListState) -> Result<()> {
     if list.frozen
         || list.held
+        || list.needs_update
         || list.faulted
         || list.unpaired
         || list.membership.frozen().is_some()
@@ -1558,7 +1434,7 @@ pub enum Feeds {
     Unloaded,
     Loaded(Box<FeedStore>),
     /// The stored control state of the pinned list couldn't be read: no
-    /// delegated task starts until it is repaired (fail closed).
+    /// remote sender's task starts until it is repaired (fail closed).
     Damaged,
 }
 
@@ -1585,18 +1461,18 @@ pub(crate) fn signed_record(
     let body = ControlBody {
         account_id: log.account.clone(),
         genesis_hash: log.genesis_hash(),
-        feed: Some(ControlFeed {
+        feed: ControlFeed {
             origin: origin.into(),
             feed_id: feed_id.into(),
-        }),
-        principal: ControlPrincipal::Service(service.into()),
-        principal_key: Some(principal_key_of(&public).unwrap()),
+        },
+        principal: ControlPrincipal::service(service).unwrap(),
+        principal_key: principal_key_of(&public).unwrap(),
         signer: ControlSigner::Principal,
         action,
         record_id,
         issued_at,
         about: ControlAbout {
-            integration_id: Some(format!("i-{service}")),
+            integration_id: format!("i-{service}"),
             by: "owner".into(),
         },
     };

@@ -2,7 +2,7 @@
 //! See designs/atem-memory.md.
 pub mod model;
 pub mod secrets;
-pub mod project;
+pub mod repo;
 pub mod block;
 pub mod gitguard;
 pub mod harvest;
@@ -12,6 +12,8 @@ pub mod adapters;
 pub mod api;
 pub mod sync;
 pub mod cmd;
+pub mod place;
+pub mod may_hold;
 pub mod crypto;
 pub mod encoding;
 pub mod statements;
@@ -25,17 +27,17 @@ pub mod custody;
 pub mod custody_grant;
 pub mod custody_unlock;
 pub mod cred_keys;
+pub mod host_lock;
+pub mod removed_host;
 pub mod account_keys;
+pub mod row_ops;
 pub mod retired_kids;
-pub mod project_names;
-pub mod project_directory;
-pub mod credential_projects;
+pub mod repo_names;
+pub mod repo_directory;
 pub mod unlock;
 pub mod migration;
 pub mod skill_wire;
-#[cfg(unix)]
 pub mod agent_socket;
-#[cfg(unix)]
 pub(crate) mod agent_frame;
 
 #[cfg(test)]
@@ -56,3 +58,5 @@ mod custody_unlock_tests;
 mod perf_tests;
 #[cfg(test)]
 pub(crate) mod fake_station_skills;
+#[cfg(test)]
+pub(crate) mod test_rows;

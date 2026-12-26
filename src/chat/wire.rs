@@ -588,6 +588,7 @@ pub fn parse_message(v: &Value) -> Result<ChatMessage, String> {
                 prompt: t.get("prompt").and_then(Value::as_str).map(str::to_string),
             }),
         },
+        error: false,
     })
 }
 
@@ -624,6 +625,7 @@ mod tests {
                 },
             ],
             task: None,
+            error: false,
         }
     }
 

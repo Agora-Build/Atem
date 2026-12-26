@@ -47,7 +47,8 @@ The scope fields are on:
 
 - Two facts are the same fact when their scope fields and `content_hash` are equal.
 - A skill is named by its scope fields and `name`. Each such skill has its own versions.
-- A skill file's record id stays `<scope>:<name>:<version>`, with the four scope names above.
+- A skill file's record id stays `<scope>:<name>:<version>`, with the four scope names above. Its path is sealed as that record's field `path`, and the file as its field `file:<the path's sealed text>`. An empty file is `""`.
+- A fact's `content_hash` is the keyed hash of its exact text. A skill version's is the keyed hash of the lowercase hex SHA-256 over its files in path order, each its path, a zero byte, its length (8 bytes, little-endian) and its bytes.
 - A vault's scope covers all its entries. The scope isn't part of what its text is sealed to.
 - Fields that don't fit the table are refused as malformed rows are: `invalid memory`, `invalid skill`, or 400 for a vault.
 
@@ -60,7 +61,7 @@ Station must know which host is calling, so these calls identify a host as the c
 
 Station records that id as a vault's `created_by` and an entry's `writer_id`.
 
-An app that is a manager makes the same calls with its own sign-in and its device id. Other devices, services and browser grants have no access to these rows.
+An app that is a manager makes the same calls with its own sign-in, its device id and a signature of the request by that device's `auth_key` (the headers `Astation-Device-Time` and `Astation-Device-Signature`, under Astation's own label `astation-rows-request-v1`; the apps build it, and Atem's core only reserves the label). A host's calls carry no such signature. Other devices, services and browser grants have no access to these rows.
 
 ## What Station sends
 
@@ -97,7 +98,7 @@ Writes follow the same table:
 
 - An agent gets every scope that applies, each fact labelled with its scope. A closer scope hides nothing.
 - When a repo is in two of the host's projects, both projects' rows apply there, each labelled with its project.
-- When two skills that apply share a name, the closest scope's keeps it (repo, project, host, global). The others are installed as `<name>-<scope>`. When two projects' skills share a name, each is installed as `<name>-<project address>`.
+- When two skills that apply share a name, the closest scope's keeps it (repo, project, host, global). The others are installed as `<name>-<scope>`. When two projects' skills share a name, each is installed as `<name>-<project address>`. The user's own skills directory serves every checkout, so there a skill gives way to one of the same name of any repo the host can name and of any project it is in.
 - A host never stores or applies a `project` row of a project it isn't in at its committed device list, or a `host` row of another host.
 - A `repo` row whose hash the host can't name is kept and not applied.
 - Vaults are never put into an agent's files. `atem vault list` shows those whose scope applies where it runs, each with its scope. `--all` shows every vault the host is sent. `atem vault read` and `write` take the id of any vault the host is sent.
@@ -119,7 +120,7 @@ An agent or a person in a terminal can add facts, skills and vaults. They are sa
 - `--scope project` on a host in no project is refused: `This host isn't in a project. Add it in Astation › Settings › Projects, or use --scope host.`
 - `--scope project` where no single project matches is refused with the addresses of the host's projects, to pick one with `--project`.
 - `--scope repo` in a folder with no Git remote is refused. Such a folder has no repo key.
-- What Claude saves by itself: its `project` and `reference` notes get the `repo` scope. Its `user` and `feedback` notes get the default scope.
+- What Claude saves by itself: its `project` and `reference` notes get the `repo` scope. Its `user` and `feedback` notes get the default scope of the folder they were written in.
 
 **Who saved it.** A fact and a skill version carry `source_machine`, the `atem_id` of the host that saved it, and `source_agent`. A vault carries `created_by`, and each entry `writer_id`. An app writes its device id, with `source_agent: "astation"`.
 
@@ -153,9 +154,9 @@ The vault keeps its id, entries and history, and nothing is sealed again. From t
 | **A host is removed from the account** | When it stores `remove_host`, it erases every row in that host's scope, history included | When it reads its own `remove_host` in the device list it verified, it deletes every fact, skill and vault text it holds from the account, with their unsent changes, and removes them from its agents' files. When Station only refuses it, it deletes nothing (the same rule as for keys: [credentials.md](credentials.md), "A removed host") |
 
 - What is in the host's own scope stays on the host when it leaves a project. So does what it saved in other scopes.
-- A skill directory the user edited by hand stays. An agent that is running may still know what it read.
+- A skill directory the user made or edited by hand stays. A file that Git tracks stays as it is. An agent that is running may still know what it read.
 - An erase leaves no deletion rows. Each host acts on the device list, not on a message from Station.
-- A host that pairs again without being removed keeps its `host` rows. One that was removed starts with none.
+- A host that pairs again without being removed keeps its `host` rows. One that was removed starts with none: one that was off meanwhile deletes what it holds when it reads its own `remove_host` in the list it was paired again with.
 - **Deleting a project:** the apps ask whether its memory, skills and vaults move to Global or are deleted. To move them, the app must finish Change Scope on every row before it signs `project_remove`. If one fails, it doesn't sign. Whatever is still in the project when Station stores the entry is erased.
 
 ## Changing the account key
@@ -165,7 +166,7 @@ A host seals every row it is sent again under the new key, with the calls that e
 - A memory `rewrite` names the new `repo`. A skill `rewrite` names its skill by the scope fields, with `old_repo` for the stored hash and `repo` for the new one.
 - `POST /api/vault/<id>/encryption` takes `repo`, the new hash, when the vault's scope is `repo`. A host that can't name the repo leaves the vault and counts it as one row in its report's `remaining`.
 
-A host's report covers only the rows it is sent. Rows of other hosts and other projects may still be under the old key, for example when their hosts are offline. **Before a manager signs `on`, it seals those again itself** with the same calls, since it is sent every row. The shared core carries this reseal, given a read and a write, so the apps don't each write it. Station refuses `on` while any row is under an older key.
+A host's report covers only the rows it is sent. Rows of other hosts and other projects may still be under the old key, for example when their hosts are offline. **Before a manager signs `on`, it seals those again itself** with the same calls, since it is sent every row. The shared core carries this reseal, so the apps don't each write it: the app reads the rows, hands in each one with the new account key, each older key that no `on` has retired and the directory's repo names, and sends the body it gets back ([atem-client-bindings.md](protocol/atem-client-bindings.md), "Memory, skill and vault rows"). It never hands in a retired key: a removed device may have forged the row under it, and hosts would trust the row under the new one. A row whose repo the directory doesn't name can't be hashed again, and the app counts it. Station refuses `on` while any row is under an older key.
 
 ## The directory of repo names
 

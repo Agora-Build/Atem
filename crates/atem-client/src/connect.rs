@@ -9,8 +9,9 @@
 //!                    ── finish(hello) ──▶
 //! AwaitWelcome::on_frame ◀── rec 0 ─────── welcome | session error
 //! Attached: list / acquire / submit / receipt_query / approval_seen /
-//!           revoke_grant / membership / control_records / host_enc_key_get /
-//!           unlock_get / unlock_answer, and on_frame → events
+//!           revoke_grant / membership / host_enc_key_get /
+//!           unlock_get / unlock_answer / cred_requests / cred_answer /
+//!           host_lock / unlock_begin, and on_frame → events
 //! ```
 //!
 //! Sans-I/O like the channel: the caller moves frames, passes the monotonic
@@ -32,6 +33,7 @@ use crate::channel::{
     Accepted, AwaitAccept, Channel, ChannelError, HostHead, Initiator, NATIVE_LIFETIME_MS,
     Principal, Signed,
 };
+use crate::custody::unlock::UnlockRequest;
 use crate::domain::SigningInput;
 use crate::error::Error;
 use crate::keys::PublicKey;
@@ -42,6 +44,7 @@ use crate::session::client::{
     ChatClient, LeaseClient, LeaseRequest, RegistryClient, RegistryOutcome, ReplyOutcome,
     RequestRefused,
 };
+use crate::session::creds::{CredAnswer, CredsRequest};
 use crate::session::new_id;
 use crate::session::r9::{Incoming, PendingRecovery, REVISION, SessionError, Welcome, code};
 use crate::session::wire::{
@@ -116,6 +119,11 @@ pub enum NextStep {
         entry_hash: crate::Hash32,
         effective_at: u64,
     },
+    /// `busy` naming an `unknown_action`: the host's device list is held at
+    /// the entry `seq`, whose `action` its Atem doesn't know
+    /// (designs/projects.md §8). The host needs an update; nothing is
+    /// served until then, so don't loop.
+    HostNeedsUpdate { seq: u64, action: String },
     /// `busy`: retry later.
     RetryLater,
     /// Anything else (`unauthorized`, `account_frozen`, a bad `sig_c`,
@@ -126,7 +134,8 @@ pub enum NextStep {
 impl NextStep {
     /// What a client does after the host refused its hello with `error`
     /// (its first record, [`ConnectError::Refused`]): the one rule the
-    /// connection applies. A `busy` with both `entry_hash` and
+    /// connection applies. A `busy` with `unknown_action` is a held host
+    /// ([`NextStep::HostNeedsUpdate`]); one with both `entry_hash` and
     /// `effective_at` is a host waiting for the account's recovery
     /// ([`NextStep::HostWaitsForRecovery`]); with either alone, or neither, a
     /// plain `busy`.
@@ -143,8 +152,12 @@ impl NextStep {
                 },
                 _ => NextStep::Stop,
             },
-            code::BUSY => match (error.entry_hash, error.effective_at) {
-                (Some(entry_hash), Some(effective_at)) => NextStep::HostWaitsForRecovery {
+            code::BUSY => match (&error.unknown_action, error.entry_hash, error.effective_at) {
+                (Some(unknown), _, _) => NextStep::HostNeedsUpdate {
+                    seq: unknown.seq,
+                    action: unknown.action.clone(),
+                },
+                (None, Some(entry_hash), Some(effective_at)) => NextStep::HostWaitsForRecovery {
                     entry_hash,
                     effective_at,
                 },
@@ -434,10 +447,7 @@ impl AwaitWelcome {
             Incoming::Error(error) => {
                 self.channel.close();
                 let next = NextStep::for_refusal(&error);
-                return Err(ConnectError::Refused {
-                    error: Box::new(error),
-                    next,
-                });
+                return Err(ConnectError::Refused { error, next });
             }
             _ => {
                 self.channel.close();
@@ -452,12 +462,13 @@ impl AwaitWelcome {
         self.channel.limit_lifetime(now_ms + lifetime);
         let mut attached = Attached {
             host_work: HashMap::new(),
-            control_records: HashMap::new(),
             host_enc_key: HashSet::new(),
             host_enc_key_new: HashMap::new(),
             unlock: HashMap::new(),
+            creds: HashMap::new(),
             keys: HashMap::new(),
-            host_senders_status: None,
+            items: HashMap::new(),
+            activity: false,
             channel: self.channel,
             authorization_deadline: now_ms + lifetime,
             head: welcome.head,
@@ -555,7 +566,9 @@ pub enum Event {
     Seen {
         re: String,
     },
-    HostSendersStatus(crate::session::host_senders_status::Status),
+    /// The host's lock state changed (`cred_changed`): it replaces the
+    /// welcome's [`Welcome::cred`].
+    CredChanged(Box<crate::session::creds::CredState>),
     /// A session `error` (r9 fields included). With no `re` and code
     /// `unauthorized` or `account_frozen` it is a fence: the attachment is
     /// over and the channel closed (reconnect to learn more).
@@ -588,9 +601,6 @@ enum KeysAsked {
 /// A welcomed attachment: the channel, the `welcome`, and r8's machines.
 pub struct Attached {
     host_work: HashMap<String, crate::session::host_work::Request>,
-    /// `control_records` requests awaiting their results: the request's
-    /// `id` and the `record_id`s it carried, in order.
-    control_records: HashMap<String, Vec<String>>,
     /// `host_enc_key_get` requests awaiting their answers, by `id`.
     host_enc_key: HashSet<String>,
     /// `host_enc_key_new` requests awaiting their answers: the request's
@@ -601,7 +611,14 @@ pub struct Attached {
     unlock: HashMap<String, UnlockAsked>,
     /// `key_get` and `key_put` requests awaiting their answers, by `id`.
     keys: HashMap<String, KeysAsked>,
-    host_senders_status: Option<String>,
+    /// The `host.creds` requests awaiting their answers, by `id`.
+    creds: HashMap<String, CredsRequest>,
+    /// The requests of [`crate::session::items::Request`] awaiting their
+    /// answers, by `id` (designs/messages-and-tasks.md §4.2, §9, §12).
+    items: HashMap<String, crate::session::items::Request>,
+    /// An `activity_list` was answered on this attachment: the host may
+    /// send `activity_changed`.
+    activity: bool,
     channel: Channel,
     welcome: Welcome,
     host_head: HostHead,
@@ -725,7 +742,7 @@ impl Attached {
     /// Test-only (feature `test-vectors`, never in the bindings): `message`
     /// sealed as it is, with none of [`Attached::send`]'s checks and no
     /// request tracked, so a host's tests can send what a conforming client
-    /// refuses to (a service's or a browser's `host_senders_status`).
+    /// refuses to (a service's or a browser's `host_enc_key_get`).
     #[cfg(feature = "test-vectors")]
     pub fn seal_unchecked(
         &mut self,
@@ -745,8 +762,11 @@ impl Attached {
     }
 
     /// Any session-family message the app built (terminal-v1, chat-v1). Host
-    /// work ops, `control_records`, `host_enc_key_get`, `host_enc_key_new`,
-    /// `unlock_get` and `unlock_answer` are checked first, as their own
+    /// work ops, `host_enc_key_get`, `host_enc_key_new`,
+    /// `unlock_get` and `unlock_answer`, `key_get` and `key_put`, the
+    /// `host.creds` requests, and the requests of
+    /// [`crate::session::items::Request`] (`message_publish` among them,
+    /// which has no method of its own), are checked first, as their own
     /// methods check them: against the features the host advertised, with
     /// their request tracked until the host answers.
     pub fn send(&mut self, message: &Value, now_ms: u64) -> Result<Vec<u8>, ConnectError> {
@@ -766,8 +786,13 @@ impl Attached {
         {
             return self.send_keys_message(message, now_ms);
         }
-        if message["type"] == "session" && data["op"] == "control_records" {
-            return self.send_control_records_message(message, now_ms);
+        if message["type"] == "session"
+            && matches!(
+                data["op"].as_str(),
+                Some("cred_requests" | "cred_answer" | "host_lock" | "unlock_begin")
+            )
+        {
+            return self.send_creds_message(message, now_ms);
         }
         if message["type"] == "session" && data["op"] == "host_enc_key_get" {
             return self.send_host_enc_key_get_message(message, now_ms);
@@ -776,9 +801,23 @@ impl Attached {
             return self.send_host_enc_key_new_message(message, now_ms);
         }
         if message["type"] == "session"
-            && data["op"] == crate::session::host_senders_status::REQUEST
+            && matches!(
+                data["op"].as_str(),
+                Some(
+                    "work_resume"
+                        | "work_done"
+                        | "activity_list"
+                        | "message_publish"
+                        | "work_cancel"
+                        | "work_query"
+                        | "message_query"
+                        | "work_interrupt"
+                )
+            )
         {
-            return self.send_host_senders_status_message(message, now_ms);
+            let request = crate::session::items::Request::from_data(data)
+                .map_err(|_| ConnectError::Request("invalid_request"))?;
+            return self.send_item_request(request, now_ms);
         }
         if message["type"] == "session"
             && data["op"] == "submit"
@@ -802,7 +841,6 @@ impl Attached {
                 data["op"].as_str(),
                 Some(
                     "host_profiles"
-                        | "host_routes"
                         | "host_launch"
                         | "host_launch_query"
                         | "host_agent_options"
@@ -812,15 +850,7 @@ impl Attached {
                         | "workspace_browse"
                         | "workspace_delete"
                         | "work_enqueue"
-                        | "work_query"
                         | "reply_query"
-                        | "work_cancel"
-                        | "work_complete"
-                        | "work_interrupt"
-                        | "work_resolve"
-                        | "alert_list"
-                        | "message_publish"
-                        | "message_query"
                         | "attachment_put"
                 )
             )
@@ -834,12 +864,8 @@ impl Attached {
             {
                 return Err(ConnectError::Request("stale host target"));
             }
-            // Its feature listed; the workspace form of `host_routes` also
-            // needs `host.workspaces` (`workspace_routes_allowed`), a
-            // launch with `auth` or `model` `host.agent_options`
-            // (`launch_options_allowed`), and a `work_interrupt` with
-            // `rollback` `host.interrupt_rollback`
-            // (`interrupt_rollback_allowed`).
+            // Its feature listed; a launch with `auth` or `model` also
+            // needs `host.agent_options` (`launch_options_allowed`).
             if !request.available_in(&w.features) {
                 return Err(ConnectError::Request("host feature not available"));
             }
@@ -857,16 +883,17 @@ impl Attached {
     }
 
     /// Whether `id` names a request still waiting for its answer, in any of
-    /// the request maps (host work, `control_records`, `host_enc_key_get`,
-    /// `host_enc_key_new`, the unlock ops): one id is one pending request,
-    /// so an `error{re}` can only ever name one.
+    /// the request maps (host work, `host_enc_key_get`,
+    /// `host_enc_key_new`, the unlock, key and `host.creds` ops): one id is
+    /// one pending request, so an `error{re}` can only ever name one.
     fn id_pending(&self, id: &str) -> bool {
         self.host_work.contains_key(id)
-            || self.control_records.contains_key(id)
             || self.host_enc_key.contains(id)
             || self.host_enc_key_new.contains_key(id)
             || self.unlock.contains_key(id)
             || self.keys.contains_key(id)
+            || self.creds.contains_key(id)
+            || self.items.contains_key(id)
     }
 
     /// `list`: the registry snapshot (and subscribes to changes).
@@ -1095,34 +1122,6 @@ impl Attached {
         Ok((id, frame))
     }
 
-    /// Ask the current host for its effective host-sender state. Repeating
-    /// a lost query replaces the outstanding ID on this attachment.
-    pub fn host_senders_status(&mut self, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
-        let id = new_id();
-        let frame = self.send_host_senders_status_message(
-            &crate::session::host_senders_status::request(&id),
-            now_ms,
-        )?;
-        Ok((id, frame))
-    }
-
-    fn send_host_senders_status_message(
-        &mut self,
-        message: &Value,
-        now_ms: u64,
-    ) -> Result<Vec<u8>, ConnectError> {
-        use crate::session::host_senders_status::{FEATURE, request_id};
-        if self.welcome.client_kind != ClientKind::Native
-            || !self.welcome.features.iter().any(|f| f == FEATURE)
-        {
-            return Err(ConnectError::Request("host senders status unavailable"));
-        }
-        let id = request_id(message).map_err(ConnectError::Request)?;
-        let frame = self.seal(message, now_ms)?;
-        self.host_senders_status = Some(id.to_owned());
-        Ok(frame)
-    }
-
     /// `revoke_grant` (the issuer, or a native member with `control`).
     pub fn revoke_grant(
         &mut self,
@@ -1144,58 +1143,6 @@ impl Attached {
         let id = new_id();
         let frame = self.seal(&crate::session::r9::membership_op(&id, entries), now_ms)?;
         Ok((id, frame))
-    }
-
-    /// `control_records{records}`: control records carried to the host on
-    /// the open channel (a native member's op; send `membership` up to the
-    /// head first, [`crate::session::r9::control_records_op`]). Only to a host
-    /// that advertised `host.senders` ("host feature not available"
-    /// otherwise: nothing is sealed). The host answers one
-    /// `control_records_result` with a result per record, which arrives as a
-    /// `session` [`Event::Family`] message once it answers this request, in
-    /// the order sent.
-    pub fn send_control_records(
-        &mut self,
-        records: &[crate::control::ControlRecord],
-        now_ms: u64,
-    ) -> Result<(String, Vec<u8>), ConnectError> {
-        let id = new_id();
-        let message =
-            crate::session::r9::control_records_op(&id, records).map_err(ConnectError::Request)?;
-        let frame = self.send(&message, now_ms)?;
-        Ok((id, frame))
-    }
-
-    /// A `control_records` message, however it was built: read as the host
-    /// reads it, sent only to a host that advertised `host.senders` and
-    /// tracked until its result comes ([`Attached::on_frame`] takes no
-    /// result nobody asked for).
-    fn send_control_records_message(
-        &mut self,
-        message: &Value,
-        now_ms: u64,
-    ) -> Result<Vec<u8>, ConnectError> {
-        let senders = crate::session::host_work::SENDERS_FEATURE;
-        if !self.welcome.features.iter().any(|f| f == senders) {
-            return Err(ConnectError::Request("host feature not available"));
-        }
-        let request =
-            crate::session::r9::ControlRecordsRequest::decode(message.to_string().as_bytes())
-                .map_err(ConnectError::Request)?;
-        if self.id_pending(&request.id) {
-            return Err(ConnectError::Request("duplicate control records id"));
-        }
-        if self.control_records.len() >= 64 {
-            return Err(ConnectError::Request("too many control records requests"));
-        }
-        let frame = self.seal(message, now_ms)?;
-        let record_ids = request
-            .records
-            .iter()
-            .map(|r| r.record_id().to_owned())
-            .collect();
-        self.control_records.insert(request.id, record_ids);
-        Ok(frame)
     }
 
     /// `host_enc_key_get`: a native manager asks the host for the encryption
@@ -1306,7 +1253,8 @@ impl Attached {
     /// request's SHA-256 is the hint's `request_hash`: the core checks it
     /// here, so no app has to ([`crate::session::unlock::UnlockPending::matches`]);
     /// one that isn't is a malformed host message ("not the hinted
-    /// request"), and the app shows the owner nothing. A hand-built
+    /// request"), and the app shows the owner nothing. So is one whose request
+    /// doesn't read or names another host than the channel's. A hand-built
     /// `unlock_get` through [`Attached::send`] is refused: it has no hint.
     pub fn send_unlock_get(
         &mut self,
@@ -1442,10 +1390,349 @@ impl Attached {
         Ok(frame)
     }
 
+    /// `cred_requests`: the access requests open on the host
+    /// ([`crate::session::creds`]; designs/credentials.md "Requests"). Only
+    /// to a host that advertised `host.creds` ("host feature not available"
+    /// otherwise: nothing is sealed). The answer, a `cred_requests_result`
+    /// echoing this request's `id`, arrives as a `session`
+    /// [`Event::Family`] message (read it with
+    /// [`crate::session::creds::CredRequestsResult::from_data`]).
+    pub fn send_cred_requests(&mut self, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
+        self.send_creds(|id| CredsRequest::Requests { id }, now_ms)
+    }
+
+    /// `cred_answer`: the owner's answer to the access request
+    /// `request_id`. On an approval the manager commits its write to the
+    /// Station first. Only to a host that advertised `host.creds`. The
+    /// answer, a `cred_answer_result` echoing this request's `id` and
+    /// `request_id`, arrives as a `session` [`Event::Family`] message (read
+    /// it with [`crate::session::creds::CredAnswerResult::from_data`]).
+    pub fn send_cred_answer(
+        &mut self,
+        request_id: &str,
+        answer: CredAnswer,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let request_id = request_id.to_owned();
+        self.send_creds(
+            |id| CredsRequest::Answer {
+                id,
+                request_id,
+                answer,
+            },
+            now_ms,
+        )
+    }
+
+    /// `host_lock`: a signed lock statement for the host
+    /// ([`crate::credentials::host_lock`]; designs/credentials.md "Unlock",
+    /// "Lock by hand, and the off switch"). Only to a host that advertised
+    /// `host.creds`. The answer, a `host_lock_result` echoing this request's
+    /// `id`, arrives as a `session` [`Event::Family`] message (read it with
+    /// [`crate::session::creds::HostLockResult::from_data`]).
+    pub fn send_host_lock(
+        &mut self,
+        lock: &crate::account_key::SignedStatement,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let lock = lock.clone();
+        self.send_creds(|id| CredsRequest::HostLock { id, lock }, now_ms)
+    }
+
+    /// `unlock_begin`: the host opens an unlock of the whole host for a
+    /// person, or returns the one that is open (designs/credentials.md
+    /// "Unlock"). Only to a host that advertised `host.creds`. The answer,
+    /// an `unlock_pending` echoing this request's `id`, arrives as a
+    /// `session` [`Event::Family`] message, as `unlock_get`'s does; no hint
+    /// names its request, so the core matches it with none, but it must read
+    /// and name the channel's host, as `unlock_get`'s must.
+    pub fn send_unlock_begin(&mut self, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
+        self.send_creds(|id| CredsRequest::UnlockBegin { id }, now_ms)
+    }
+
+    fn send_creds(
+        &mut self,
+        request: impl FnOnce(String) -> CredsRequest,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let request = request(new_id());
+        let frame = self.send_creds_message(&request.to_json(), now_ms)?;
+        Ok((request.id().to_owned(), frame))
+    }
+
+    /// A `host.creds` request, however it was built: read as the host reads
+    /// it, sent only to a host that advertised `host.creds` and tracked
+    /// until its answer comes ([`Attached::on_frame`] takes no answer nobody
+    /// asked for). At most 64 wait at once.
+    fn send_creds_message(
+        &mut self,
+        message: &Value,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, ConnectError> {
+        if !crate::session::creds::creds_allowed(&self.welcome.features) {
+            return Err(ConnectError::Request("host feature not available"));
+        }
+        let request =
+            CredsRequest::decode(message.to_string().as_bytes()).map_err(ConnectError::Request)?;
+        if self.id_pending(request.id()) {
+            return Err(ConnectError::Request("duplicate host.creds request id"));
+        }
+        if self.creds.len() >= 64 {
+            return Err(ConnectError::Request("too many host.creds requests"));
+        }
+        let frame = self.seal(message, now_ms)?;
+        self.creds.insert(request.id().to_owned(), request);
+        Ok(frame)
+    }
+
+    /// `work_resume`: the decision to resume a task Paused with its turn
+    /// over ([`crate::session::items::Request::WorkResume`];
+    /// designs/messages-and-tasks.md §9). `request_id` is the decision's
+    /// own UUID v4: the same one again (after a lost answer) returns the
+    /// task's status and does nothing more. Only to a host that advertised
+    /// `host.work`. The answer, a `host_work_result` with the task's status
+    /// (`{"kind":"item","item"}`), arrives as a `session` [`Event::Family`]
+    /// message (read it with [`crate::session::items::Response::from_data`]).
+    pub fn send_work_resume(
+        &mut self,
+        task_id: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::work_resume(&id, &self.host_target(), task_id, request_id);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `work_done`: the decision that a task Paused with its turn over is
+    /// Completed as it stands ([`crate::session::items::Request::WorkDone`]).
+    /// As [`Attached::send_work_resume`].
+    pub fn send_work_done(
+        &mut self,
+        task_id: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::work_done(&id, &self.host_target(), task_id, request_id);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `work_cancel`: cancel a task or a message, `item_id` either one's id
+    /// ([`crate::session::items::Request::WorkCancel`];
+    /// designs/messages-and-tasks.md §9, §10). Only to a host that
+    /// advertised `host.work`. The answer, a `host_work_result` with the
+    /// item's status (`{"kind":"item","item"}`), arrives as a `session`
+    /// [`Event::Family`] message (read it with
+    /// [`crate::session::items::Response::from_data`]); an answer in
+    /// another shape, or for another item, fails the record.
+    pub fn send_work_cancel(
+        &mut self,
+        item_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::work_cancel(&id, &self.host_target(), item_id);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `work_query`: a task's status
+    /// ([`crate::session::items::Request::WorkQuery`];
+    /// designs/messages-and-tasks.md §4.2). Only to a host that advertised
+    /// `host.work`. As [`Attached::send_work_cancel`].
+    pub fn send_work_query(
+        &mut self,
+        task_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::work_query(&id, &self.host_target(), task_id);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `message_query`: a message's status
+    /// ([`crate::session::items::Request::MessageQuery`];
+    /// designs/messages-and-tasks.md §4.2). Only to a host that advertised
+    /// `host.messages`. As [`Attached::send_work_cancel`]; for a message to
+    /// `astation` a member device reads, the answer's item carries the
+    /// message's content too (§4.3).
+    pub fn send_message_query(
+        &mut self,
+        message_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::message_query(&id, &self.host_target(), message_id);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `work_interrupt`: interrupt a task's running turn, and with
+    /// `rollback`, a fresh UUID v4 other than the task's, queue a rollback
+    /// task under that id ([`crate::session::items::Request::WorkInterrupt`];
+    /// host-work-v1 §11.2, designs/messages-and-tasks.md §4.2). Only to a
+    /// host that advertised `host.work`, and with `rollback`
+    /// `host.interrupt_rollback` too. As [`Attached::send_work_cancel`]:
+    /// the answer is the interrupted task's status.
+    pub fn send_work_interrupt(
+        &mut self,
+        task_id: &str,
+        rollback: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::work_interrupt(&id, &self.host_target(), task_id, rollback);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `activity_list`: one page of the host's activity list after the
+    /// cursor `after` (0 at first), of one project when `project_id` names
+    /// it ([`crate::session::items::Request::ActivityList`];
+    /// designs/messages-and-tasks.md §12). Only to a host that advertised
+    /// `host.activity`. The answer (`{"kind":"activity","entries","next",
+    /// "more"}`) arrives as a `session` [`Event::Family`] message (read it
+    /// with [`crate::session::items::Response::from_data`]); after it the
+    /// host's `activity_changed` messages arrive the same way (read each
+    /// with [`crate::session::items::ActivityChanged::from_data`]).
+    pub fn send_activity_list(
+        &mut self,
+        project_id: Option<&str>,
+        after: u64,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::activity_list(&id, &self.host_target(), project_id, after);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// The host triple the welcome named: what a request to this host
+    /// carries.
+    fn host_target(&self) -> crate::session::host_work::HostTarget {
+        crate::session::host_work::HostTarget {
+            account_id: self.welcome.account_id.clone(),
+            atem_device_id: self.welcome.atem_device_id.clone(),
+            host_trust_gen: self.welcome.host_trust_gen,
+        }
+    }
+
+    /// A request of [`crate::session::items::Request`], however it was
+    /// built: checked as a host work request is (its fields, the welcome's
+    /// host, its feature listed) and tracked until its answer comes. At
+    /// most 64 wait at once.
+    fn send_item_request(
+        &mut self,
+        request: crate::session::items::Request,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, ConnectError> {
+        if !request.valid() {
+            return Err(ConnectError::Request("invalid_request"));
+        }
+        if *request.host() != self.host_target() {
+            return Err(ConnectError::Request("stale host target"));
+        }
+        if !request.available_in(&self.welcome.features) {
+            return Err(ConnectError::Request("host feature not available"));
+        }
+        if self.id_pending(request.id()) {
+            return Err(ConnectError::Request("duplicate host work message id"));
+        }
+        if self.items.len() >= 64 {
+            return Err(ConnectError::Request("too many host work requests"));
+        }
+        let frame = self.seal(&request.to_json(), now_ms)?;
+        self.items.insert(request.id().to_owned(), request);
+        Ok(frame)
+    }
+
+    /// The answer to a pending request of
+    /// [`crate::session::items::Request`] (bound to its request as a host
+    /// work result is), or
+    /// an `activity_changed` once an `activity_list` was answered here: a
+    /// `session` [`Event::Family`] message. None for any other record,
+    /// which the machines below take. Only a record whose `data.op` names one
+    /// of the two that may come is parsed here: its op is read first, the
+    /// rest skipped, so the terminal and chat frames of a channel that listed
+    /// its activity are not parsed once more.
+    fn item_message(&mut self, plain: &[u8]) -> Result<Option<Event>, ConnectError> {
+        use crate::session::items::{ActivityChanged, Request, Response};
+        #[derive(serde::Deserialize)]
+        struct Record {
+            data: Data,
+        }
+        #[derive(serde::Deserialize)]
+        struct Data {
+            op: String,
+        }
+        if self.items.is_empty() && !self.activity {
+            return Ok(None);
+        }
+        let may_come = match serde_json::from_slice(plain) {
+            Ok(Record { data }) => match data.op.as_str() {
+                "host_work_result" => !self.items.is_empty(),
+                "activity_changed" => self.activity,
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        if !may_come {
+            return Ok(None);
+        }
+        let Ok(root) = crate::canonical::parse_strict(
+            plain,
+            crate::channel::MAX_PLAINTEXT,
+            crate::canonical::Numbers::AllowFractions,
+        ) else {
+            return Ok(None);
+        };
+        if root["type"] != "session" {
+            return Ok(None);
+        }
+        let data = &root["data"];
+        let answered = data["re"]
+            .as_str()
+            .is_some_and(|re| self.items.contains_key(re));
+        match data["op"].as_str() {
+            Some("host_work_result") if answered => {
+                let response = Response::from_data(data).map_err(ConnectError::Malformed)?;
+                let bound = response.attachment_gen == self.welcome.attachment_gen
+                    && response.channel_id == self.channel_id()
+                    && self
+                        .items
+                        .get(&response.re)
+                        .is_some_and(|request| response.answers(request));
+                if !bound {
+                    return Err(ConnectError::Malformed("unbound host work result"));
+                }
+                if let Some(Request::ActivityList { .. }) = self.items.remove(&response.re) {
+                    self.activity = true;
+                }
+            }
+            Some("activity_changed") if self.activity => {
+                ActivityChanged::from_data(data).map_err(ConnectError::Malformed)?;
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(Event::Family(FamilyMessage {
+            family: "session".into(),
+            data: Some(data.clone()),
+            binding: None,
+            request: None,
+        })))
+    }
+
     /// Opens one record and runs it through the machines. A failed record
     /// closes the channel (`ConnectError::Channel`).
     pub fn on_frame(&mut self, frame: &[u8], now_ms: u64) -> Result<Vec<Event>, ConnectError> {
         let plain = self.channel.open(frame, now_ms)?;
+        if let Some(event) = self.item_message(&plain)? {
+            return Ok(vec![event]);
+        }
         let mut events = Vec::new();
         match Incoming::parse(&plain).map_err(ConnectError::Malformed)? {
             Incoming::Welcome(_) => return Err(ConnectError::Malformed("a second welcome")),
@@ -1465,14 +1752,6 @@ impl Attached {
             }
             Incoming::GrantRevoked { re } => return Ok(vec![Event::GrantRevoked { re }]),
             Incoming::Seen { re } => return Ok(vec![Event::Seen { re }]),
-            Incoming::HostSendersStatus(result) => {
-                // An answer to a superseded query is possible on an open link.
-                if self.host_senders_status.as_deref() != Some(result.re.as_str()) {
-                    return Ok(Vec::new());
-                }
-                self.host_senders_status = None;
-                return Ok(vec![Event::HostSendersStatus(result)]);
-            }
             Incoming::HostWorkResult(response) => {
                 let bound = response.attachment_gen == self.welcome.attachment_gen
                     && response.channel_id == self.channel_id()
@@ -1489,22 +1768,6 @@ impl Attached {
                     data: Some(
                         serde_json::to_value(&*response).expect("serializable host work result"),
                     ),
-                    binding: None,
-                    request: None,
-                })]);
-            }
-            Incoming::ControlRecordsResult(result) => {
-                let bound = self
-                    .control_records
-                    .get(&result.re)
-                    .is_some_and(|record_ids| result.answers(&result.re, record_ids));
-                if !bound {
-                    return Err(ConnectError::Malformed("unbound control records result"));
-                }
-                self.control_records.remove(&result.re);
-                return Ok(vec![Event::Family(FamilyMessage {
-                    family: "session".into(),
-                    data: Some(result.to_json()["data"].clone()),
                     binding: None,
                     request: None,
                 })]);
@@ -1535,17 +1798,35 @@ impl Attached {
                 })]);
             }
             Incoming::UnlockPending(pending) => {
-                let hinted = match self.unlock.get(&pending.re) {
-                    Some(UnlockAsked::Get(get, hinted)) if pending.answers(get) => hinted,
+                // An `unlock_get`'s: the request the hint announced, or
+                // nothing: a custodian never shows the owner, or grants,
+                // another (e2e-encryption.md "The fetch and the answer"). An
+                // `unlock_begin`'s: no hint names it.
+                let begun = self.creds.get(&pending.re);
+                let matches = match self.unlock.get(&pending.re) {
+                    Some(UnlockAsked::Get(get, hinted)) if pending.answers(get) => {
+                        pending.matches(hinted)
+                    }
+                    None if begun.is_some_and(|begin| pending.answers_begin(begin)) => true,
                     _ => return Err(ConnectError::Malformed("unbound unlock answer")),
                 };
-                // The request the hint announced, or nothing: a custodian
-                // never shows the owner, or grants, another (e2e-encryption.md
-                // "The fetch and the answer").
-                let matches = pending.matches(hinted);
                 self.unlock.remove(&pending.re);
+                self.creds.remove(&pending.re);
                 if !matches {
                     return Err(ConnectError::Malformed("not the hinted request"));
+                }
+                // A host asks for itself only: one that shows another host's
+                // request would be granted that host's key.
+                match UnlockRequest::parse(&pending.request) {
+                    Ok(request) if request.device_id == self.welcome.atem_device_id => {}
+                    Ok(_) => {
+                        return Err(ConnectError::Malformed("an unlock_pending of another host"));
+                    }
+                    Err(_) => {
+                        return Err(ConnectError::Malformed(
+                            "an unlock_pending whose request doesn't read",
+                        ));
+                    }
                 }
                 return Ok(vec![Event::Family(FamilyMessage {
                     family: "session".into(),
@@ -1606,17 +1887,30 @@ impl Attached {
                     request: None,
                 })]);
             }
+            Incoming::CredRequestsResult(result) => {
+                let data = result.to_json()["data"].clone();
+                return self.creds_answer(&result.re, |asked| result.answers(asked), data);
+            }
+            Incoming::CredAnswerResult(result) => {
+                let data = result.to_json()["data"].clone();
+                return self.creds_answer(&result.re, |asked| result.answers(asked), data);
+            }
+            Incoming::HostLockResult(result) => {
+                let data = result.to_json()["data"].clone();
+                return self.creds_answer(&result.re, |asked| result.answers(asked), data);
+            }
+            Incoming::CredChanged(changed) => {
+                return Ok(vec![Event::CredChanged(Box::new(changed.cred))]);
+            }
             Incoming::Error(error) => {
                 if let Some(re) = &error.re {
                     self.host_work.remove(re);
-                    self.control_records.remove(re);
                     self.host_enc_key.remove(re);
                     self.host_enc_key_new.remove(re);
                     self.unlock.remove(re);
                     self.keys.remove(re);
-                    if self.host_senders_status.as_ref() == Some(re) {
-                        self.host_senders_status = None;
-                    }
+                    self.creds.remove(re);
+                    self.items.remove(re);
                 }
                 // r8's machines see r8's errors (a lease request's refusal).
                 if let Ok(Envelope::Session(msg)) = wire::decode(&plain) {
@@ -1629,9 +1923,9 @@ impl Attached {
                     );
                 if fence {
                     self.channel.close();
-                    events.push(Event::Fenced(error));
+                    events.push(Event::Fenced(*error));
                 } else {
-                    events.push(Event::Error(error));
+                    events.push(Event::Error(*error));
                 }
                 return Ok(events);
             }
@@ -1662,6 +1956,26 @@ impl Attached {
             Err(_) => return Err(ConnectError::Malformed("not a session-family message")),
         }
         Ok(events)
+    }
+
+    /// The answer `re` to a `host.creds` request that waits for it, and
+    /// `answers` it: handed up as a `session` message.
+    fn creds_answer(
+        &mut self,
+        re: &str,
+        answers: impl FnOnce(&CredsRequest) -> bool,
+        data: Value,
+    ) -> Result<Vec<Event>, ConnectError> {
+        if !self.creds.get(re).is_some_and(answers) {
+            return Err(ConnectError::Malformed("unbound host.creds answer"));
+        }
+        self.creds.remove(re);
+        Ok(vec![Event::Family(FamilyMessage {
+            family: "session".into(),
+            data: Some(data),
+            binding: None,
+            request: None,
+        })])
     }
 
     fn session_message(&mut self, msg: &SessionMessage, now_ms: u64, events: &mut Vec<Event>) {

@@ -11,6 +11,7 @@
 //! then has the Astation link alone.
 use super::*;
 use crate::runtime::custody::carrier::HintAction;
+use atem_client::push::UnlockPlain;
 
 impl HostBridge {
     /// The shared unlock record the `atem cred unlock` operation moves (the
@@ -35,20 +36,25 @@ impl HostBridge {
                     request_hash,
                     created_at,
                 } => {
+                    let plain = UnlockPlain { request_hash };
                     let opened = self.r9_call(|r9, parts| {
-                        r9.unlock_opened(&unlock_id, created_at, request_hash, parts)
+                        r9.episode_opened(&unlock_id, created_at, plain, &[], parts)
                     });
                     self.unlock.opened(&unlock_id, opened);
                 }
                 HintAction::Close { unlock_ids, reason } => {
-                    self.r9_call(|r9, parts| r9.unlock_closed(&unlock_ids, reason, parts));
+                    self.r9_call(|r9, parts| {
+                        r9.episodes_closed::<UnlockPlain, _>(&unlock_ids, reason, parts)
+                    });
                 }
             }
         }
         for (unlock_id, custodians) in self.r9.take_unlock_hinted() {
             self.unlock.unlocks.hinted_for(&unlock_id, custodians);
         }
-        let delivered = self.r9.unlock_delivered();
+        let mut delivered = self.r9.episodes_delivered::<UnlockPlain>();
+        delivered.retain(|(_, custodians)| !custodians.is_empty());
+        let delivered: Vec<String> = delivered.into_iter().map(|(id, _)| id).collect();
         if !delivered.is_empty() {
             self.unlock.unlocks.delivered_for(&delivered);
         }

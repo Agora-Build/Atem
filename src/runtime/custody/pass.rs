@@ -14,7 +14,7 @@
 //! Station, would read as one the host never wrote (an alarm).
 use super::*;
 use crate::runtime::custody::driver::{
-    AnswerJob, DEFERRED_STOP, Facts, LinkFacts, ListFacts, Out, Puts,
+    AnswerJob, DEFERRED_STOP, Facts, LinkFacts, ListFacts, NEEDS_UPDATE, Out, Puts,
 };
 use crate::runtime::custody::puts::{Answered, CustodyPuts};
 use atem_client::custody::Slot;
@@ -160,6 +160,9 @@ impl HostBridge {
                 Some("held")
             } else if m.faulted().is_some() {
                 Some("faulted")
+            } else if m.needs_update().is_some() {
+                // designs/projects.md §8: no rotation starts, no copy goes.
+                Some(NEEDS_UPDATE)
             } else if m.deferred_stop().is_some() {
                 Some(DEFERRED_STOP)
             } else {
@@ -251,13 +254,6 @@ impl HostBridge {
                 .stored()
                 .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok()),
         });
-    }
-
-    /// Whether custody has a rotation running or due that the runtime's
-    /// idle exit would cut short (row 9's review, M1/M2): the server then
-    /// holds the exit, for a bounded time.
-    pub fn custody_holds_runtime(&self) -> bool {
-        self.custody_runs() && self.custody.driver.wants_runtime(&self.custody.facts)
     }
 
     /// Custody's progress as the driver last read the agent, while custody

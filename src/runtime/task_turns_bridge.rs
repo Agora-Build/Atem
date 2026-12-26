@@ -7,8 +7,8 @@
 //! delivery's prompt (`collab::Frame::Result`, `Frame::HostResult`) is a
 //! reply as data, never a task turn: it carries none.
 //!
-//! - **Live.** The receipt id of each task prompt this runtime submits (a
-//!   v1 task's, a delegated task's attempt) is kept with its task's mark
+//! - **Live.** The receipt id of each task prompt this runtime submits (the
+//!   task's attempt) is kept with its task's mark
 //!   (`note_task_prompt`) until the chat pairs the prompt with its user
 //!   message: that message is marked in the retained history and in what
 //!   goes out, and the task's `user_message_id` is stored with it
@@ -104,14 +104,10 @@ impl TaskTurns {
     }
 }
 
-/// `task_id` delivers a result to the session that sent its task (a local
-/// reply's, `Frame::Result`, or another host's, `Frame::HostResult`): its
-/// prompt is a reply as data, never a task turn. A store that can't be
-/// read says so too: no mark.
-fn delivers_a_result(store: &Store, task_id: &str) -> bool {
-    let local = crate::runtime::collab::results::delivered_by(&store.db, task_id);
-    let remote = crate::runtime::delegated::results_back::delivery_of(&store.db, task_id);
-    !matches!((local, remote), (Ok(None), Ok(None)))
+/// `task_id` only hands its session something ([`Store::delivers`]): never a
+/// task turn. A store that can't be read says so too: no mark.
+fn delivers(store: &Store, task_id: &str) -> bool {
+    store.delivers(task_id).unwrap_or(true)
 }
 
 impl HostBridge {
@@ -131,7 +127,7 @@ impl HostBridge {
             .work
             .store
             .as_ref()
-            .is_none_or(|store| delivers_a_result(store, &r.task.task_id));
+            .is_none_or(|store| delivers(store, &r.task.task_id));
         if live(receipt_id) && !delivery {
             self.task_turns.noted.insert(
                 receipt_id.to_string(),
@@ -176,21 +172,18 @@ impl HostBridge {
 
     /// `task_id`'s prompt became the user message `message_id` of `sid`'s
     /// process `process_gen`: stored with the task once (where its turn is
-    /// found again, `Store::task_turns`), whatever state it is in (one of
-    /// unknown outcome the work pass no longer reads). A store that can't
+    /// found again, `Store::task_turns`), whatever its status (one Paused
+    /// with its turn over the work pass no longer reads). A store that can't
     /// be read or written leaves it to the work pass (a runtime.log line).
     fn store_user_message(&self, task_id: &str, sid: &str, process_gen: &str, message_id: &str) {
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
-        let stored = store.work(task_id).and_then(|record| match record {
-            Some(mut r)
-                if r.user_message_id.is_none()
-                    && r.task.target.session_id == sid
-                    && r.task.target.process_gen == process_gen =>
-            {
+        let row = store.row_of(task_id, sid, process_gen);
+        let stored = row.and_then(|record| match record {
+            Some(mut r) if r.user_message_id.is_none() => {
                 r.user_message_id = Some(message_id.to_string());
-                store.save_work(&r)
+                store.save_work(&mut r)
             }
             _ => Ok(()),
         });
@@ -209,10 +202,8 @@ impl HostBridge {
         let Some(user_message_id) = r.user_message_id.as_deref() else {
             return;
         };
-        let sid = r.task.target.session_id.as_str();
-        let Some(session) =
-            session_of(cx, sid).filter(|s| s.process_gen == r.task.target.process_gen)
-        else {
+        let sid = r.session_id();
+        let Some(session) = session_of(cx, sid).filter(|s| s.process_gen == r.process_gen()) else {
             return;
         };
         if !session.chat.retains(user_message_id)
@@ -227,7 +218,7 @@ impl HostBridge {
             .work
             .store
             .as_ref()
-            .is_none_or(|store| delivers_a_result(store, &r.task.task_id))
+            .is_none_or(|store| delivers(store, &r.task.task_id))
         {
             return;
         }
@@ -281,9 +272,7 @@ impl HostBridge {
                 .map(|m| m.message_id.clone())
                 .collect();
             for turn in turns {
-                if retained.contains(&turn.user_message_id)
-                    && !delivers_a_result(store, &turn.task_id)
-                {
+                if retained.contains(&turn.user_message_id) && !delivers(store, &turn.task_id) {
                     let prompt = turn.prompt.as_deref().unwrap_or_default();
                     let mark = TaskMark::of(&turn.task_id, prompt);
                     session.chat.mark_task(&turn.user_message_id, mark);

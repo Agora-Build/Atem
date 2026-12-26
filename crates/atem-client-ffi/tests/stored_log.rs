@@ -743,6 +743,7 @@ fn a_restore_read_through_log_reloads() {
                 host_id: "host-a".into(),
                 host_trust_gen: 1,
                 host_key,
+                machine: None,
             },
         },
         1,

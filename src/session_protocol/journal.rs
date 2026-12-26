@@ -125,20 +125,18 @@ pub struct TurnIds {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provenance {
-    /// The delegated task (host-work-v1 §11.6): a UUID v4.
+    /// The task (host-work-v1 §11.6).
     pub task_id: String,
-    /// `member:<id>`, `service:<id>` or `host:<host_id>`: never `local`, a
-    /// browser or `host-work` itself (design I.1.3).
+    /// Who sent it: `member:<id>`, `service:<id>`, `browser:<grant_id>` or
+    /// `host:<host_id>`, this host's own id for its own tasks.
     pub sender: String,
 }
 
 impl Provenance {
     /// The receipt reader's rules (`atem_client::session::wire`): a
-    /// delegated sender and its task's id (a UUID v4, or a host sender's
-    /// selector task's UUID v5: `is_delegated_task_id`).
+    /// delegated sender and its task's id, a UUID v4.
     pub fn valid(&self) -> bool {
-        super::wire::is_delegated_task_id(&self.task_id, &self.sender)
-            && super::wire::is_delegated_sender(&self.sender)
+        super::wire::is_uuid_v4(&self.task_id) && super::wire::is_delegated_sender(&self.sender)
     }
 }
 
@@ -278,6 +276,7 @@ pub trait Journal {
 }
 
 /// In-memory journal with failure injection, for tests and the fixtures.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct MemJournal {
     records: Vec<Record>,
@@ -297,40 +296,35 @@ pub struct MemJournal {
     fsyncs: u64,
 }
 
+#[cfg(test)]
 impl MemJournal {
     /// The next `append` fails its fsync; the record is lost.
-    #[cfg(test)]
     pub fn fail_next_fsync(&mut self) {
         self.fail_fsync_of(1);
     }
 
     /// The `n`-th next `append` (1-based) fails its fsync.
-    #[cfg(test)]
     pub fn fail_fsync_of(&mut self, n: u64) {
         self.fail_in = Some((n.saturating_sub(1), false));
     }
 
     /// The `n`-th next `append` fails, and so does its rollback: the record
     /// is durable although the append reported a failure.
-    #[cfg(test)]
     pub fn fail_fsync_and_undo_of(&mut self, n: u64) {
         self.fail_in = Some((n.saturating_sub(1), true));
     }
 
     /// The next `Accepted` becomes durable, then the journal stops (a crash).
-    #[cfg(test)]
     pub fn crash_after_accepted(&mut self) {
         self.crash_after_accepted = true;
     }
 
     /// Whether `crash_after_accepted` fired.
-    #[cfg(test)]
     pub fn crashed(&self) -> bool {
         self.crashed
     }
 
     /// The next refusal-list write fails.
-    #[cfg(test)]
     pub fn fail_next_refusal(&mut self) {
         self.fail_refusal = true;
     }
@@ -363,6 +357,7 @@ impl MemJournal {
     }
 }
 
+#[cfg(test)]
 impl Journal for MemJournal {
     fn append(&mut self, record: Record) -> Result<(), JournalError> {
         if self.failed || self.crashed {
@@ -467,7 +462,7 @@ pub struct Stored {
     /// (r8 §H); empty and 0 for a request nothing accepted.
     pub principal: String,
     pub control_gen: u64,
-    /// The delegated task and sender of a `host-work` prompt (R9.14 item
+    /// The task and sender of a `host-work` prompt (R9.14 item
     /// 2); `None` for every other request.
     pub provenance: Option<Provenance>,
     /// The turn a `host-work` prompt started (`Record::TurnStarted`, R9.14

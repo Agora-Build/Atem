@@ -92,13 +92,17 @@ pub struct WorkerSpec {
     pub cols: u16,
     /// The worker's socket.
     pub socket: PathBuf,
-    /// The launch project key of `cwd` (its workspace's,
-    /// `workspaces::project_key`; outside every root
-    /// `memory::project::project_key_for`), recorded at launch: service
-    /// `projects` scopes compare its keyed hash (atem-session-v1.md §R9.6);
-    /// a later `cd` never changes it.
+    /// The repo key of `cwd` (its workspace's, `workspaces::project_key`;
+    /// outside every root `memory::repo::repo_key_for`), recorded at
+    /// launch: the project the session belongs to is decided from it
+    /// (`session_project`, designs/projects.md §4), and a scope's
+    /// `projects` are compared with that project's id; a later `cd` never
+    /// changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_key: Option<String>,
+    /// The project the launch named (its id; designs/projects.md §4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// The workspace `cwd` is (designs/agent-workspaces.md §5): its
     /// record's id; none for a local launch outside every root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +155,7 @@ impl WorkerSpec {
             cols: request.cols,
             socket,
             project_key,
+            project_id: request.project_id.clone(),
             workspace_id: request.workspace.as_ref().map(|w| w.id.clone()),
             dir_id: request.workspace.as_ref().map(|w| w.dir_id),
             no_repo_config: request.no_repo_config,
@@ -185,6 +190,9 @@ pub struct WorkerRecord {
     /// spec is removed once the worker read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_key: Option<String>,
+    /// The spec's named project, which outlives a runtime restart with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// The session's workspace from the spec (designs/agent-workspaces.md
     /// §5): what the runtime's session registry knows it by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,7 +323,7 @@ pub enum BrokerMsg {
         release_approvals: bool,
         /// A force send written while the agent works (`chat.force_send`):
         /// the worker's chat pairs the agent's records of it
-        /// (`ChatSession::delivered_write`). An older worker ignores it.
+        /// (`ChatSession::delivered_write`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         force_send: bool,
         /// A force send's request: the worker's chat names it on the
@@ -418,8 +426,7 @@ pub enum BrokerMsg {
         refusal: atem_client::session::agent_options::Refusal,
         /// Drop the credential at once, whatever the code: the session may
         /// no longer hold one (its profile no longer lists `credentials`,
-        /// hosting is off, or the host is no longer paired with its list
-        /// pinned).
+        /// or the host is no longer paired with its list pinned).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drop: bool,
     },
@@ -584,12 +591,10 @@ pub enum WorkerMsg {
         /// The session has a chat adapter (Claude's; Codex's with Atem's
         /// Codex hooks on): it offers chat-v1.
         chat: bool,
-        /// The worker's atem build (`cred_agent::build_id`); absent from a
-        /// worker started by an atem from before the field.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        build: Option<String>,
+        /// The worker's atem build (`cred_agent::build_id`).
+        build: String,
         /// The record's model, offered models and sign-in state
-        /// (designs/agent-auth.md §4, §5); absent from older workers.
+        /// (designs/agent-auth.md §4, §5).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -597,8 +602,7 @@ pub enum WorkerMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sign_in: bool,
         /// It runs the session's key proxy (the `credentials` launch
-        /// mode): it asks for `credential_refresh`es. Absent from older
-        /// workers.
+        /// mode): it asks for `credential_refresh`es.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         credentials: bool,
     },
@@ -663,7 +667,6 @@ pub enum WorkerMsg {
     },
     Activity {
         state: Activity,
-        detail: Option<String>,
     },
     Exited {
         status: String,
@@ -709,9 +712,7 @@ pub enum WorkerMsg {
         /// a ready agent too (Codex's plan and rate-limit prompts, shown
         /// after a turn ended), which the broker refuses too; else a
         /// question holds force sends only (an approval always holds every
-        /// one). Written only when on: a worker from before it never says
-        /// it, and a broker from before it ignores it (the worker still
-        /// holds every prompt at the write boundary).
+        /// one). Written only when on.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         all: bool,
     },
@@ -1143,7 +1144,7 @@ mod tests {
                 dropped: 1,
                 exited: None,
                 chat: true,
-                build: Some("0.7.1+1".into()),
+                build: "0.7.1+1".into(),
                 model: Some("opus[1m]".into()),
                 models: vec!["sonnet".into(), "opus[1m]".into()],
                 sign_in: true,
@@ -1194,6 +1195,7 @@ mod tests {
                         },
                         turn_id: "t".into(),
                         created_at_ms: 1,
+                        error: false,
                     },
                     LogItem::Backfill(Box::new(LogItem::TurnEnded {
                         turn_id: "t".into(),
@@ -1209,7 +1211,6 @@ mod tests {
             },
             WorkerMsg::Activity {
                 state: Activity::Working,
-                detail: None,
             },
             WorkerMsg::Exited { status: "0".into() },
             WorkerMsg::WriteResult {
@@ -1245,49 +1246,6 @@ mod tests {
             let line = encode_worker(&message);
             assert_eq!(decode_worker(&line).unwrap(), message, "{line}");
         }
-    }
-
-    /// `prompts_held` across builds: a worker from before `all` (a
-    /// question holding force sends only) decodes with it off; a question
-    /// holding every prompt decodes in a broker from before `all` (its
-    /// unknown field ignored: it refuses force sends, and the worker still
-    /// holds every prompt at the write boundary); `all` is written only when
-    /// on, so the line is otherwise unchanged.
-    #[test]
-    fn prompts_held_reads_across_builds() {
-        let older = r#"{"v":1,"op":"prompts_held","why":"question"}"#;
-        assert_eq!(
-            decode_worker(older).unwrap(),
-            WorkerMsg::PromptsHeld {
-                why: Some(Held::Question),
-                all: false,
-            }
-        );
-        assert_eq!(
-            encode_worker(&WorkerMsg::PromptsHeld {
-                why: Some(Held::Question),
-                all: false,
-            })
-            .trim_end(),
-            older
-        );
-        #[derive(Deserialize, Debug, PartialEq)]
-        #[serde(tag = "op", rename_all = "snake_case")]
-        enum Before {
-            PromptsHeld { why: Option<Held> },
-        }
-        let line = encode_worker(&WorkerMsg::PromptsHeld {
-            why: Some(Held::Question),
-            all: true,
-        });
-        assert!(line.contains(r#""all":true"#), "{line}");
-        let value = parse_line(&line).unwrap();
-        assert_eq!(
-            serde_json::from_value::<Before>(value).unwrap(),
-            Before::PromptsHeld {
-                why: Some(Held::Question)
-            }
-        );
     }
 
     #[test]
@@ -1398,8 +1356,8 @@ mod tests {
         }
     }
 
-    /// Spec and record files from before the model fields still load, and
-    /// a session without them writes the bytes it wrote before.
+    /// A session with no model writes no model field, and its spec and
+    /// record files load.
     #[test]
     fn spec_and_record_files_without_model_fields_load() {
         let spec: WorkerSpec = serde_json::from_str(

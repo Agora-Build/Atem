@@ -26,7 +26,7 @@ use atem_client::push::{self, HintPlain, HostApproval, Outbox, SeenOutcome};
 use atem_client::session::r9::{
     self, Hello, PendingRecovery, R9_FEATURES, REVISION, SessionError, Welcome, code,
 };
-use atem_client::session::revision::KNOWN_FEATURES;
+use atem_client::session::revision::FEATURES;
 use atem_client::session::wire::{
     self, Activity, Binding, Descriptor, Envelope, ErrorCode, Op as WireOp, Receipt, ReceiptLease,
     ReceiptState, SessionMessage, SessionState, Target,
@@ -41,8 +41,9 @@ pub const LEASE_MS: u64 = 15_000;
 pub struct HostSession {
     pub session_id: String,
     pub process_gen: String,
-    /// The recorded launch project hash (`h1.<kid>.<hex>`).
-    pub project: String,
+    /// The project the session belongs to, by its id (designs/projects.md
+    /// §4), if any.
+    pub project: Option<String>,
 }
 
 #[derive(Debug)]
@@ -93,18 +94,9 @@ pub struct HostCore {
     /// A misbehaving host for client tests: rewrites the welcome's JSON
     /// (after `welcome_override`), for what `Welcome` itself can't hold.
     pub welcome_json_override: Option<fn(&mut Value)>,
-    /// A misbehaving host for client tests: rewrites the result it sends
-    /// for a `control_records` message.
-    pub control_records_override: Option<fn(&mut atem_client::session::r9::ControlRecordsResult)>,
     /// A misbehaving host for client tests: rewrites its `host_enc_key`
     /// answer.
     pub host_enc_key_override: Option<fn(&mut atem_client::session::r9::HostEncKey)>,
-    /// A misbehaving host for client tests: rewrites the routes it answers
-    /// a `host_routes` with.
-    pub host_routes_override: Option<fn(&mut Vec<atem_client::session::host_work::RouteInfo>)>,
-    /// A misbehaving host for client tests: rewrites the result body (its
-    /// JSON) it answers a `host_routes` with, either form.
-    pub host_routes_result_override: Option<fn(&mut Value)>,
     /// A misbehaving host for client tests: rewrites the result body (its
     /// JSON) it answers a workspace request (`host_launch`,
     /// `workspace_list`, `workspace_browse`, `workspace_delete`) with.
@@ -129,6 +121,31 @@ pub struct HostCore {
     pub key_agent: Option<StandInKeys>,
     /// A misbehaving host for client tests: rewrites its `key_info`.
     pub key_info_override: Option<fn(&mut atem_client::session::keys::KeyInfo)>,
+    /// The `host.creds` ops: a stand-in's state (none: the host doesn't serve
+    /// them; a test lists the feature in the welcome too).
+    pub creds: Option<StandInCreds>,
+    /// A misbehaving host for client tests: rewrites the `data` of its answer
+    /// to a `host.creds` request.
+    pub creds_answer_override: Option<fn(&mut Value)>,
+    /// v0.20.0's item requests (`work_resume`, `work_done`, `activity_list`;
+    /// designs/messages-and-tasks.md §9, §12). The host's side is a later
+    /// step, so a test gives the answers itself: from the request's `data`
+    /// and the attachment's `attachment_gen` and `channel_id`, the `session`
+    /// messages to send, in order (one given as a string goes as it is
+    /// written). None: refused as any op it doesn't know.
+    pub items: Option<fn(&Value, &str, &str) -> Vec<Value>>,
+}
+
+/// The stand-in host's side of the `host.creds` ops: the access requests it
+/// has open, the first answer of each, the counter of the newest lock
+/// statement it applied, and the unlock `unlock_begin` answers with (none:
+/// the host is `unlocked`).
+#[derive(Debug, Clone, Default)]
+pub struct StandInCreds {
+    pub open: Vec<atem_client::credentials::CredRequest>,
+    pub answered: Vec<(String, atem_client::session::creds::CredAnswer)>,
+    pub lock: u64,
+    pub unlock: Option<(String, StandInUnlock)>,
 }
 
 /// The stand-in host's cred agent for K delivery: its book, the keys it
@@ -161,6 +178,15 @@ impl StandInKeys {
     }
 }
 
+/// The `ask` of the stand-in host's unlocks.
+pub fn asked_by_a_person() -> atem_client::custody::unlock::Ask {
+    atem_client::custody::unlock::Ask {
+        by: atem_client::custody::unlock::AskedBy::Person,
+        why: None,
+        machine: None,
+    }
+}
+
 /// An unlock the stand-in host asks its custodians about: the request's
 /// bytes and signature, and whether it is still open.
 #[derive(Debug, Clone)]
@@ -168,6 +194,31 @@ pub struct StandInUnlock {
     pub request: Vec<u8>,
     pub signature: [u8; 64],
     pub open: bool,
+}
+
+/// An unlock asked for with the request `name` of the custody vectors, open:
+/// `for-epoch-2` is this host's own (`host-a`), `other-host` is `host-b`'s.
+pub fn unlock_asked(name: &str) -> StandInUnlock {
+    // The file holds an epoch beyond strict I-JSON (`epoch-too-big`), so it
+    // is read with plain serde_json.
+    let file = super::fixtures_dir().join("custody/custody-v1.json");
+    let vectors: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let request = vectors["requests"]
+        .as_array()
+        .and_then(|all| all.iter().find(|r| r["name"] == name))
+        .unwrap_or_else(|| panic!("no request {name}"));
+    let bytes = |k: &str| -> Vec<u8> {
+        let hex = request[k].as_str().unwrap();
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    StandInUnlock {
+        request: bytes("statement"),
+        signature: bytes("signature").try_into().unwrap(),
+        open: true,
+    }
 }
 
 /// The X25519 key the stand-in host vouches for (`host_enc_key_get`).
@@ -211,10 +262,7 @@ impl HostCore {
             refusals: Vec::new(),
             welcome_override: None,
             welcome_json_override: None,
-            control_records_override: None,
             host_enc_key_override: None,
-            host_routes_override: None,
-            host_routes_result_override: None,
             workspace_result_override: None,
             authority_override: None,
             unlock_listed: false,
@@ -225,6 +273,9 @@ impl HostCore {
             keys_listed: false,
             key_agent: None,
             key_info_override: None,
+            creds: None,
+            creds_answer_override: None,
+            items: None,
         }
     }
 
@@ -303,9 +354,11 @@ impl HostCore {
     }
 
     fn in_scope(&self, authority: &Authority, session: &HostSession) -> bool {
-        authority.session_in_scope(&self.host_id, &session.session_id, &|entry| {
-            Some(entry == session.project)
-        })
+        authority.session_in_scope(
+            &self.host_id,
+            &session.session_id,
+            session.project.as_deref(),
+        )
     }
 
     fn descriptor(&self, s: &HostSession) -> Descriptor {
@@ -327,6 +380,7 @@ impl HostCore {
             models: vec![],
             sign_in: None,
             last_message: None,
+            project_id: None,
         }
     }
 
@@ -605,7 +659,7 @@ impl HostConn {
         };
         let attachment_gen = uuid(0x1000 + self.id);
         let controller_session = uuid(0x2000 + self.id);
-        let mut features: Vec<String> = KNOWN_FEATURES.iter().map(|f| f.to_string()).collect();
+        let mut features: Vec<String> = FEATURES.iter().map(|f| f.to_string()).collect();
         features.extend(R9_FEATURES.iter().map(|f| f.to_string()));
         let welcome = Welcome {
             id: uuid(0x3000 + self.id),
@@ -634,6 +688,7 @@ impl HostConn {
             channel_id: channel.channel_id().to_owned(),
             verifier: None,
             display_name: None,
+            cred: None,
         };
         let mut welcome = welcome;
         if let Some(rewrite) = core.welcome_override {
@@ -674,6 +729,29 @@ impl HostConn {
             }
             .to_bytes()
         };
+        if let Some(serve) = core.items
+            && value["type"] == "session"
+            && matches!(
+                data["op"].as_str(),
+                Some(
+                    "work_resume"
+                        | "work_done"
+                        | "activity_list"
+                        | "work_cancel"
+                        | "work_query"
+                        | "message_publish"
+                        | "message_query"
+                        | "work_interrupt"
+                )
+            )
+        {
+            let a = &core.attachments[&self.id];
+            return serve(data, &a.attachment_gen, &a.channel_id)
+                .iter()
+                .map(|m| m.as_str().map_or_else(|| m.to_string(), str::to_owned))
+                .map(String::into_bytes)
+                .collect();
+        }
         let authority = core.attachments[&self.id].authority.clone();
         // The one authority check for every request (§R9.6), before any
         // field decoding: the named session first (out of scope or unknown:
@@ -693,12 +771,10 @@ impl HostConn {
                 .map(|sid| core.sessions.iter().find(|s| s.session_id == sid).cloned());
             let host_id = core.host_id.clone();
             let check = |s: &HostSession| -> Result<(), Denied> {
-                let project = s.project.clone();
-                let matches = move |entry: &str| Some(entry == project);
                 let r = SessionRef {
                     host_id: &host_id,
                     session_id: &s.session_id,
-                    project_matches: &matches,
+                    project_id: s.project.as_deref(),
                 };
                 authority.authorize(need, Some(Some(&r)))
             };
@@ -763,129 +839,6 @@ impl HostConn {
                             .to_string()
                             .into_bytes(),
                     ];
-                }
-                Some("control_records") => {
-                    // A stand-in for the real host (this carries the op, it
-                    // applies nothing): every record is kept pending.
-                    use atem_client::control::{ApplicationResult, EffectKind, EffectResult};
-                    use atem_client::session::r9::{
-                        ControlRecordsRequest, ControlRecordsResult, RecordResult,
-                    };
-                    let Ok(request) = ControlRecordsRequest::decode(plain) else {
-                        return vec![error(code::INVALID_REQUEST, None)];
-                    };
-                    let mut result = ControlRecordsResult {
-                        id: uuid(0x9004),
-                        re: id.clone(),
-                        results: request
-                            .records
-                            .iter()
-                            .map(|r| RecordResult {
-                                record_id: r.record_id().to_owned(),
-                                result: ApplicationResult::Pending,
-                                effects: vec![EffectResult {
-                                    effect: EffectKind::Interrupt,
-                                    result: ApplicationResult::Pending,
-                                    why: None,
-                                }],
-                            })
-                            .collect(),
-                    };
-                    if let Some(rewrite) = core.control_records_override {
-                        rewrite(&mut result);
-                    }
-                    return vec![result.to_json().to_string().into_bytes()];
-                }
-                Some("host_routes") => {
-                    // A stand-in for the real host (routes are the runtime's
-                    // `runtime.toml`): one route, `backend`, that every
-                    // session matches, listing the caller's sessions in its
-                    // scope; a session named that isn't one of them at that
-                    // process generation is `forbidden`. Asked for the
-                    // workspace form (`include_workspace: true`), each
-                    // session with its workspace, `ws-` and the session id's
-                    // own 12 characters.
-                    use atem_client::session::host_work::{
-                        self, Request, ResultBody, RouteInfo, RouteSession, WorkspaceRouteInfo,
-                        WorkspaceRouteSession,
-                    };
-                    let Ok(request) = Request::decode(plain) else {
-                        return vec![error(code::INVALID_REQUEST, None)];
-                    };
-                    let Request::HostRoutes {
-                        session_id,
-                        process_gen,
-                        ..
-                    } = &request
-                    else {
-                        return vec![error(code::INVALID_REQUEST, None)];
-                    };
-                    let sessions: Vec<RouteSession> = core
-                        .sessions
-                        .iter()
-                        .filter(|s| core.in_scope(&authority, s))
-                        .map(|s| RouteSession {
-                            session_id: s.session_id.clone(),
-                            process_gen: s.process_gen.clone(),
-                        })
-                        .collect();
-                    if let (Some(session_id), Some(process_gen)) = (session_id, process_gen)
-                        && !sessions
-                            .iter()
-                            .any(|s| &s.session_id == session_id && &s.process_gen == process_gen)
-                    {
-                        return vec![error(code::FORBIDDEN, None)];
-                    }
-                    let mut routes = vec![RouteInfo {
-                        id: "backend".into(),
-                        revision: 1,
-                        profile_id: "backend".into(),
-                        label: "Backend Claude".into(),
-                        sessions,
-                    }];
-                    if let Some(rewrite) = core.host_routes_override {
-                        rewrite(&mut routes);
-                    }
-                    let body = if request.asks_workspace_routes() {
-                        ResultBody::WorkspaceRoutes {
-                            routes: routes
-                                .into_iter()
-                                .map(|r| WorkspaceRouteInfo {
-                                    id: r.id,
-                                    revision: r.revision,
-                                    profile_id: r.profile_id,
-                                    label: r.label,
-                                    sessions: r
-                                        .sessions
-                                        .into_iter()
-                                        .map(|s| WorkspaceRouteSession {
-                                            workspace_id: format!(
-                                                "ws-{}",
-                                                s.session_id.trim_start_matches("ses-")
-                                            ),
-                                            session_id: s.session_id,
-                                            process_gen: s.process_gen,
-                                        })
-                                        .collect(),
-                                })
-                                .collect(),
-                        }
-                    } else {
-                        ResultBody::Routes { routes }
-                    };
-                    let a = &core.attachments[&self.id];
-                    let mut answer = host_work::result(
-                        &uuid(0x9006),
-                        &id,
-                        request.host(),
-                        &a.attachment_gen,
-                        &a.channel_id,
-                        body,
-                    );
-                    if let Some(rewrite) = core.host_routes_result_override {
-                        rewrite(&mut answer["data"]["result"]);
-                    }
-                    return vec![answer.to_string().into_bytes()];
                 }
                 Some(
                     "host_launch" | "workspace_list" | "workspace_browse" | "workspace_delete",
@@ -1115,6 +1068,7 @@ impl HostConn {
                             &get.unlock_id,
                             &unlock.request,
                             &unlock.signature,
+                            asked_by_a_person(),
                         )
                         .unwrap();
                         if let Some(rewrite) = core.unlock_pending_override {
@@ -1162,6 +1116,89 @@ impl HostConn {
                         rewrite(&mut result);
                     }
                     return vec![result.to_json().to_string().into_bytes()];
+                }
+                Some("cred_requests" | "cred_answer" | "host_lock" | "unlock_begin") => {
+                    // A stand-in for the real host (a later step): the
+                    // refusals in the core's order, then its state.
+                    use atem_client::credentials::{RefusalClass, verify_host_lock_for_host};
+                    use atem_client::session::creds::{
+                        CredAnswerOutcome, CredAnswerResult, CredRequestsResult, CredsError,
+                        CredsRequest, HostLockResult,
+                    };
+                    use atem_client::session::unlock::{UnlockPending, may_unlock};
+                    let refuse = |e: CredsError| vec![e.to_error(Some(&id)).to_bytes()];
+                    let (list, host_id) = (core.log.clone(), core.host_id.clone());
+                    let Some(creds) = core.creds.as_mut() else {
+                        return refuse(CredsError::UnsupportedVersion);
+                    };
+                    let request = match CredsRequest::decode(plain) {
+                        Ok(request) => request,
+                        Err(why) => return refuse(CredsError::InvalidRequest(why.into())),
+                    };
+                    if !may_unlock(&list, &authority.principal) {
+                        return refuse(CredsError::Forbidden);
+                    }
+                    let mut answer = match &request {
+                        CredsRequest::Requests { id } => {
+                            CredRequestsResult::new(id, creds.open.clone())
+                                .unwrap()
+                                .to_json()
+                        }
+                        CredsRequest::Answer {
+                            id,
+                            request_id,
+                            answer,
+                        } => {
+                            let open = creds.open.iter().position(|r| r.request_id == *request_id);
+                            let outcome = match open {
+                                Some(at) => {
+                                    creds.open.remove(at);
+                                    creds.answered.push((request_id.clone(), *answer));
+                                    CredAnswerOutcome::Recorded
+                                }
+                                None => CredAnswerOutcome::Ended,
+                            };
+                            CredAnswerResult::new(id, request_id, outcome)
+                                .unwrap()
+                                .to_json()
+                        }
+                        CredsRequest::HostLock { id, lock } => {
+                            match verify_host_lock_for_host(
+                                &list,
+                                &lock.statement,
+                                &lock.signature,
+                                &host_id,
+                                creds.lock,
+                            ) {
+                                Ok(applied) => creds.lock = applied.counter,
+                                // One it applied, or an older one: the
+                                // answer names the newest.
+                                Err(why) if why.class == RefusalClass::CounterRefused => {}
+                                Err(why) => {
+                                    return refuse(CredsError::InvalidRequest(why.to_string()));
+                                }
+                            }
+                            HostLockResult::new(id, creds.lock).unwrap().to_json()
+                        }
+                        CredsRequest::UnlockBegin { id } => match &creds.unlock {
+                            Some((unlock_id, unlock)) => UnlockPending::new(
+                                id,
+                                unlock_id,
+                                &unlock.request,
+                                &unlock.signature,
+                                asked_by_a_person(),
+                            )
+                            .unwrap()
+                            .to_json(),
+                            None => {
+                                return refuse(CredsError::StaleTarget("the host is unlocked"));
+                            }
+                        },
+                    };
+                    if let Some(rewrite) = core.creds_answer_override {
+                        rewrite(&mut answer["data"]);
+                    }
+                    return vec![answer.to_string().into_bytes()];
                 }
                 Some(op @ ("key_get" | "key_put")) => {
                     // A stand-in for the real host's carrier (PR B's): the
@@ -1315,7 +1352,6 @@ impl HostConn {
                 op: WireOp::Error {
                     code,
                     detail: detail.map(str::to_owned),
-                    revision: None,
                     controller: None,
                 },
             }))
@@ -1506,9 +1542,4 @@ pub fn target(core: &HostCore, session: &HostSession) -> Target {
         session_id: session.session_id.clone(),
         process_gen: session.process_gen.clone(),
     }
-}
-
-/// A plain (non-channel) frame's reply, for completeness.
-pub fn is_channel_frame(bytes: &[u8]) -> bool {
-    matches!(chwire::parse(bytes), Ok(Parsed::Channel(Frame::Init(_))))
 }

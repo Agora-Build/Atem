@@ -2,9 +2,7 @@
 //! (unlock custody, e2e-encryption.md "Unlock custody (#234)"): the pins a
 //! verification leaves, a device list whose genesis manager (Astation's
 //! P-256 key, `dev-mac`) is the host's custodian, the storage keys it
-//! holds and the `atem-unlock-grant-v2` it releases them with. v1's unlock
-//! through the home Astation and its storage-key escrow are retired at the
-//! cutover (owner decision 2026-12-16).
+//! holds and the `atem-unlock-grant-v2` it releases them with.
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::HashMap;
@@ -107,11 +105,11 @@ pub(crate) fn pin_device(
 /// whose `auth_key` is the pinned Astation's.
 pub(crate) const CUSTODIAN: &str = "dev-mac";
 
-/// A verified device in `dir`, as a pairing since unlock custody's cutover
-/// leaves it: home Astation pinned, its custody state started, a device
-/// list whose custodian is that Astation ([`custodian_list`]), keys sealed
-/// under a storage key with id `kid` that the custodian holds, unlock-auth
-/// key on disk.
+/// A verified device in `dir`, as a pairing leaves it once its first
+/// custody rotation is done: home Astation pinned, its custody state
+/// started, a device list whose custodian is that Astation
+/// ([`custodian_list`]), keys sealed under a storage key with id `kid` that
+/// the custodian holds, unlock-auth key on disk.
 pub(crate) fn sealed_device(dir: &Path, kid: &str) -> (CredPaths, FakeKeyServer, DeviceKeys) {
     let paths = CredPaths::in_dir(dir);
     let keys = DeviceKeys::generate();
@@ -581,7 +579,7 @@ pub(crate) fn unlock_with(
     server: &FakeKeyServer,
     paths: &CredPaths,
 ) -> Result<String> {
-    let (challenge, _) = agent.custody_unlock_begin(None)?;
+    let (challenge, _) = agent.custody_unlock_begin(None, None)?;
     let unlock_auth = UnlockAuthKey::load_from(&paths.unlock_auth_key)?
         .ok_or_else(|| anyhow!("unlock_auth_key is missing"))?;
     let request = build_unlock_request(&challenge, "boot-1", 1_760_000_000, &unlock_auth);
@@ -591,14 +589,12 @@ pub(crate) fn unlock_with(
         .storage_kid)
 }
 
-/// The v2 key mode of a test's `mode` (K rotation v2 signs only `enabling`
-/// and `on`).
+/// The v2 key mode of a test's `mode`.
 pub(crate) fn key_mode(mode: EncryptionMode) -> atem_client::account_key::KeyMode {
     use atem_client::account_key::KeyMode;
     match mode {
         EncryptionMode::Enabling => KeyMode::Enabling,
         EncryptionMode::On => KeyMode::On,
-        other => panic!("K rotation v2 signs no {other:?} state"),
     }
 }
 
@@ -742,10 +738,9 @@ impl UnlockedDevice {
         );
     }
 
-    /// The baseline profile of a comparison: no Astation verifies it any
-    /// more, so its contexts are `off` and sync in plain text with no agent
-    /// call (K rotation v2 signs no `off` state).
-    pub(crate) fn plain(&mut self) {
+    /// No Astation verifies this profile any more: it has no encryption
+    /// context, so it syncs nothing.
+    pub(crate) fn unverify(&mut self) {
         TrustStore::update(&self.paths.trust, |trust| {
             trust.forget_retired_keys();
             Ok(())

@@ -8,7 +8,7 @@ use crate::host_mail::mailbox::{
     MAX_MAILBOX_MESSAGE_BYTES, MAX_SERVED_OBJECT_BYTES, MailboxSyncResult, MailboxToHost,
 };
 use crate::host_mail::test_support::{CREATED_AT, EXPIRES_AT, Rig};
-use crate::host_mail::{EnvelopePlain, MailFields, seal_envelope_with_ikm};
+use crate::host_mail::{EnvelopePlain, MailBody, MailFields, seal_envelope_with_ikm};
 use crate::membership::Head;
 use crate::session::wire::is_uuid_v4;
 
@@ -22,6 +22,17 @@ const NOW: u64 = CREATED_AT + 60_000;
 /// A lowercase UUID v4 numbered `n`.
 fn uuid(n: u64) -> String {
     format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+/// The answer to a stored put.
+fn stored(request_id: &str, id: &str, online: bool) -> Value {
+    MailboxStored {
+        request_id: request_id.into(),
+        id: id.into(),
+        online,
+    }
+    .to_json()
+    .unwrap()
 }
 
 /// The link of `host_id` at `host_trust_gen`, of this device list.
@@ -69,7 +80,7 @@ fn object_with(id: u64, task: u64, edit: impl FnOnce(&mut MailFields)) -> Signed
         &rig.host_key,
         &fields,
         &EnvelopePlain::Cancel {
-            task_id: uuid(1000 + task),
+            id: uuid(1000 + task),
         },
         &rig.enc_pub,
         &[5u8; 32],
@@ -155,7 +166,7 @@ impl Station {
             .unwrap();
         let want = match &outcome {
             Outcome::Stored { .. } | Outcome::AlreadyStored { .. } => {
-                Some(MailboxStored { request_id, id }.to_json().unwrap())
+                Some(stored(&request_id, &id, false))
             }
             Outcome::PutRefused(code) => Some(
                 MailboxPutRefused {
@@ -353,21 +364,30 @@ fn the_same_object_again_is_answered_stored_and_charged_once() {
     );
     let (answer, outcome) = st.send(&a(), text.as_bytes());
     assert_eq!(outcome, Outcome::AlreadyStored { position: 1 });
-    assert_eq!(
-        answer,
-        Some(
-            MailboxStored {
-                request_id,
-                id: uuid(1)
-            }
-            .to_json()
-            .unwrap()
-        )
-    );
+    assert_eq!(answer, Some(stored(&request_id, &uuid(1), false)));
     assert_eq!(st.m.sender_usage("host-a"), usage);
     assert_eq!(st.m.receiver_usage("host-b", 3), usage);
     assert_eq!(st.m.account_usage(), usage);
     assert_eq!(st.mailbox_of(&b()).head, 1);
+}
+
+/// `online` says whether the put's recipient has a link to the Station now
+/// (designs/messages-and-tasks.md §6, `<host> is offline`): of a new object
+/// and of one it already holds.
+#[test]
+fn a_stored_put_says_whether_its_recipient_is_online() {
+    let mut st = Station::new();
+    let (request_id, bytes) = st.put_bytes(&object(1));
+    let (offline, _) = st.send(&a(), &bytes);
+    assert_eq!(offline, Some(stored(&request_id, &uuid(1), false)));
+    st.m = st.m.links_moved(["host-a".to_owned(), "host-b".to_owned()]);
+    let (online, outcome) = st.send(&a(), &bytes);
+    assert_eq!(outcome, Outcome::AlreadyStored { position: 1 });
+    assert_eq!(online, Some(stored(&request_id, &uuid(1), true)));
+    // Another host's link says nothing of host-b's.
+    st.m = st.m.links_moved(["host-a".to_owned()]);
+    let (gone, _) = st.send(&a(), &bytes);
+    assert_eq!(gone, offline);
 }
 
 #[test]
@@ -895,12 +915,7 @@ fn a_call_the_station_cant_read_is_dropped_unanswered_and_counted() {
     short_ct["object"]["ct"] = json!(crate::encoding::b64u(&[0u8; 15]));
     let mut upper = good.clone();
     upper["request_id"] = json!("55AA5BAB-E253-4B6C-A83F-C86E6B028AA1");
-    let answer = MailboxStored {
-        request_id: uuid(1),
-        id: uuid(1),
-    }
-    .to_json()
-    .unwrap();
+    let answer = stored(&uuid(1), &uuid(1), false);
     let texts = [
         b"not json".to_vec(),
         no_id.to_string().into_bytes(),
@@ -1385,17 +1400,17 @@ fn natives() -> crate::host_mail::NativeSenders {
     }))
 }
 
-/// `device`'s native object to host B at 3, body id `uuid(id)`: a complete
-/// whose snapshot text is `text_len` bytes (`variant` makes other bytes
+/// `device`'s native object to host B at 3, body id `uuid(id)`: `len` bytes
+/// sealed (the Station can't read them; `variant` makes other ciphertext
 /// under the same key), `edit` applied to its fields.
 fn native_with(
     device: &str,
     id: u64,
-    text_len: usize,
+    len: usize,
     variant: u8,
     edit: impl FnOnce(&mut crate::host_mail::NativeFields),
 ) -> SignedObject {
-    use crate::host_mail::{NativeFields, NativePlain, seal_native_envelope_with_ikm};
+    use crate::host_mail::{NativeBody, NativeFields, native_seal_info};
     let rig = Rig::new();
     let f = rig.fields();
     let mut fields = NativeFields {
@@ -1410,29 +1425,31 @@ fn native_with(
         signed_at_head: f.signed_at_head,
     };
     edit(&mut fields);
-    let text = "a".repeat(text_len);
-    let plain = NativePlain::Complete {
-        task_id: uuid(2000 + id),
-        result: crate::session::host_work::ContextSnapshot {
-            kind: crate::session::host_work::ContextKind::Memory,
-            id: "ctx".into(),
-            version: 1,
-            digest: crate::session::host_work::digest(text.as_bytes()),
-            text,
-        },
-    };
-    seal_native_envelope_with_ikm(
-        &native_keys(),
-        &crate::provider::KeyId::new(device),
-        &fields,
-        &plain,
-        &rig.enc_pub,
+    let sealed = crate::hpke::seal_with_ikm(
+        rig.enc_pub.as_32().unwrap(),
+        &native_seal_info(&fields),
+        b"",
+        "a".repeat(len).as_bytes(),
         &[variant; 32],
     )
+    .unwrap();
+    let body = NativeBody {
+        fields,
+        sealed_hash: sealed.hash(),
+    };
+    SignedObject::sign(
+        &native_keys(),
+        &crate::provider::KeyId::new(device),
+        body.to_value(),
+    )
     .unwrap()
+    .with_sealed(crate::signed::SealedPart {
+        enc: sealed.enc.to_vec(),
+        ct: sealed.ct,
+    })
 }
 
-/// A small native object: a stop (a complete), at most 4 KiB.
+/// A small native object, as a stop is: at most 4 KiB.
 fn small(id: u64) -> SignedObject {
     native_with("dev-phone", id, 10, 5, |_| {})
 }
@@ -1443,7 +1460,7 @@ fn small(id: u64) -> SignedObject {
 fn large(id: u64) -> SignedObject {
     use crate::host_mail::{NativeFields, NativePlain, seal_native_envelope_with_ikm};
     use crate::session::host_work::WorkTask;
-    use crate::session::wire::Target;
+    use crate::session::items::{Aim, Target};
     let rig = Rig::new();
     let f = rig.fields();
     let fields = NativeFields {
@@ -1458,25 +1475,22 @@ fn large(id: u64) -> SignedObject {
         signed_at_head: f.signed_at_head,
     };
     let host = fields.host_target();
+    let session = Aim::Session {
+        session_id: "ses-ab23cd45ef67".into(),
+        process_gen: uuid(4000),
+    };
     let plain = NativePlain::Task {
         task: WorkTask {
             task_id: uuid(2000 + id),
             workflow_id: uuid(3000 + id),
-            target: Target {
-                account_id: host.account_id.clone(),
-                atem_device_id: host.atem_device_id.clone(),
-                host_trust_gen: host.host_trust_gen,
-                session_id: "ses-ab23cd45ef67".into(),
-                process_gen: uuid(4000),
-            },
+            target: Target::new(host.clone(), session).unwrap(),
             expires_at: fields.expires_at,
             prompt: "Fix the failing test".into(),
             context: vec![],
             attachments: vec![],
+            mark: None,
         },
         host,
-        route_id: "direct".into(),
-        route_revision: 1,
     };
     seal_native_envelope_with_ikm(
         &native_keys(),
@@ -1489,9 +1503,9 @@ fn large(id: u64) -> SignedObject {
     .unwrap()
 }
 
-/// A stop (a complete, body id `uuid(id)`) of exactly `bytes` as a put
-/// carries it: its snapshot's length and the head it names (the Station
-/// reads neither) chosen by the size's arithmetic, then sealed once.
+/// A small object (body id `uuid(id)`) of exactly `bytes` as a put carries
+/// it: its plaintext's length and the head it names (the Station reads
+/// neither) chosen by the size's arithmetic, then sealed once.
 fn stop_of(id: u64, bytes: u64) -> SignedObject {
     // Unpadded base64url: 4 characters per 3 bytes.
     let b64 = |n: u64| (4 * n).div_ceil(3);
@@ -1531,7 +1545,7 @@ impl Station {
             .unwrap();
         let want = match &t.outcome {
             Outcome::Stored { .. } | Outcome::AlreadyStored { .. } => {
-                Some(MailboxStored { request_id, id }.to_json().unwrap())
+                Some(stored(&request_id, &id, false))
             }
             Outcome::PutRefused(code) => Some(
                 MailboxPutRefused {
@@ -1588,9 +1602,7 @@ fn the_test_objects_are_on_either_side_of_4_kib() {
 /// boundary: a stop of exactly 4 KiB takes the reserve, an object of one
 /// byte more doesn't; a task, which the builder pads over 4 KiB, never
 /// does, however short its prompt. So a full queue of tasks never blocks a
-/// cancel or an interrupt of them, nor a complete whose result is small (a
-/// complete with a large result is over 4 KiB and gets no reserve; review
-/// of row 2; designs/offline-tasks.md §2.3).
+/// cancel or an interrupt of them (designs/offline-tasks.md §2.3).
 #[test]
 fn a_padded_task_is_large_and_a_stop_small_at_the_4_kib_line() {
     let roomy = Quota {

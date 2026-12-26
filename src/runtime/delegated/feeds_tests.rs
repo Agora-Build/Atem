@@ -90,6 +90,7 @@ fn serving(log: &TestLog) -> ListState {
         membership: Arc::new(log.log.clone()),
         frozen: false,
         held: false,
+        needs_update: false,
         faulted: false,
         unpaired: false,
         deferred: None,
@@ -137,7 +138,7 @@ impl Rig {
     fn apply_at(&mut self, rec: &ControlRecord, seq: u64) -> Applied {
         let list = serving(&self.log);
         let tx = self.feeds.begin(&self.store).unwrap();
-        let applied = self.feeds.apply(&tx, rec, &list, at(seq), 0).unwrap();
+        let applied = self.feeds.apply(&tx, rec, &list, at(seq)).unwrap();
         self.feeds.commit(tx).unwrap();
         applied
     }
@@ -146,7 +147,7 @@ impl Rig {
     fn reverify(&mut self) -> Vec<Reapplied> {
         let list = serving(&self.log);
         let tx = self.feeds.begin(&self.store).unwrap();
-        let again = self.feeds.reverify_pending(&tx, &list, 0).unwrap();
+        let again = self.feeds.reverify_pending(&tx, &list).unwrap();
         self.feeds.commit(tx).unwrap();
         again
     }
@@ -254,7 +255,7 @@ fn a_record_applies_in_one_transaction_with_the_cursor() {
     let hold = rig.bot(ControlAction::Hold);
     let list = serving(&rig.log);
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    let applied = rig.feeds.apply(&tx, &hold, &list, at(2), 0).unwrap();
+    let applied = rig.feeds.apply(&tx, &hold, &list, at(2)).unwrap();
     assert_eq!(applied.actions, [HostAction::Hold(BOT.into())]);
     assert!(
         !rig.feeds.standing(BOT).held,
@@ -304,7 +305,7 @@ fn a_failed_transaction_loses_no_effect_and_reapplies_the_same() {
         )
         .unwrap();
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    assert!(rig.feeds.apply(&tx, &revoke, &list, at(2), 0).is_err());
+    assert!(rig.feeds.apply(&tx, &revoke, &list, at(2)).is_err());
     drop(tx);
     assert_eq!(rig.feeds.standings(), standings, "nothing adopted");
     assert_eq!(rig.stored(), before, "nothing written");
@@ -315,7 +316,7 @@ fn a_failed_transaction_loses_no_effect_and_reapplies_the_same() {
 
     // A transaction dropped before its commit: the same.
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    let first = rig.feeds.apply(&tx, &revoke, &list, at(2), 0).unwrap();
+    let first = rig.feeds.apply(&tx, &revoke, &list, at(2)).unwrap();
     drop(tx);
     assert_eq!(rig.feeds.standings(), standings);
     assert_eq!(rig.stored(), before);
@@ -342,7 +343,7 @@ fn a_failed_transaction_loses_no_effect_and_reapplies_the_same() {
     // A begin discards whatever an earlier transaction left staged.
     let hold = rig.bot(ControlAction::Hold);
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    rig.feeds.apply(&tx, &hold, &list, at(3), 0).unwrap();
+    rig.feeds.apply(&tx, &hold, &list, at(3)).unwrap();
     drop(tx);
     let tx = rig.feeds.begin(&rig.store).unwrap();
     rig.feeds.commit(tx).unwrap();
@@ -396,7 +397,7 @@ fn pending_records_are_reverified_after_each_device_list_advance() {
     let again = rig.reverify();
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].record, hold);
-    assert_eq!(again[0].pos, Some(at(1)));
+    assert_eq!(again[0].pos, at(1));
     assert_eq!(again[0].applied.record_result, ApplicationResult::Applied);
     assert_eq!(
         again[0].applied.actions,
@@ -443,7 +444,7 @@ fn pending_records_keep_a_count_and_the_32_most_recent() {
     let list = serving(&rig.log);
     let last = last.unwrap();
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    rig.feeds.apply(&tx, &last, &list, at(41), 0).unwrap();
+    rig.feeds.apply(&tx, &last, &list, at(41)).unwrap();
     rig.feeds.commit(tx).unwrap();
     assert_eq!(rig.stored().pending, stored.pending);
     assert_eq!(rig.stored().pending_count, 40);
@@ -538,14 +539,11 @@ fn nothing_applies_while_the_list_is_frozen_or_held() {
         }
         let tx = rig.feeds.begin(&rig.store).unwrap();
         for rec in [&hold, &forged] {
-            let err = rig.feeds.apply(&tx, rec, &list, at(3), 0).unwrap_err();
+            let err = rig.feeds.apply(&tx, rec, &list, at(3)).unwrap_err();
             assert!(err.downcast_ref::<ListNotServing>().is_some(), "{how}");
         }
         assert!(
-            rig.feeds
-                .reverify_pending(&tx, &list, 0)
-                .unwrap()
-                .is_empty(),
+            rig.feeds.reverify_pending(&tx, &list).unwrap().is_empty(),
             "{how}"
         );
         rig.feeds.commit(tx).unwrap();
@@ -564,19 +562,18 @@ fn nothing_applies_while_the_list_is_frozen_or_held() {
 }
 
 /// Design I.5.4 ("Alerts for failed or conflicting records are
-/// rate-limited to one an hour per source, with the count: per origin for
-/// a feed, and per carrying principal"), Decision 12 (local, runtime.log):
-/// the first record kept as evidence alerts at once; the rest within the
-/// hour (a forgery, another body under a counted record id) are counted
-/// and reported in one line when the hour has passed; another source has
-/// its own hour. Lines come only after the commit.
+/// rate-limited to one an hour per source, with the count"), Decision 12
+/// (local, runtime.log): the first record kept as evidence alerts at once;
+/// the rest within the hour (a forgery, another body under a counted
+/// record id) are counted and reported in one line when the hour has
+/// passed. Lines come only after the commit.
 #[test]
 fn refused_and_conflicting_records_alert_at_most_hourly() {
     let mut rig = rig();
     let list = serving(&rig.log);
     let forged = rig.forged();
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    rig.feeds.apply(&tx, &forged, &list, at(1), 0).unwrap();
+    rig.feeds.apply(&tx, &forged, &list, at(1)).unwrap();
     assert!(rig.feeds.take_lines().is_empty(), "not before the commit");
     rig.feeds.commit(tx).unwrap();
     let lines = rig.feeds.take_lines();
@@ -602,17 +599,6 @@ fn refused_and_conflicting_records_alert_at_most_hourly() {
     assert!(rig.feeds.take_lines().is_empty());
     rig.feeds.tick(&rig.store).unwrap();
     assert!(rig.feeds.take_lines().is_empty());
-
-    // Another source (a carrier) has its own hour.
-    let forged = rig.forged();
-    let tx = rig.feeds.begin(&rig.store).unwrap();
-    rig.feeds
-        .apply_carried(&tx, &forged, &list, "member:dev-phone", 0)
-        .unwrap();
-    rig.feeds.commit(tx).unwrap();
-    let lines = rig.feeds.take_lines();
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].contains("member:dev-phone"), "{}", lines[0]);
 
     // The hour passed: one line for the feed, with the count.
     rig.pass(HOUR);
@@ -660,7 +646,7 @@ fn a_position_is_always_the_hosts_own_stations() {
         feed_seq: 1,
     };
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    let err = rig.feeds.apply(&tx, &cover, &list, other, 0).unwrap_err();
+    let err = rig.feeds.apply(&tx, &cover, &list, other).unwrap_err();
     assert!(err.downcast_ref::<NotOwnStation>().is_some());
     rig.feeds.commit(tx).unwrap();
     assert_eq!(rig.stored(), before);
@@ -669,7 +655,7 @@ fn a_position_is_always_the_hosts_own_stations() {
     rig.feeds.set_own_origin(None);
     assert_eq!(rig.feeds.position(FEED, 1), None);
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    let err = rig.feeds.apply(&tx, &cover, &list, at(1), 0).unwrap_err();
+    let err = rig.feeds.apply(&tx, &cover, &list, at(1)).unwrap_err();
     assert!(err.downcast_ref::<NotOwnStation>().is_some());
     drop(tx);
     rig.feeds.set_own_origin(Some(ORIGIN.into()));
@@ -783,7 +769,7 @@ fn standings_are_published_at_commit() {
     let cover = rig.bot(ControlAction::Cover);
     let list = serving(&rig.log);
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    rig.feeds.apply(&tx, &cover, &list, at(1), 0).unwrap();
+    rig.feeds.apply(&tx, &cover, &list, at(1)).unwrap();
     assert_eq!(seen.lock().unwrap().len(), 1, "not before the commit");
     rig.feeds.commit(tx).unwrap();
     let seen = seen.lock().unwrap();
@@ -826,8 +812,8 @@ fn a_commit_after_a_failed_step_rolls_the_transaction_back() {
         )
         .unwrap();
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    let covered = rig.feeds.apply(&tx, &cover, &list, at(1), 0).unwrap();
-    assert!(rig.feeds.apply(&tx, &hold, &list, at(2), 0).is_err());
+    let covered = rig.feeds.apply(&tx, &cover, &list, at(1)).unwrap();
+    assert!(rig.feeds.apply(&tx, &hold, &list, at(2)).is_err());
     assert!(rig.feeds.commit(tx).is_err(), "rolled back, not committed");
     assert_eq!(rig.stored(), before, "the cover's writes too");
     assert_eq!(rig.feeds.standing(BOT), SenderStanding::default());
@@ -855,12 +841,7 @@ fn a_revoke_that_applies_lets_a_waiting_interrupt_apply_in_the_same_reverify() {
     rig.log
         .keys
         .insert_ed25519(auth("svc-new"), &secret("svc-new auth"));
-    let interrupt = rig.signed(
-        "svc-new",
-        "svc-new",
-        ControlAction::InterruptRunning { revoke_seq: None },
-        None,
-    );
+    let interrupt = rig.signed("svc-new", "svc-new", ControlAction::InterruptRunning, None);
     let revoke = rig.signed(
         "svc-new",
         "svc-new",
@@ -900,7 +881,7 @@ fn a_revoke_that_applies_lets_a_waiting_interrupt_apply_in_the_same_reverify() {
         }]
     );
     let standing = rig.feeds.mem.state.standing("service:svc-new");
-    assert!(standing.interrupted.contains(revoke.record_id()));
+    assert!(standing.interrupted);
     assert_eq!(rig.feeds.pending_len(), 0);
     assert!(rig.stored().pending.is_empty());
 }
@@ -915,12 +896,12 @@ fn a_dropped_transaction_leaves_nothing_staged() {
     let cover = rig.bot(ControlAction::Cover);
     let list = serving(&rig.log);
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    rig.feeds.apply(&tx, &hold, &list, at(1), 0).unwrap();
+    rig.feeds.apply(&tx, &hold, &list, at(1)).unwrap();
     drop(tx);
     rig.feeds.tick(&rig.store).unwrap();
     assert!(!rig.feeds.standing(BOT).held);
     let tx = rig.feeds.begin(&rig.store).unwrap();
-    rig.feeds.apply(&tx, &cover, &list, at(1), 0).unwrap();
+    rig.feeds.apply(&tx, &cover, &list, at(1)).unwrap();
     rig.feeds.commit(tx).unwrap();
     assert!(
         !rig.feeds.standing(BOT).held,
@@ -963,33 +944,18 @@ fn one_feed_per_origin_is_kept() {
     assert_eq!(rig.feeds.mem.cursors.len(), 1);
 }
 
-/// Task 32 review m8: the `control_*` tables come with the feeds (their
-/// first load), never with the store.
+/// Ruling T35d, B: a new store is marked "never read" once, when its tables
+/// are made; a load keeps the mark, and an open after a read sets none.
 #[test]
-fn the_control_tables_come_with_the_feeds() {
+fn a_new_store_is_never_read_until_its_first_complete_read() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    let tables = |store: &Store| -> u32 {
-        store
-            .db
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'control%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-    };
-    assert_eq!(tables(&store), 0);
-    let feeds = FeedStore::load(&store, &list().log).unwrap();
-    assert_eq!(
-        tables(&store),
-        7,
-        "control_resets and control_unread with them"
-    );
-    // Ruling T35d, B: made with the "never read" mark, which a load keeps.
-    assert!(feeds.never_read());
-    assert!(FeedStore::load(&store, &list().log).unwrap().never_read());
-    // A store whose tables came before the mark existed reads as read.
-    store.db.execute_batch("DROP TABLE control_unread").unwrap();
+    for _ in 0..2 {
+        assert!(FeedStore::load(&store, &list().log).unwrap().never_read());
+    }
+    // As the first complete read does.
+    store.db.execute("DELETE FROM control_unread", []).unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
     assert!(!FeedStore::load(&store, &list().log).unwrap().never_read());
 }

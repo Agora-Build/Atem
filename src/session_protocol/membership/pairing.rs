@@ -1,6 +1,7 @@
 //! The device list a pairing pins (§R9.2 "Pairing"): `verifyKeys` names the
 //! account and its genesis, `verifyReveal` reveals this host's new
-//! `host_channel_key` and its new encryption key (host-work-v1 §11.5), and
+//! `host_channel_key`, its new encryption key (host-work-v1 §11.5) and its
+//! machine (designs/credentials.md, "The machine proof"), and
 //! `deviceVerified` carries the log from its genesis to the `add_host` the
 //! verified Astation signed for this host, or to the `host_enc_key` of the
 //! revealed key right after it. Atem verifies the whole chain and the
@@ -30,7 +31,7 @@ use atem_client::canonical::StrictValue;
 use atem_client::encoding::Hash32;
 use atem_client::keys::{Alg, PublicKey};
 use atem_client::membership::{
-    Entry, HeldRefusal, HeldTail, HostNow, MAX_ENTRIES, Membership, RecoveryState,
+    Entry, HeldRefusal, HeldTail, HostNow, MAX_ENTRIES, Machine, Membership, RecoveryState,
 };
 use serde_json::Value;
 
@@ -71,6 +72,8 @@ pub struct PairingInputs<'a> {
     /// §11.5): its public half and `enc_sig`.
     pub enc_pub: [u8; 32],
     pub enc_sig: [u8; 64],
+    /// What this ceremony revealed of this machine (`machine_proof`).
+    pub machine: &'a Machine,
 }
 
 /// Verifies `deviceVerified.membership` (`{"entries": [...]}`) for a
@@ -80,8 +83,9 @@ pub struct PairingInputs<'a> {
 /// this host naming its key and trust generation, signed by the verified
 /// Astation (`Membership::check_pairing`), and the entries ending there or
 /// at the revealed encryption key's `host_enc_key` right after it
-/// (host-work-v1 §11.5); with a held tail, on the list as it will stand
-/// once the recovery takes effect.
+/// (host-work-v1 §11.5), and that `add_host` carrying the revealed
+/// `machine` (designs/credentials.md, "The machine proof"); with a held
+/// tail, on the list as it will stand once the recovery takes effect.
 pub fn verify_pairing_log(
     membership: Option<&Value>,
     inputs: &PairingInputs<'_>,
@@ -179,6 +183,15 @@ pub fn verify_pairing_log(
         other => format!("the device list can't be pinned ({})", other.as_str()),
     })?;
     ends_at_this_ceremony(&m, inputs)?;
+    let listed = m
+        .host(inputs.host_id)
+        .and_then(|host| host.machine.as_ref());
+    if listed != Some(inputs.machine) {
+        return Err(
+            "the device list's add_host for this host doesn't carry the machine this ceremony revealed"
+                .into(),
+        );
+    }
     // K rotation v2 (Atem's reading R-15): the key the certificate is
     // verified with (`verifyKeys.sign_pub`, the same key as the manager's
     // `auth_key` on Mac, iPhone and Android) is a custodian's `auth_key` at
@@ -221,7 +234,7 @@ fn held_refused(index: usize, refusal: &HeldRefusal) -> String {
 }
 
 /// host-work-v1 §11.5: the entries end at this host's `add_host` (seq `A`;
-/// the signing gate closed, or the key entry's append failed), or at its
+/// the key entry's append failed), or at its
 /// `host_enc_key` at `A` + 1 naming exactly the key this ceremony revealed
 /// at its trust generation, with its `enc_sig` (the chain already verified
 /// that `enc_sig` against the `add_host`'s key). Its `retire_previous` is
@@ -274,7 +287,9 @@ fn ends_at_this_ceremony(m: &Membership, inputs: &PairingInputs<'_>) -> Result<(
 /// can't be kept fails the pin), under `trust_gen.lock` held by the caller
 /// (the ceremony's apply). In every build: the reveal carried the key.
 /// With `held` (module docs) the entries held behind the account's
-/// recovery are kept with the list.
+/// recovery are kept with the list, and so is `enclave_key`, the blob of
+/// the machine proof's key on a Mac with a Secure Enclave.
+#[allow(clippy::too_many_arguments)]
 pub fn pin_at_pairing_locked(
     pairing: &PairingPaths,
     m: &Membership,
@@ -283,6 +298,7 @@ pub fn pin_at_pairing_locked(
     host_trust_gen: u64,
     host_seed: &[u8; 32],
     enc_key: &crate::session_protocol::r9::host_enc::CeremonyKey,
+    enclave_key: Option<&[u8]>,
 ) -> Result<(), String> {
     if enc_key.host_id() != host_id || enc_key.host_trust_gen() != host_trust_gen {
         return Err(format!(
@@ -303,6 +319,7 @@ pub fn pin_at_pairing_locked(
         held,
         host_seed,
         Some(enc_key),
+        enclave_key,
     )?;
     let listed = m
         .host_enc_key(host_id)
@@ -331,7 +348,7 @@ pub fn pin_at_pairing_locked(
 
 /// A verification that failed after its pin (the cred side couldn't be
 /// applied): the pin goes, so the host isn't left with a list its pairing
-/// never confirmed, and the encryption key kept with it goes too; the record
+/// never confirmed, and the keys kept with it go too; the record
 /// of its id stays (the reveal handed it out; host-work-v1 §11.5). Best
 /// effort; anything left fails closed (a leftover) until the next pin or
 /// `atem unpair`. The caller holds `trust_gen.lock`.

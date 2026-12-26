@@ -36,7 +36,8 @@ Where those sections say a project's scope and `project_key`, read the repo scop
 - A grant is `atem-cred-grant-v1` with type `scope`, for every kind of scope. Every current host also holds the index grant.
 - A manager signs the grants that a device-list change calls for under the same confirmation as that change: at pairing, the index key and `global`; a host's own scope with its first row; when a host joins a project, the project's scope and the scope of each repo the project holds.
 - **A host leaves a project.** A manager gives the project's scope, and each repo scope the host doesn't reach through another project, a new key (a new `kid`, with each row sealed again at its version, as "Credentials formats" says), and grants it to the hosts that stay. The apps list what the leaving host could read, so the owner can change those values at their provider.
-- **`project_remove`:** the manager deletes the project's scope and its rows. **`remove_host`:** the manager deletes that host's scope and rotates the index key and every scope key the host held (`e2e-encryption.md`, "Revoking a device", step 3).
+- **`project_remove`:** the manager deletes the project's scope and its rows. **`remove_host`:** the manager deletes that host's scope and rotates the index key and every scope key the host held (`e2e-encryption.md`, "Revoking a device", step 3). The new index key renames every scope and every row, so the rotation is one commit for the whole account, in one request to Station: every row is sealed again at its version, and every key is granted again. When the list of names still names that host's scope, a commit before it deletes the scope and writes the list without it.
+- **A commit's size.** A manager builds no commit over 15 MiB (15,728,640 bytes), which leaves 1 MiB of the 16 MiB that Station takes in one request for the JSON around it. What counts is each part as the text in that JSON: each statement as base64 with its signature's 88 characters, each `c1.` text as it is, and each key's grant to every host it may go to (its statement, its signature, and its two sealed parts as base64). A repo's key is counted for every current host, since the device list doesn't say which projects hold a repo.
 
 ## The two kinds
 
@@ -69,7 +70,9 @@ Where those sections say a project's scope and `project_key`, read the repo scop
 
 **A named value is in one scope.** Copy To makes a separate credential in another scope, with its own row and its own entry in the list. The same name may so exist in several scopes with different values.
 
-**A new key from the service.** When a service hands over a new key and the connection's scopes are the same, the manager signs the new version of its rows with no confirmation. Every other credential write asks for a fresh confirmation, except the removal below.
+**A new key from the service.** When a service hands over a new key, the manager signs the new version of the connection's rows with no confirmation. That holds only while nothing but the secret changes: the same reference, the same scopes and the same public fields, and, for a row with `sessions`, the same sessions. A new version that changes a public field, such as `base_url` or `app_id`, asks for a fresh confirmation: it changes where the key is sent or which app it belongs to. Every other credential write asks for a fresh confirmation, except the two below.
+
+**A connection ticked as a whole.** A commit that only adds entries with no scope to the list of names, each for a connection, needs no confirmation. It writes the list and changes nothing else: no other row, no manifest of another scope, no default, and no entry the list already holds. It gives no host access ("The list of names").
 
 **For one session.** A row in a `host` scope may carry one more member, `"sessions": ["ses-…", …]`, with 1 to 32 session ids. The host uses that row only for those sessions while they run, and treats it as absent for everything else. It is a rule the host applies, not a barrier against the user's other processes.
 
@@ -93,13 +96,14 @@ The list is one row in the `global` scope, named `atem.names`. It is signed, sea
 
 | Field | Rule |
 |---|---|
-| `entries` | 0 to 1,024. No two entries with the same `ref` share a scope |
+| `entries` | 0 to 1,024. No two entries with the same `ref` share a scope, and an entry with no scope is its `ref`'s only entry |
 | `ref` | The reference |
 | `service` | Only on a named value, and optional. A connection's service is in its `ref` |
 | `description` | 0 to 256 bytes of UTF-8, with no control or format character. Every host reads it, so it holds no secret |
-| `scopes` | 1 to 64 scopes, each once: where the credential's rows are. Each is written `{"scope": <kind>, "id": <id>}`, with the kind and the id of `projects.md`, section 5. `id` is absent for `global`. A named value has exactly one. A `sessions` row isn't listed |
+| `scopes` | 0 to 64 scopes, each once: where the credential's rows are. Each is written `{"scope": <kind>, "id": <id>}`, with the kind and the id of `projects.md`, section 5. `id` is absent for `global`. A named value has exactly one; a connection may have none. A `sessions` row isn't listed |
 | `defaults` | 0 to 256. `service`, the `ref` of an entry, and an optional `project_id`. At most one for each service and project, and one for each service with no project |
 
+- A connection's entry with no scope has no row anywhere: every host sees its name and description, none can use it, and an agent can ask for it.
 - The list holds no value and no key. The whole of it fits the sealed value's 65,536 bytes.
 - A manager writes it in the same commit as the rows it describes.
 - A host that finds no such row, or no directory yet, reads an empty list. A list that doesn't read strictly is refused as any row is (exit 6).
@@ -151,6 +155,7 @@ A session runs in one workspace on one host. Its scopes, in order:
 | `atem cred default Service[:name]` | Sets a default on this host. With the service alone it shows the choices. `--clear` removes it |
 | `atem cred lock`, `atem cred unlock` | Locks this host, or asks its custodians to unlock it |
 
+- The **Credentials** page of the `atem` screen shows a person what `atem cred list` shows in that folder, and asks for one that can't be used there as `atem cred request` does.
 - An agent, or a person in a terminal, can't add, change, move or delete a credential.
 - To ask for something that has no name yet, an agent sends an ordinary message to `astation` ([messages-and-tasks.md](messages-and-tasks.md)).
 
@@ -159,15 +164,15 @@ A session runs in one workspace on one host. Its scopes, in order:
 - **The host uses the secret, and the agent never gets it.** `atem token`, `atem serv rtc` and `atem serv convo` sign with the certificate of the default Agora connection for the session's project on this host. They give the agent the token and the App ID, and say which connection they used.
 - **`atem cred default`** sets a default for the project the command runs in, on this host, or for the host itself in a folder with no project. Run by an agent, it sets the default for that agent's session only. It needs no approval and works while locked, because it only chooses among credentials. The host reports its defaults to the apps in its `cred` state (below).
 - **A settings file or an env file names a credential and never holds its value:** `credential:NAME`, `credential:Service:name`, or `credential:Service` for the default. For Agora, an App ID in place of a reference names the connection with that `app_id` among those the host can use.
-- **From code.** For a connection with a `base_url`, the host gives the command a local address on 127.0.0.1 and a temporary token that ends with the session. It forwards each call to `base_url` with `Authorization: Bearer <api_key>`, and sends the key nowhere else. Station isn't on this path.
-- **A voice agent.** `atem serv convo` resolves each `credential:` reference in its settings when the voice agent starts, and sends the values to Agora in the start request, as Agora needs them to call the other services. The agent gets none of them.
+- **From code.** For a connection with a `base_url`, the host gives the command a local address on 127.0.0.1 and a temporary token that ends with the command. It forwards each call to `base_url` with `Authorization: Bearer <api_key>`, and sends the key nowhere else. Station isn't on this path.
+- **A voice agent.** `atem serv convo` resolves each `credential:` reference in its settings when the voice agent starts. The values go in the start request to the environment the settings name, Agora's own unless a custom one is set, which needs them to call the other services. Atem shows them nowhere, but it doesn't check a custom environment: whoever writes the settings chooses who gets the values, a connection's `api_key` included.
 - The host keeps a connection's secret only in the cred agent's memory, as it does a value.
 
 ## `atem cred run`
 
 - Each `NAME` that is a named value becomes an environment variable of that name, for that command only. A name that isn't a valid variable name is refused. Use an env file for it.
 - `--env-file FILE`: each line `VAR=credential:REF` is filled in, and other lines go through as they are. Atem never writes a value into the file.
-- A connection never gives its secret to a command. `credential:Agora` gives the App ID. An Agora connection named on the command line is the one `atem token` and `atem serv` use inside that command. A connection with a `base_url` gives `<SERVICE>_BASE_URL` (the local address) and `<SERVICE>_API_KEY` (the temporary token).
+- A connection never gives its secret to a command. `credential:Agora` gives the App ID. An Agora connection named on the command line is the one `atem token` and `atem serv` use inside that command. Outside a session, that holds for the `atem` commands run in folders of the same project. A connection with a `base_url` gives `<SERVICE>_BASE_URL` (the local address) and `<SERVICE>_API_KEY` (the temporary token). `<SERVICE>` is the service with its letters in upper case, its digits as they are and `_` for every other character. A name that starts with a digit gets `_` in front: `S3 Storage` gives `S3_STORAGE_API_KEY`, and `11Labs` gives `_11LABS_API_KEY`.
 - Where the command's output is relayed to a chat, a terminal viewer or a log, each value is replaced by `[NAME hidden by Atem]`.
 - It needs access and an unlocked host. If any name fails, the command doesn't start, Atem says which name, and the exit code is the one in the table above. Once the command starts, the exit code is the command's.
 
@@ -205,7 +210,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | Request | Answer |
 |---|---|
 | `cred_requests {id}` | `cred_requests_result {re, requests}`: the open requests, oldest first, at most 64 |
-| `cred_answer {id, request_id, answer}`, with `answer` one of `session`, `repo`, `project`, `host`, `global`, `denied` | `cred_answer_result {re, request_id, outcome}`: `recorded`, or `ended` when the request already has an answer or has ended. The first answer stays |
+| `cred_answer {id, request_id, answer}`, with `answer` one of `session`, `repo`, `project`, `host`, `global`, `denied` | `cred_answer_result {re, request_id, outcome}`: `recorded`, or `ended` when the request already has an answer or has ended. The first answer stays. `busy` when the host can't keep the answer now: nothing is recorded, and it is sent again |
 
 **Approving** is an ordinary credential write, under the owner's confirmation. The owner picks where, and `answer` names it:
 
@@ -227,7 +232,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | Unlocked | `unlocked` | The keys are open in the cred agent's memory. Agents use what their scopes give them |
 | Locked, except for one session | `session` | The keys are open, and the host serves only the sessions in `sessions` |
 
-- A host is Locked when it starts.
+- A host is Locked when it starts. A restart of Atem's runtime alone isn't a start: the cred agent keeps the keys of an unlocked host. Keys open for sessions only are locked then.
 - While Locked, tokens and values already handed out go on working, and so do `cred list` and `cred default`.
 
 **The host reports its state** to native members in the `cred` member of every r9 welcome. When it changes, each attached native member gets `cred_changed {id, cred}`.
@@ -254,7 +259,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 
    | Field | Rule |
    |---|---|
-   | `by` | `auto`: the host asks by itself after it starts. `person`: `atem cred unlock` in a terminal, or a manager's `unlock_begin`. `session`: a session needs a credential |
+   | `by` | `auto`: the host asks by itself after it starts. `person`: `atem cred unlock` in a terminal outside a session, or a manager's `unlock_begin`. `session`: a session needs a credential, or `atem cred unlock` was run in it |
    | `session_id` | With `session`: the session the unlock is for |
    | `why` | Optional, by the rule of a request's `why` |
    | `machine` | The machine proof (below) |
@@ -266,7 +271,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 
 **For one session.** A grant for a request whose `ask.by` is `session` opens the keys for that session only, and the state is `session`. It ends when the session ends, the host restarts or the host is locked. It is a rule the host applies: the keys are open meanwhile. The apps end it with a lock by hand: no call ends one session's unlock alone. When the owner picks Until Locked on a session's request, the app calls `unlock_begin` and answers that unlock instead. A grant for the whole host ends every open session unlock as granted.
 
-**Automatic unlock** is on by default. A host that starts opens an unlock with `by: auto`, unless its newest lock statement has `locked` set or `auto` clear, or `atem cred lock` locked it. A custodian's app that is online reads the request with `unlock_get`, runs "A custodian's checks of an unlock request", and signs the grant with no confirmation (those checks' `auto_release` verdict) only when all of these hold:
+**Automatic unlock** is on by default. A host that starts opens an unlock with `by: auto`, unless its newest lock statement has `locked` set or `auto` clear, or `atem cred lock` locked it. It opens it once its link to Station is up and it has read its newest lock statement there. A statement with `auto` clear that comes later ends one that is open. A custodian's app that is online reads the request with `unlock_get`, runs "A custodian's checks of an unlock request", and signs the grant with no confirmation (those checks' `auto_release` verdict) only when all of these hold:
 
 | # | Condition |
 |---|---|
@@ -279,7 +284,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 - The rule is the same for every custodian, a Mac or a phone. An app that isn't open signs nothing.
 - When one fails, or can't be checked, the app asks a person, and says which one. The person's approval is an unlock by a person.
 - **The same network** (condition 3) is the same public IPv4 address, or the same IPv6 /64. After a grant the host accepted, the custodian tells Station, which records the network of the host's link then. That report is signed under Astation's own label, `astation-host-unlocked-v1`, which Atem's core reserves and never signs or reads. Station keeps a keyed hash of it, not the address, and compares for equality.
-- **A host that got no answer asks again** when a custodian's channel is welcomed, while it is still Locked from its start (`cause: start`), automatic unlock is allowed and no unlock for the whole host is open. After the owner's denial it asks no more until it starts again.
+- **A host that got no answer asks again** when a custodian's channel is welcomed, while it is still Locked from its start (`cause: start`), automatic unlock is allowed and no unlock for the whole host is open. After the owner's denial it asks no more until it starts again. For a host that is Locked, the start of Atem's runtime is a start, so it asks again after the next one: a denial means "not now", and an owner who wants the host shut locks it.
 - **What the owner accepted:** a copy of the host's disk, started on the same network while the real host is off, isn't stopped when it can give the proof. A copy on another machine can't sign with a hardware key, and can forge a fingerprint. A stolen host started on its own network is unlocked too, until it is locked or removed.
 
 **The machine proof.** A host registers one when it is paired. It reveals `machine` in `verifyReveal`, and the manager copies it unchanged into `host` of the `add_host` it signs. The host pins a list only when its `add_host` carries exactly what it revealed. `machine` is outside the commitment and the safety code. Its form in the entry is `projects.md`'s (section 1): the device-list verifier checks the form only, and a custodian checks the proof.
@@ -292,6 +297,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 
 - `sig` is P-256 ECDSA over SHA-256 of `enc(["atem-machine-proof-v1", account, host_id, request_hash])`, as `r ‖ s`, encoded as the `signature` beside it. `request_hash` is the SHA-256 of the unlock request's statement.
 - A host registers the first kind in the table that its machine has. The apps show the kind.
+- A fingerprint is the SHA-256 of `enc(["atem-machine-fingerprint-v1", …])` over what names the machine and not only its disk. On Linux: the machine id (`/etc/machine-id`), the DMI names `sys_vendor`, `product_name`, `board_vendor` and `board_name`, the board's serial number in the device tree (each empty where the machine has none), then the MAC addresses of its wired network cards that aren't on USB, sorted, each once, and only permanent ones (`addr_assign_type` 0: not random, nor given by a bond). On a Mac: the platform UUID. A machine whose id doesn't read has its hostname and Atem's user id in its place, so renaming it changes the fingerprint.
 - A fingerprint is the host's own word. It catches a moved disk or a restored backup, not a forgery.
 - A missing proof, another kind, or one that doesn't verify fails condition 4. A host whose machine changed is paired again.
 
@@ -332,7 +338,7 @@ A removed host gets no grant: Station deletes its custody copies and every custo
 |---|---|
 | A host's memory | Scope keys and values, in the cred agent only, while the state is `unlocked` or `session`. A session's key proxy holds its one credential. A command holds what `cred run` gave it |
 | A host's disk, sealed | Its device keys, under the storage key its custodians hold |
-| A host's disk, in the clear | Its last verified copy of the list, the public fields of the connections it has opened, its defaults, the floor, and its newest lock statement. No value and no key |
+| A host's disk, in the clear | Its last verified copy of the list, the public fields of the connections it has opened, its defaults, the floor, and its newest lock statement. No value and no key. In its runtime's store, each open access request, with its reason, until it is answered or ends, and each denial until its session ends; both go when the host leaves the pairing |
 | Station | The rows' ciphertext, `scope_hmac`s and `name_hmac`s, kids, versions, counters and sizes; each host's sealed grants; which host fetched which row, and when; the lock statements; a keyed hash of the network of each host's link at its last unlock |
 | Station never has | A name, a service, a description, a value, a scope key, or which repo a scope is. From the grants it can tell which hosts hold a scope's key |
 

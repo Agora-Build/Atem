@@ -137,8 +137,7 @@ impl Host {
         let keys = DeviceKeys::from_secrets([0x11; 32], [0x12; 32], unhex32(s(seed)));
         let astation = FakeAstation::new();
         pin_device(&cred, ASTATION_ID, &astation, &keys, true, ACCOUNT, host_id);
-        // As a pairing since the cutover leaves it (the custody plan's row
-        // 13): its custody state started.
+        // As a pairing leaves it: its custody state started.
         start_custody(&cred);
         SealedDeviceKeys::seal(&keys, host_id, kid, &key)
             .unwrap()
@@ -361,12 +360,11 @@ fn the_committed_head_names_a_frozen_or_held_list() {
 
 // --------------------------------------------------------------- the gate
 
-/// Every build serves custody and says so (`"custody": 1`); a locked
-/// agent refuses every request but `custody_status`, which reads the list.
+/// A locked agent refuses every request but `custody_status`, which reads
+/// the list.
 #[test]
 fn a_locked_agent_refuses_custody_but_its_status() {
     let mut host = Host::new("host-a", 7);
-    assert!(host.agent.status().unwrap().custody);
     host.restart();
     assert!(!host.agent.status().unwrap().unlocked);
     assert_eq!(

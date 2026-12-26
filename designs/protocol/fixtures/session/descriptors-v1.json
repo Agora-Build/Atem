@@ -21,6 +21,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {},
@@ -35,6 +36,7 @@
           "sonnet",
           "opus[1m]"
         ],
+        "project_id": null,
         "sign_in": "needed"
       },
       "set": {
@@ -53,6 +55,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -66,6 +69,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -79,6 +83,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -95,6 +100,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -108,6 +114,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -126,6 +133,7 @@
         },
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -149,6 +157,7 @@
         },
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -172,6 +181,7 @@
         },
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -195,6 +205,7 @@
         },
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -219,6 +230,7 @@
         },
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -242,6 +254,7 @@
         },
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -265,6 +278,7 @@
         },
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -288,6 +302,7 @@
         },
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -311,6 +326,7 @@
         },
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -329,6 +345,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -342,6 +359,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -355,6 +373,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -375,6 +394,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -392,6 +412,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -409,6 +430,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -426,6 +448,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -443,6 +466,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -461,6 +485,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -479,6 +504,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -497,6 +523,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -515,6 +542,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -533,6 +561,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -551,6 +580,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -569,6 +599,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -587,6 +618,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -605,6 +637,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -623,6 +656,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -641,6 +675,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -659,6 +694,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -677,6 +713,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -695,6 +732,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -713,6 +751,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -731,6 +770,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -749,6 +789,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -767,6 +808,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "set": {
@@ -786,6 +828,7 @@
         "last_message": null,
         "model": null,
         "models": [],
+        "project_id": null,
         "sign_in": null
       },
       "valid": true
@@ -800,6 +843,62 @@
           "role": "user"
         },
         "process_gen": "not-a-uuid"
+      },
+      "valid": false
+    },
+    {
+      "name": "project_id",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "sign_in": null
+      },
+      "set": {
+        "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+      },
+      "valid": true
+    },
+    {
+      "name": "project_id_null_refuses_the_descriptor",
+      "set": {
+        "project_id": null
+      },
+      "valid": false
+    },
+    {
+      "name": "project_id_empty_refuses_the_descriptor",
+      "set": {
+        "project_id": ""
+      },
+      "valid": false
+    },
+    {
+      "name": "project_id_upper_case_refuses_the_descriptor",
+      "set": {
+        "project_id": "3F0C9A52-7D1E-4B8A-9C46-2E5D8F71A0B3"
+      },
+      "valid": false
+    },
+    {
+      "name": "project_id_a_version_5_uuid_refuses_the_descriptor",
+      "set": {
+        "project_id": "005c9723-949b-57f6-bfb1-db9b896dcfed"
+      },
+      "valid": false
+    },
+    {
+      "name": "project_id_an_address_refuses_the_descriptor",
+      "set": {
+        "project_id": "truck-genie"
+      },
+      "valid": false
+    },
+    {
+      "name": "project_id_a_number_refuses_the_descriptor",
+      "set": {
+        "project_id": 1
       },
       "valid": false
     },
@@ -841,6 +940,6 @@
   ],
   "kind": "vectors",
   "name": "session/descriptors-v1",
-  "note": "Session descriptors as a sessions or session_changed message carries them (session-v1 §4), and what a client core reads from each: valid false when the text isn't strict JSON (a duplicate key, a lone surrogate or an integer literal past 2^53-1, anywhere, last_message included: checked first, as for any session message) or a v1 field is broken (the descriptor is refused as a whole), else read: its optional fields as read. A reader takes any value of model, models, sign_in or last_message it doesn't know as absent (read null, models []) and never refuses the descriptor for it; a last_message reads only as a host may write it (its unknown fields left out): message_id an opaque id (1-128 bytes of [A-Za-z0-9._:-]), role user or assistant, at an integer 0 to 2^53-1, preview 1-160 Unicode scalar values on one line (words one space apart, no other white space, none at either end, no control character). A case's descriptor is the base with the fields in set set and those in unset removed; raw, when present, is the exact text instead (a fraction, a duplicate key, a lone surrogate, an unsafe integer).",
+  "note": "Session descriptors as a sessions or session_changed message carries them (session-v1 §4), and what a client core reads from each: valid false when the text isn't strict JSON (a duplicate key, a lone surrogate or an integer literal past 2^53-1, anywhere, last_message included: checked first, as for any session message) or a v1 field or project_id is broken (the descriptor is refused as a whole), else read: its optional fields as read. A reader takes any value of model, models, sign_in or last_message it doesn't know as absent (read null, models []) and never refuses the descriptor for it; a last_message reads only as a host may write it (its unknown fields left out): message_id an opaque id (1-128 bytes of [A-Za-z0-9._:-]), role user or assistant, at an integer 0 to 2^53-1, preview 1-160 Unicode scalar values on one line (words one space apart, no other white space, none at either end, no control character). project_id (projects.md §4), the project the session belongs to, is refused as a v1 field is when it is there and no lowercase UUID v4 (null included); absent when there is none. A case's descriptor is the base with the fields in set set and those in unset removed; raw, when present, is the exact text instead (a fraction, a duplicate key, a lone surrogate, an unsafe integer).",
   "requires": "session.last_message"
 }

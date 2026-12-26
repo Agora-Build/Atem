@@ -75,6 +75,13 @@ pub enum SignLabel {
     /// `atem-cred-grant-v1`: an index or scope key sealed to a host, over
     /// fields (its own statement, never `atem-grant-v1`).
     CredGrant,
+    /// `atem-host-lock-v1` (`credentials::host_lock`; designs/credentials.md
+    /// "Unlock", "Lock by hand, and the off switch"): a manager's statement
+    /// of one host's lock by hand and of its automatic unlock's off switch,
+    /// over fields (`enc([label, account, signer, host_id, u64(counter),
+    /// locked, auto, u64(time)])`, no JSON body), P-256 by its device-list
+    /// `auth_key`.
+    HostLock,
     /// `atem-custody` bodies (`custody`; e2e-encryption.md "Unlock custody
     /// (#234)", agreed with Astation, #120 7727695614): a host's copy of its
     /// storage key for one custodian, signed by its `host_channel_key` (its
@@ -89,6 +96,13 @@ pub enum SignLabel {
     /// unlock-auth key. The cred agent signs it with its own key; a
     /// custodian checks it with the `unlock_auth_pub` its copy names.
     UnlockRequest,
+    /// `atem-machine-proof-v1` (`custody::unlock::ask`;
+    /// designs/credentials.md "The machine proof"): a host's proof that it
+    /// runs on the machine it registered, for one unlock request, over
+    /// fields (`enc([label, account, host_id, request_hash])`), P-256 by the
+    /// key its newest `add_host` names in `machine`, in the machine's Secure
+    /// Enclave or TPM. Not a key of the device list.
+    MachineProof,
     /// `atem-unlock-grant-v2` (`custody::unlock`; e2e-encryption.md "The
     /// grant back: `atem-unlock-grant-v2`", agreed with Astation, #120
     /// 7727695614): a custodian's answer to one unlock request, over
@@ -130,8 +144,10 @@ impl SignLabel {
             SignLabel::CredManifest => "atem-cred-manifest-v1",
             SignLabel::ScopeDirectory => "atem-scope-directory-v1",
             SignLabel::CredGrant => "atem-cred-grant-v1",
+            SignLabel::HostLock => "atem-host-lock-v1",
             SignLabel::Custody => "atem-custody-v1",
             SignLabel::UnlockRequest => "atem-unlock-request-v1",
+            SignLabel::MachineProof => "atem-machine-proof-v1",
             SignLabel::UnlockGrantV2 => "atem-unlock-grant-v2",
             SignLabel::AccountStateV2 => "atem-account-state-v2",
             SignLabel::GrantV2 => "atem-grant-v2",
@@ -279,6 +295,16 @@ pub const CUSTODY_KEY_CHECK: &str = "atem-custody-key-check-v1";
 /// confirmation. The challenge's format is Astation's, so nothing signs
 /// under it yet: no [`SignLabel`] until Astation gives it.
 pub const ASTATION_CUSTODY_READ: &str = "astation-custody-read-v1";
+/// Reserved (designs/memory-and-vault-scopes.md): an app's signature, by
+/// its device's `auth_key`, of its request to its Station for memory, skill
+/// and vault rows. The request's format is Astation's and the apps build
+/// it: the core neither signs nor reads under it, so no [`SignLabel`].
+pub const ASTATION_ROWS_REQUEST: &str = "astation-rows-request-v1";
+/// Reserved (designs/credentials.md "Unlock"): a custodian's report to its
+/// Station that a host accepted its grant and was unlocked. The report's
+/// format is Astation's: the core neither signs nor reads under it, so no
+/// [`SignLabel`].
+pub const ASTATION_HOST_UNLOCKED: &str = "astation-host-unlocked-v1";
 /// The HPKE `info` label of a storage key released to an unlock request's
 /// `e_pub` (`custody::unlock::unlock_info`; step 2a's, unchanged): `enc([this,
 /// account, device_id, storage_kid, SHA-256(request statement bytes)])`.
@@ -303,7 +329,7 @@ mod tests {
 
     /// Every label, in one list. The match fails to compile until a new
     /// label is listed here too, so the distinctness test covers it.
-    const LABELS: [SignLabel; 25] = [
+    const LABELS: [SignLabel; 27] = [
         SignLabel::MembershipEntry,
         SignLabel::RecoveryCosign,
         SignLabel::BrowserGrant,
@@ -329,6 +355,8 @@ mod tests {
         SignLabel::UnlockGrantV2,
         SignLabel::AccountStateV2,
         SignLabel::GrantV2,
+        SignLabel::HostLock,
+        SignLabel::MachineProof,
     ];
 
     const fn listed(label: SignLabel) -> usize {
@@ -358,6 +386,8 @@ mod tests {
             SignLabel::UnlockGrantV2 => 22,
             SignLabel::AccountStateV2 => 23,
             SignLabel::GrantV2 => 24,
+            SignLabel::HostLock => 25,
+            SignLabel::MachineProof => 26,
         }
     }
 
@@ -501,6 +531,17 @@ mod tests {
         assert_eq!(IDX_SCOPE, "atem-idx-scope-v1");
     }
 
+    /// The host lock statement (designs/credentials.md "Unlock", "Lock by
+    /// hand, and the off switch"): a signing input over fields with a label
+    /// of its own, no JSON body.
+    #[test]
+    fn the_host_lock_statement_has_its_own_label() {
+        assert_eq!(SignLabel::HostLock.as_str(), "atem-host-lock-v1");
+        assert_eq!(SignLabel::of_body_type("atem-host-lock-v1"), None);
+        assert_eq!(SignLabel::of_body_type("atem-host-lock"), None);
+        assert_eq!(SignLabel::HostLock.body_version(), 1);
+    }
+
     /// Unlock custody's copy (e2e-encryption.md "Unlock custody (#234)"):
     /// its own body type, signing label and seal and key-check domains,
     /// and the Station's read label reserved (no signer yet: its challenge
@@ -521,6 +562,22 @@ mod tests {
         // Reserved only: no body type and no signing label carries it.
         assert_eq!(SignLabel::of_body_type(ASTATION_CUSTODY_READ), None);
         assert!(LABELS.iter().all(|l| l.as_str() != ASTATION_CUSTODY_READ));
+    }
+
+    /// Astation's own labels the core reserves (an app's request for
+    /// memory, skill and vault rows, designs/memory-and-vault-scopes.md; a
+    /// custodian's report that a host was unlocked, designs/credentials.md
+    /// "Unlock"): the strings exactly, no Atem label equal to either, no
+    /// body type and no signing label, each distinct from every other
+    /// domain string (`every_domain_string_is_distinct`).
+    #[test]
+    fn astations_own_labels_are_reserved() {
+        assert_eq!(ASTATION_ROWS_REQUEST, "astation-rows-request-v1");
+        assert_eq!(ASTATION_HOST_UNLOCKED, "astation-host-unlocked-v1");
+        for reserved in [ASTATION_ROWS_REQUEST, ASTATION_HOST_UNLOCKED] {
+            assert_eq!(SignLabel::of_body_type(reserved), None, "{reserved}");
+            assert!(LABELS.iter().all(|l| l.as_str() != reserved), "{reserved}");
+        }
     }
 
     /// Unlock custody's statements (e2e-encryption.md "Unlock custody
@@ -611,14 +668,16 @@ mod tests {
             CUSTODY_SEAL,
             CUSTODY_KEY_CHECK,
             ASTATION_CUSTODY_READ,
+            ASTATION_ROWS_REQUEST,
+            ASTATION_HOST_UNLOCKED,
             UNLOCK_INFO,
             GRANT_INFO_V2,
             MIGRATION_COMPLETE_V2,
             MIGRATION_PROOF,
             // The signer report's retired v1 label: never reused.
             "atem-signer-report-v1",
-            // The labels unlock custody retires (e2e-encryption.md "The
-            // grant back"), the host's own until then: never reused.
+            // Labels nothing signs or seals under (e2e-encryption.md "Signed
+            // statements"): never reused.
             "atem-unlock-grant-v1",
             "atem-storage-rotate-v1",
             "atem-storage-ack-v1",

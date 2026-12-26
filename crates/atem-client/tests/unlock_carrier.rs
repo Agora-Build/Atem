@@ -13,9 +13,9 @@ use atem_client::custody::unlock::{Ended, UNLOCK_TTL_MS};
 use atem_client::encoding::{Hash32, dec, hex};
 use atem_client::membership::{Entry, HostNow, Membership};
 use atem_client::push::{
-    self, Accepted, AlertHint, DeviceClass, Hint, HintBook, HostUnlock, Identity, Outbox,
-    RecipientInfo, Refusal as PushRefusal, RelayLedger, UnlockHint, UnlockHintState, UnlockKey,
-    UnlockPlain, UnlockReason, Verdict, Verifier,
+    self, Accepted, DeviceClass, EndReason, EpisodeKey, EpisodeKind, Hint, HintBook, HostUnlock,
+    Identity, Outbox, RecipientInfo, Refusal as PushRefusal, RelayLedger, UnlockHint,
+    UnlockHintState, UnlockPlain, UnlockReason, Verdict, Verifier,
 };
 use atem_client::{KeyId, KeyProvider, SignedObject};
 use serde_json::{Value, json};
@@ -43,8 +43,8 @@ fn host() -> KeyId {
     KeyId::new(HOST)
 }
 
-fn key(log: &Membership) -> UnlockKey {
-    UnlockKey::new(log, "host-a", 1, UNLOCK_ID)
+fn key(log: &Membership) -> EpisodeKey {
+    EpisodeKey::new(log, "host-a", 1, UNLOCK_ID)
 }
 
 fn plain() -> UnlockPlain {
@@ -55,7 +55,7 @@ fn plain() -> UnlockPlain {
 
 /// One open hint to `device`, at the unlock's window.
 fn hint_to(book: &Book, log: &Membership, device: &str) -> SignedObject {
-    push::unlock_hint(
+    UnlockHint::sign_open(
         &book.provider,
         &host(),
         &key(log),
@@ -69,7 +69,7 @@ fn hint_to(book: &Book, log: &Membership, device: &str) -> SignedObject {
 }
 
 fn resolved(book: &Book, log: &Membership, reason: UnlockReason) -> SignedObject {
-    push::unlock_resolved_hint(
+    UnlockHint::sign_resolved(
         &book.provider,
         &host(),
         &key(log),
@@ -79,6 +79,15 @@ fn resolved(book: &Book, log: &Membership, reason: UnlockReason) -> SignedObject
         NOW + 20_000,
     )
     .unwrap()
+}
+
+/// The open hints of one unlock asked at `NOW`: one per custodian at `log`'s
+/// head.
+fn first_hints(book: &Book, log: &Membership) -> Vec<SignedObject> {
+    HostUnlock::new(key(log), plain(), NOW)
+        .unwrap()
+        .open_hints(&book.provider, &host(), log, NOW)
+        .unwrap()
 }
 
 /// `object`'s body edited and signed again by `signer` (the sealed part
@@ -125,13 +134,7 @@ fn an_unlock_hint_seals_the_request_hash_to_its_custodian() {
     assert_eq!(body["expires_at"], NOW + 300_000);
     assert_eq!(body["recipient"]["device_id"], "dev-phone");
     assert_eq!(body.as_object().unwrap().len(), 13);
-    for absent in [
-        "request_hash",
-        "approval_id",
-        "alert_id",
-        "session_id",
-        "reason",
-    ] {
+    for absent in ["request_hash", "approval_id", "session_id", "reason"] {
         assert!(body.get(absent).is_none(), "{absent} is not in the body");
     }
     assert!(!object.jcs().contains(&plain().request_hash.to_hex()));
@@ -176,7 +179,7 @@ fn an_unlock_hint_seals_the_request_hash_to_its_custodian() {
     let sealed = object.sealed().unwrap();
     let kid = atem_client::keys::enc_kid(&book.public("dev-phone/enc")).unwrap();
     let info =
-        push::unlock_seal_info(&key(&log), NOW, NOW + UNLOCK_TTL_MS, "dev-phone", &kid).unwrap();
+        UnlockHint::seal_info(&key(&log), NOW, NOW + UNLOCK_TTL_MS, "dev-phone", &kid).unwrap();
     let opened = book
         .provider
         .hpke_open(
@@ -228,7 +231,7 @@ fn the_sealed_plaintext_is_exactly_the_request_hash() {
     let hash = plain().request_hash.to_hex();
     let kid = atem_client::keys::enc_kid(&book.public("dev-phone/enc")).unwrap();
     let info =
-        push::unlock_seal_info(&key(&log), NOW, NOW + UNLOCK_TTL_MS, "dev-phone", &kid).unwrap();
+        UnlockHint::seal_info(&key(&log), NOW, NOW + UNLOCK_TTL_MS, "dev-phone", &kid).unwrap();
     let sealed_around = |text: &str| {
         let sealed = atem_client::hpke::seal(
             book.public("dev-phone/enc").as_32().unwrap(),
@@ -287,8 +290,7 @@ fn the_hints_go_to_the_custodians_only() {
     let v = Vectors::load();
     let book = Book::load();
     let log = log_l(&v);
-    let hints =
-        push::unlock_hints(&book.provider, &host(), &log, &key(&log), NOW, &plain()).unwrap();
+    let hints = first_hints(&book, &log);
     let devices: Vec<&str> = hints
         .iter()
         .map(|h| h.body()["recipient"]["device_id"].as_str().unwrap())
@@ -305,14 +307,13 @@ fn the_hints_go_to_the_custodians_only() {
     // Ed25519 manager, never counts): dev-mac alone.
     let chain = custody_chain();
     let at8 = &chain[&8];
-    let k8 = UnlockKey::new(at8, "host-a", 1, UNLOCK_ID);
-    let hints = push::unlock_hints(&book.provider, &host(), at8, &k8, NOW, &plain()).unwrap();
+    let hints = first_hints(&book, at8);
     assert_eq!(hints.len(), 1);
     assert_eq!(hints[0].body()["recipient"]["device_id"], "dev-mac");
 
     // The builder refuses what a reader would.
-    let build = |key: &UnlockKey, created_at: u64, expires_at: u64| {
-        push::unlock_hint(
+    let build = |key: &EpisodeKey, created_at: u64, expires_at: u64| {
+        UnlockHint::sign_open(
             &book.provider,
             &host(),
             key,
@@ -324,7 +325,7 @@ fn the_hints_go_to_the_custodians_only() {
         )
     };
     let mut not_v4 = key(&log);
-    not_v4.unlock_id = "6ba7b810-9dad-51d1-80b4-00c04fd430c8".into();
+    not_v4.id = "6ba7b810-9dad-51d1-80b4-00c04fd430c8".into();
     assert!(build(&not_v4, NOW, NOW + UNLOCK_TTL_MS).is_err());
     assert!(build(&key(&log), NOW, NOW).is_err(), "an empty window");
     assert!(
@@ -341,7 +342,7 @@ fn the_resolved_hint() {
     let v = Vectors::load();
     let book = Book::load();
     let log = log_l(&v);
-    for reason in UnlockReason::ALL {
+    for reason in UnlockReason::ALL.iter().copied() {
         let object = resolved(&book, &log, reason);
         let body = object.body();
         assert_eq!(body["kind"], "unlock_requested");
@@ -360,7 +361,13 @@ fn the_resolved_hint() {
                     resolved_at: NOW + 20_000
                 }
             );
-            assert_eq!(hint.identity(), Identity::UnlockResolved { key: key(&log) });
+            assert_eq!(
+                hint.identity(),
+                Identity::EpisodeResolved {
+                    kind: EpisodeKind::Unlock,
+                    key: key(&log)
+                }
+            );
             assert!(
                 hint.open(&book.provider, &KeyId::new("dev-mac/enc"), "dev-mac")
                     .is_err()
@@ -368,10 +375,8 @@ fn the_resolved_hint() {
         }
         assert_eq!(UnlockReason::of_str(reason.as_str()), Some(reason));
     }
-    assert_eq!(
-        UnlockReason::ALL.map(UnlockReason::as_str),
-        ["granted", "denied", "expired"]
-    );
+    let names: Vec<&str> = UnlockReason::ALL.iter().map(|r| r.as_str()).collect();
+    assert_eq!(names, ["granted", "denied", "expired"]);
     assert_eq!(UnlockReason::of_str("owner_denied"), None);
     // What ended a run is the resolved hint's reason.
     let granted = Ended::Granted {
@@ -428,10 +433,6 @@ fn an_unlock_hint_is_refused_by_the_first_rule_it_breaks() {
         ("another state", &|b: &mut Value| b["state"] = json!("seen")),
         ("an approval's id beside", &|b: &mut Value| {
             b["approval_id"] = json!(UNLOCK_ID)
-        }),
-        ("an alert's id in the unlock's place", &|b: &mut Value| {
-            b.as_object_mut().unwrap().remove("unlock_id");
-            b["alert_id"] = json!(UNLOCK_ID);
         }),
         ("an unlock_id not a UUID v4", &|b: &mut Value| {
             b["unlock_id"] = json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")
@@ -554,7 +555,7 @@ fn an_unlock_hint_is_refused_by_the_first_rule_it_breaks() {
     let hint = verify(&swapped, &log, Verifier::Relay);
     assert_eq!(hint.check_sealed(), Err(PushRefusal::BadSealed));
     assert_eq!(
-        HintBook::new().offer_unlock(hint),
+        HintBook::new().unlocks.offer(hint),
         Err(PushRefusal::BadSealed)
     );
     let mut bare = open.to_json();
@@ -581,7 +582,8 @@ fn an_unlock_hint_is_refused_by_the_first_rule_it_breaks() {
         reported.err().map(|(r, id)| (r.code(), id.map(|i| *i))),
         Some((
             "skew",
-            Some(Identity::UnlockOpen {
+            Some(Identity::EpisodeOpen {
+                kind: EpisodeKind::Unlock,
                 key: key(&log),
                 device_id: "dev-phone".into()
             })
@@ -594,8 +596,8 @@ fn an_unlock_hint_is_refused_by_the_first_rule_it_breaks() {
     );
 }
 
-/// Each kind has its own verifier: an unlock hint is no approval or alert
-/// hint, and neither of those is an unlock hint, however each is signed.
+/// Each kind has its own verifier: an unlock hint is no approval hint,
+/// and an approval hint no unlock hint, however each is signed.
 #[test]
 fn each_kind_refuses_the_others() {
     let v = Vectors::load();
@@ -609,19 +611,11 @@ fn each_kind_refuses_the_others() {
                 Hint::verify(object, &log, NOW, verifier),
                 Err(PushRefusal::Malformed(_))
             ));
-            assert!(matches!(
-                AlertHint::verify(object, &log, NOW, verifier),
-                Err(PushRefusal::Malformed(_))
-            ));
         }
     }
     let file = load("r9-vectors-push-hint");
     let now = file["verifier_now"].as_u64().unwrap();
-    for wire in [
-        &file["open"][0],
-        &file["resolved"],
-        &file["outcome_unknown"][0],
-    ] {
+    for wire in [&file["open"][0], &file["resolved"]] {
         let object = SignedObject::parse(wire.to_string().as_bytes()).unwrap();
         assert!(matches!(
             UnlockHint::verify(&object, &log, now, Verifier::Client),
@@ -661,7 +655,7 @@ fn the_ack_entries() {
         let identity = Identity::from_ack(ack).unwrap();
         assert_eq!(&identity.to_ack(), ack);
         assert_eq!(identity.key(), None, "no approval's");
-        assert_eq!(identity.unlock_key(), Some(&key(&log)));
+        assert_eq!(identity.episode(), Some((EpisodeKind::Unlock, &key(&log))));
     }
     for (what, ack) in [
         ("a device on a resolved", {
@@ -728,28 +722,32 @@ fn the_book() {
     );
 
     let mut b = HintBook::new();
-    assert_eq!(b.offer_unlock(open.clone()), Ok(Accepted::Accepted));
-    assert_eq!(b.offer_unlock(open.clone()), Ok(Accepted::Idempotent));
-    assert_eq!(b.offer_unlock(again.clone()), Err(PushRefusal::Duplicate));
-    assert_eq!(b.unlock_opens(&key(&log)), vec![&open], "the first stays");
-    assert_eq!(b.stored_unlock(open.object()), Some(&open));
-    assert!(!b.is_unlock_resolved(&key(&log)));
-    assert_eq!(b.offer_unlock(res.clone()), Ok(Accepted::Accepted));
-    assert!(b.is_unlock_resolved(&key(&log)));
+    assert_eq!(b.unlocks.offer(open.clone()), Ok(Accepted::Accepted));
+    assert_eq!(b.unlocks.offer(open.clone()), Ok(Accepted::Idempotent));
+    assert_eq!(b.unlocks.offer(again.clone()), Err(PushRefusal::Duplicate));
     assert_eq!(
-        b.offer_unlock(open.clone()),
+        b.unlocks.stored(open.object()),
+        Some(&open),
+        "the first stays"
+    );
+    assert_eq!(b.unlocks.stored(again.object()), None);
+    assert!(!b.unlocks.is_resolved(&key(&log)));
+    assert_eq!(b.unlocks.offer(res.clone()), Ok(Accepted::Accepted));
+    assert!(b.unlocks.is_resolved(&key(&log)));
+    assert_eq!(
+        b.unlocks.offer(open.clone()),
         Ok(Accepted::IgnoredAfterResolved)
     );
     let mut b = HintBook::new();
-    assert_eq!(b.offer_unlock(res.clone()), Ok(Accepted::Accepted));
+    assert_eq!(b.unlocks.offer(res.clone()), Ok(Accepted::Accepted));
     assert_eq!(
-        b.offer_unlock(open.clone()),
+        b.unlocks.offer(open.clone()),
         Ok(Accepted::IgnoredAfterResolved)
     );
     // Another unlock (the retry) is its own.
     let mut retry_key = key(&log);
-    retry_key.unlock_id = RETRY_ID.into();
-    let retry = push::unlock_hint(
+    retry_key.id = RETRY_ID.into();
+    let retry = UnlockHint::sign_open(
         &book.provider,
         &host(),
         &retry_key,
@@ -761,11 +759,11 @@ fn the_book() {
     )
     .unwrap();
     let retry = verify(&retry, &log, Verifier::Client);
-    assert_eq!(b.offer_unlock(retry), Ok(Accepted::Accepted));
+    assert_eq!(b.unlocks.offer(retry.clone()), Ok(Accepted::Accepted));
     // Pruned once `expires_at + 300 s` passed.
     b.prune(NOW + UNLOCK_TTL_MS + 300_000);
-    assert!(!b.is_unlock_resolved(&key(&log)));
-    assert!(b.unlock_opens(&retry_key).is_empty());
+    assert!(!b.unlocks.is_resolved(&key(&log)));
+    assert_eq!(b.unlocks.stored(retry.object()), None);
 }
 
 fn desktop() -> RecipientInfo {
@@ -793,8 +791,7 @@ fn the_relay_ledger() {
     let v = Vectors::load();
     let book = Book::load();
     let log = log_l(&v);
-    let hints =
-        push::unlock_hints(&book.provider, &host(), &log, &key(&log), NOW, &plain()).unwrap();
+    let hints = first_hints(&book, &log);
     let device = |d: &str| if d == "dev-mac" { desktop() } else { mobile() };
     let mut ledger = RelayLedger::new();
     for h in &hints {
@@ -802,7 +799,8 @@ fn the_relay_ledger() {
         assert_eq!(verdict, Verdict::Accepted);
         assert_eq!(
             identity,
-            Some(Identity::UnlockOpen {
+            Some(Identity::EpisodeOpen {
+                kind: EpisodeKind::Unlock,
                 key: key(&log),
                 device_id: h.body()["recipient"]["device_id"].as_str().unwrap().into()
             })
@@ -845,7 +843,13 @@ fn the_relay_ledger() {
     let res = resolved(&book, &log, UnlockReason::Granted);
     let (verdict, identity) = ledger.receive_hint(&res, &log, NOW + 70_000);
     assert_eq!(verdict, Verdict::Accepted);
-    assert_eq!(identity, Some(Identity::UnlockResolved { key: key(&log) }));
+    assert_eq!(
+        identity,
+        Some(Identity::EpisodeResolved {
+            kind: EpisodeKind::Unlock,
+            key: key(&log)
+        })
+    );
     let pushes = ledger.due(NOW + 70_000, &device);
     let replaced: BTreeSet<(&str, &str, &str)> = pushes
         .iter()
@@ -889,7 +893,7 @@ fn the_relay_ledger() {
     // signed then, ending with the unlock: its schedule runs from its own
     // `created_at`, and the guard from the unlock's `expires_at`.
     let mut ledger = RelayLedger::new();
-    let late = push::unlock_hint(
+    let late = UnlockHint::sign_open(
         &book.provider,
         &host(),
         &key(&log),
@@ -915,7 +919,7 @@ fn the_relay_ledger() {
     assert_eq!(ledger.due(NOW + 260_000, &device).len(), 1);
     // A late hint whose mobile stage would land on the guard is never sent.
     let mut ledger = RelayLedger::new();
-    let later = push::unlock_hint(
+    let later = UnlockHint::sign_open(
         &book.provider,
         &host(),
         &key(&log),
@@ -942,14 +946,12 @@ fn the_outbox() {
     let v = Vectors::load();
     let book = Book::load();
     let log = log_l(&v);
-    let hints: Vec<UnlockHint> =
-        push::unlock_hints(&book.provider, &host(), &log, &key(&log), NOW, &plain())
-            .unwrap()
-            .iter()
-            .map(|h| verify(h, &log, Verifier::Client))
-            .collect();
+    let hints: Vec<UnlockHint> = first_hints(&book, &log)
+        .iter()
+        .map(|h| verify(h, &log, Verifier::Client))
+        .collect();
     let mut outbox = Outbox::new();
-    let message = outbox.send_unlock_hints(&hints, NOW);
+    let message = outbox.send_episode_hints(&hints, NOW);
     assert_eq!(message["op"], "push_hint");
     assert_eq!(message["hints"].as_array().unwrap().len(), 2);
     assert_eq!(outbox.len(), 2);
@@ -967,14 +969,14 @@ fn the_outbox() {
         &log,
         Verifier::Client,
     );
-    outbox.send_unlock_hints(std::slice::from_ref(&res), NOW + 20_000);
+    outbox.send_episode_hints(std::slice::from_ref(&res), NOW + 20_000);
     assert_eq!(outbox.len(), 2);
     assert_eq!(outbox.reconnect(NOW + 21_000).len(), 1, "one push_hint");
     // The resolved hint's ack ends the unlock's opens too.
     outbox.on_ack(&[res.identity()]);
     assert!(outbox.is_empty());
     // An unacknowledged hint stops at expires_at + 300 s.
-    outbox.send_unlock_hints(&hints, NOW);
+    outbox.send_episode_hints(&hints, NOW);
     assert!(outbox.tick(NOW + UNLOCK_TTL_MS + 300_000).is_empty());
     assert!(outbox.is_empty());
 }
@@ -1026,12 +1028,10 @@ fn the_host_signs_each_custodian_one_hint_and_one_resolved() {
     let chain = custody_chain();
     let (at12, at13) = (&chain[&12], &chain[&13]);
     let hb = KeyId::new("host-b/host_key");
-    let key_b = UnlockKey::new(at12, "host-b", 1, UNLOCK_ID);
-    let mut unlock = HostUnlock::new(key_b.clone(), NOW).unwrap();
+    let key_b = EpisodeKey::new(at12, "host-b", 1, UNLOCK_ID);
+    let mut unlock = HostUnlock::new(key_b.clone(), plain(), NOW).unwrap();
     assert_eq!(unlock.expires_at, NOW + UNLOCK_TTL_MS);
-    let first = unlock
-        .open_hints(&book.provider, &hb, at12, &plain(), NOW)
-        .unwrap();
+    let first = unlock.open_hints(&book.provider, &hb, at12, NOW).unwrap();
     assert_eq!(devices_of(&first), ["dev-mac", "dev-phone"]);
     for h in &first {
         let hint = UnlockHint::verify(h, at12, NOW, Verifier::Relay).unwrap();
@@ -1042,14 +1042,14 @@ fn the_host_signs_each_custodian_one_hint_and_one_resolved() {
     }
     assert!(
         unlock
-            .open_hints(&book.provider, &hb, at12, &plain(), NOW + 1_000)
+            .open_hints(&book.provider, &hb, at12, NOW + 1_000)
             .unwrap()
             .is_empty(),
         "nobody new"
     );
     // dev-newmac becomes a custodian at head 13, 150 s in.
     let later = unlock
-        .open_hints(&book.provider, &hb, at13, &plain(), NOW + 150_000)
+        .open_hints(&book.provider, &hb, at13, NOW + 150_000)
         .unwrap();
     assert_eq!(devices_of(&later), ["dev-newmac"]);
     let hint = UnlockHint::verify(&later[0], at13, NOW + 150_000, Verifier::Relay).unwrap();
@@ -1086,27 +1086,38 @@ fn the_host_signs_each_custodian_one_hint_and_one_resolved() {
     );
     assert!(
         unlock
-            .open_hints(&book.provider, &hb, at13, &plain(), NOW + 170_000)
+            .open_hints(&book.provider, &hb, at13, NOW + 170_000)
             .unwrap()
             .is_empty(),
         "nothing after it closed"
     );
 
     // An unlock whose window passed signs no hint for a new custodian.
-    let mut unlock = HostUnlock::new(key_b.clone(), NOW).unwrap();
-    unlock
-        .open_hints(&book.provider, &hb, at12, &plain(), NOW)
-        .unwrap();
+    let mut unlock = HostUnlock::new(key_b.clone(), plain(), NOW).unwrap();
+    unlock.open_hints(&book.provider, &hb, at12, NOW).unwrap();
     assert!(
         unlock
-            .open_hints(&book.provider, &hb, at13, &plain(), NOW + UNLOCK_TTL_MS)
+            .open_hints(&book.provider, &hb, at13, NOW + UNLOCK_TTL_MS)
             .unwrap()
             .is_empty()
     );
     // An unlock_id that isn't a UUID v4 is no unlock.
     let mut bad = key_b.clone();
-    bad.unlock_id = "unlock-1".into();
-    assert!(HostUnlock::new(bad, NOW).is_err());
+    bad.id = "unlock-1".into();
+    assert!(HostUnlock::new(bad, plain(), NOW).is_err());
+}
+
+/// The resolved hint of each unlock not resolved yet.
+fn close_all(
+    unlocks: &mut [HostUnlock],
+    book: &Book,
+    reason: UnlockReason,
+    at: u64,
+) -> Vec<SignedObject> {
+    unlocks
+        .iter_mut()
+        .filter_map(|u| u.close(&book.provider, &host(), reason, at).unwrap())
+        .collect()
 }
 
 /// A retry is a new unlock (agreed with Astation, #234 7777373284 item 3):
@@ -1118,28 +1129,21 @@ fn the_end_of_a_run_resolves_every_unlock_of_it() {
     let book = Book::load();
     let log = log_l(&v);
     let mut retry_key = key(&log);
-    retry_key.unlock_id = RETRY_ID.into();
+    retry_key.id = RETRY_ID.into();
     let mut unlocks = [
-        HostUnlock::new(key(&log), NOW).unwrap(),
-        HostUnlock::new(retry_key.clone(), NOW + 5_000).unwrap(),
+        HostUnlock::new(key(&log), plain(), NOW).unwrap(),
+        HostUnlock::new(retry_key.clone(), plain(), NOW + 5_000).unwrap(),
     ];
     for u in &mut unlocks {
         let at = u.created_at;
         assert_eq!(
-            u.open_hints(&book.provider, &host(), &log, &plain(), at)
+            u.open_hints(&book.provider, &host(), &log, at)
                 .unwrap()
                 .len(),
             2
         );
     }
-    let resolved = push::close_unlocks(
-        &mut unlocks,
-        &book.provider,
-        &host(),
-        UnlockReason::Denied,
-        NOW + 30_000,
-    )
-    .unwrap();
+    let resolved = close_all(&mut unlocks, &book, UnlockReason::Denied, NOW + 30_000);
     let ids: Vec<(String, String, u64)> = resolved
         .iter()
         .map(|o| {
@@ -1148,7 +1152,7 @@ fn the_end_of_a_run_resolves_every_unlock_of_it() {
                 panic!("resolved")
             };
             (
-                h.key().unlock_id.clone(),
+                h.key().id.clone(),
                 reason.as_str().to_owned(),
                 h.created_at(),
             )
@@ -1166,8 +1170,8 @@ fn the_end_of_a_run_resolves_every_unlock_of_it() {
     // The first expired on its own (resolved then); the run's end resolves
     // the retry alone.
     let mut unlocks = [
-        HostUnlock::new(key(&log), NOW).unwrap(),
-        HostUnlock::new(retry_key, NOW + 5_000).unwrap(),
+        HostUnlock::new(key(&log), plain(), NOW).unwrap(),
+        HostUnlock::new(retry_key, plain(), NOW + 5_000).unwrap(),
     ];
     unlocks[0]
         .close(
@@ -1178,14 +1182,7 @@ fn the_end_of_a_run_resolves_every_unlock_of_it() {
         )
         .unwrap()
         .unwrap();
-    let resolved = push::close_unlocks(
-        &mut unlocks,
-        &book.provider,
-        &host(),
-        UnlockReason::Granted,
-        NOW + 301_000,
-    )
-    .unwrap();
+    let resolved = close_all(&mut unlocks, &book, UnlockReason::Granted, NOW + 301_000);
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].body()["unlock_id"], RETRY_ID);
     assert_eq!(resolved[0].body()["reason"], "granted");
@@ -1226,7 +1223,7 @@ fn the_custody_vectors_hints_are_the_cores() {
                 device_id, enc_kid, ..
             } => {
                 let plain_jcs = details["plain_jcs"].as_str().unwrap();
-                let info = push::unlock_seal_info(
+                let info = UnlockHint::seal_info(
                     hint.key(),
                     hint.created_at(),
                     hint.expires_at(),
@@ -1246,7 +1243,7 @@ fn the_custody_vectors_hints_are_the_cores() {
                     format!(r#"{{"request_hash":"{}"}}"#, opened.request_hash.to_hex()),
                     plain_jcs
                 );
-                let rebuilt = push::unlock_hint_with_ikm(
+                let rebuilt = UnlockHint::sign_open_with_ikm(
                     &book.provider,
                     &host(),
                     hint.key(),
@@ -1265,7 +1262,7 @@ fn the_custody_vectors_hints_are_the_cores() {
                 reason,
                 resolved_at,
             } => {
-                let rebuilt = push::unlock_resolved_hint(
+                let rebuilt = UnlockHint::sign_resolved(
                     &book.provider,
                     &host(),
                     hint.key(),
@@ -1375,7 +1372,9 @@ fn vec_unlocks(now: u64) -> [VecUnlock; 3] {
 /// from the file's other fields, whose bytes never move): every value from
 /// the crate's own builders, ephemerals derived from labels, ids fixed.
 fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
-    use atem_client::custody::unlock::{DeniedCode, GrantWire, HeldKid};
+    use atem_client::custody::unlock::{
+        Ask, AskedBy, DeniedCode, GrantWire, HeldKid, MachineProof,
+    };
     use atem_client::session::unlock::{
         AnswerBody, Denied, UnlockError, UnlockOutcome, UnlockPending, UnlockResult, unlock_answer,
         unlock_get,
@@ -1384,7 +1383,7 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
     let log = log_l(&v);
     let now = push_now();
     let unlocks = vec_unlocks(now);
-    let key_of = |u: &VecUnlock| UnlockKey::new(&log, "host-a", 1, u.unlock_id);
+    let key_of = |u: &VecUnlock| EpisodeKey::new(&log, "host-a", 1, u.unlock_id);
     let plain_of = |u: &VecUnlock| UnlockPlain {
         request_hash: Hash32::of(&custody_request(u.request).0),
     };
@@ -1398,7 +1397,7 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
     let mut open = |u: &VecUnlock, device: &str| {
         let label = format!("unlock-{}-{device}", u.name);
         let enc_key = book.public(&format!("{device}/enc"));
-        let object = push::unlock_hint_with_ikm(
+        let object = UnlockHint::sign_open_with_ikm(
             &book.provider,
             &host(),
             &key_of(u),
@@ -1413,7 +1412,7 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         let kid = atem_client::keys::enc_kid(&enc_key).unwrap();
         let sealed = object.sealed().unwrap();
         let info =
-            push::unlock_seal_info(&key_of(u), u.created_at, u.expires_at, device, &kid).unwrap();
+            UnlockHint::seal_info(&key_of(u), u.created_at, u.expires_at, device, &kid).unwrap();
         details.push(json!({
             "unlock": u.name,
             "device_id": device,
@@ -1428,7 +1427,8 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
             "signing_input_hex": hex(object.signing_input().as_bytes()),
         }));
         acks.push(
-            Identity::UnlockOpen {
+            Identity::EpisodeOpen {
+                kind: EpisodeKind::Unlock,
                 key: key_of(u),
                 device_id: device.into(),
             }
@@ -1443,7 +1443,7 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
     }
     open(&unlocks[2], "dev-phone");
     for u in &unlocks[..2] {
-        let object = push::unlock_resolved_hint(
+        let object = UnlockHint::sign_resolved(
             &book.provider,
             &host(),
             &key_of(u),
@@ -1457,7 +1457,13 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
             "unlock": u.name,
             "signing_input_hex": hex(object.signing_input().as_bytes()),
         }));
-        acks.push(Identity::UnlockResolved { key: key_of(u) }.to_ack());
+        acks.push(
+            Identity::EpisodeResolved {
+                kind: EpisodeKind::Unlock,
+                key: key_of(u),
+            }
+            .to_ack(),
+        );
         hints.push(object.to_json());
     }
     let wire = |i: usize| SignedObject::from_strict(&strict(&hints[i])).unwrap();
@@ -1512,14 +1518,6 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
             "approval_id_beside",
             edit(&u_phone, &|b| b["approval_id"] = json!(UNLOCK_ID)),
             "an approval's id beside the unlock's",
-        ),
-        (
-            "alert_id_instead",
-            edit(&u_phone, &|b| {
-                b.as_object_mut().unwrap().remove("unlock_id");
-                b["alert_id"] = json!(UNLOCK_ID);
-            }),
-            "an alert's `alert_id` where the `unlock_id` belongs",
         ),
         (
             "unlock_id_v5",
@@ -1757,7 +1755,7 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         &[],
         "a resolved hint carrying a sealed part",
     );
-    let again = push::unlock_hint_with_ikm(
+    let again = UnlockHint::sign_open_with_ikm(
         &book.provider,
         &host(),
         &key_of(&unlocks[0]),
@@ -1865,6 +1863,11 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         unlock_id: UNLOCK_ID.into(),
         request: statement.clone(),
         signature,
+        ask: Ask {
+            by: AskedBy::Person,
+            why: None,
+            machine: None,
+        },
     }
     .to_json();
     op_case("unlock_pending", "unlock_pending", true, pending.clone());
@@ -1874,6 +1877,13 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         unlock_id: UNLOCK_ID.into(),
         request: vec![0x61; 1024],
         signature,
+        ask: Ask {
+            by: AskedBy::Session {
+                session_id: "ses-abcdefgh2345".into(),
+            },
+            why: Some("A session needs FISH_AUDIO_DEMO_KEY".into()),
+            machine: Some(MachineProof::Tpm2 { sig: [0x5a; 64] }),
+        },
     }
     .to_json();
     op_case(
@@ -1911,6 +1921,14 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         (
             "unlock_pending_needs_a_signature",
             edited(&pending, &|m| drop_key(m, "signature")),
+        ),
+        (
+            "unlock_pending_needs_an_ask",
+            edited(&pending, &|m| drop_key(m, "ask")),
+        ),
+        (
+            "unlock_pending_ask_of_a_session_needs_its_id",
+            edited(&pending, &|m| m["data"]["ask"] = json!({"by": "session"})),
         ),
         (
             "unlock_pending_request_id",
@@ -2319,16 +2337,13 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
     );
 
     // Each kind's verifier refuses the others (`malformed`), at
-    // `verifier_now`: an unlock hint to the approval and alert verifiers,
-    // and theirs to the unlock verifier.
+    // `verifier_now`: an unlock hint to the approval verifier, and
+    // approval hints to the unlock verifier.
     let cross_kind = json!([
         {"name": "unlock_open_to_the_approval_verifier", "from": "unlock_requested", "index": 0, "verifier": "approval", "code": "malformed"},
-        {"name": "unlock_open_to_the_alert_verifier", "from": "unlock_requested", "index": 0, "verifier": "alert", "code": "malformed"},
         {"name": "unlock_resolved_to_the_approval_verifier", "from": "unlock_requested", "index": 5, "verifier": "approval", "code": "malformed"},
-        {"name": "unlock_resolved_to_the_alert_verifier", "from": "unlock_requested", "index": 5, "verifier": "alert", "code": "malformed"},
         {"name": "approval_open_to_the_unlock_verifier", "from": "open", "index": 0, "verifier": "unlock", "code": "malformed"},
         {"name": "approval_resolved_to_the_unlock_verifier", "from": "resolved", "verifier": "unlock", "code": "malformed"},
-        {"name": "alert_to_the_unlock_verifier", "from": "outcome_unknown", "index": 0, "verifier": "unlock", "code": "malformed"},
     ]);
 
     // Ack entries of the kind that don't read (R38: exactly 8 fields for an
@@ -2417,12 +2432,13 @@ fn unlock_verdict(
 ) -> String {
     let mut b = HintBook::new();
     for o in book {
-        b.offer_unlock(UnlockHint::verify(o, log, now, verifier).unwrap())
+        b.unlocks
+            .offer(UnlockHint::verify(o, log, now, verifier).unwrap())
             .unwrap();
     }
     match UnlockHint::verify(object, log, now, verifier) {
         Err(r) => r.code().to_owned(),
-        Ok(hint) => match b.offer_unlock(hint) {
+        Ok(hint) => match b.unlocks.offer(hint) {
             Err(r) => r.code().to_owned(),
             Ok(_) => "accepted".to_owned(),
         },
@@ -2520,7 +2536,7 @@ fn the_push_hint_files_unlock_vectors() {
         }
         cases += 1;
     }
-    assert!(cases >= 34);
+    assert!(cases >= 33);
 
     for s in file["unlock_requested_sequences"].as_array().unwrap() {
         let mut ledger = RelayLedger::new();
@@ -2618,9 +2634,6 @@ fn the_push_hint_files_unlock_vectors() {
         for verifier in [Verifier::Client, Verifier::Relay] {
             let code = match c["verifier"].as_str().unwrap() {
                 "approval" => Hint::verify(&o, &log, push_now, verifier)
-                    .err()
-                    .map(|r| r.code()),
-                "alert" => AlertHint::verify(&o, &log, push_now, verifier)
                     .err()
                     .map(|r| r.code()),
                 "unlock" => UnlockHint::verify(&o, &log, push_now, verifier)

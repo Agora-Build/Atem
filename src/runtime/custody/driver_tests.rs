@@ -76,7 +76,6 @@ fn status(head: u64, custodians: &[&str], last: Option<HeldFile>) -> Box<Status>
         log_lost: false,
         lost_at: None,
         plain_keys: false,
-        before_custody: false,
         unlock_owed: false,
     })
 }
@@ -131,7 +130,6 @@ fn look_of(seen: Seen) -> Done {
     Done::Look(Look {
         seen,
         plain_keys: false,
-        before_custody: false,
         origin: None,
     })
 }
@@ -371,69 +369,6 @@ fn the_first_rotation_seals_puts_reads_and_completes() {
         d.status_line(&f),
         "sealed for 2 custodians (epoch 1, generation 1)"
     );
-}
-
-/// A host paired before custody (the custody plan's row 13; review M4):
-/// whether the look's own reading or the agent's custody status says so,
-/// no rotation ever begins (not even the first, pending one, nor one an
-/// unlock owes), and the `Custody:` line is the advice to pair again.
-#[test]
-fn a_host_paired_before_custody_begins_nothing_and_says_to_pair_again() {
-    let f = facts(0, 5, &[MAC]);
-    for (by_look, by_status) in [(true, false), (false, true), (true, true)] {
-        let mut st = status(5, &[MAC], None);
-        st.before_custody = by_status;
-        st.unlock_owed = true;
-        let mut d = Driver::new();
-        assert_eq!(
-            job(&d.step(&f, &Slots::default())),
-            Some(Job::Look { full: true })
-        );
-        d.on_done(
-            Done::Look(Look {
-                seen: Seen::Status {
-                    unlocked: true,
-                    pid: Some(7),
-                    custody: Some(Ok(st)),
-                },
-                plain_keys: true,
-                before_custody: by_look,
-                origin: None,
-            }),
-            &f,
-        );
-        for mono in [0, 60_000, 25 * 3_600_000] {
-            let g = facts(mono, 5, &[MAC]);
-            let asked = job(&d.step(&g, &Slots::default()));
-            assert!(
-                !matches!(asked, Some(Job::Begin { .. })),
-                "{by_look} {by_status} at {mono}: {asked:?}"
-            );
-            if matches!(asked, Some(Job::Look { .. })) {
-                let mut st = status(5, &[MAC], None);
-                st.before_custody = by_status;
-                d.on_done(
-                    Done::Look(Look {
-                        seen: Seen::Status {
-                            unlocked: true,
-                            pid: Some(7),
-                            custody: Some(Ok(st)),
-                        },
-                        plain_keys: true,
-                        before_custody: by_look,
-                        origin: None,
-                    }),
-                    &g,
-                );
-            }
-        }
-        assert_eq!(
-            d.status_line(&f),
-            crate::memory::custody::BEFORE_CUSTODY_LINE,
-            "{by_look} {by_status}"
-        );
-        assert_eq!(d.dump()["before_custody"], true);
-    }
 }
 
 /// "When it writes": the keep-alive on `D` (24 hours after the last complete
@@ -879,6 +814,16 @@ fn a_rotation_waits_for_what_it_needs() {
         status(5, &[MAC], None),
         "the device list is frozen",
     );
+    // Held at an action this build doesn't know (designs/projects.md §8):
+    // no rotation starts, and the line says to update Atem.
+    let mut needs_update = f.clone();
+    needs_update.list.as_mut().unwrap().unreconciled = Some(NEEDS_UPDATE.into());
+    blocked(
+        "held at an unknown action",
+        needs_update,
+        status(5, &[MAC], None),
+        "the device list is held at an action this build doesn't know (update Atem)",
+    );
     blocked(
         "no custodian",
         facts(0, 5, &[]),
@@ -924,9 +869,8 @@ fn a_rotation_waits_for_what_it_needs() {
     assert!(lines(&outs)[0].contains("ahead of the wall clock"));
 }
 
-/// An agent that doesn't serve custody (another build's: no `"custody":
-/// 1`) gets the lock-then-unlock advice, in runtime.log once and as the
-/// status line.
+/// Another build's agent gets the lock-then-unlock advice, in runtime.log
+/// once and as the status line.
 #[test]
 fn an_agent_without_custody_is_told_to_lock_and_unlock() {
     let f = facts(0, 5, &[MAC]);
@@ -1202,7 +1146,6 @@ fn custody_pending_shows_whatever_the_agent() {
         Done::Look(Look {
             seen: Seen::Absent,
             plain_keys: true,
-            before_custody: false,
             origin: None,
         }),
         &f,
@@ -1219,7 +1162,6 @@ fn custody_pending_shows_whatever_the_agent() {
                 custody: Some(Ok(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))))),
             },
             plain_keys: true,
-            before_custody: false,
             origin: None,
         }),
         &f,
@@ -1449,7 +1391,6 @@ fn a_new_station_origin_begins_a_rotation() {
                 custody: Some(Ok(status(5, &[MAC], file.clone()))),
             },
             plain_keys: false,
-            before_custody: false,
             origin: origin.map(str::to_string),
         })
     };
@@ -1567,12 +1508,12 @@ fn gone_is_retried_unsent_copies_are_taken_back_and_a_repair_is_pairing() {
     ));
 }
 
-/// Astation's 6a (the cutover's follow-up): a committed `remove_host` of
-/// this host (the list at the head no longer holds it,
-/// `ListFacts::removed`) stops custody. No rotation begins however much is
-/// due (pending, an unlock owed, the keep-alive past), a running one's
-/// unsent copies are taken back and none goes, and the `Custody:` line
-/// says it stopped and to pair again, whatever it sealed last.
+/// Astation's 6a: a committed `remove_host` of this host (the list at the
+/// head no longer holds it, `ListFacts::removed`) stops custody. No
+/// rotation begins however much is due (pending, an unlock owed, the
+/// keep-alive past), a running one's unsent copies are taken back and none
+/// goes, and the `Custody:` line says it stopped and to pair again,
+/// whatever it sealed last.
 #[test]
 fn a_host_removed_from_its_list_begins_nothing_and_says_to_pair_again() {
     use crate::session_protocol::membership::HOST_REMOVED_CUSTODY;
@@ -1678,22 +1619,6 @@ fn a_removed_host_says_the_agents_rotation_is_left_as_it_is() {
         "{said:?}"
     );
     assert!(!said.iter().any(|l| l.contains("abandons")), "{said:?}");
-}
-
-/// Row 9's review, M1/M2: custody holds the runtime's idle exit (for a
-/// bounded time, the server's) only with the agent unlocked and a rotation
-/// running or due.
-#[test]
-fn custody_holds_an_idle_runtime_only_with_work_to_do() {
-    let f = facts(0, 5, &[MAC]);
-    let d = looked(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))), &f);
-    assert!(!d.wants_runtime(&f), "nothing due");
-    let mut d = looked(status(5, &[MAC], None), &f);
-    assert!(d.wants_runtime(&f), "the first rotation due");
-    begin(&mut d, &f, 1, KID, &[MAC]);
-    assert!(d.wants_runtime(&f), "running");
-    d.on_done(look_of(Seen::Absent), &f);
-    assert!(!d.wants_runtime(&f), "locked: nothing can go on");
 }
 
 /// Row 9's re-review, N2: a rotation taken up after a runtime restart with
@@ -1836,7 +1761,6 @@ fn progress_says_pending_and_the_last_complete_generation() {
                 custody: Some(Ok(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))))),
             },
             plain_keys: true,
-            before_custody: false,
             origin: None,
         }),
         &f,

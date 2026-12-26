@@ -1,5 +1,6 @@
-//! Service member builders and the project-hash helper (§R9.6) over
-//! `atem_client::membership::service` and `atem_client::project`: the
+//! Service member builders (§R9.6) and the repo key with its keyed hash
+//! (designs/projects.md §3) over `atem_client::membership::service` and
+//! `atem_client::repo`: the
 //! builders return the action JSON `MembershipLog::draft_entry` and
 //! `check_change` take, already checked by the verifier's structural
 //! parse; nothing here is a second wire form.
@@ -107,41 +108,42 @@ pub fn service_key_fingerprint(auth_key: PublicKeyData) -> Result<String> {
     )?)
 }
 
-/// A launch project key from a repository's `origin` remote
-/// (`github.com/agora-build/atem`); `None` for a remote with no host and
-/// path.
+/// The repo key of a repository's `origin` remote
+/// (`github.com/agora-build/atem`; designs/projects.md §3); `None` for a
+/// remote with no host and path, and for one whose key would hold `@`,
+/// `:`, `?` or `#` (nothing is stripped or guessed).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn project_key_of_remote(url: String) -> Option<String> {
-    atem_client::project::project_key_of_remote(&url)
+pub fn repo_key_of_remote(url: String) -> Option<String> {
+    atem_client::repo::repo_key_of_remote(&url)
 }
 
-/// The launch project key of a folder without a usable remote:
+/// What Atem's memory files a folder without a usable remote under:
 /// `local:<folder name>`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn local_project_key(folder_name: String) -> String {
-    atem_client::project::local_project_key(&folder_name)
+pub fn local_folder_key(folder_name: String) -> String {
+    atem_client::repo::local_folder_key(&folder_name)
 }
 
-/// The bytes to HMAC-SHA256 under `K` (the project key's UTF-8).
+/// The bytes to HMAC-SHA256 under `K` (the repo key's UTF-8).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn project_hash_input(project_key: String) -> Vec<u8> {
-    atem_client::project::project_hash_input(&project_key).to_vec()
+pub fn repo_key_hash_input(repo_key: String) -> Vec<u8> {
+    atem_client::repo::repo_key_hash_input(&repo_key).to_vec()
 }
 
 /// `h1.<kid>.<hex>` of a 32-byte HMAC-SHA256 the platform computed under
-/// the `K` generation `kid` over `project_hash_input` (the key stays in
-/// the platform key store).
+/// the `K` generation `kid` over `repo_key_hash_input` (the key stays in
+/// the platform key store): how memory rows name their repo.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn project_hash_from_mac(kid: String, mac: Vec<u8>) -> Result<String> {
-    Ok(atem_client::project::project_hash_from_mac(&kid, &mac)?)
+pub fn repo_key_hash_from_mac(kid: String, mac: Vec<u8>) -> Result<String> {
+    Ok(atem_client::repo::repo_key_hash_from_mac(&kid, &mac)?)
 }
 
-/// The software form: `h1.<kid>.<hex HMAC-SHA256(k, project key)>` under
+/// The software form: `h1.<kid>.<hex HMAC-SHA256(k, repo key)>` under
 /// an account key (as `seal_k_backup` takes it). Only for an app that
 /// already holds `K` bytes in memory (restore, K backups); otherwise use
-/// `project_hash_from_mac` with the key in the platform key store.
+/// `repo_key_hash_from_mac` with the key in the platform key store.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn project_hash(key: AccountKey, project_key: String) -> Result<String> {
+pub fn repo_key_hash(key: AccountKey, repo_key: String) -> Result<String> {
     let AccountKey { kid, k } = key;
     let k = Zeroizing::new(k);
     let bytes: [u8; 32] = k
@@ -152,13 +154,13 @@ pub fn project_hash(key: AccountKey, project_key: String) -> Result<String> {
         kid,
         k: Zeroizing::new(bytes),
     };
-    Ok(atem_client::project::project_hash(&key, &project_key)?)
+    Ok(atem_client::repo::repo_key_hash(&key, &repo_key)?)
 }
 
-/// Whether `text` is a scope's project entry (`h1.<kid>.<64 hex>`).
+/// Whether `text` is a repo key's keyed hash (`h1.<kid>.<64 hex>`).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn is_project_hash(text: String) -> bool {
-    atem_client::project::is_project_hash(&text)
+pub fn is_repo_key_hash(text: String) -> bool {
+    atem_client::repo::is_repo_key_hash(&text)
 }
 
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -280,17 +282,17 @@ mod tests {
     }
 
     #[test]
-    fn project_hash_matches_the_hosts_vector() {
+    fn repo_key_hash_matches_the_hosts_vector() {
         let key = AccountKey {
             kid: "0123abcd".into(),
             k: vec![7; 32],
         };
         assert_eq!(
-            project_hash(key, "github.com/agora/atem".into()).unwrap(),
+            repo_key_hash(key, "github.com/agora/atem".into()).unwrap(),
             "h1.0123abcd.777eda018c9c9736a84728e10308571167773f209924bf052477a1283cfd7cb6"
         );
         assert!(matches!(
-            project_hash(
+            repo_key_hash(
                 AccountKey {
                     kid: "k".into(),
                     k: vec![7; 31]
@@ -300,7 +302,7 @@ mod tests {
             Err(AtemError::Invalid { .. })
         ));
         assert!(matches!(
-            project_hash_from_mac("a.b".into(), vec![0; 32]),
+            repo_key_hash_from_mac("a.b".into(), vec![0; 32]),
             Err(AtemError::Invalid { code, .. }) if code == "malformed"
         ));
     }

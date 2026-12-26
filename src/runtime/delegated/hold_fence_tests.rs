@@ -10,7 +10,7 @@
 
 /// What a held service's `hello` and its closed attachments get.
 fn paused_refusal() -> (String, Option<String>) {
-    ("busy".into(), Some(details::PAUSED.into()))
+    ("busy".into(), Some("paused".into()))
 }
 
 /// The errors `channel` (the bot's, on `handle`) read from the engine's
@@ -59,21 +59,18 @@ fn fed_bot_ops(
     ops: &[&str],
 ) -> Senders {
     let s = with_bot_ops(rig, root, os, start + 3 * HOUR, ops);
-    rig.bridge.work.controls = None;
+    rig.bridge.work.controls_stood_in = false;
     rig.bridge.start_view().standings.clear();
     feed(rig, &s.log, &[&bot_record(&s.log, ControlAction::Cover, 1)]);
-    assert!(matches!(
-        rig.bridge.sender_class(BOT),
-        SenderClass::Delegated(_)
-    ));
+    assert!(!rig.bridge.controls_unchecked());
     s
 }
 
 /// Item 7 (#120): once the hold commits, the bot's live attachment is
 /// closed through §H after `busy`, `paused` (its `control_gen` raised once),
 /// its new `hello` refused so, the phone (a native) untouched. It is no
-/// revocation: the bot's queued delegated task waits `paused` with no
-/// attempt counted, and its running turn goes on (no Esc).
+/// revocation: the bot's queued delegated task waits, `sender on hold`, with
+/// no attempt made, and its running turn goes on (no Esc).
 #[test]
 fn a_hold_fences_a_live_service_and_refuses_its_hello_paused() {
     local_test(async |root| {
@@ -86,7 +83,7 @@ fn a_hold_fences_a_live_service_and_refuses_its_hello_paused() {
         hello_as(&mut rig, &s.log, "phone-1", phone_identity()).unwrap();
         let running = bot_running(&mut rig, &s, "HELD_RUNNING", start).await;
         let queued = bot_task(&mut rig, &s, "HELD_QUEUED", start + HOUR);
-        blocked(&mut rig, &queued, BEHIND).await;
+        waits(&mut rig, &queued, "agent working").await;
         let before = rig.bridge.host.control_gen(BOT);
         feed(
             &mut rig,
@@ -109,13 +106,10 @@ fn a_hold_fences_a_live_service_and_refuses_its_hello_paused() {
         );
         hello_as(&mut rig, &s.log, "phone-2", phone_identity()).unwrap();
         // A hold, not a revocation.
-        assert_eq!(settled(&rig, &queued), outcome(Event::Held));
+        assert_eq!(said(&rig, &queued), "delivered (sender on hold)");
         assert!(attempts(&rig, &queued).is_empty());
         passes(&mut rig, 3);
-        assert_eq!(
-            settled(&rig, &running),
-            (WorkState::Submitted, "in the agent's turn".into())
-        );
+        assert!(stored(&rig, &running).in_turn());
         assert_eq!(escs(&rig), 0, "no interrupt");
         assert_eq!(rig.bridge.host.control_gen(BOT), before + 1, "once");
     });
@@ -234,9 +228,9 @@ fn a_release_admits_a_fresh_hello_and_restores_no_lease_or_command() {
 /// written. At the next start the loaded control state shows the bot held
 /// while the session host still grants it `control`: the fence is written
 /// at the load, before any service is admitted (its `hello` is `busy`,
-/// `paused`), once; it ends the bot's pre-cover v1 task as any §H fence
-/// does (`failed`, `sender's authority changed`, host-work-v1 §11.1), and
-/// a later task on that session runs. Another start writes no fence more.
+/// `paused`), once. The bot's pre-cover task is paused with the record's own
+/// transaction, and a later task on that session runs. Another start writes
+/// no fence more.
 #[test]
 fn a_holds_fence_lost_to_a_crash_is_written_at_the_next_load() {
     local_test(async |root| {
@@ -244,7 +238,7 @@ fn a_holds_fence_lost_to_a_crash_is_written_at_the_next_load() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        let (busy, v1) = a_v1_task_behind_the_phones_turn(&mut rig, &s, start).await;
+        let (busy, waiting) = a_pre_cover_task(&mut rig, &s, start).await;
         let before = rig.bridge.host.control_gen(BOT);
         assert!(rig.bridge.host.grants_control(BOT));
         feed(
@@ -266,7 +260,8 @@ fn a_holds_fence_lost_to_a_crash_is_written_at_the_next_load() {
             paused_refusal()
         );
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
-        ended_by_the_fence(&mut rig, &s, &busy, &v1, start).await;
+        assert_eq!(said(&rig, &waiting), "delivered (sender on hold)");
+        the_phone_goes_on(&mut rig, &s, &busy, start).await;
         // Once: another start writes no fence more.
         restart(&mut rig, root, &os, false, true);
         passes(&mut rig, 2);
@@ -292,14 +287,14 @@ fn a_hold_then_a_revoke_is_final() {
             &[&bot_record(&s.log, ControlAction::Hold, 2)],
         );
         passes(&mut rig, 1);
-        assert_eq!(settled(&rig, &task), outcome(Event::Held));
+        assert_eq!(said(&rig, &task), "delivered (sender on hold)");
         assert_eq!(
             refusal(service_hello(&mut rig, &s.log, "bot-1", "svc-bot")),
             paused_refusal()
         );
         feed(&mut rig, &s.log, &[&bot_record(&s.log, revoke(false), 3)]);
         passes(&mut rig, 1);
-        assert_eq!(settled(&rig, &task), outcome(Event::Revoked));
+        assert_eq!(said(&rig, &task), "cancelled (sender removed)");
         assert_eq!(
             refusal(service_hello(&mut rig, &s.log, "bot-2", "svc-bot")),
             revoked_refusal()
@@ -315,7 +310,7 @@ fn a_hold_then_a_revoke_is_final() {
             revoked_refusal()
         );
         assert!(rig.bridge.r9.held_services().is_empty());
-        assert_eq!(settled(&rig, &task), outcome(Event::Revoked));
+        assert_eq!(said(&rig, &task), "cancelled (sender removed)");
     });
 }
 

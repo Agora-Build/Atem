@@ -8,7 +8,7 @@
 //!
 //! Background mode re-execs as a detached daemon, registers in
 //! `~/.config/atem/servers/files-<port>.json`, exits — manageable
-//! via `atem serv list/kill/killall`.
+//! via `atem serv list/kill`.
 
 use anyhow::{Context, Result, anyhow};
 use std::path::{Path, PathBuf};
@@ -148,15 +148,13 @@ pub async fn run_server(cfg: ServeFilesConfig) -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            ..Default::default()
         };
         crate::rtc_test_server::register_server(&entry)?;
 
         println!("atem serv files");
         let report = tunnels.read(&mut child).await;
-        // Every URL it printed, for `atem serv info`.
+        // Every URL it printed, for `atem serv list <id>`.
         entry.links = report.links(&access, &target_path, &custom_urls);
         crate::rtc_test_server::register_server(&entry)?;
         field("DIR", root.display());
@@ -167,7 +165,7 @@ pub async fn run_server(cfg: ServeFilesConfig) -> Result<()> {
         println!();
         report.print_warnings();
         println!("Use `atem serv list` to see running servers.");
-        println!("Use `atem serv kill {}` (or `killall`) to stop.", sid);
+        println!("Use `atem serv kill {}` (or `kill --all`) to stop.", sid);
         return Ok(());
     }
 
@@ -179,6 +177,7 @@ pub async fn run_server(cfg: ServeFilesConfig) -> Result<()> {
         .unwrap_or_default();
     let (certs, key) =
         crate::web_server::cert::generate_self_signed_cert(&lan_ip, &extra_hostnames)?;
+    let pin = crate::web_server::cert::key_pin(&key)?;
     let tls_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
@@ -201,7 +200,9 @@ pub async fn run_server(cfg: ServeFilesConfig) -> Result<()> {
     }
 
     // Every page needs this server's access code (in its URLs).
-    let access = Arc::new(crate::web_server::access::AccessCode::for_server(bound_port, true));
+    let access = Arc::new(
+        crate::web_server::access::AccessCode::for_server(bound_port, true).with_pin(pin),
+    );
     let local_url   = access.url(&format!("https://localhost:{}{}", bound_port, target_path));
     let network_url = access.url(&format!("https://{}:{}{}", sslip, bound_port, target_path));
     let custom_urls: Vec<String> = extra_hostnames
@@ -424,6 +425,7 @@ hr {{ border: none; border-top: 1px solid #d1d9e0; margin: 24px 0; }}
 <body>
 <div class="toolbar">
   {copy}
+  {agent}
   <a href="{raw}">View raw</a>
 </div>
 {body}
@@ -432,6 +434,7 @@ hr {{ border: none; border-top: 1px solid #d1d9e0; margin: 24px 0; }}
 </html>
 "#, title = title_esc, raw = body_esc_link, body = body,
         copy = crate::web_server::access::copy_link_button("copy-link"),
+        agent = crate::web_server::access::copy_for_agent_button("copy-link"),
         copy_link = crate::web_server::access::COPY_LINK)
 }
 
@@ -481,12 +484,12 @@ li {{ padding: 4px 0; }}
 a {{ color: #0969da; text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
 .toolbar {{ display: flex; justify-content: flex-end; }}
-.toolbar button {{ background: none; border: none; padding: 0; color: #0969da; font-size: 13px; cursor: pointer; font-family: inherit; }}
+.toolbar button {{ background: none; border: none; padding: 0; margin-left: 16px; color: #0969da; font-size: 13px; cursor: pointer; font-family: inherit; }}
 .toolbar button:hover {{ text-decoration: underline; }}
 </style>
 </head>
 <body>
-<div class="toolbar">{copy}</div>
+<div class="toolbar">{copy}{agent}</div>
 <h1>Index of {display}</h1>
 <ul>
 {rows}
@@ -496,6 +499,7 @@ a:hover {{ text-decoration: underline; }}
 </html>
 "#, display = display_esc, rows = rows,
         copy = crate::web_server::access::copy_link_button("copy-link"),
+        agent = crate::web_server::access::copy_for_agent_button("copy-link"),
         copy_link = crate::web_server::access::COPY_LINK);
     Response::ok("text/html; charset=utf-8", body.into_bytes())
 }
@@ -621,7 +625,8 @@ mod tests {
         assert!(html.contains(r#"href="?raw=1""#), "raw view link missing");
         assert!(html.contains("<title>test.md</title>"));
         let copy = html.find("data-atem-copy-link").expect("Copy link missing");
-        assert!(copy < html.find("View raw").unwrap(), "Copy link comes first");
+        let agent = html.find("Copy for agent").expect("Copy for agent missing");
+        assert!(copy < agent && agent < html.find("View raw").unwrap());
         assert!(html.contains(crate::web_server::access::LINK_PATH));
     }
 
@@ -693,6 +698,7 @@ mod tests {
         assert!(body.contains("visible.md"));
         assert!(!body.contains(".hidden"));
         assert!(body.contains("data-atem-copy-link"), "Copy link missing");
+        assert!(body.contains("Copy for agent"));
         assert!(body.contains(crate::web_server::access::LINK_PATH));
     }
 }

@@ -56,7 +56,7 @@ pub enum Op {
     RuleRevoke,
     /// Create a session through an explicitly approved host launch profile.
     Launch,
-    /// Enqueue directed work through an explicitly approved host route.
+    /// Enqueue directed work.
     Notify,
     /// Receive a message in the host inbox; grants no agent control.
     Message,
@@ -126,25 +126,18 @@ pub enum Need {
     /// (§R9.6, services included; a browser never revokes: it holds a
     /// grant, it isn't a member).
     RevokeGrant,
-    /// Read the host-sender setting as a native manager at the current head.
-    HostSendersStatus,
-    /// `control_records` (delegated host work, II.3.1): a `native` member;
-    /// the records' own signatures carry the authority.
-    ControlRecords,
-    /// `alert_list` (delegated host work, I.4.6, feature `host.alerts`): a
-    /// `native` member holding `control`, the members that get approval
-    /// hints. A service never does, whatever its ops, nor a browser.
-    Alerts,
     /// `host_enc_key_get` and `host_enc_key_new` (delegated host work,
     /// II.4.1, and the routine rotation agreed with Astation on 2026-11-23,
-    /// feature `host.senders`): a `native` member; the host also checks
-    /// `manage` at its current head when it handles the request (roles
-    /// change under a live channel, and `manage` is no permission here; the
-    /// answer drafts a device-list entry only a manager signs).
-    HostEncKey,
+    /// feature `host.senders`), and `activity_list`
+    /// (designs/messages-and-tasks.md §12, feature `host.activity`): a
+    /// `native` member; the host also checks `manage` at its current head
+    /// when it handles the request (roles change under a live channel, and
+    /// `manage` is no permission here).
+    Manage,
     /// `unlock_get` and `unlock_answer` (unlock custody's carrier,
-    /// e2e-encryption.md "Unlock custody (#234)", feature `host.unlock`): a
-    /// `native` member; the host also checks that it is a custodian at its
+    /// e2e-encryption.md "Unlock custody (#234)", feature `host.unlock`),
+    /// and `cred_requests`, `cred_answer`, `host_lock` and `unlock_begin`
+    /// ([`crate::session::creds`], feature `host.creds`): a `native` member; the host also checks that it is a custodian at its
     /// committed head when it handles the request
     /// ([`crate::session::unlock::may_unlock`]: in effect, holding `manage`,
     /// with a P-256 `auth_key`), as for `host_enc_key_get`. A service or a
@@ -187,11 +180,12 @@ impl Need {
             }),
             ("session", "approval_seen") => Need::Seen,
             ("session", "revoke_grant") => Need::RevokeGrant,
-            ("session", crate::session::host_senders_status::REQUEST) => Need::HostSendersStatus,
-            ("session", "control_records") => Need::ControlRecords,
-            ("session", "alert_list") => Need::Alerts,
-            ("session", "host_enc_key_get" | "host_enc_key_new") => Need::HostEncKey,
-            ("session", "unlock_get" | "unlock_answer") => Need::Unlock,
+            ("session", "host_enc_key_get" | "host_enc_key_new" | "activity_list") => Need::Manage,
+            (
+                "session",
+                "unlock_get" | "unlock_answer" | "cred_requests" | "cred_answer" | "host_lock"
+                | "unlock_begin",
+            ) => Need::Unlock,
             ("session", "key_get" | "key_put") => Need::Keys,
             // Agent workspaces (`host.workspaces`, designs/agent-workspaces.md
             // §4): listing and browsing them, and choosing or creating one
@@ -212,17 +206,12 @@ impl Need {
                 | "host_launch_sign_in",
             ) => Need::Op(Op::Launch),
             ("session", "workspace_delete") => Need::Op(Op::View),
-            // Directed work. `work_interrupt` and `work_resolve` (delegated
-            // host work, I.4.5) are directed-work requests like the rest: the
-            // channel checks `notify` before decoding and a native member
-            // needs `control`; the host then checks `interrupt` for
-            // `work_interrupt`. `host_routes` (`host.routes`, agreed with
-            // Astation, #120 comment 7370905131) reads the routes a
-            // `work_enqueue` may name, under the same op.
+            // Directed work: a native member needs `control`; the host then
+            // checks `interrupt` for `work_interrupt`.
             (
                 "session",
-                "work_enqueue" | "work_query" | "reply_query" | "work_cancel" | "work_complete"
-                | "work_interrupt" | "work_resolve" | "host_routes",
+                "work_enqueue" | "work_query" | "reply_query" | "work_cancel" | "work_interrupt"
+                | "work_resume" | "work_done",
             ) => Need::Op(Op::Notify),
             ("session", "message_publish" | "message_query" | "attachment_put") => {
                 Need::Op(Op::Message)
@@ -277,12 +266,13 @@ impl Denied {
 }
 
 /// The session a request names, as the host knows it: `None` when the
-/// host has no such session; else its host id and how its recorded launch
-/// project matches a scope entry (see [`Authority::session_in_scope`]).
+/// host has no such session; else its host id and the project it belongs
+/// to, if any (designs/projects.md §4; see
+/// [`Authority::session_in_scope`]).
 pub struct SessionRef<'a> {
     pub host_id: &'a str,
     pub session_id: &'a str,
-    pub project_matches: &'a dyn Fn(&str) -> Option<bool>,
+    pub project_id: Option<&'a str>,
 }
 
 /// `view` and `control`, as `welcome.permissions` lists them.
@@ -815,15 +805,7 @@ impl Authority {
         match (&self.scope, need) {
             (_, Need::Control) => control,
             (_, Need::RevokeGrant) => self.client_kind != ClientKind::Browser && control,
-            (
-                _,
-                Need::ControlRecords
-                | Need::HostEncKey
-                | Need::HostSendersStatus
-                | Need::Unlock
-                | Need::Keys,
-            ) => self.client_kind == ClientKind::Native,
-            (_, Need::Alerts) => self.client_kind == ClientKind::Native && control,
+            (_, Need::Manage | Need::Unlock | Need::Keys) => self.client_kind == ClientKind::Native,
             (None, Need::Seen) => control,
             (Some(scope), Need::Seen) => control && scope.ops.contains(&Op::Approval),
             (None, Need::Op(Op::View | Op::Message)) => true,
@@ -850,7 +832,7 @@ impl Authority {
     ) -> std::result::Result<(), Denied> {
         match session {
             Some(None) => return Err(Denied::UnknownSession),
-            Some(Some(s)) if !self.session_in_scope(s.host_id, s.session_id, s.project_matches) => {
+            Some(Some(s)) if !self.session_in_scope(s.host_id, s.session_id, s.project_id) => {
                 return Err(Denied::UnknownSession);
             }
             _ => {}
@@ -862,17 +844,17 @@ impl Authority {
         }
     }
 
-    /// Whether a session is in scope (`unknown_session` otherwise): its host
-    /// is listed, its id (when `sessions` is present), and its launch
-    /// project (when `projects` is present). `project_matches(entry)` tells
-    /// whether the session's recorded project matches a scope entry
-    /// (`h1.<kid>.<hash>` under that entry's `kid`); `None` while it can't
-    /// be computed (a locked cred agent), which leaves the session out.
+    /// Whether a session is in scope (`unknown_session` otherwise;
+    /// designs/projects.md §7): its host is listed, its id (when `sessions`
+    /// is present), and the project it belongs to (when `projects` is
+    /// present). `project_id` is that project's id as the host judges it
+    /// now, `None` for a session that belongs to none, which a scope with
+    /// `projects` leaves out.
     pub fn session_in_scope(
         &self,
         host_id: &str,
         session_id: &str,
-        project_matches: &dyn Fn(&str) -> Option<bool>,
+        project_id: Option<&str>,
     ) -> bool {
         let Some(scope) = &self.scope else {
             return true;
@@ -888,7 +870,7 @@ impl Authority {
             return false;
         }
         if let Some(projects) = &scope.projects {
-            return projects.iter().any(|p| project_matches(p) == Some(true));
+            return project_id.is_some_and(|id| projects.iter().any(|p| p == id));
         }
         true
     }
@@ -953,6 +935,7 @@ pub fn admission_error(
             detail: Some((*detail).to_owned()),
             ..SessionError::new(code::UNAUTHORIZED)
         },
+        Admission::UnknownAction(unknown) => SessionError::host_needs_update(unknown.clone()),
     };
     e.re = re.map(str::to_owned);
     Some(e)

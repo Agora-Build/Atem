@@ -36,8 +36,7 @@ fn world() -> (Vectors, Book, Clock, HostCore) {
     let sessions = vec![HostSession {
         session_id: "ses-aaaaaaaaaaaa".into(),
         process_gen: "22222222-2222-4222-8222-222222222222".into(),
-        project: "h1.b982533d.abababababababababababababababababababababababababababababababab"
-            .into(),
+        project: None,
     }];
     let core = HostCore::new(log, clock.now.clone(), &seed, sessions);
     (v, book, clock, core)

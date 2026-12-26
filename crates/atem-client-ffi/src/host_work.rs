@@ -3,15 +3,9 @@
 //!
 //! `ClientConnection` already checks what the core checks: a host-work
 //! request the app sends (`send_json`) is refused before it is sealed when
-//! it isn't valid (a `message_publish` whose Message has a `select`
-//! recipient included: no channel admits one, host-work-v1 §11.5), and a
-//! `host_work_result` it reads is taken only when it answers its request (a
+//! it isn't valid, and a `host_work_result` it reads is taken only when it answers its request (a
 //! `reply_query`'s non-null reply only with the asked task's `result_id`;
-//! a `work` status only of the task the request named; a `routes` result
-//! to a `host_routes` naming one session only when every route lists that
-//! session at the process generation asked; a `workspace_routes` result only
-//! to a `host_routes` with `include_workspace: true`, and a `routes` result
-//! only to one without it). One that answers
+//! a `work` status only of the task the request named). One that answers
 //! nothing fails `on_frame` with `malformed` and the connection closes the
 //! channel, like any unbound result: the app reconnects and asks again with
 //! a new id. (The Rust core's `Attached` returns the error and leaves the
@@ -20,16 +14,10 @@
 //! - [`host_work_result_id`] gives an app the same derivation, for a reply
 //!   it holds or shows;
 //! - [`host_work_request_valid`] is the reader `send_json` applies, for an
-//!   app's own check before it sends (the owner's `work_query`,
-//!   `reply_query`, `work_interrupt` and `work_resolve` name a host sender's
-//!   selector task, its UUID v5, as well as a UUID v4: host-work-v1 §11.2,
-//!   §11.5);
+//!   app's own check before it sends;
 //! - [`host_work_result_answers`] is the strict reader and the request
 //!   correlation the connection applies to a result, for a result an app
 //!   holds (not its binding to the channel, which it has none of);
-//! - [`host_work_workspace_routes_allowed`] is the gate `send_json`
-//!   applies to `host_routes`' workspace form, for an app deciding whether
-//!   to ask for it;
 //! - [`host_work_interrupt_rollback_allowed`] is the gate `send_json`
 //!   applies to `work_interrupt` with `rollback` (`host.interrupt_rollback`),
 //!   for an app deciding whether to offer "stop and roll back";
@@ -58,10 +46,7 @@ pub fn host_work_result_id(task_id: String) -> String {
 /// Whether the shared core's strict reader takes `message_json`, a whole
 /// host-work request (`{"type":"session","data":{…}}`, host-work-v1 §1):
 /// the check `ClientConnection::send_json` makes before it seals one (the
-/// welcome's features and host aside). The owner's `work_query`,
-/// `reply_query`, `work_interrupt` and `work_resolve` may name a host
-/// sender's selector task (a lowercase UUID v5, §11.2, §11.5); every other
-/// op naming a task takes a UUID v4. Valid says nothing of who may name
+/// welcome's features and host aside). Valid says nothing of who may name
 /// the task: the host answers a caller that may not exactly as it answers
 /// a missing task.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -102,24 +87,12 @@ pub fn host_work_result_answers(request_json: String, result_json: String) -> bo
     Response::from_data(&value).is_ok_and(|response| response.answers(&request))
 }
 
-/// Whether a host whose welcome lists `features` may be asked for
-/// `host_routes`' workspace form (`"include_workspace": true`, answered by a
-/// `workspace_routes` result whose sessions each carry a `workspace_id`;
-/// Astation's choice, #120 comment 7476817767): only when both
-/// `host.routes` and `host.workspaces` are listed. `ClientConnection::send_json`
-/// refuses that request otherwise (`host feature not available`), so a
-/// host's welcome alone never makes the app receive that form.
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn host_work_workspace_routes_allowed(features: Vec<String>) -> bool {
-    atem_client::session::host_work::workspace_routes_allowed(&features)
-}
-
 /// Whether a host whose welcome lists `features` may be sent
 /// `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
-/// decision 2026-12-15, for Astation's agreement): both `host.delegated` and
+/// decision 2026-12-15, for Astation's agreement): both `host.work` and
 /// `host.interrupt_rollback` listed. `ClientConnection::send_json` refuses
 /// that request otherwise (`host feature not available`); the same
-/// interrupt without `rollback` needs `host.delegated` only.
+/// interrupt without `rollback` needs `host.work` only.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn host_work_interrupt_rollback_allowed(features: Vec<String>) -> bool {
     atem_client::session::host_work::interrupt_rollback_allowed(&features)
@@ -129,9 +102,9 @@ pub fn host_work_interrupt_rollback_allowed(features: Vec<String>) -> bool {
 /// whole host-work request: false when the shared core's reader refuses
 /// it ([`host_work_request_valid`]), else the feature check
 /// `ClientConnection::send_json` makes before it seals one (its op's
-/// feature listed; for `host_routes`' workspace form `host.workspaces` too,
-/// for a launch with `auth` or `model` `host.agent_options`, for
-/// `work_interrupt` with `rollback` `host.interrupt_rollback`). The host
+/// feature listed; for a launch with `auth` or `model`
+/// `host.agent_options` too, for `work_interrupt` with `rollback`
+/// `host.interrupt_rollback`). The host
 /// target and the welcome's other fields aren't checked.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn host_work_request_available(message_json: String, features: Vec<String>) -> bool {
@@ -141,7 +114,7 @@ pub fn host_work_request_available(message_json: String, features: Vec<String>) 
 record! {
     /// The contract texts of a `work_interrupt` refused for its `rollback`
     /// part (host-work-v1 §11.2; agreed with Astation, #120 7808168877):
-    /// every such refusal's `detail` is `prefix` then why, one of the three
+    /// every such refusal's `detail` is `prefix` then why, one of the two
     /// reasons below or the rollback task's own check's detail (else its
     /// code: `rollback task refused: forbidden`).
     pub struct RollbackRefusalTexts {
@@ -151,8 +124,6 @@ record! {
         pub rollback_of_a_rollback: String,
         /// `the task already has a rollback task` (`forbidden`).
         pub already_rolled_back: String,
-        /// `hosting is paused` (`busy`).
-        pub hosting_paused: String,
     }
 }
 
@@ -165,7 +136,6 @@ pub fn host_work_rollback_refusal_texts() -> RollbackRefusalTexts {
         prefix: hw::ROLLBACK_REFUSED_PREFIX.into(),
         rollback_of_a_rollback: hw::ROLLBACK_OF_A_ROLLBACK.into(),
         already_rolled_back: hw::ALREADY_ROLLED_BACK.into(),
-        hosting_paused: hw::ROLLBACK_HOSTING_PAUSED.into(),
     }
 }
 

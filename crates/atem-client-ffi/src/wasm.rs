@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroize;
 
 use crate::error::AtemError;
 use crate::types::{
@@ -181,6 +182,7 @@ fn label(name: &str) -> JsResult<SignLabelKind> {
         "cred_manifest" => SignLabelKind::CredManifest,
         "scope_directory" => SignLabelKind::ScopeDirectory,
         "cred_grant" => SignLabelKind::CredGrant,
+        "host_lock" => SignLabelKind::HostLock,
         "custody" => SignLabelKind::Custody,
         "unlock_grant_v2" => SignLabelKind::UnlockGrantV2,
         "account_state_v2" => SignLabelKind::AccountStateV2,
@@ -358,7 +360,7 @@ pub fn verifier_inventory() -> JsResult<JsValue> {
     to_js(&crate::log::verifier_inventory())
 }
 
-/// The signing gate's requirement of one unsigned membership-entry body
+/// The device check's requirement of one unsigned membership-entry body
 /// (`log::membership_required_version`): `null`, or `{action,
 /// minimumVersion}`. A body that doesn't parse throws `kind: "membership"`,
 /// `code: "membership_invalid"`, `detail` the verifier's code.
@@ -1045,26 +1047,60 @@ fn cred_grant_type(name: &str) -> JsResult<crate::credentials::CredGrantType> {
     })
 }
 
-/// The name rule (`credentials::cred_name_valid`).
+/// A named value's name rule (`credentials::cred_name_valid`).
 #[wasm_bindgen(js_name = credNameValid)]
 pub fn cred_name_valid(name: String) -> bool {
     crate::credentials::cred_name_valid(name)
 }
 
-/// `scope_hmac` (hex) under the 32-byte index key: global when
-/// `projectKey` is null or undefined, else the project's lowercase
-/// canonical key (`kind: "credential"`, `code: "malformed"` for a `local:`
-/// key, an empty one or a label).
-#[wasm_bindgen(js_name = credScopeHmac)]
-pub fn cred_scope_hmac(index_key: Vec<u8>, project_key: Option<String>) -> JsResult<String> {
-    err(crate::credentials::cred_scope_hmac(index_key, project_key))
+/// A service's rule (`credentials::cred_service_valid`).
+#[wasm_bindgen(js_name = credServiceValid)]
+pub fn cred_service_valid(service: String) -> bool {
+    crate::credentials::cred_service_valid(service)
 }
 
-/// `name_hmac` (hex) of a name in a scope, under the 32-byte index key.
+/// A reference read by its rule: `{kind: "value" | "connection" | "names",
+/// service, key}` (`credentials::cred_reference`).
+#[wasm_bindgen(js_name = credReference)]
+pub fn cred_reference(reference: String) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_reference(reference))
+}
+
+/// The scopes a lookup takes, in order: `[{kind, id}]`, the repo's, the
+/// project's, the host's, then `{kind: "global"}`
+/// (`credentials::cred_read_order`).
+#[wasm_bindgen(js_name = credReadOrder)]
+pub fn cred_read_order(
+    repo_key: Option<String>,
+    project_id: Option<String>,
+    host_id: Option<String>,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_read_order(
+        repo_key, project_id, host_id,
+    ))
+}
+
+/// `scope_hmac` (hex) of `scope` under the 32-byte index key; `scope` is
+/// `{kind: "global"}` or `{kind: "host" | "project" | "repo", id}`
+/// (`kind: "credential"`, `code: "malformed"` for one outside its rule).
+#[wasm_bindgen(js_name = credScopeHmac)]
+pub fn cred_scope_hmac(index_key: Vec<u8>, scope: JsValue) -> JsResult<String> {
+    err(crate::credentials::cred_scope_hmac(
+        index_key,
+        from_js(scope, "scope")?,
+    ))
+}
+
+/// `name_hmac` (hex) of a reference in a scope, under the 32-byte index
+/// key.
 #[wasm_bindgen(js_name = credNameHmac)]
-pub fn cred_name_hmac(index_key: Vec<u8>, scope_hmac: String, name: String) -> JsResult<String> {
+pub fn cred_name_hmac(
+    index_key: Vec<u8>,
+    scope_hmac: String,
+    reference: String,
+) -> JsResult<String> {
     err(crate::credentials::cred_name_hmac(
-        index_key, scope_hmac, name,
+        index_key, scope_hmac, reference,
     ))
 }
 
@@ -1078,54 +1114,161 @@ pub fn cred_associated_data(kind: String, binding: JsValue) -> JsResult<Vec<u8>>
     ))
 }
 
-/// Seals a value or a display name under the scope key: the `c1.` text.
-#[wasm_bindgen(js_name = credSeal)]
-pub fn cred_seal(
-    kind: String,
-    scope_key: Vec<u8>,
-    binding: JsValue,
-    plaintext: String,
-) -> JsResult<String> {
-    err(crate::credentials::cred_seal(
-        cred_text(&kind)?,
-        scope_key,
-        from_js(binding, "binding")?,
-        plaintext,
+/// The sealed JSON of what the row named `reference` in `scope` holds
+/// (`credentials::cred_content_json`). `content` is `{type: "value",
+/// value, sessions}`, `{type: "connection", publicFields, secretFields,
+/// sessions}` (fields `[{name, value}]`) or `{type: "names", list}` (`list`
+/// `{entries: [{reference, service, description, scopes}], defaults:
+/// [{service, reference, projectId}]}`); `sessions` is `[]` for a row for
+/// every session.
+#[wasm_bindgen(js_name = credContentJson)]
+pub fn cred_content_json(reference: String, scope: JsValue, content: JsValue) -> JsResult<String> {
+    err(crate::credentials::cred_content_json(
+        reference,
+        from_js(scope, "scope")?,
+        from_js(content, "content")?,
     ))
 }
 
-/// `credSeal` with a given nonce (known-answer vectors only).
-#[cfg(feature = "test-vectors")]
-#[wasm_bindgen(js_name = credSealWithNonce)]
-pub fn cred_seal_with_nonce(
-    kind: String,
+/// A sealed value's JSON read strictly: the content
+/// (`credentials::cred_content_parse`).
+#[wasm_bindgen(js_name = credContentParse)]
+pub fn cred_content_parse(json: String) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_content_parse(json))
+}
+
+/// Seals what the row named `reference` in `scope` holds, under the scope
+/// key: the `c1.` text.
+#[wasm_bindgen(js_name = credSealValue)]
+pub fn cred_seal_value(
     scope_key: Vec<u8>,
     binding: JsValue,
-    plaintext: String,
-    nonce: Vec<u8>,
+    reference: String,
+    scope: JsValue,
+    content: JsValue,
 ) -> JsResult<String> {
-    err(crate::credentials::cred_seal_with_nonce(
-        cred_text(&kind)?,
+    err(crate::credentials::cred_seal_value(
         scope_key,
         from_js(binding, "binding")?,
-        plaintext,
+        reference,
+        from_js(scope, "scope")?,
+        from_js(content, "content")?,
+    ))
+}
+
+/// `credSealValue` with a given nonce (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = credSealValueWithNonce)]
+pub fn cred_seal_value_with_nonce(
+    scope_key: Vec<u8>,
+    binding: JsValue,
+    reference: String,
+    scope: JsValue,
+    content: JsValue,
+    nonce: Vec<u8>,
+) -> JsResult<String> {
+    err(crate::credentials::cred_seal_value_with_nonce(
+        scope_key,
+        from_js(binding, "binding")?,
+        reference,
+        from_js(scope, "scope")?,
+        from_js(content, "content")?,
         nonce,
     ))
 }
 
-/// Opens a `c1.` text under the scope key.
-#[wasm_bindgen(js_name = credOpen)]
-pub fn cred_open(
-    kind: String,
+/// Opens the value of the row named `reference` in `scope` under the scope
+/// key: its content.
+#[wasm_bindgen(js_name = credOpenValue)]
+pub fn cred_open_value(
     scope_key: Vec<u8>,
     binding: JsValue,
+    reference: String,
+    scope: JsValue,
     text: String,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_open_value(
+        scope_key,
+        from_js(binding, "binding")?,
+        reference,
+        from_js(scope, "scope")?,
+        text,
+    ))
+}
+
+/// Seals a row's display name (its reference in its own spelling) under
+/// the scope key: the `c1.` text.
+#[wasm_bindgen(js_name = credSealName)]
+pub fn cred_seal_name(scope_key: Vec<u8>, binding: JsValue, reference: String) -> JsResult<String> {
+    err(crate::credentials::cred_seal_name(
+        scope_key,
+        from_js(binding, "binding")?,
+        reference,
+    ))
+}
+
+/// `credSealName` with a given nonce (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = credSealNameWithNonce)]
+pub fn cred_seal_name_with_nonce(
+    scope_key: Vec<u8>,
+    binding: JsValue,
+    reference: String,
+    nonce: Vec<u8>,
 ) -> JsResult<String> {
-    err(crate::credentials::cred_open(
-        cred_text(&kind)?,
+    err(crate::credentials::cred_seal_name_with_nonce(
+        scope_key,
+        from_js(binding, "binding")?,
+        reference,
+        nonce,
+    ))
+}
+
+/// Opens a row's display name under the scope key: the reference as it
+/// was written.
+#[wasm_bindgen(js_name = credOpenName)]
+pub fn cred_open_name(scope_key: Vec<u8>, binding: JsValue, text: String) -> JsResult<String> {
+    err(crate::credentials::cred_open_name(
         scope_key,
         from_js(binding, "binding")?,
         text,
+    ))
+}
+
+/// The entry of `list` that holds `reference` in `scope`, or undefined
+/// (`credentials::cred_names_entry`).
+#[wasm_bindgen(js_name = credNamesEntry)]
+pub fn cred_names_entry(list: JsValue, reference: String, scope: JsValue) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_names_entry(
+        from_js(list, "list")?,
+        reference,
+        from_js(scope, "scope")?,
+    ))
+}
+
+/// Whether `word` is a named value of `list`
+/// (`credentials::cred_names_has_name`).
+#[wasm_bindgen(js_name = credNamesHasName)]
+pub fn cred_names_has_name(list: JsValue, word: String) -> JsResult<bool> {
+    err(crate::credentials::cred_names_has_name(
+        from_js(list, "list")?,
+        word,
+    ))
+}
+
+/// What `service` alone means by `list` for a session of `projectId`:
+/// `{projectDefault, defaultEverywhere, credentials, only}`
+/// (`credentials::cred_names_service_alone`).
+#[wasm_bindgen(js_name = credNamesServiceAlone)]
+pub fn cred_names_service_alone(
+    list: JsValue,
+    service: String,
+    project_id: Option<String>,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_names_service_alone(
+        from_js(list, "list")?,
+        service,
+        project_id,
     ))
 }
 
@@ -1492,6 +1635,409 @@ pub fn sign_cred_statement(
     ))
 }
 
+fn byte_arrays(arrays: Vec<js_sys::Uint8Array>) -> Vec<Vec<u8>> {
+    arrays.iter().map(js_sys::Uint8Array::to_vec).collect()
+}
+
+fn js_byte_arrays(arrays: Vec<Vec<u8>>) -> js_sys::Array {
+    arrays
+        .iter()
+        .map(|bytes| JsValue::from(js_sys::Uint8Array::from(bytes.as_slice())))
+        .collect()
+}
+
+/// One commit of credential writes (`credentials::CredCommit`): an
+/// immutable handle on the rows the core sealed and the statements it
+/// built from the state the app holds and a list of changes. The core
+/// says which confirmation the commit asks: `signRequests()` carry purpose
+/// `"credentials_routine"` (no confirmation) only for a commit that gives a
+/// connection a new secret (its committed row given, its public fields and
+/// its sessions unchanged), takes ended sessions away or only adds
+/// connections' entries with no scope to the list of names, else
+/// `"credentials"` (a fresh confirmation).
+#[wasm_bindgen]
+pub struct CredCommit(crate::credentials::CredCommit);
+
+#[wasm_bindgen]
+impl CredCommit {
+    /// `input` is `{signer, index: {kid, key}, floor, directory, scopes:
+    /// [{scope, key: {kid, key}, manifest, rows: [{row, valueC1,
+    /// nameC1}]}]}` (`directory` undefined for an account with none yet);
+    /// `changes` is a list of `{type: "put", scope, reference, content}`,
+    /// `{type: "delete", scope, reference}`, `{type: "add_scope", scope,
+    /// key}`, `{type: "delete_scope", scope}`, `{type: "new_key", scope,
+    /// key}`, `{type: "new_index_key", key}`, `{type: "names", list}` and
+    /// `{type: "remove_sessions", scope, reference, sessions}`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        log: &MembershipLog,
+        input: JsValue,
+        changes: JsValue,
+        key_id: String,
+    ) -> JsResult<CredCommit> {
+        Ok(CredCommit(err(crate::credentials::CredCommit::build(
+            &log.0,
+            from_js(input, "input")?,
+            from_js(changes, "changes")?,
+            key_id,
+            None,
+        ))?))
+    }
+
+    /// `new` with given nonces (known-answer vectors only).
+    #[cfg(feature = "test-vectors")]
+    #[wasm_bindgen(js_name = withNonces)]
+    pub fn with_nonces(
+        log: &MembershipLog,
+        input: JsValue,
+        changes: JsValue,
+        key_id: String,
+        nonces: Vec<js_sys::Uint8Array>,
+    ) -> JsResult<CredCommit> {
+        Ok(CredCommit(err(crate::credentials::CredCommit::build(
+            &log.0,
+            from_js(input, "input")?,
+            from_js(changes, "changes")?,
+            key_id,
+            Some(byte_arrays(nonces)),
+        ))?))
+    }
+
+    /// `"routine"` or `"fresh"`.
+    pub fn confirmation(&self) -> JsResult<JsValue> {
+        to_js(&self.0.confirmation())
+    }
+
+    /// The rows written: `[{scope, scopeHmac, nameHmac, valueC1, nameC1,
+    /// statement}]`.
+    pub fn rows(&self) -> JsResult<JsValue> {
+        to_js(&self.0.rows())
+    }
+
+    /// The rows deleted: `[{scopeHmac, nameHmac}]`.
+    #[wasm_bindgen(js_name = deletedRows)]
+    pub fn deleted_rows(&self) -> JsResult<JsValue> {
+        to_js(&self.0.deleted_rows())
+    }
+
+    /// The touched scopes' next manifests (`Uint8Array`s).
+    pub fn manifests(&self) -> js_sys::Array {
+        js_byte_arrays(self.0.manifests())
+    }
+
+    /// The `scope_hmac`s the new directory no longer holds, their rows gone
+    /// with them: the scopes deleted, and with a new index key every one of
+    /// the directory before (the scopes that stay are written under their
+    /// new `scope_hmac`).
+    #[wasm_bindgen(js_name = deletedScopes)]
+    pub fn deleted_scopes(&self) -> Vec<String> {
+        self.0.deleted_scopes()
+    }
+
+    /// The next directory.
+    pub fn directory(&self) -> Vec<u8> {
+        self.0.directory()
+    }
+
+    /// The keys this commit made: `[{grantType, scope, scopeHmac, kid,
+    /// dirCounter}]`.
+    pub fn grants(&self) -> JsResult<JsValue> {
+        to_js_big(&self.0.grants())
+    }
+
+    /// What the commit puts into the Station's request, in bytes, its
+    /// grants to every host they may go to included: at most 15 MiB.
+    pub fn size(&self) -> u32 {
+        self.0.size()
+    }
+
+    /// Every statement to sign (`Uint8Array`s), in order: the rows, the
+    /// manifests, the directory.
+    pub fn statements(&self) -> js_sys::Array {
+        js_byte_arrays(self.0.statements())
+    }
+
+    /// One `{keyId, purpose, freshConfirmation, label, input, bodyJson:
+    /// null}` per statement of `statements()`.
+    #[wasm_bindgen(js_name = signRequests)]
+    pub fn sign_requests(&self) -> JsResult<JsValue> {
+        to_js(&self.0.sign_requests())
+    }
+
+    /// The signed statements `[{statement, signature}]`, in the order of
+    /// `statements()`, once every signature verifies.
+    pub fn finish(&self, signatures: Vec<js_sys::Uint8Array>) -> JsResult<JsValue> {
+        ok(self.0.finish(byte_arrays(signatures)))
+    }
+}
+
+/// A commit signed at once with a key of a software store (tests and
+/// tools: a manager's key is never a software key): `[{statement,
+/// signature}]`.
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signCredCommit)]
+pub fn sign_cred_commit(store: &SoftwareKeyStore, commit: &CredCommit) -> JsResult<JsValue> {
+    ok(commit.0.sign_through(&*store.0))
+}
+
+/// A host lock statement read strictly (`host_lock::host_lock_parse`):
+/// `{account, signer, hostId, counter, locked, auto, time}`, `counter` and
+/// `time` bigints. Throws `kind: "credential"`, `code: "malformed"`.
+#[wasm_bindgen(js_name = hostLockParse)]
+pub fn host_lock_parse(statement: Vec<u8>) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::host_lock_parse(statement))
+}
+
+/// A Station's check of a host lock statement against `log`
+/// (`host_lock::verify_host_lock`); `heldCounter` a bigint (0n when none
+/// is held): the statement's counter is exactly one above it. The
+/// statement's fields, or throws `kind: "credential"` with the class as
+/// `code`.
+#[wasm_bindgen(js_name = verifyHostLock)]
+pub fn verify_host_lock(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    held_counter: u64,
+) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::verify_host_lock(
+        log.0.clone(),
+        statement,
+        signature,
+        held_counter,
+    ))
+}
+
+/// A custodian's check of the host lock statement it read from a Station
+/// (`host_lock::verify_host_lock_for_custodian`); `highestSeen` a bigint,
+/// the highest counter this custodian has seen for the host (0n when
+/// none): the statement's counter isn't below it.
+#[wasm_bindgen(js_name = verifyHostLockForCustodian)]
+pub fn verify_host_lock_for_custodian(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    highest_seen: u64,
+) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::verify_host_lock_for_custodian(
+        log.0.clone(),
+        statement,
+        signature,
+        highest_seen,
+    ))
+}
+
+/// The host's own check of a host lock statement
+/// (`host_lock::verify_host_lock_for_host`), at the log's committed head
+/// whatever its state; `appliedCounter` a bigint (0n when it applied
+/// none).
+#[wasm_bindgen(js_name = verifyHostLockForHost)]
+pub fn verify_host_lock_for_host(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    host_id: String,
+    applied_counter: u64,
+) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::verify_host_lock_for_host(
+        log.0.clone(),
+        statement,
+        signature,
+        host_id,
+        applied_counter,
+    ))
+}
+
+/// A host lock statement waiting for its signature
+/// (`host_lock::HostLockRequest`): an immutable handle on the next
+/// statement of a host, its counter set by the core. The core checks
+/// `previous` itself and says which confirmation the statement asks:
+/// `signRequest()` carries purpose `"host_lock_routine"` (no confirmation)
+/// when no flag moves toward access against `previous`, else `"host_lock"`
+/// (a fresh confirmation); after a `previous` that can't be checked (its
+/// signer isn't a current manager with a P-256 key), `"host_lock"` for
+/// every statement but `locked` set with `auto` clear.
+#[wasm_bindgen]
+pub struct HostLockRequest(crate::host_lock::HostLockRequest);
+
+#[wasm_bindgen]
+impl HostLockRequest {
+    /// `time` in ms (a number); `previous` the host's newest statement as
+    /// a Station gave it, `{statement, signature}` (two `Uint8Array`s,
+    /// passed through unverified and unparsed), or null when the host has
+    /// none.
+    #[wasm_bindgen(constructor)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        log: &MembershipLog,
+        signer: String,
+        host_id: String,
+        locked: bool,
+        auto: bool,
+        time: f64,
+        previous: JsValue,
+        key_id: String,
+    ) -> JsResult<HostLockRequest> {
+        let previous: Option<crate::credentials::CredSigned> =
+            if previous.is_null() || previous.is_undefined() {
+                None
+            } else {
+                Some(from_js(previous, "previous")?)
+            };
+        Ok(HostLockRequest(err(
+            crate::host_lock::HostLockRequest::build(
+                &log.0,
+                &signer,
+                &host_id,
+                locked,
+                auto,
+                ms(time)?,
+                previous.as_ref(),
+                key_id,
+            ),
+        )?))
+    }
+
+    /// `"routine"` or `"fresh"`.
+    pub fn confirmation(&self) -> JsResult<JsValue> {
+        to_js(&self.0.confirmation())
+    }
+
+    /// `{keyId, purpose: "host_lock_routine" | "host_lock",
+    /// freshConfirmation, label, input, bodyJson: null}`.
+    #[wasm_bindgen(js_name = signRequest)]
+    pub fn sign_request(&self) -> JsResult<JsValue> {
+        to_js(&self.0.sign_request())
+    }
+
+    /// The held statement's fields (`counter` and `time` bigints).
+    pub fn statement(&self) -> JsResult<JsValue> {
+        to_js_big(&self.0.statement())
+    }
+
+    /// The held statement's exact bytes.
+    #[wasm_bindgen(js_name = statementBytes)]
+    pub fn statement_bytes(&self) -> Vec<u8> {
+        self.0.statement_bytes()
+    }
+
+    /// The signature, normalized to low S, once it verifies over the held
+    /// statement under the signer's key.
+    pub fn finish(&self, signature: Vec<u8>) -> JsResult<Vec<u8>> {
+        err(self.0.finish(signature))
+    }
+}
+
+/// A host lock statement signed at once with a key of a software store
+/// (tests and tools: a manager's key is never a software key): the
+/// signature.
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signHostLock)]
+pub fn sign_host_lock(store: &SoftwareKeyStore, request: &HostLockRequest) -> JsResult<Vec<u8>> {
+    err(request.0.sign_through(&*store.0))
+}
+
+/// The index key of a committed directory, as a key to grant
+/// (`credentials::cred_key_to_grant_index`).
+#[wasm_bindgen(js_name = credKeyToGrantIndex)]
+pub fn cred_key_to_grant_index(
+    log: &MembershipLog,
+    floor: JsValue,
+    directory: JsValue,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_key_to_grant_index(
+        log.0.clone(),
+        from_js(floor, "floor")?,
+        from_js(directory, "directory")?,
+    ))
+}
+
+/// The key of `scope` at the kid a committed directory pins, as a key to
+/// grant (`credentials::cred_key_to_grant_scope`).
+#[wasm_bindgen(js_name = credKeyToGrantScope)]
+pub fn cred_key_to_grant_scope(
+    log: &MembershipLog,
+    floor: JsValue,
+    directory: JsValue,
+    index: JsValue,
+    scope: JsValue,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_key_to_grant_scope(
+        log.0.clone(),
+        from_js(floor, "floor")?,
+        from_js(directory, "directory")?,
+        from_js(index, "index")?,
+        from_js(scope, "scope")?,
+    ))
+}
+
+/// Seals a key to one host and gives its grant's statement to sign:
+/// `{sealed: {encappedKey, ciphertext, sealedHash}, statement}`
+/// (`credentials::cred_grant_request`).
+#[wasm_bindgen(js_name = credGrantRequest)]
+pub fn cred_grant_request(
+    log: &MembershipLog,
+    signer: String,
+    grant: JsValue,
+    key: JsValue,
+    device: JsValue,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_grant_request(
+        log.0.clone(),
+        signer,
+        from_js(grant, "grant")?,
+        from_js(key, "key")?,
+        from_js(device, "device")?,
+    ))
+}
+
+/// `credGrantRequest` with a given ephemeral (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = credGrantRequestWithIkm)]
+pub fn cred_grant_request_with_ikm(
+    log: &MembershipLog,
+    signer: String,
+    grant: JsValue,
+    key: JsValue,
+    device: JsValue,
+    ikm_e: Vec<u8>,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_grant_request_with_ikm(
+        log.0.clone(),
+        signer,
+        from_js(grant, "grant")?,
+        from_js(key, "key")?,
+        from_js(device, "device")?,
+        ikm_e,
+    ))
+}
+
+/// The grants a device list calls for: `[{hostId, scopes}]`; `view` is
+/// `{hosts, projects: [{projectId, hosts, repos}]}`
+/// (`credentials::cred_keys_called_for`).
+#[wasm_bindgen(js_name = credKeysCalledFor)]
+pub fn cred_keys_called_for(view: JsValue, scopes: JsValue) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_keys_called_for(
+        from_js(view, "view")?,
+        from_js(scopes, "scopes")?,
+    ))
+}
+
+/// What a change of the device list calls for: `{indexKey, newKeys,
+/// deleted}` (`credentials::cred_change_calls_for`).
+#[wasm_bindgen(js_name = credChangeCallsFor)]
+pub fn cred_change_calls_for(
+    before: JsValue,
+    after: JsValue,
+    scopes: JsValue,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_change_calls_for(
+        from_js(before, "before")?,
+        from_js(after, "after")?,
+        from_js(scopes, "scopes")?,
+    ))
+}
+
 // --------------------------------------------------------- host work
 
 /// A task's one `result_id` (host-work-v1 §11.5): the shared core's
@@ -1511,9 +2057,7 @@ pub fn session_descriptor_read(descriptor_json: String) -> JsResult<JsValue> {
 }
 
 /// Whether the shared core's strict reader takes a whole host-work request
-/// (what `sendJson` seals): the owner's `work_query`, `reply_query`,
-/// `work_interrupt` and `work_resolve` may name a host sender's selector
-/// task (its UUID v5, host-work-v1 §11.2, §11.5).
+/// (what `sendJson` seals).
 #[wasm_bindgen(js_name = hostWorkRequestValid)]
 pub fn host_work_request_valid(message_json: String) -> bool {
     crate::host_work::host_work_request_valid(message_json)
@@ -1522,7 +2066,10 @@ pub fn host_work_request_valid(message_json: String) -> bool {
 /// What a client does after the host refused its hello with `errorJson`
 /// (a refused connection's `errorJson`): its `next`, `{type, …}`; a `busy`
 /// naming a recovery is `{type: "host_waits_for_recovery", entryHash,
-/// effectiveAt}`, a host waiting for the account's recovery (#234 item 2).
+/// effectiveAt}`, a host waiting for the account's recovery (#234 item 2);
+/// a `busy` carrying `unknown_action` is `{type: "host_needs_update", seq,
+/// action}`, a host whose list is held at an entry its Atem doesn't know
+/// (designs/projects.md §8).
 /// Throws `malformed` for what the connection would not read as a session
 /// `error`.
 #[wasm_bindgen(js_name = refusedNextStep)]
@@ -1539,16 +2086,8 @@ pub fn host_work_result_answers(request_json: String, result_json: String) -> bo
     crate::host_work::host_work_result_answers(request_json, result_json)
 }
 
-/// Whether a host listing `features` may be asked for `host_routes`'
-/// workspace form (`include_workspace: true`): both `host.routes` and
-/// `host.workspaces` listed. `sendJson` refuses that request otherwise.
-#[wasm_bindgen(js_name = hostWorkWorkspaceRoutesAllowed)]
-pub fn host_work_workspace_routes_allowed(features: Vec<String>) -> bool {
-    crate::host_work::host_work_workspace_routes_allowed(features)
-}
-
 /// Whether a host listing `features` may be sent `work_interrupt` with
-/// `rollback`: both `host.delegated` and `host.interrupt_rollback` listed
+/// `rollback`: both `host.work` and `host.interrupt_rollback` listed
 /// (owner decision 2026-12-15, for Astation's agreement). `sendJson`
 /// refuses that request otherwise.
 #[wasm_bindgen(js_name = hostWorkInterruptRollbackAllowed)]
@@ -1573,10 +2112,180 @@ pub fn host_work_rollback_refused(detail: String) -> bool {
 }
 
 /// The contract texts of a `work_interrupt` refused for its `rollback`
-/// part: `{prefix, rollbackOfARollback, alreadyRolledBack, hostingPaused}`.
+/// part: `{prefix, rollbackOfARollback, alreadyRolledBack}`.
 #[wasm_bindgen(js_name = hostWorkRollbackRefusalTexts)]
 pub fn host_work_rollback_refusal_texts() -> JsResult<JsValue> {
     to_js(&crate::host_work::host_work_rollback_refusal_texts())
+}
+
+// --------------------------------------------- items (v0.20.0; no host yet)
+
+/// A safe integer that isn't a time.
+fn count(v: f64, what: &str) -> JsResult<u64> {
+    ms(v).map_err(|_| bad(&format!("{what} is a non-negative safe integer")))
+}
+
+/// The status with this wire name, itself; `null` for any other text.
+#[wasm_bindgen(js_name = itemStatusRead)]
+pub fn item_status_read(name: String) -> JsResult<JsValue> {
+    to_js(&crate::items::item_status_read(name))
+}
+
+/// What holds of a status: `{name, inReceipt, message, task}`.
+#[wasm_bindgen(js_name = itemStatusInfo)]
+pub fn item_status_info(status: &str) -> JsResult<JsValue> {
+    to_js(&crate::items::item_status_info(io_name(status, "status")?))
+}
+
+/// Whether an item of `kind` (`message`, `task`) with `status` is
+/// finished: Completed or Cancelled, or, for a message, Consumed.
+#[wasm_bindgen(js_name = itemFinished)]
+pub fn item_finished(kind: &str, status: &str) -> JsResult<bool> {
+    Ok(crate::items::item_finished(
+        io_name(kind, "kind")?,
+        io_name(status, "status")?,
+    ))
+}
+
+/// The reason `text` beside `status`: `{text, kind, host?, k?, n?,
+/// sessions, turnOver?}`, `kind` `unknown` for a text the table doesn't
+/// hold there; `null` for a text that is no reason at all.
+#[wasm_bindgen(js_name = itemReasonRead)]
+pub fn item_reason_read(status: &str, text: String) -> JsResult<JsValue> {
+    to_js(&crate::items::item_reason_read(
+        io_name(status, "status")?,
+        text,
+    ))
+}
+
+/// An `item` object read strictly: `{id, kind, status, reason?, n, at,
+/// content?}`.
+#[wasm_bindgen(js_name = itemRead)]
+pub fn item_read(item_json: String) -> JsResult<JsValue> {
+    ok(crate::items::item_read(item_json))
+}
+
+/// Which of two statuses of one item on one host to keep: the one with
+/// the higher `n`.
+#[wasm_bindgen(js_name = itemReplaces)]
+pub fn item_replaces(n: f64, held_n: f64) -> JsResult<bool> {
+    Ok(crate::items::item_replaces(
+        count(n, "n")?,
+        count(held_n, "heldN")?,
+    ))
+}
+
+/// Checks a whole `work_resume`, `work_done`, `message_publish`,
+/// `work_cancel`, `work_query`, `message_query`, `work_interrupt` or
+/// `activity_list` request by the shared core's reader: throws `malformed`,
+/// its `detail` why, for one the reader refuses.
+#[wasm_bindgen(js_name = itemRequestCheck)]
+pub fn item_request_check(message_json: String) -> JsResult<()> {
+    err(crate::items::item_request_check(message_json))
+}
+
+/// Whether a host listing `features` is sent that request, one of the
+/// eight: false when the reader refuses it, else whether its feature is
+/// listed: `host.work` for `work_resume`, `work_done`, `work_cancel`,
+/// `work_query` and `work_interrupt`, `host.messages` for `message_publish`
+/// and `message_query`, `host.activity` for `activity_list`; a `work_interrupt` with `rollback`
+/// needs `host.interrupt_rollback` too.
+#[wasm_bindgen(js_name = itemRequestAvailable)]
+pub fn item_request_available(message_json: String, features: Vec<String>) -> bool {
+    crate::items::item_request_available(message_json, features)
+}
+
+/// The answer to one of the eight requests, from a `Family` event's
+/// message: `{id, re, result}`, `result` `{type: "item", item}` (every
+/// request but `activity_list`: the status of the item it named, a
+/// `message_query`'s with the message's content when the host sends it) or
+/// `{type: "activity", page: {entries, next, more}}` (`activity_list`).
+#[wasm_bindgen(js_name = itemResultRead)]
+pub fn item_result_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::items::item_result_read(message_json))
+}
+
+/// Whether a `host_work_result` message reads and answers one of the eight
+/// requests (both whole messages): the connection's reader and request
+/// correlation, not its channel binding.
+#[wasm_bindgen(js_name = itemResultAnswers)]
+pub fn item_result_answers(request_json: String, result_json: String) -> bool {
+    crate::items::item_result_answers(request_json, result_json)
+}
+
+/// One activity entry read strictly: `{seq, id, kind, projectId?, from,
+/// to, status, reason?, n, createdAt, changedAt}`, `to` `{type: "host",
+/// hostId, sessions}` or `{type: "astation"}`.
+#[wasm_bindgen(js_name = activityEntryRead)]
+pub fn activity_entry_read(entry_json: String) -> JsResult<JsValue> {
+    ok(crate::items::activity_entry_read(entry_json))
+}
+
+/// An `activity_changed` from a `Family` event's message: `{id, entry}`.
+#[wasm_bindgen(js_name = activityChangedRead)]
+pub fn activity_changed_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::items::activity_changed_read(message_json))
+}
+
+/// An address read by the splitting rule: `{type: "astation"}` or `{type:
+/// "project", project, host?, repo?, session?}`.
+#[wasm_bindgen(js_name = itemAddressParse)]
+pub fn item_address_parse(text: String) -> JsResult<JsValue> {
+    ok(crate::items::item_address_parse(text))
+}
+
+/// A project address's text from its parts (`undefined` for an absent
+/// part).
+#[wasm_bindgen(js_name = itemAddressFormat)]
+pub fn item_address_format(
+    project: String,
+    host: Option<String>,
+    repo: Option<String>,
+    session: Option<String>,
+) -> JsResult<String> {
+    err(crate::items::item_address_format(
+        project, host, repo, session,
+    ))
+}
+
+/// A channel request's `target` naming one session (canonical JSON).
+#[wasm_bindgen(js_name = itemTargetSession)]
+pub fn item_target_session(
+    account_id: String,
+    atem_device_id: String,
+    host_trust_gen: f64,
+    session_id: String,
+    process_gen: String,
+) -> JsResult<String> {
+    err(crate::items::item_target_session(
+        account_id,
+        atem_device_id,
+        count(host_trust_gen, "hostTrustGen")?,
+        session_id,
+        process_gen,
+    ))
+}
+
+/// A channel request's `target` naming a project on the host, with an
+/// address's repo and session parts (`undefined` for an absent one;
+/// canonical JSON).
+#[wasm_bindgen(js_name = itemTargetProject)]
+pub fn item_target_project(
+    account_id: String,
+    atem_device_id: String,
+    host_trust_gen: f64,
+    project_id: String,
+    repo: Option<String>,
+    session: Option<String>,
+) -> JsResult<String> {
+    err(crate::items::item_target_project(
+        account_id,
+        atem_device_id,
+        count(host_trust_gen, "hostTrustGen")?,
+        project_id,
+        repo,
+        session,
+    ))
 }
 
 // ------------------------------------------------------------ identity
@@ -1615,8 +2324,7 @@ pub fn framing_folds_to_marker(line: String) -> bool {
 /// A task's rendered size, as a JS number (`markJson` a host-work
 /// `MarkTask` or `undefined`, `contextJson` a JSON array of host-work
 /// `ContextSnapshot`s). A size-only preflight: compare it with 32,768, or
-/// with 28,672 when the task has attachments, which a message with a mark
-/// always has (its screenshot). The host stays authoritative.
+/// with 28,672 when the task has attachments or a mark. The host stays authoritative.
 #[wasm_bindgen(js_name = framingCheckedLen)]
 pub fn framing_checked_len(
     text: String,
@@ -1766,15 +2474,13 @@ impl MembershipLog {
         to_js(&self.0.capacity())
     }
     /// `null` to go ahead, else `{type: "log_full" | "members_full" |
-    /// "hosts_full" | "service_change_too_soon" | "already_revoked" |
-    /// "not_revoked" | "enc_key_reused" | "k_backup_drops_kid" |
+    /// "hosts_full" | "service_change_too_soon" | "projects_full" |
+    /// "enc_key_reused" | "k_backup_drops_kid" |
     /// "k_backup_older_kid_first" | "k_backup_out_of_order", lastSignedAt?,
     /// retryAt?, kid?}`
     /// (advisory, for signers: `service_change_too_soon` carries
-    /// `lastSignedAt` and `retryAt`; `already_revoked` is a
-    /// `host_sender_revoke` of a host already revoked, `not_revoked` a
-    /// `host_sender_readmit` of one that isn't revoked, a host never added
-    /// included; `enc_key_reused` a `host_enc_key` of a key already set for
+    /// `lastSignedAt` and `retryAt`; `projects_full` is a `project_set` of
+    /// a new project beside 64 live ones; `enc_key_reused` a `host_enc_key` of a key already set for
     /// that host since its newest `add_host`; `k_backup_drops_kid` a
     /// `k_backup` leaving out `kid`, which the newest committed `k_backup`
     /// lists, `k_backup_older_kid_first` one whose current kid `kid` is an
@@ -1826,12 +2532,13 @@ impl MembershipLog {
     pub fn service_key_fingerprint(&self, device_id: String) -> Option<String> {
         self.0.service_key_fingerprint(device_id)
     }
-    /// `{type: "authorized", generation}` or `{type: "revoked", seq}` (a
-    /// host's sending authorization, delegated host-work II.3.1), or `null`
-    /// for a host no `add_host` named.
-    #[wasm_bindgen(js_name = hostSenderState)]
-    pub fn host_sender_state(&self, host_id: String) -> JsResult<JsValue> {
-        to_js(&self.0.host_sender_state(host_id))
+    /// The entry this list is held at (designs/projects.md §8): `{seq,
+    /// action}`, the entry right after the head whose action this verifier
+    /// doesn't know, as the last `verify` or `extend` found it; `null`
+    /// when neither found one, and once the head moved.
+    #[wasm_bindgen(js_name = unknownAction)]
+    pub fn unknown_action(&self) -> JsResult<JsValue> {
+        to_js(&self.0.unknown_action())
     }
     /// The `seq` of the host's first `add_host` after its last
     /// `remove_host`, or `null`.
@@ -1839,21 +2546,48 @@ impl MembershipLog {
     pub fn host_membership_epoch(&self, host_id: String) -> JsResult<JsValue> {
         to_js(&self.0.host_membership_epoch(host_id))
     }
-    /// The projects in effect: `[{name, hosts, members, ops}]` (`hosts` as
-    /// signed, `members` those whose membership is in effect).
+    /// The live projects, by id: `[{id, name, address, hosts, messaging,
+    /// reposHash}]` (`hosts` the hosts in it now; `reposHash` `null` for
+    /// a project with no repos).
     pub fn projects(&self) -> JsResult<JsValue> {
         to_js(&self.0.projects())
     }
-    /// The names of the projects the host's membership of is in effect.
-    #[wasm_bindgen(js_name = hostProjects)]
-    pub fn host_projects(&self, host_id: String) -> Vec<String> {
-        self.0.host_projects(host_id)
+    /// The live project `projectId`, or `null`.
+    pub fn project(&self, project_id: String) -> JsResult<JsValue> {
+        to_js(&self.0.project(project_id))
     }
-    /// The ops the two hosts may send each other (the union over the
-    /// projects both are members of; empty for one host with itself).
-    #[wasm_bindgen(js_name = projectOpsBetween)]
-    pub fn project_ops_between(&self, a: String, b: String) -> Vec<String> {
-        self.0.project_ops_between(a, b)
+    /// The live project with `address` (ignoring ASCII case), or `null`.
+    #[wasm_bindgen(js_name = projectByAddress)]
+    pub fn project_by_address(&self, address: String) -> JsResult<JsValue> {
+        to_js(&self.0.project_by_address(address))
+    }
+    /// Whether a `project_remove` ended `projectId`.
+    #[wasm_bindgen(js_name = projectRemoved)]
+    pub fn project_removed(&self, project_id: String) -> bool {
+        self.0.project_removed(project_id)
+    }
+    /// The live projects the host is in, by id.
+    #[wasm_bindgen(js_name = hostProjects)]
+    pub fn host_projects(&self, host_id: String) -> JsResult<JsValue> {
+        to_js(&self.0.host_projects(host_id))
+    }
+    /// The projects under which the two hosts may message each other
+    /// (live, `messaging` true, holding both; empty for one host with
+    /// itself), by id.
+    #[wasm_bindgen(js_name = messagingProjects)]
+    pub fn messaging_projects(&self, a: String, b: String) -> JsResult<JsValue> {
+        to_js(&self.0.messaging_projects(a, b))
+    }
+    /// Whether the two hosts may message each other.
+    #[wasm_bindgen(js_name = mayMessage)]
+    pub fn may_message(&self, a: String, b: String) -> bool {
+        self.0.may_message(a, b)
+    }
+    /// An address for a project named `name` that no live project of this
+    /// list has.
+    #[wasm_bindgen(js_name = projectAddress)]
+    pub fn project_address(&self, name: String) -> String {
+        self.0.project_address(name)
     }
     /// `{current, previous}` of a host's encryption keys, each `{encKid,
     /// key, seq, hostTrustGen}` (`previous` adds `retired` and
@@ -1950,53 +2684,99 @@ pub fn service_set_roles_action(
     ))
 }
 
-/// The action JSON of a `project_set` (ops: `launch`, `message`, `notify`,
-/// `prompt`; any order).
+/// The action JSON of a `project_set`: `project` is the project's whole
+/// state `{id, name, address, hosts, messaging, reposHash?}` (`hosts` in
+/// any order; `reposHash` absent, `undefined` or `null` for no repos).
 #[wasm_bindgen(js_name = projectSetAction)]
-pub fn project_set_action(
-    name: String,
-    hosts: Vec<String>,
-    ops: Vec<String>,
-    signed_at: f64,
-) -> JsResult<String> {
+pub fn project_set_action(project: JsValue, signed_at: f64) -> JsResult<String> {
     err(crate::host_actions::project_set_action(
-        name,
-        hosts,
-        ops,
+        js_project(project)?,
         ms(signed_at)?,
+    ))
+}
+
+/// A project as `projectSetAction` takes one and `MembershipLog.projects`
+/// gives one.
+fn js_project(project: JsValue) -> JsResult<crate::types::ProjectInfo> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct P {
+        id: String,
+        name: String,
+        address: String,
+        hosts: Vec<String>,
+        messaging: bool,
+        #[serde(default)]
+        repos_hash: Option<String>,
+    }
+    only_fields(
+        &project,
+        &["id", "name", "address", "hosts", "messaging", "reposHash"],
+        "a project",
+    )?;
+    let p: P = serde_wasm_bindgen::from_value(project)
+        .map_err(|_| bad("project {id, name, address, hosts, messaging, reposHash?}"))?;
+    Ok(crate::types::ProjectInfo {
+        id: p.id,
+        name: p.name,
+        address: p.address,
+        hosts: p.hosts,
+        messaging: p.messaging,
+        repos_hash: p.repos_hash,
+    })
+}
+
+/// The projects that match a session on `hostId` whose workspace has
+/// `repoKey` (`undefined`: none): `projects` as `MembershipLog.projects`
+/// gives them, `documents` the accepted repos documents' bytes
+/// (`Uint8Array[]`).
+#[wasm_bindgen(js_name = matchingProjects)]
+pub fn matching_projects(
+    projects: Vec<JsValue>,
+    documents: Vec<js_sys::Uint8Array>,
+    host_id: String,
+    repo_key: Option<String>,
+) -> JsResult<JsValue> {
+    ok(crate::session_project::matching_projects(
+        projects
+            .into_iter()
+            .map(js_project)
+            .collect::<JsResult<_>>()?,
+        documents.iter().map(js_sys::Uint8Array::to_vec).collect(),
+        host_id,
+        repo_key,
+    ))
+}
+
+/// The session's project among its `matches` (`matchingProjects`), its
+/// launch having `named` a project's id or none; `undefined` or `null`:
+/// none.
+#[wasm_bindgen(js_name = sessionProject)]
+pub fn session_project(matches: Vec<JsValue>, named: Option<String>) -> JsResult<JsValue> {
+    ok(crate::session_project::session_project(
+        matches
+            .into_iter()
+            .map(js_project)
+            .collect::<JsResult<_>>()?,
+        named,
     ))
 }
 
 /// The action JSON of a `project_remove`.
 #[wasm_bindgen(js_name = projectRemoveAction)]
-pub fn project_remove_action(name: String, signed_at: f64) -> JsResult<String> {
+pub fn project_remove_action(project_id: String, signed_at: f64) -> JsResult<String> {
     err(crate::host_actions::project_remove_action(
-        name,
+        project_id,
         ms(signed_at)?,
     ))
 }
 
-/// The action JSON of a `host_sender_revoke`.
-#[wasm_bindgen(js_name = hostSenderRevokeAction)]
-pub fn host_sender_revoke_action(
-    host_id: String,
-    interrupt_running: bool,
-    signed_at: f64,
-) -> JsResult<String> {
-    err(crate::host_actions::host_sender_revoke_action(
-        host_id,
-        interrupt_running,
-        ms(signed_at)?,
-    ))
-}
-
-/// The action JSON of a `host_sender_readmit`.
-#[wasm_bindgen(js_name = hostSenderReadmitAction)]
-pub fn host_sender_readmit_action(host_id: String, signed_at: f64) -> JsResult<String> {
-    err(crate::host_actions::host_sender_readmit_action(
-        host_id,
-        ms(signed_at)?,
-    ))
+/// The address an app gives a project named `name` (`taken`: the
+/// addresses of the list's live projects; `MembershipLog.projectAddress`
+/// passes them itself).
+#[wasm_bindgen(js_name = projectAddressFromName)]
+pub fn project_address_from_name(name: String, taken: Vec<String>) -> String {
+    crate::host_actions::project_address_from_name(name, taken)
 }
 
 /// The action JSON of a `host_enc_key` (`encAlg` `x25519`; `encSigB64u` the
@@ -2065,36 +2845,36 @@ pub fn service_key_fingerprint(auth_alg: &str, auth_raw: Vec<u8>) -> JsResult<St
     )?))
 }
 
-#[wasm_bindgen(js_name = projectKeyOfRemote)]
-pub fn project_key_of_remote(url: String) -> Option<String> {
-    crate::service::project_key_of_remote(url)
+#[wasm_bindgen(js_name = repoKeyOfRemote)]
+pub fn repo_key_of_remote(url: String) -> Option<String> {
+    crate::service::repo_key_of_remote(url)
 }
 
-#[wasm_bindgen(js_name = localProjectKey)]
-pub fn local_project_key(folder_name: String) -> String {
-    crate::service::local_project_key(folder_name)
+#[wasm_bindgen(js_name = localFolderKey)]
+pub fn local_folder_key(folder_name: String) -> String {
+    crate::service::local_folder_key(folder_name)
 }
 
 /// The bytes to HMAC (WebCrypto: `crypto.subtle.sign("HMAC", key, …)`).
-#[wasm_bindgen(js_name = projectHashInput)]
-pub fn project_hash_input(project_key: String) -> Vec<u8> {
-    crate::service::project_hash_input(project_key)
+#[wasm_bindgen(js_name = repoKeyHashInput)]
+pub fn repo_key_hash_input(repo_key: String) -> Vec<u8> {
+    crate::service::repo_key_hash_input(repo_key)
 }
 
-#[wasm_bindgen(js_name = projectHashFromMac)]
-pub fn project_hash_from_mac(kid: String, mac: Vec<u8>) -> JsResult<String> {
-    err(crate::service::project_hash_from_mac(kid, mac))
+#[wasm_bindgen(js_name = repoKeyHashFromMac)]
+pub fn repo_key_hash_from_mac(kid: String, mac: Vec<u8>) -> JsResult<String> {
+    err(crate::service::repo_key_hash_from_mac(kid, mac))
 }
 
-#[wasm_bindgen(js_name = isProjectHash)]
-pub fn is_project_hash(text: String) -> bool {
-    crate::service::is_project_hash(text)
+#[wasm_bindgen(js_name = isRepoKeyHash)]
+pub fn is_repo_key_hash(text: String) -> bool {
+    crate::service::is_repo_key_hash(text)
 }
 
 /// The software form over `{kid, k}` (bots and tests: `K` in JS memory).
 #[cfg(feature = "software-keys")]
-#[wasm_bindgen(js_name = projectHash)]
-pub fn project_hash(account_key: JsValue, project_key: String) -> JsResult<String> {
+#[wasm_bindgen(js_name = repoKeyHash)]
+pub fn repo_key_hash(account_key: JsValue, repo_key: String) -> JsResult<String> {
     #[derive(Deserialize)]
     struct K {
         kid: String,
@@ -2102,9 +2882,9 @@ pub fn project_hash(account_key: JsValue, project_key: String) -> JsResult<Strin
         k: Vec<u8>,
     }
     let k: K = serde_wasm_bindgen::from_value(account_key).map_err(|_| bad("key {kid, k}"))?;
-    err(crate::service::project_hash(
+    err(crate::service::repo_key_hash(
         crate::types::AccountKey { kid: k.kid, k: k.k },
-        project_key,
+        repo_key,
     ))
 }
 
@@ -2117,23 +2897,17 @@ pub fn project_hash(account_key: JsValue, project_key: String) -> JsResult<Strin
 struct JsControlBody {
     account_id: String,
     genesis_hash: String,
-    #[serde(default)]
-    origin: Option<String>,
-    #[serde(default)]
-    feed_id: Option<String>,
+    origin: String,
+    feed_id: String,
     principal: String,
-    #[serde(default)]
-    principal_key: Option<String>,
+    principal_key: String,
     signer: String,
     action: String,
     #[serde(default)]
     interrupt_running: Option<bool>,
-    #[serde(default)]
-    revoke_seq: Option<f64>,
     record_id: String,
     issued_at: f64,
-    #[serde(default)]
-    integration_id: Option<String>,
+    integration_id: String,
     by: String,
 }
 
@@ -2167,7 +2941,6 @@ fn control_body(v: JsValue) -> JsResult<ControlRecordBody> {
             "signer",
             "action",
             "interruptRunning",
-            "revokeSeq",
             "recordId",
             "issuedAt",
             "integrationId",
@@ -2177,7 +2950,7 @@ fn control_body(v: JsValue) -> JsResult<ControlRecordBody> {
     )?;
     let b: JsControlBody = serde_wasm_bindgen::from_value(v).map_err(|e| {
         bad(&format!(
-            "a control record body {{accountId, genesisHash, origin?, feedId?, principal, principalKey?, signer, action, interruptRunning?, revokeSeq?, recordId, issuedAt, integrationId?, by}}: {e}"
+            "a control record body {{accountId, genesisHash, origin, feedId, principal, principalKey, signer, action, interruptRunning?, recordId, issuedAt, integrationId, by}}: {e}"
         ))
     })?;
     Ok(ControlRecordBody {
@@ -2190,7 +2963,6 @@ fn control_body(v: JsValue) -> JsResult<ControlRecordBody> {
         signer: b.signer,
         action: b.action,
         interrupt_running: b.interrupt_running,
-        revoke_seq: b.revoke_seq.map(ms).transpose()?,
         record_id: b.record_id,
         issued_at: ms(b.issued_at)?,
         integration_id: b.integration_id,
@@ -2225,9 +2997,9 @@ pub fn verify_control_record(log: &MembershipLog, record_json: String) -> JsResu
 
 /// A current manager's re-signed copy judged against a removed or demoted
 /// manager's stop (`control::check_resigned_copy`): `{originalRecordId,
-/// copyRecordId, signer, principal, action, feed?}` (`feed` `original` or
-/// `candidate`, absent for a host principal's record), or throws `kind:
-/// "invalid"` with the copy check's `code` and `detail`.
+/// copyRecordId, signer, principal, action, feed}` (`feed` `original` or
+/// `candidate`), or throws `kind: "invalid"` with the copy check's `code`
+/// and `detail`.
 #[wasm_bindgen(js_name = checkResignedCopy)]
 pub fn check_resigned_copy(
     log: &MembershipLog,
@@ -2333,7 +3105,7 @@ impl ControlStateHandle {
         to_js(&self.0.standing(principal))
     }
     /// Applies a record to this state (`pos`: `{origin, feedId, feedSeq}`,
-    /// or `null`/`undefined` over a channel) and returns a
+    /// or `null`/`undefined` for no position) and returns a
     /// `ControlTransition`: `applied` (`{result, effects: [{effect,
     /// result}], actions: [{type, principal, …}], evidence, why}`) and `next`,
     /// the state after it, and `touched`, the principals whose part it
@@ -2345,7 +3117,6 @@ impl ControlStateHandle {
         record_json: String,
         log: &MembershipLog,
         pos: JsValue,
-        host_applied_seq: f64,
     ) -> JsResult<ControlTransition> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2366,9 +3137,7 @@ impl ControlStateHandle {
                 feed_seq: ms(p.feed_seq)?,
             })
         };
-        let transition = err(self
-            .0
-            .apply(record_json, log.0.clone(), pos, ms(host_applied_seq)?))?;
+        let transition = err(self.0.apply(record_json, log.0.clone(), pos))?;
         Ok(ControlTransition {
             applied: to_js(&transition.applied)?,
             next: transition.next,
@@ -2636,9 +3405,8 @@ pub fn relay_heads(feeds: JsValue, membership: JsValue) -> JsResult<String> {
 }
 
 /// `control_ack` (`relay_control_ack`): `{accountId, genesisHash, hostId,
-/// hostTrustGen, origin, feedId, cursor, results}`, each result `{type:
-/// "record", recordId, effects}` or `{type: "entry", seq, entryHash,
-/// appliedSeq, effects}`.
+/// hostTrustGen, origin, feedId, cursor, results}`, each result
+/// `{recordId, effects}`.
 #[wasm_bindgen(js_name = relayControlAck)]
 pub fn relay_control_ack(ack: JsValue) -> JsResult<String> {
     #[derive(Deserialize)]
@@ -2657,16 +3425,7 @@ pub fn relay_control_ack(ack: JsValue) -> JsResult<String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct R {
-        #[serde(rename = "type")]
-        kind: String,
-        #[serde(default)]
-        record_id: Option<String>,
-        #[serde(default)]
-        seq: Option<f64>,
-        #[serde(default)]
-        entry_hash: Option<String>,
-        #[serde(default)]
-        applied_seq: Option<f64>,
+        record_id: String,
         #[serde(with = "serde_wasm_bindgen::preserve")]
         effects: JsValue,
     }
@@ -2683,32 +3442,15 @@ pub fn relay_control_ack(ack: JsValue) -> JsResult<String> {
     only_fields(&ack, &fields, "control_ack")?;
     let a: A =
         serde_wasm_bindgen::from_value(ack).map_err(|e| bad(&format!("control_ack: {e}")))?;
-    let results = items::<R>(
-        &a.results,
-        &["type", "recordId", "seq", "entryHash", "appliedSeq", "effects"],
-        "results",
-    )?
-    .into_iter()
-    .map(|r| {
-        let effects = effect_results(&r.effects)?;
-        match (r.kind.as_str(), r.record_id, r.seq, r.entry_hash, r.applied_seq) {
-            ("record", Some(record_id), None, None, None) => {
-                Ok(crate::types::RelayAckResult::Record { record_id, effects })
-            }
-            ("entry", None, Some(seq), Some(entry_hash), Some(applied_seq)) => {
-                Ok(crate::types::RelayAckResult::Entry {
-                    seq: ms(seq)?,
-                    entry_hash,
-                    applied_seq: ms(applied_seq)?,
-                    effects,
-                })
-            }
-            _ => Err(bad(
-                "a result is {type: \"record\", recordId, effects} or {type: \"entry\", seq, entryHash, appliedSeq, effects}",
-            )),
-        }
-    })
-    .collect::<JsResult<Vec<_>>>()?;
+    let results = items::<R>(&a.results, &["recordId", "effects"], "results")?
+        .into_iter()
+        .map(|r| {
+            Ok(crate::types::RelayAckResult {
+                record_id: r.record_id,
+                effects: effect_results(&r.effects)?,
+            })
+        })
+        .collect::<JsResult<Vec<_>>>()?;
     err(crate::station::relay_control_ack(
         crate::types::ControlAckInfo {
             account_id: a.account_id,
@@ -2744,6 +3486,27 @@ pub fn relay_control_sync_refused(code: String) -> JsResult<String> {
 pub fn relay_membership_fetch_refused(code: String) -> JsResult<String> {
     err(crate::station::relay_membership_fetch_refused(
         refusal_code(&code)?,
+    ))
+}
+
+/// A route proof checked as a removed host's (`verify_removed_host_route`;
+/// `designs/projects.md` §10): `{hostId, hostTrustGen, removedAtSeq}`, or
+/// an `invalid` error with the route proof's code. `nonce` is the
+/// challenge's 32 bytes.
+#[wasm_bindgen(js_name = verifyRemovedHostRoute)]
+pub fn verify_removed_host_route(
+    log: &MembershipLog,
+    proof_json: String,
+    nonce: Vec<u8>,
+    room: String,
+    atem_id: String,
+) -> JsResult<JsValue> {
+    ok(crate::station::verify_removed_host_route(
+        log.0.clone(),
+        proof_json,
+        nonce,
+        room,
+        atem_id,
     ))
 }
 
@@ -2906,8 +3669,8 @@ fn native_mail(v: JsValue) -> JsResult<crate::native_mail::NativeMailData> {
     })
 }
 
-/// `{type: "cancel", taskId}`, `{type: "interrupt", taskId,
-/// rollbackTaskId?}` or `{type: "complete", taskId, resultJson}`.
+/// `{type: "cancel", taskId}` or `{type: "interrupt", taskId,
+/// rollbackTaskId?}`.
 #[cfg(feature = "software-keys")]
 fn native_stop(v: JsValue) -> JsResult<crate::native_mail::NativeStopData> {
     use crate::native_mail::NativeStopData;
@@ -2926,14 +3689,9 @@ fn native_stop(v: JsValue) -> JsResult<crate::native_mail::NativeStopData> {
             task_id: String,
             rollback_task_id: Option<String>,
         },
-        Complete {
-            task_id: String,
-            result_json: String,
-        },
     }
-    let s: S = serde_wasm_bindgen::from_value(v).map_err(|_| {
-        bad("stop {type: cancel | interrupt | complete, taskId, rollbackTaskId?, resultJson}")
-    })?;
+    let s: S = serde_wasm_bindgen::from_value(v)
+        .map_err(|_| bad("stop {type: cancel | interrupt, taskId, rollbackTaskId?}"))?;
     Ok(match s {
         S::Cancel { task_id } => NativeStopData::Cancel { task_id },
         S::Interrupt {
@@ -2942,13 +3700,6 @@ fn native_stop(v: JsValue) -> JsResult<crate::native_mail::NativeStopData> {
         } => NativeStopData::Interrupt {
             task_id,
             rollback_task_id,
-        },
-        S::Complete {
-            task_id,
-            result_json,
-        } => NativeStopData::Complete {
-            task_id,
-            result_json,
         },
     })
 }
@@ -2963,8 +3714,6 @@ pub fn native_mail_seal_task(
     auth_key_id: String,
     log: &MembershipLog,
     mail: JsValue,
-    route_id: String,
-    route_revision: f64,
     task_json: String,
 ) -> JsResult<JsValue> {
     ok(crate::native_mail::seal_task_with(
@@ -2972,8 +3721,6 @@ pub fn native_mail_seal_task(
         &auth_key_id,
         &log.0,
         &native_mail(mail)?,
-        &route_id,
-        ms(route_revision)?,
         &task_json,
     ))
 }
@@ -3260,7 +4007,7 @@ impl AckTransition {
 /// closed, Atem's reading for Astation's agreement: leave it out until its
 /// `service_add` is in the list). Returns `{type:
 /// "consistent"}` or `{type: "inconsistent", index, code, principal,
-/// recordId, reason, effect, revokeSeq}` (`null` where none).
+/// recordId, reason, effect}` (`null` where none).
 #[wasm_bindgen(js_name = checkControlSnapshotConsistency)]
 #[allow(clippy::too_many_arguments)]
 pub fn check_control_snapshot_consistency(
@@ -3517,14 +4264,10 @@ pub fn verify_push_hint(
 
 #[wasm_bindgen]
 impl PushHint {
-    /// The approval an approval hint is about (an `outcome_unknown` hint
-    /// names none: `alert()`).
+    /// The approval an approval hint is about (a `task_status` hint names
+    /// none: `task()`).
     pub fn approval(&self) -> JsResult<JsValue> {
         ok(self.0.approval())
-    }
-    /// The alert an `outcome_unknown` hint is about.
-    pub fn alert(&self) -> JsResult<JsValue> {
-        ok(self.0.alert())
     }
     /// The task a `task_status` hint is about (`{accountId, genesisHash,
     /// hostId, hostTrustGen, hintId}`).
@@ -3595,6 +4338,33 @@ impl PushHintBook {
     #[wasm_bindgen(js_name = offerKey)]
     pub fn offer_key(&self, hint: &KeyHint) -> JsResult<JsValue> {
         ok(self.0.offer_key(hint.0.clone()))
+    }
+    /// Offers a verified `astation_message` hint
+    /// (`verifyAstationMessageHint`).
+    #[wasm_bindgen(js_name = offerAstationMessage)]
+    pub fn offer_astation_message(&self, hint: &AstationMessageHint) -> JsResult<JsValue> {
+        ok(self.0.offer_astation_message(hint.0.clone()))
+    }
+    /// Offers a verified `cred_requested` hint (`verifyCredRequestHint`).
+    #[wasm_bindgen(js_name = offerCredRequest)]
+    pub fn offer_cred_request(&self, hint: &CredRequestHint) -> JsResult<JsValue> {
+        ok(self.0.offer_cred_request(hint.0.clone()))
+    }
+    /// Whether the book holds the resolved hint of `request` (`{accountId,
+    /// genesisHash, hostId, hostTrustGen, requestId}`).
+    #[wasm_bindgen(js_name = isCredRequestResolved)]
+    pub fn is_cred_request_resolved(&self, request: JsValue) -> JsResult<bool> {
+        err(self.0.is_cred_request_resolved(io_js(
+            request,
+            &[
+                "accountId",
+                "genesisHash",
+                "hostId",
+                "hostTrustGen",
+                "requestId",
+            ],
+            "request",
+        )?))
     }
     /// Whether the book holds the resolved hint of `need` (`{accountId,
     /// genesisHash, hostId, hostTrustGen, needId}`).
@@ -3967,10 +4737,6 @@ impl ClientConnection {
     pub fn revoke_grant(&self, grant_id: String, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.revoke_grant(grant_id, ms(now_ms)?))
     }
-    #[wasm_bindgen(js_name = hostSendersStatus)]
-    pub fn host_senders_status(&self, now_ms: f64) -> JsResult<JsValue> {
-        ok(self.0.host_senders_status(ms(now_ms)?))
-    }
     #[wasm_bindgen(js_name = sendHostEncKeyNew)]
     pub fn send_host_enc_key_new(&self, request_id: String, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.send_host_enc_key_new(request_id, ms(now_ms)?))
@@ -4038,6 +4804,108 @@ impl ClientConnection {
             .0
             .send_key_put(key_state_opt(state)?, key_grants(grants)?, ms(now_ms)?))
     }
+    /// `cred_requests`: `{id, frame}`; only to a host listing `host.creds`,
+    /// as the three below.
+    #[wasm_bindgen(js_name = sendCredRequests)]
+    pub fn send_cred_requests(&self, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_cred_requests(ms(now_ms)?))
+    }
+    /// `cred_answer`, `answer` `"session"`, `"repo"`, `"project"`,
+    /// `"host"`, `"global"` or `"denied"`: `{id, frame}`.
+    #[wasm_bindgen(js_name = sendCredAnswer)]
+    pub fn send_cred_answer(
+        &self,
+        request_id: String,
+        answer: &str,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_cred_answer(request_id, io_name(answer, "answer")?, ms(now_ms)?))
+    }
+    /// `host_lock` with a lock statement `{statement, signature}`: `{id,
+    /// frame}`.
+    #[wasm_bindgen(js_name = sendHostLock)]
+    pub fn send_host_lock(&self, lock: JsValue, now_ms: f64) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_host_lock(io_js(lock, SIGNED, "lock")?, ms(now_ms)?))
+    }
+    /// `unlock_begin`: `{id, frame}`.
+    #[wasm_bindgen(js_name = sendUnlockBegin)]
+    pub fn send_unlock_begin(&self, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_unlock_begin(ms(now_ms)?))
+    }
+    /// `work_resume` (a task Paused with its turn over goes to its agent
+    /// again): `{id, frame}`; only to a host listing `host.work`.
+    #[wasm_bindgen(js_name = sendWorkResume)]
+    pub fn send_work_resume(
+        &self,
+        task_id: String,
+        request_id: String,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self.0.send_work_resume(task_id, request_id, ms(now_ms)?))
+    }
+    /// `work_done` (a task Paused with its turn over is done as it
+    /// stands): `{id, frame}`; only to a host listing `host.work`.
+    #[wasm_bindgen(js_name = sendWorkDone)]
+    pub fn send_work_done(
+        &self,
+        task_id: String,
+        request_id: String,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self.0.send_work_done(task_id, request_id, ms(now_ms)?))
+    }
+    /// `work_cancel` of the task or the message `itemId`, answered with
+    /// its status: `{id, frame}`; only to a host listing `host.work`.
+    #[wasm_bindgen(js_name = sendWorkCancel)]
+    pub fn send_work_cancel(&self, item_id: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_work_cancel(item_id, ms(now_ms)?))
+    }
+    /// `work_query`, a task's status: `{id, frame}`; only to a host
+    /// listing `host.work`.
+    #[wasm_bindgen(js_name = sendWorkQuery)]
+    pub fn send_work_query(&self, task_id: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_work_query(task_id, ms(now_ms)?))
+    }
+    /// `message_query`, a message's status (with its content for a message
+    /// to `astation`): `{id, frame}`; only to a host listing
+    /// `host.messages`.
+    #[wasm_bindgen(js_name = sendMessageQuery)]
+    pub fn send_message_query(&self, message_id: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_message_query(message_id, ms(now_ms)?))
+    }
+    /// `work_interrupt` of the task `taskId`'s running turn, with a
+    /// rollback task under `rollbackTaskId` (else `undefined`), answered
+    /// with the task's status: `{id, frame}`; only to a host listing
+    /// `host.work`, and with a rollback `host.interrupt_rollback` too.
+    #[wasm_bindgen(js_name = sendWorkInterrupt)]
+    pub fn send_work_interrupt(
+        &self,
+        task_id: String,
+        rollback_task_id: Option<String>,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_work_interrupt(task_id, rollback_task_id, ms(now_ms)?))
+    }
+    /// `activity_list` after the cursor `after` (0 for the start), of one
+    /// project with `projectId` (else `undefined`): `{id, frame}`; only to
+    /// a host listing `host.activity`.
+    #[wasm_bindgen(js_name = sendActivityList)]
+    pub fn send_activity_list(
+        &self,
+        project_id: Option<String>,
+        after: f64,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_activity_list(project_id, count(after, "after")?, ms(now_ms)?))
+    }
 }
 
 // ------------------------------------------------ software keys (bots)
@@ -4091,23 +4959,12 @@ pub fn seal_k_backup(
     recovery_raw: Vec<u8>,
     keys: JsValue,
 ) -> JsResult<String> {
-    #[derive(Deserialize)]
-    struct K {
-        kid: String,
-        #[serde(with = "serde_bytes")]
-        k: Vec<u8>,
-    }
-    let keys: Vec<K> = serde_wasm_bindgen::from_value(keys).map_err(|_| bad("keys [{kid, k}]"))?;
-    let keys = keys
-        .into_iter()
-        .map(|k| crate::types::AccountKey { kid: k.kid, k: k.k })
-        .collect();
     err(crate::kit::seal_k_backup(
         account_id,
         genesis_hash,
         ms(blob_version)?,
         key(recovery_alg, recovery_raw)?,
-        keys,
+        account_keys(keys)?,
     ))
 }
 
@@ -4383,7 +5240,8 @@ fn mail_host(v: JsValue, what: &str) -> JsResult<crate::mailbox::MailHostData> {
 }
 
 /// A body's fields as JS passes them: `{accountId, genesisHash, sender,
-/// recipient, encKid, id, createdAt, expiresAt, signedAtHead: {seq, hash}}`.
+/// recipient, encKid, id, createdAt, expiresAt, signedAtHead: {seq, hash},
+/// item?: {kind, projectId}}` (`item` an envelope's only).
 #[cfg(all(feature = "software-keys", feature = "host"))]
 fn mail_fields(v: JsValue) -> JsResult<crate::host_mail::MailFieldsData> {
     let get =
@@ -4400,6 +5258,7 @@ fn mail_fields(v: JsValue) -> JsResult<crate::host_mail::MailFieldsData> {
             "createdAt",
             "expiresAt",
             "signedAtHead",
+            "item",
         ],
         "mail fields",
     )?;
@@ -4426,6 +5285,8 @@ fn mail_fields(v: JsValue) -> JsResult<crate::host_mail::MailFieldsData> {
         created_at: time("createdAt")?,
         expires_at: time("expiresAt")?,
         signed_at_head: head(head_value)?,
+        item: serde_wasm_bindgen::from_value(get("item"))
+            .map_err(|_| bad("mail fields: item {kind, projectId}"))?,
     })
 }
 
@@ -4469,28 +5330,17 @@ fn mail_recipient(v: JsValue) -> JsResult<crate::host_mail::MailRecipientData> {
     })
 }
 
-/// `{recipient: {hostId, hostTrustGen}, messageId, cancelCompleteIds,
-/// taskIds}`.
+/// `{recipient: {hostId, hostTrustGen}, itemId}`.
 #[cfg(all(feature = "software-keys", feature = "host"))]
 fn mail_outbox(v: JsValue) -> JsResult<crate::host_mail::MailOutboxData> {
     let get =
         |k: &str| js_sys::Reflect::get(&v, &JsValue::from_str(k)).unwrap_or(JsValue::UNDEFINED);
-    mail_keys_only(
-        &v,
-        &["recipient", "messageId", "cancelCompleteIds", "taskIds"],
-        "outbox",
-    )?;
-    let ids = |k: &str| -> JsResult<Vec<String>> {
-        serde_wasm_bindgen::from_value(get(k))
-            .map_err(|_| bad(&format!("outbox: {k} is a list of ids")))
-    };
+    mail_keys_only(&v, &["recipient", "itemId"], "outbox")?;
     Ok(crate::host_mail::MailOutboxData {
         recipient: mail_host(get("recipient"), "outbox recipient")?,
-        message_id: get("messageId")
+        item_id: get("itemId")
             .as_string()
-            .ok_or_else(|| bad("outbox: messageId is a string"))?,
-        cancel_complete_ids: ids("cancelCompleteIds")?,
-        task_ids: ids("taskIds")?,
+            .ok_or_else(|| bad("outbox: itemId is a string"))?,
     })
 }
 
@@ -4765,6 +5615,7 @@ const ROTATION: &[&str] = &[
 ];
 const DENIED: &[&str] = &["code", "reason", "revoked", "held"];
 const GRANT: &[&str] = &["statement", "signature", "encappedKey", "ciphertext"];
+const SIGNED: &[&str] = &["statement", "signature"];
 
 fn rotation(v: JsValue) -> JsResult<crate::custody::CustodyRotation> {
     io_js(v, ROTATION, "rotation")
@@ -5021,6 +5872,20 @@ pub fn custody_read_label() -> String {
     crate::custody::custody_read_label()
 }
 
+/// The label of an app's request to its Station for memory, skill and
+/// vault rows (reserved: the request is Astation's format).
+#[wasm_bindgen(js_name = rowsRequestLabel)]
+pub fn rows_request_label() -> String {
+    crate::custody::rows_request_label()
+}
+
+/// The label of a custodian's report to its Station that a host was
+/// unlocked (reserved: the report is Astation's format).
+#[wasm_bindgen(js_name = hostUnlockedLabel)]
+pub fn host_unlocked_label() -> String {
+    crate::custody::host_unlocked_label()
+}
+
 /// `atem-unlock-request-v1`'s one reader: its fields, `time` a `bigint`.
 #[wasm_bindgen(js_name = unlockRequestParse)]
 pub fn unlock_request_parse(statement: Vec<u8>) -> JsResult<JsValue> {
@@ -5072,6 +5937,7 @@ impl CheckedUnlockRequest {
     pub fn custodian(&self) -> String {
         self.0.custodian()
     }
+    /// `"prompt"`, `"stale"`, or `undefined` for an automatic unlock.
     pub fn mode(&self) -> JsResult<JsValue> {
         to_js(&self.0.mode())
     }
@@ -5086,7 +5952,7 @@ impl CheckedUnlockRequest {
 }
 
 /// A custodian's checks of an unlock request (`unlock_check_request`);
-/// `mode` `"prompt"`, `"stale"` or `"auto"`. A refusal throws `kind:
+/// `mode` `"prompt"` or `"stale"`. A refusal throws `kind:
 /// "custody"` with `denied`, the answer to send.
 #[wasm_bindgen(js_name = unlockCheckRequest)]
 #[allow(clippy::too_many_arguments)]
@@ -5107,7 +5973,7 @@ pub fn unlock_check_request(
             statement,
             signature,
             ms(now_ms)?,
-            io_name(mode, "mode (prompt, stale or auto)")?,
+            io_name(mode, "mode (prompt or stale)")?,
         ),
     )?))
 }
@@ -5387,6 +6253,7 @@ pub fn unlock_pending_matches(pending: JsValue, hinted: JsValue) -> JsResult<boo
                 "request",
                 "signature",
                 "requestHash",
+                "ask",
             ],
             "pending",
         )?,
@@ -5522,6 +6389,318 @@ pub fn relay_custody_put_result_answers(put: String, result: String) -> JsResult
     err(crate::station::relay_custody_put_result_answers(
         put, result,
     ))
+}
+
+// ------------------------------------------------- `ask`, automatic unlock
+
+fn unlock_ask(v: JsValue) -> JsResult<crate::auto_unlock::UnlockAsk> {
+    io_js(v, &["by", "why", "machine"], "ask")
+}
+
+/// A custodian's check of a host's machine proof
+/// (`auto_unlock::verify_machine_proof`); `proof` `{type: "secure_enclave" |
+/// "tpm2", sig}` or `{type: "fingerprint", value}`. Throws `kind:
+/// "custody"` with the refusal as `code`.
+#[wasm_bindgen(js_name = verifyMachineProof)]
+pub fn verify_machine_proof(
+    log: &MembershipLog,
+    host_id: String,
+    request_hash: String,
+    proof: JsValue,
+) -> JsResult<()> {
+    err(crate::auto_unlock::verify_machine_proof(
+        log.0.clone(),
+        host_id,
+        request_hash,
+        serde_wasm_bindgen::from_value(proof).map_err(|e| bad(&format!("proof: {e}")))?,
+    ))
+}
+
+/// Whether a custodian's app grants a request by itself
+/// (`auto_unlock::unlock_check_request_auto`): `ask` as `unlockPendingRead`
+/// gave it, `evidence` `{ownChannel, lock, highestSeen, sameNetwork,
+/// onlyLink}` (`highestSeen` a bigint or a number), `lock` the Station's
+/// answer, `{type: "statement", signed: {statement, signature}}` or
+/// `{type: "has_none"}`: when it didn't answer, don't call this, ask a
+/// person. A member left out throws. `{type: "release", checked}`, `checked` the
+/// `CheckedUnlockRequest` to build the grant from, or `{type: "ask_person",
+/// condition, reason}`. A refusal throws as `unlockCheckRequest`'s does.
+#[wasm_bindgen(js_name = unlockCheckRequestAuto)]
+#[allow(clippy::too_many_arguments)]
+pub fn unlock_check_request_auto(
+    log: &MembershipLog,
+    custodian: String,
+    held_json: Option<String>,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    now_ms: f64,
+    ask: JsValue,
+    evidence: JsValue,
+) -> JsResult<JsValue> {
+    use crate::auto_unlock::AutoUnlock;
+    const EVIDENCE: &[&str] = &[
+        "ownChannel",
+        "lock",
+        "highestSeen",
+        "sameNetwork",
+        "onlyLink",
+    ];
+    let decided = js_sys::Object::new();
+    let set = |key: &str, value: JsValue| js_sys::Reflect::set(&decided, &key.into(), &value);
+    match err(crate::auto_unlock::unlock_check_request_auto(
+        log.0.clone(),
+        custodian,
+        held_json,
+        statement,
+        signature,
+        ms(now_ms)?,
+        unlock_ask(ask)?,
+        io_js(evidence, EVIDENCE, "evidence")?,
+    ))? {
+        AutoUnlock::Release { checked } => {
+            set("type", "release".into())?;
+            set("checked", CheckedUnlockRequest(checked).into())?;
+        }
+        AutoUnlock::AskPerson { condition, reason } => {
+            set("type", "ask_person".into())?;
+            set("condition", condition.into())?;
+            set("reason", reason.into())?;
+        }
+    }
+    Ok(decided.into())
+}
+
+/// Host role: what a hardware key signs for one unlock request
+/// (`auto_unlock::machine_proof_input`).
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = machineProofInput)]
+pub fn machine_proof_input(
+    account: String,
+    host_id: String,
+    request_hash: String,
+) -> JsResult<Vec<u8>> {
+    err(crate::auto_unlock::machine_proof_input(
+        account,
+        host_id,
+        request_hash,
+    ))
+}
+
+/// Host role: the proof from a hardware key's signature, `kind`
+/// `"secure_enclave"` or `"tpm2"` (`auto_unlock::machine_proof_signed`).
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = machineProofSigned)]
+pub fn machine_proof_signed(kind: String, signature: Vec<u8>) -> JsResult<JsValue> {
+    ok(crate::auto_unlock::machine_proof_signed(kind, signature))
+}
+
+/// Host role: the `unlock_pending` that answers `re`
+/// (`auto_unlock::unlock_pending_message`).
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = unlockPendingMessage)]
+pub fn unlock_pending_message(
+    re: String,
+    unlock_id: String,
+    request: Vec<u8>,
+    signature: Vec<u8>,
+    ask: JsValue,
+) -> JsResult<String> {
+    err(crate::auto_unlock::unlock_pending_message(
+        re,
+        unlock_id,
+        request,
+        signature,
+        unlock_ask(ask)?,
+    ))
+}
+
+// ---------------------------- credential requests and a host's lock state
+
+/// An access request read strictly from its JSON
+/// (`cred_requests::cred_request_read`): `{requestId, reference, why,
+/// sessionId, projectId, repo, createdAt, expiresAt}`, an absent one `null`.
+#[wasm_bindgen(js_name = credRequestRead)]
+pub fn cred_request_read(json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::cred_request_read(json))
+}
+
+/// A verified `cred_requested` hint.
+#[wasm_bindgen]
+pub struct CredRequestHint(Arc<crate::cred_requests::CredRequestHint>);
+
+/// A `cred_requested` hint's verification
+/// (`cred_requests::verify_cred_request_hint`).
+#[wasm_bindgen(js_name = verifyCredRequestHint)]
+pub fn verify_cred_request_hint(
+    hint_json: String,
+    log: &MembershipLog,
+    now_ms: f64,
+    verifier: &str,
+) -> JsResult<CredRequestHint> {
+    let verifier = match verifier {
+        "client" => PushVerifier::Client,
+        "relay" => PushVerifier::Relay,
+        _ => return Err(bad("verifier is client or relay")),
+    };
+    Ok(CredRequestHint(err(
+        crate::cred_requests::verify_cred_request_hint(
+            hint_json,
+            log.0.clone(),
+            ms(now_ms)?,
+            verifier,
+        ),
+    )?))
+}
+
+#[wasm_bindgen]
+impl CredRequestHint {
+    /// `{accountId, genesisHash, hostId, hostTrustGen, requestId}`.
+    pub fn request(&self) -> JsResult<JsValue> {
+        to_js(&self.0.request())
+    }
+    /// `{type: "open", deviceId, encKid, sealedHash}` or `{type:
+    /// "resolved", reason, resolvedAt}`.
+    pub fn state(&self) -> JsResult<JsValue> {
+        to_js(&self.0.state())
+    }
+    #[wasm_bindgen(js_name = createdAt)]
+    pub fn created_at(&self) -> f64 {
+        self.0.created_at() as f64
+    }
+    #[wasm_bindgen(js_name = expiresAt)]
+    pub fn expires_at(&self) -> f64 {
+        self.0.expires_at() as f64
+    }
+    #[wasm_bindgen(js_name = ackJson)]
+    pub fn ack_json(&self) -> String {
+        self.0.ack_json()
+    }
+    pub fn json(&self) -> String {
+        self.0.json()
+    }
+    #[wasm_bindgen(js_name = checkSealed)]
+    pub fn check_sealed(&self) -> JsResult<()> {
+        err(self.0.check_sealed())
+    }
+    /// The request (as `credRequestRead`'s), opened with an X25519 key of a
+    /// software store (tests and tools).
+    #[cfg(feature = "software-keys")]
+    pub fn open(
+        &self,
+        store: &SoftwareKeyStore,
+        enc_key_id: String,
+        device_id: String,
+    ) -> JsResult<JsValue> {
+        ok(self.0.open_with(&*store.0, &enc_key_id, &device_id))
+    }
+}
+
+/// A `cred_requests_result` read from its message: `{id, re, requests}`.
+#[wasm_bindgen(js_name = credRequestsResultRead)]
+pub fn cred_requests_result_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::cred_requests_result_read(
+        message_json,
+    ))
+}
+
+/// A `cred_answer_result` read from its message: `{id, re, requestId,
+/// outcome}`, `outcome` `"recorded"` or `"ended"`.
+#[wasm_bindgen(js_name = credAnswerResultRead)]
+pub fn cred_answer_result_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::cred_answer_result_read(message_json))
+}
+
+/// A `host_lock_result` read from its message: `{id, re, counter}`.
+#[wasm_bindgen(js_name = hostLockResultRead)]
+pub fn host_lock_result_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::host_lock_result_read(message_json))
+}
+
+#[cfg(feature = "host")]
+const CRED_REQUEST: &[&str] = &[
+    "requestId",
+    "reference",
+    "why",
+    "sessionId",
+    "projectId",
+    "repo",
+    "createdAt",
+    "expiresAt",
+];
+
+/// Host role: a request's canonical JSON (`cred_requests::cred_request_json`).
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = credRequestJson)]
+pub fn cred_request_json(request: JsValue) -> JsResult<String> {
+    err(crate::cred_requests::cred_request_json(io_js(
+        request,
+        CRED_REQUEST,
+        "request",
+    )?))
+}
+
+/// Host role: one of the four `host.creds` requests as the host reads it:
+/// `{type: "cred_requests" | "cred_answer" | "host_lock" | "unlock_begin",
+/// id, …}`.
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = credsRequestRead)]
+pub fn creds_request_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::creds_request_read(message_json))
+}
+
+/// Host role: the answer to the `cred_requests` `re`.
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = credRequestsResultMessage)]
+pub fn cred_requests_result_message(re: String, requests: Vec<JsValue>) -> JsResult<String> {
+    let requests = requests
+        .into_iter()
+        .map(|request| io_js(request, CRED_REQUEST, "request"))
+        .collect::<JsResult<Vec<_>>>()?;
+    err(crate::cred_requests::cred_requests_result_message(
+        re, requests,
+    ))
+}
+
+/// Host role: the answer to the `cred_answer` `re`.
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = credAnswerResultMessage)]
+pub fn cred_answer_result_message(
+    re: String,
+    request_id: String,
+    outcome: &str,
+) -> JsResult<String> {
+    err(crate::cred_requests::cred_answer_result_message(
+        re,
+        request_id,
+        io_name(outcome, "outcome")?,
+    ))
+}
+
+/// Host role: the answer to the `host_lock` `re`.
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = hostLockResultMessage)]
+pub fn host_lock_result_message(re: String, counter: u64) -> JsResult<String> {
+    err(crate::cred_requests::host_lock_result_message(re, counter))
+}
+
+/// Host role: a lock state's canonical JSON
+/// (`cred_requests::cred_state_json`).
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = credStateJson)]
+pub fn cred_state_json(state: JsValue) -> JsResult<String> {
+    err(crate::cred_requests::cred_state_json(io_js(
+        state,
+        &["state", "since", "cause", "by", "lock", "defaults"],
+        "state",
+    )?))
+}
+
+/// The vectors only: a `cred` state read strictly
+/// (`cred_requests::cred_state_read`).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = credStateRead)]
+pub fn cred_state_read(json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::cred_state_read(json))
 }
 
 // ------------------------------------------------------ K rotation v2
@@ -5864,6 +7043,79 @@ impl KeyHint {
     }
 }
 
+/// A verified `astation_message` hint.
+#[wasm_bindgen]
+pub struct AstationMessageHint(Arc<crate::push::AstationMessageHint>);
+
+/// An `astation_message` hint's verification
+/// (`verify_astation_message_hint`).
+#[wasm_bindgen(js_name = verifyAstationMessageHint)]
+pub fn verify_astation_message_hint(
+    hint_json: String,
+    log: &MembershipLog,
+    now_ms: f64,
+    verifier: &str,
+) -> JsResult<AstationMessageHint> {
+    let verifier = match verifier {
+        "client" => PushVerifier::Client,
+        "relay" => PushVerifier::Relay,
+        _ => return Err(bad("verifier is client or relay")),
+    };
+    Ok(AstationMessageHint(err(
+        crate::push::verify_astation_message_hint(hint_json, log.0.clone(), ms(now_ms)?, verifier),
+    )?))
+}
+
+#[wasm_bindgen]
+impl AstationMessageHint {
+    /// `{accountId, genesisHash, hostId, hostTrustGen, hintId}`.
+    pub fn hint(&self) -> JsResult<JsValue> {
+        to_js(&self.0.hint())
+    }
+    #[wasm_bindgen(js_name = deviceId)]
+    pub fn device_id(&self) -> String {
+        self.0.device_id()
+    }
+    #[wasm_bindgen(js_name = encKid)]
+    pub fn enc_kid(&self) -> String {
+        self.0.enc_kid()
+    }
+    #[wasm_bindgen(js_name = sealedHash)]
+    pub fn sealed_hash(&self) -> String {
+        self.0.sealed_hash()
+    }
+    #[wasm_bindgen(js_name = createdAt)]
+    pub fn created_at(&self) -> f64 {
+        self.0.created_at() as f64
+    }
+    #[wasm_bindgen(js_name = expiresAt)]
+    pub fn expires_at(&self) -> f64 {
+        self.0.expires_at() as f64
+    }
+    #[wasm_bindgen(js_name = ackJson)]
+    pub fn ack_json(&self) -> String {
+        self.0.ack_json()
+    }
+    pub fn json(&self) -> String {
+        self.0.json()
+    }
+    #[wasm_bindgen(js_name = checkSealed)]
+    pub fn check_sealed(&self) -> JsResult<()> {
+        err(self.0.check_sealed())
+    }
+    /// `{messageId, fromSession?, text}`, opened with an X25519 key of a
+    /// software store (tests and tools).
+    #[cfg(feature = "software-keys")]
+    pub fn open(
+        &self,
+        store: &SoftwareKeyStore,
+        enc_key_id: String,
+        device_id: String,
+    ) -> JsResult<JsValue> {
+        ok(self.0.open_with(&*store.0, &enc_key_id, &device_id))
+    }
+}
+
 // ------------------------------------- the field seal and repos documents
 
 /// Seals `plain` as `record`'s `field` under the account key: the `e1.` text.
@@ -6018,4 +7270,272 @@ pub fn project_repos_accept(
     ok(crate::project_repos::project_repos_accept(
         document, repos_hash, project_id,
     ))
+}
+
+// ------------------------------------------ memory, skill and vault rows
+
+fn row_scope(v: JsValue) -> JsResult<crate::rows::RowScopeData> {
+    io_js(v, &["scope", "host", "project", "repo"], "scope")
+}
+
+/// The scope every host reads: `{scope, host, project, repo}`.
+#[wasm_bindgen(js_name = rowScopeGlobal)]
+pub fn row_scope_global() -> JsResult<JsValue> {
+    to_js(&crate::rows::row_scope_global())
+}
+
+/// One host's scope, by its `atem_id`.
+#[wasm_bindgen(js_name = rowScopeHost)]
+pub fn row_scope_host(atem_id: String) -> JsResult<JsValue> {
+    ok(crate::rows::row_scope_host(atem_id))
+}
+
+/// One project's scope, by its id.
+#[wasm_bindgen(js_name = rowScopeProject)]
+pub fn row_scope_project(project_id: String) -> JsResult<JsValue> {
+    ok(crate::rows::row_scope_project(project_id))
+}
+
+/// One repo's scope, by its repo key hashed under the account key.
+#[wasm_bindgen(js_name = rowScopeRepo)]
+pub fn row_scope_repo(kid: String, account_key: Vec<u8>, repo_key: String) -> JsResult<JsValue> {
+    ok(crate::rows::row_scope_repo(kid, account_key, repo_key))
+}
+
+/// Reads a row's four scope fields strictly.
+#[wasm_bindgen(js_name = rowScopeCheck)]
+pub fn row_scope_check(scope: JsValue) -> JsResult<()> {
+    err(crate::rows::row_scope_check(row_scope(scope)?))
+}
+
+/// Seals and hashes a fact's text: `{scope, content, contentHash}`.
+#[wasm_bindgen(js_name = factSeal)]
+pub fn fact_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    scope: JsValue,
+    content: String,
+) -> JsResult<JsValue> {
+    ok(crate::rows::fact_seal(
+        kid,
+        account_key,
+        id,
+        row_scope(scope)?,
+        content,
+    ))
+}
+
+/// Opens a fact's sealed `content`.
+#[wasm_bindgen(js_name = factOpen)]
+pub fn fact_open(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    content: String,
+) -> JsResult<String> {
+    err(crate::rows::fact_open(kid, account_key, id, content))
+}
+
+/// Seals and hashes a skill version's `files` (`[{path, bytes}]`):
+/// `{files, contentHash}`, `files` the `e1-text` row's object.
+#[wasm_bindgen(js_name = skillSeal)]
+pub fn skill_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    scope: JsValue,
+    name: String,
+    version: f64,
+    files: JsValue,
+) -> JsResult<JsValue> {
+    let files = serde_wasm_bindgen::from_value(files)
+        .map_err(|_| bad("a skill's files are [{path, bytes}]"))?;
+    ok(crate::rows::skill_seal(
+        kid,
+        account_key,
+        row_scope(scope)?,
+        name,
+        count(version, "a skill's version")?,
+        files,
+    ))
+}
+
+/// Opens the `files` object of an `e1-text` row: `[{path, bytes}]`, by path.
+#[wasm_bindgen(js_name = skillOpen)]
+pub fn skill_open(
+    kid: String,
+    account_key: Vec<u8>,
+    scope: JsValue,
+    name: String,
+    version: f64,
+    files: JsValue,
+) -> JsResult<JsValue> {
+    let files = serde_wasm_bindgen::from_value(files)
+        .map_err(|_| bad("an e1-text row's files are {<sealed path>: <sealed file>}"))?;
+    ok(crate::rows::skill_open(
+        kid,
+        account_key,
+        row_scope(scope)?,
+        name,
+        count(version, "a skill's version")?,
+        files,
+    ))
+}
+
+/// Seals the summary of the vault `id`.
+#[wasm_bindgen(js_name = vaultSummarySeal)]
+pub fn vault_summary_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    summary: String,
+) -> JsResult<String> {
+    err(crate::rows::vault_summary_seal(
+        kid,
+        account_key,
+        id,
+        summary,
+    ))
+}
+
+/// Opens the sealed summary of the vault `id`.
+#[wasm_bindgen(js_name = vaultSummaryOpen)]
+pub fn vault_summary_open(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    text: String,
+) -> JsResult<String> {
+    err(crate::rows::vault_summary_open(kid, account_key, id, text))
+}
+
+/// Seals the content of an entry of the vault `id`.
+#[wasm_bindgen(js_name = vaultEntrySeal)]
+pub fn vault_entry_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    content: String,
+) -> JsResult<String> {
+    err(crate::rows::vault_entry_seal(kid, account_key, id, content))
+}
+
+/// Opens the sealed content of an entry of the vault `id`.
+#[wasm_bindgen(js_name = vaultEntryOpen)]
+pub fn vault_entry_open(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    text: String,
+) -> JsResult<String> {
+    err(crate::rows::vault_entry_open(kid, account_key, id, text))
+}
+
+/// The summary of the directory of repo names.
+#[wasm_bindgen(js_name = repoDirectorySummary)]
+pub fn repo_directory_summary() -> String {
+    crate::rows::repo_directory_summary()
+}
+
+/// Seals the directory's entry for one repo key.
+#[wasm_bindgen(js_name = repoDirectoryEntrySeal)]
+pub fn repo_directory_entry_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    repo_key: String,
+) -> JsResult<String> {
+    err(crate::rows::repo_directory_entry_seal(
+        kid,
+        account_key,
+        id,
+        repo_key,
+    ))
+}
+
+/// Reads the directory's sealed `entries`: `{names, skipped}`, `names` each
+/// repo key by its hash.
+#[wasm_bindgen(js_name = repoDirectoryRead)]
+pub fn repo_directory_read(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    entries: Vec<String>,
+) -> JsResult<JsValue> {
+    ok(crate::rows::repo_directory_read(
+        kid,
+        account_key,
+        id,
+        entries,
+    ))
+}
+
+/// The account keys `[{kid, k}]`; the ones read are wiped when another isn't
+/// one.
+fn account_keys(keys: JsValue) -> JsResult<Vec<crate::types::AccountKey>> {
+    #[derive(Deserialize)]
+    struct K {
+        kid: String,
+        #[serde(with = "serde_bytes")]
+        k: Vec<u8>,
+    }
+    impl Drop for K {
+        fn drop(&mut self) {
+            self.k.zeroize();
+        }
+    }
+    let keys: Vec<K> = serde_wasm_bindgen::from_value(keys).map_err(|_| bad("keys [{kid, k}]"))?;
+    let taken = keys.into_iter().map(|mut key| crate::types::AccountKey {
+        kid: std::mem::take(&mut key.kid),
+        k: std::mem::take(&mut key.k),
+    });
+    Ok(taken.collect())
+}
+
+/// Seals the stored fact `row` (`{id, scope, content, contentHash}`) again
+/// under the account key `kid` names: `{type: "unchanged"}`, `{type:
+/// "rewrite", body}` or `{type: "unnamed_repo"}`. `keys` (`[{kid, k}]`) is that
+/// key and each older one that no `on` has retired, never a retired one: a
+/// removed device may have forged the row under it.
+#[wasm_bindgen(js_name = factReseal)]
+pub fn fact_reseal(
+    keys: JsValue,
+    kid: String,
+    repo_keys: Vec<String>,
+    row: JsValue,
+) -> JsResult<JsValue> {
+    let fields = ["id", "scope", "content", "contentHash"];
+    let row = io_js(row, &fields, "a stored fact")?;
+    let keys = account_keys(keys)?;
+    ok(crate::rows::fact_reseal(keys, kid, repo_keys, row))
+}
+
+/// Seals the stored skill version `row` (`{scope, name, version, files,
+/// contentHash}`) again, as `factReseal`.
+#[wasm_bindgen(js_name = skillReseal)]
+pub fn skill_reseal(
+    keys: JsValue,
+    kid: String,
+    repo_keys: Vec<String>,
+    row: JsValue,
+) -> JsResult<JsValue> {
+    let fields = ["scope", "name", "version", "files", "contentHash"];
+    let row = io_js(row, &fields, "a stored skill version")?;
+    let keys = account_keys(keys)?;
+    ok(crate::rows::skill_reseal(keys, kid, repo_keys, row))
+}
+
+/// Seals the stored vault `row` (`{id, scope, summary, entries: [{entryNo,
+/// version, content}]}`) again, as `factReseal`.
+#[wasm_bindgen(js_name = vaultReseal)]
+pub fn vault_reseal(
+    keys: JsValue,
+    kid: String,
+    repo_keys: Vec<String>,
+    row: JsValue,
+) -> JsResult<JsValue> {
+    let fields = ["id", "scope", "summary", "entries"];
+    let row = io_js(row, &fields, "a stored vault")?;
+    let keys = account_keys(keys)?;
+    ok(crate::rows::vault_reseal(keys, kid, repo_keys, row))
 }

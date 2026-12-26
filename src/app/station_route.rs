@@ -296,7 +296,7 @@ impl App {
             };
             if self
                 .astation_client
-                .try_send_wire(message.to_json(), false)
+                .try_send_wire(message.to_json())
                 .is_ok()
             {
                 self.station_routing.pending = Some((request, now + REFRESH));
@@ -385,7 +385,7 @@ impl App {
         if self
             .op_route
             .as_ref()
-            .is_some_and(|r| r.link_gen == generation && !r.tx.is_closed())
+            .is_some_and(|r| r.link_gen == generation && r.is_open())
             || self.relay_only_drop.is_some()
         {
             return;

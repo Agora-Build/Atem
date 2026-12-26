@@ -57,6 +57,7 @@ async fn start_with(
     let state = dir.path().join("state");
     let sid = SessionId::new();
     let spec = WorkerSpec {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: sid.to_string(),
@@ -425,12 +426,45 @@ async fn an_exit_nobody_heard_stays_in_the_record() {
     assert!(record.exited.is_some());
 }
 
+/// A broker that closed after the exit was sent to it, and before it released
+/// the worker, didn't hear it: the next broker does.
+#[tokio::test]
+async fn an_exit_sent_to_a_closing_broker_is_told_to_the_next() {
+    let (running, mut handle) = start().await;
+    until(&mut handle, has_output("ready")).await;
+    let agent = handle.info.agent_pid.unwrap();
+    unsafe { libc::kill(agent as libc::pid_t, libc::SIGKILL) };
+    tokio::time::timeout(WAIT, async {
+        while running.record().exited.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the exit is recorded");
+    drop(handle);
+    let mut adopted = adopt(&running.state()).await;
+    assert_eq!(adopted.len(), 1, "the worker and its record stay");
+    let Adoption::Adopted(mut next, _) = adopted.remove(0) else {
+        panic!("not adopted")
+    };
+    until(&mut next, |m| matches!(m, WorkerMsg::Exited { .. })).await;
+    next.stop().unwrap();
+    let record = record_path(&running.state(), &running.spec.session_id);
+    tokio::time::timeout(WAIT, running.served)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!record.exists(), "a heard exit removes the record");
+}
+
 /// A record of a worker that is gone (a reaped child's pid).
 fn gone_record(state: &Path) -> WorkerRecord {
     let mut child = std::process::Command::new("true").spawn().unwrap();
     let pid = child.id();
     child.wait().unwrap();
     WorkerRecord {
+        project_id: None,
         model: None,
         models: Vec::new(),
         sign_in: false,
@@ -520,6 +554,7 @@ fn records_and_specs_are_private_files() {
     std::os::unix::fs::symlink(&path, &link).unwrap();
     assert!(read_record(&link).is_err());
     let spec = WorkerSpec {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: record.session_id.clone(),
@@ -594,6 +629,7 @@ async fn a_silent_connection_does_not_use_up_the_first_connect_window() {
         .unwrap();
     let sid = SessionId::new();
     let spec = WorkerSpec {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: sid.to_string(),
@@ -971,40 +1007,27 @@ fn ancestors_walk_to_init_and_stop_at_the_limit() {
     assert_eq!(super::ancestors_with(42, 64, |_| Some(42)), [42]);
 }
 
-/// A worker of an older build says no agent start time in its `hello`: the
-/// broker takes its record's for the same agent, so a process under that
-/// agent is classified as its session (server `caller_of`); with neither,
-/// the agent's pid is one a caller can't be verified against.
+/// An agent's start time its worker couldn't read: its pid is one a caller
+/// can't be verified against.
 #[tokio::test]
-async fn an_adopted_worker_without_an_agent_start_time_takes_its_records() {
+async fn an_agent_without_a_start_time_is_unverified() {
     use crate::runtime::broker::BrokerSession;
-    for record_knows in [true, false] {
-        let (running, mut handle) = start().await;
-        let mut record = running.record();
-        let pid = handle.info.agent_pid.unwrap();
-        let started = handle.info.agent_start_time.take().unwrap();
-        assert_eq!(record.agent_start_time, Some(started));
-        if !record_knows {
-            record.agent_start_time = None;
+    let (running, mut handle) = start().await;
+    let record = running.record();
+    let pid = handle.info.agent_pid.unwrap();
+    handle.info.agent_start_time = None;
+    let mut session = BrokerSession::from_adoption(Adoption::Adopted(handle, record)).unwrap();
+    assert_eq!(session.agent_pid(), None);
+    assert_eq!(session.unverified_agent_pid(), Some(pid));
+    session.stop().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while session.is_live() {
+            session.pump();
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let mut session = BrokerSession::from_adoption(Adoption::Adopted(handle, record)).unwrap();
-        if record_knows {
-            assert_eq!(session.agent_pid(), Some((pid, started)));
-            assert_eq!(session.unverified_agent_pid(), None);
-        } else {
-            assert_eq!(session.agent_pid(), None);
-            assert_eq!(session.unverified_agent_pid(), Some(pid));
-        }
-        session.stop().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while session.is_live() {
-                session.pump();
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        drop(session);
-        let _ = tokio::time::timeout(Duration::from_secs(5), running.served).await;
-    }
+    })
+    .await
+    .unwrap();
+    drop(session);
+    let _ = tokio::time::timeout(Duration::from_secs(5), running.served).await;
 }

@@ -22,10 +22,10 @@ use atem_client::domain::SignLabel;
 use atem_client::encoding::{Hash32, b64u, b64u_decode, enc, hex};
 use atem_client::host_mail::native::reason as native_reason;
 use atem_client::host_mail::{
-    EnvelopePlain, EnvelopeVerdict, HostRef, MailFields, NativeBody, NativeFields, NativePlain,
-    NativeRollback, NativeVerdict, Recipient, VerifiedNative, evidence_hash, native_recipient,
-    native_seal_info, native_standing, open_envelope, open_native_envelope, seal_envelope_with_ikm,
-    seal_native_envelope_with_ikm, unseal_native_envelope,
+    EnvelopePlain, EnvelopeVerdict, HostRef, MailFields, MailItem, NativeBody, NativeFields,
+    NativePlain, NativeRollback, NativeVerdict, Recipient, VerifiedNative, evidence_hash,
+    native_recipient, native_seal_info, native_standing, open_envelope, open_native_envelope,
+    seal_envelope_with_ikm, seal_native_envelope_with_ikm, unseal_native_envelope,
 };
 use atem_client::hpke;
 use atem_client::keys::{enc_kid, enc_kid_bytes};
@@ -34,7 +34,8 @@ use atem_client::membership::{
     Role, RolesChange, host_enc_key, sign_host_enc_key,
 };
 use atem_client::session::host_work::{ContextKind, ContextSnapshot, HostTarget, WorkTask, digest};
-use atem_client::session::wire::Target;
+use atem_client::session::items::{Aim, Kind, Target};
+use atem_client::session::mark::MarkTask;
 use atem_client::signed::SealedPart;
 use atem_client::{KeyId, KeyProvider, PublicKey, SignedObject};
 use serde_json::{Value, json};
@@ -58,7 +59,7 @@ const B: [&str; 3] = ["N7_add_host_b", "N8_enc_b", "N9_add_desk"];
 const B8: [&str; 2] = ["N7_add_host_b", "N8_enc_b"];
 const SESSION: &str = "ses-ab23cd45ef67";
 
-const NOTE: &str = "A native member's sealed object for a host's native mailbox (designs/offline-tasks.md §1, agreed with Astation, #120 7689760742; host-work-v1 §11.5 \"Native envelopes\"; atem_client::host_mail::native). Each object is {body, sig, enc, ct}: body {type: atem-native-envelope, v: 1, account_id, genesis_hash, sender{device_id}, recipient{host_id, host_trust_gen, enc_kid}, id (a fresh UUID v4, never a task id), created_at, expires_at, signed_at_head{seq, hash}, sealed_hash} (exactly these fields, jcs at most 4,096 bytes), signed by the sender's device-list auth_key as the list pins it (P-256: 64 raw bytes r||s, low S; or Ed25519) over enc([\"atem-native-envelope-v1\", jcs(body)]); the plaintext sealed with RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD, to the recipient's host_enc_key, info = enc([\"atem-native-envelope-seal-v1\", account_id, genesis_hash (32 bytes), sender.device_id, recipient.host_id, u64(recipient.host_trust_gen), enc_kid, id, u64(created_at), u64(expires_at)]) (ten fields); sealed_hash = SHA-256(enc([enc, ct])). The sender's ephemeral is DeriveKeyPair(ikmE), ikmE = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Plaintexts (strict I-JSON, no null, canonical, at most 245,760 bytes whatever the kind): {kind: task, host, route_id, route_revision, task} (work_enqueue's fields and readers; host and task.target name the body's account and recipient and task.expires_at is the body's expires_at, else plaintext_mismatch; no attachments, else attachments_not_allowed; a WorkTask work_enqueue takes, else invalid_task), with, on the wire, an optional pad: spaces (U+0020) only, at most 4,096 bytes, read and dropped (anything else in it, a stop with one, or a longer one, is plaintext_malformed: no free-form field from a phone); the builder pads every task with the fewest spaces, at least one, that put its object, as a put carries it (its compact JSON), over 4,096 bytes, and never a stop, so the reserve natives' quotas keep for objects of at most 4 KiB stays free for a cancel or an interrupt, and a complete whose result is small (a complete with a large result is over 4 KiB and gets none) (reviews of rows 1 to 3; Atem's proposal, for Astation's agreement: a wire change to the agreed plaintext), {kind: cancel, task_id}, {kind: interrupt, task_id} or {kind: interrupt, task_id, rollback: {task_id}} (stop and roll back: the rollback's task_id a UUID v4 other than task_id, the object exactly that one field), {kind: complete, task_id, result} (a memory or vault snapshot); every task_id a UUID v4, a task's workflow_id too (else plaintext_malformed: no plaintext, no record; security review M1). The body's id is fresh, never an id the plaintext names (the task's, its workflow's, a stop's, a rollback's): else plaintext_mismatch (security review M2; the workflow's, review of row 2), checked first in step 6's reading of what the plaintext says; the phone's builder mints it. A plaintext whose sealed part is over the bound (ct less its 16-byte tag over 245,760 bytes) is plaintext_too_large before any open. The design's delete kind is no kind: the owner's decision of 2026-12-15 put interrupt (work_interrupt) in its place, and its optional rollback the same day, both for Astation's agreement. Device lists: log L of r9-vectors-membership-log followed by `chain`, labels of `entries` (signed by dev-mac; N10_recovery_newmac by the genesis recovery key, signer recovery); B = L + N7..N9 (head 9): host-b with its key host-b-enc-1, dev-desk an Ed25519 native with control. In L, dev-phone is a P-256 native with control, dev-ipad was removed (seq 6) and svc-discord is a service. Objects: `signed_with` names the r9-vectors-keys key whose signature `sig` is (<name>/auth, or a host's <name>/host_key); `built` objects are what seal_native_envelope (or, kind envelope, seal_envelope) make from the body's fields, `sealed.plaintext` (the bytes sealed: a task's with its pad) and ikmE; `sealed` gives the seal's inputs and outputs (`plaintext`, or `plaintext_bytes` and `plaintext_sha256` over 4 KiB); `sealed_from` names the object whose sealed part it carries, `edited_from` the object it is after a change made after signing. Checks: `call` (open_native_envelope, or open_envelope for a host's reader) on L + `chain` by `receiver` (host_id, its current host_trust_gen, the keys it accepts, `keys`, and every key it made at that generation, `generated`; r9-vectors-keys names) at `now`; `expect` is the verdict: open (with the sender's principal member:<device_id>; the plaintext is the object's, a task's pad dropped), pending (the claimed device_id), refused (before the copy is shown to be the sender's, signed and intact: `reason` and `evidence` = SHA-256(enc([jcs(body), sig, enc, ct]))) or refused_authenticated (after it: the object's id, `reason`, `device_id`, and `closed` {task_id, workflow_id, expires_at} when step 6 refused what a strictly read task says without contradicting its body, attachments_not_allowed or invalid_task: the task's ids as read (UUID v4s) and the body's expires_at, all the host's closed record needs, made after its dedup and once native_standing holds, never the task that failed its checks (review of row 2, L3); never for plaintext_mismatch, security review M1). The checks' order: 1 wrong_kind (a host's atem-envelope or atem-result), malformed, pin_mismatch; 2 not_for_this_host, recipient_generation_not_current, enc_key_not_accepted; 3, at a head the list holds, unknown_sender (no member entry names the device), not_a_native, removed_sender, sender_not_active (a recovery_add pending or cancelled), signed_at_head_before_member (the entry that named it, its add or recovery_add, after signed_at_head.seq), signed_at_head_wrong_hash; 4 bad_signature (the member's one auth_key from the list), sealed_hash_mismatch; 5 bad_times, lifetime_too_long, expired, created_too_far_ahead; 6 open_failed, plaintext_null, plaintext_too_large, plaintext_malformed, plaintext_mismatch, attachments_not_allowed, invalid_task. Beyond the list's head an object is pending unless settled at any head: not_a_native, removed_sender and a cancelled recovery_add's sender_not_active (security review L3), after the body's times; when the list holds the device's key the copy is verified first (bad_signature, sealed_hash_mismatch); a key in neither keys nor generated is enc_key_not_accepted there too, after those. control is not a check of the open (a demoted native's object opens): it is admission's. `standings`: native_standing(list, device_id, signed_seq): `expect` holds (an active native holding control at the head and at every head from signed_seq to it) or the reason, in the order signed_at_head_ahead, unknown_sender, not_a_native, removed_sender, sender_not_active, signed_at_head_before_member, no_control (not at the head), control_lapsed (not at some head since signed_seq: a regained control doesn't revive what was signed before it was lost); a recovery_add's member counts from the decision that put it in effect (Atem's reading); a case with `wait_ended` reads its list (verified at `now`) once the host clock moved 24 h and 1 ms on, so a recovery_add still pending took effect by its wait ending at the list's head then: a position local to each verifier, which may refuse what an honest recovered phone signed earlier (fail-closed; security review L2). `recipients`: native_recipient(list, host_id): the host's newest generation, its current host_enc_key (`key`, an r9-vectors-keys name) and enc_kid, or unknown_host, host_removed, no_host_enc_key. `claims`: what two checks' verdicts claim (only open and refused_authenticated claim, (device_id, id) with the object's sealed_hash): duplicate (the same sealed_hash again), id_reused (another), distinct (another key), no_claim (either claims nothing).";
+const NOTE: &str = "A native member's sealed object for a host's native mailbox (designs/offline-tasks.md §1, agreed with Astation, #120 7689760742; host-work-v1 §11.5 \"Native envelopes\"; atem_client::host_mail::native). Each object is {body, sig, enc, ct}: body {type: atem-native-envelope, v: 1, account_id, genesis_hash, sender{device_id}, recipient{host_id, host_trust_gen, enc_kid}, id (a fresh UUID v4, never a task id), created_at, expires_at, signed_at_head{seq, hash}, sealed_hash} (exactly these fields, jcs at most 4,096 bytes), signed by the sender's device-list auth_key as the list pins it (P-256: 64 raw bytes r||s, low S; or Ed25519) over enc([\"atem-native-envelope-v1\", jcs(body)]); the plaintext sealed with RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD, to the recipient's host_enc_key, info = enc([\"atem-native-envelope-seal-v1\", account_id, genesis_hash (32 bytes), sender.device_id, recipient.host_id, u64(recipient.host_trust_gen), enc_kid, id, u64(created_at), u64(expires_at)]) (ten fields); sealed_hash = SHA-256(enc([enc, ct])). The sender's ephemeral is DeriveKeyPair(ikmE), ikmE = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Plaintexts (strict I-JSON, no null, canonical, at most 245,760 bytes whatever the kind): {kind: task, host, task} (work_enqueue's fields and readers; host and task.target name the body's account and recipient and task.expires_at is the body's expires_at, else plaintext_mismatch; no attachments and no mark, else attachments_not_allowed; a WorkTask work_enqueue takes, else invalid_task), with, on the wire, an optional pad: spaces (U+0020) only, at most 4,096 bytes, read and dropped (anything else in it, a stop with one, or a longer one, is plaintext_malformed: no free-form field from a phone); the builder pads every task with the fewest spaces, at least one, that put its object, as a put carries it (its compact JSON), over 4,096 bytes, and never a stop, so the reserve natives' quotas keep for objects of at most 4 KiB stays free for a cancel or an interrupt, {kind: cancel, task_id}, {kind: interrupt, task_id} or {kind: interrupt, task_id, rollback: {task_id}} (stop and roll back: the rollback's task_id a UUID v4 other than task_id, the object exactly that one field); every task_id a UUID v4, a task's workflow_id too (else plaintext_malformed: no plaintext, no record; security review M1). The body's id is fresh, never an id the plaintext names (the task's, its workflow's, a stop's, a rollback's): else plaintext_mismatch (security review M2; the workflow's, review of row 2), checked first in step 6's reading of what the plaintext says; the phone's builder mints it. A plaintext whose sealed part is over the bound (ct less its 16-byte tag over 245,760 bytes) is plaintext_too_large before any open. The design's delete kind is no kind: the owner's decision of 2026-12-15 put interrupt (work_interrupt) in its place, and its optional rollback the same day, both for Astation's agreement. Device lists: log L of r9-vectors-membership-log followed by `chain`, labels of `entries` (signed by dev-mac; N10_recovery_newmac by the genesis recovery key, signer recovery); B = L + N7..N9 (head 9): host-b with its key host-b-enc-1, dev-desk an Ed25519 native with control. In L, dev-phone is a P-256 native with control, dev-ipad was removed (seq 6) and svc-discord is a service. Objects: `signed_with` names the r9-vectors-keys key whose signature `sig` is (<name>/auth, or a host's <name>/host_key); `built` objects are what seal_native_envelope (or, kind envelope, seal_envelope) make from the body's fields, `sealed.plaintext` (the bytes sealed: a task's with its pad) and ikmE; `sealed` gives the seal's inputs and outputs (`plaintext`, or `plaintext_bytes` and `plaintext_sha256` over 4 KiB); `sealed_from` names the object whose sealed part it carries, `edited_from` the object it is after a change made after signing. Checks: `call` (open_native_envelope, or open_envelope for a host's reader) on L + `chain` by `receiver` (host_id, its current host_trust_gen, the keys it accepts, `keys`, and every key it made at that generation, `generated`; r9-vectors-keys names) at `now`; `expect` is the verdict: open (with the sender's principal member:<device_id>; the plaintext is the object's, a task's pad dropped), pending (the claimed device_id), refused (before the copy is shown to be the sender's, signed and intact: `reason` and `evidence` = SHA-256(enc([jcs(body), sig, enc, ct]))) or refused_authenticated (after it: the object's id, `reason`, `device_id`, and `closed` {task_id, workflow_id, expires_at} when step 6 refused what a strictly read task says without contradicting its body, attachments_not_allowed or invalid_task: the task's ids as read (UUID v4s) and the body's expires_at, all the host's closed record needs, made after its dedup and once native_standing holds, never the task that failed its checks (review of row 2, L3); never for plaintext_mismatch, security review M1). The checks' order: 1 wrong_kind (a host's atem-envelope or atem-result), malformed, pin_mismatch; 2 not_for_this_host, recipient_generation_not_current, enc_key_not_accepted; 3, at a head the list holds, unknown_sender (no member entry names the device), not_a_native, removed_sender, sender_not_active (a recovery_add pending or cancelled), signed_at_head_before_member (the entry that named it, its add or recovery_add, after signed_at_head.seq), signed_at_head_wrong_hash; 4 bad_signature (the member's one auth_key from the list), sealed_hash_mismatch; 5 bad_times, lifetime_too_long, expired, created_too_far_ahead; 6 open_failed, plaintext_null, plaintext_too_large, plaintext_malformed, plaintext_mismatch, attachments_not_allowed, invalid_task. Beyond the list's head an object is pending unless settled at any head: not_a_native, removed_sender and a cancelled recovery_add's sender_not_active (security review L3), after the body's times; when the list holds the device's key the copy is verified first (bad_signature, sealed_hash_mismatch); a key in neither keys nor generated is enc_key_not_accepted there too, after those. control is not a check of the open (a demoted native's object opens): it is admission's. `standings`: native_standing(list, device_id, signed_seq): `expect` holds (an active native holding control at the head and at every head from signed_seq to it) or the reason, in the order signed_at_head_ahead, unknown_sender, not_a_native, removed_sender, sender_not_active, signed_at_head_before_member, no_control (not at the head), control_lapsed (not at some head since signed_seq: a regained control doesn't revive what was signed before it was lost); a recovery_add's member counts from the decision that put it in effect (Atem's reading); a case with `wait_ended` reads its list (verified at `now`) once the host clock moved 24 h and 1 ms on, so a recovery_add still pending took effect by its wait ending at the list's head then: a position local to each verifier, which may refuse what an honest recovered phone signed earlier (fail-closed; security review L2). `recipients`: native_recipient(list, host_id): the host's newest generation, its current host_enc_key (`key`, an r9-vectors-keys name) and enc_kid, or unknown_host, host_removed, no_host_enc_key. `claims`: what two checks' verdicts claim (only open and refused_authenticated claim, (device_id, id) with the object's sealed_hash): duplicate (the same sealed_hash again), id_reused (another), distinct (another key), no_claim (either claims nothing).";
 
 /// A test id: the first 16 bytes of SHA-256(enc(["atem-r9-test-id",
 /// "native-envelope " + label])) as a UUID v4.
@@ -795,21 +796,21 @@ fn task_plain(f: &NativeFields) -> NativePlain {
         task: WorkTask {
             task_id: task_id(),
             workflow_id: id("workflow"),
-            target: Target {
-                account_id: host.account_id.clone(),
-                atem_device_id: host.atem_device_id.clone(),
-                host_trust_gen: host.host_trust_gen,
-                session_id: SESSION.into(),
-                process_gen: id("process"),
-            },
+            target: Target::new(
+                host.clone(),
+                Aim::Session {
+                    session_id: SESSION.into(),
+                    process_gen: id("process"),
+                },
+            )
+            .unwrap(),
             expires_at: f.expires_at,
             prompt: "Fix the failing test in tests/orders.rs".into(),
             context: vec![memory("ctx-1", "The orders API moved to /v2.")],
             attachments: vec![],
+            mark: None,
         },
         host,
-        route_id: "direct".into(),
-        route_revision: 1,
     }
 }
 
@@ -841,26 +842,17 @@ fn pending(device: &str) -> Value {
     json!({"verdict": "pending", "device_id": device})
 }
 
-/// A `complete` with a memory snapshot whose text holds `quotes` quotes
-/// (two bytes each in JSON) in 128 KiB.
-fn complete_of(quotes: usize) -> NativePlain {
+/// The phone's task with a memory snapshot whose text holds `quotes` quotes
+/// (two bytes each in JSON) in 128 KiB, as `jcs`, whatever its size.
+fn task_of(f: &NativeFields, quotes: usize) -> String {
     let text = format!("{}{}", "\"".repeat(quotes), "a".repeat(128 * 1024 - quotes));
-    NativePlain::Complete {
-        task_id: task_id(),
-        result: memory("ctx-result", &text),
-    }
-}
-
-/// The plaintext of [`complete_of`] as `jcs`, whatever its size.
-fn complete_text(plain: &NativePlain) -> String {
-    let NativePlain::Complete { task_id, result } = plain else {
+    let plain = with_task(&task_plain(f), |task, _| {
+        task.context = vec![memory("ctx-1", &text)]
+    });
+    let NativePlain::Task { host, task } = plain else {
         unreachable!()
     };
-    jcs(
-        &json!({"kind": "complete", "result": serde_json::to_value(result).unwrap(),
-                "task_id": task_id}),
-    )
-    .unwrap()
+    jcs(&json!({"kind": "task", "host": host, "task": task})).unwrap()
 }
 
 /// The native-envelope vectors file, as `write_native_envelope_vectors`
@@ -877,6 +869,7 @@ fn native_envelope_vectors() -> Value {
             host_id: "host-b".into(),
             host_trust_gen: 1,
             host_key: g.public("host-b/host_key"),
+            machine: None,
         },
     };
     g.entry(
@@ -993,6 +986,7 @@ fn native_envelope_vectors() -> Value {
             host_id: "host-b".into(),
             host_trust_gen: 2,
             host_key: g.public("host-b-gen-2/host_key"),
+            machine: None,
         },
     };
     g.entry(
@@ -1027,7 +1021,7 @@ fn native_envelope_vectors() -> Value {
     let task = task_plain(&f);
     g.seal(
         "task",
-        "dev-phone's task (P-256): work_enqueue's fields, route direct",
+        "dev-phone's task (P-256): work_enqueue's fields",
         f,
         task.clone(),
         "host-b-enc-1",
@@ -1082,38 +1076,42 @@ fn native_envelope_vectors() -> Value {
         },
         "host-b-enc-1",
     );
-    let f = to_b(&g, "complete", "dev-phone");
+    let f = to_b(&g, "task_to_a_project", "dev-phone");
+    let to_a_project = with_task(&task_plain(&f), |task, host| {
+        task.target = Target::new(
+            host.clone(),
+            Aim::Project {
+                project_id: id("project"),
+                repo: Some("api".into()),
+                session: None,
+            },
+        )
+        .unwrap()
+    });
     g.seal(
-        "complete",
-        "a complete of the task with a memory snapshot",
+        "task_to_a_project",
+        "a task to an address: a project of host-b's, narrowed to one repo",
         f,
-        NativePlain::Complete {
-            task_id: task_id(),
-            result: memory("ctx-result", "Done: the client uses /v2/orders"),
-        },
+        to_a_project,
         "host-b-enc-1",
     );
-    let base = complete_text(&complete_of(0)).len();
-    let max = complete_of(240 * 1024 - base);
-    assert_eq!(complete_text(&max).len(), 240 * 1024);
-    let f = to_b(&g, "complete_max", "dev-phone");
-    g.seal(
-        "complete_max",
-        "a complete whose plaintext is 245,760 bytes, the bound (a 128 KiB snapshot whose quotes JSON escapes): the object fits a 512 KiB mailbox call",
-        f,
-        max,
-        "host-b-enc-1",
-    );
-    let over = complete_text(&complete_of(240 * 1024 - base + 1));
-    assert_eq!(over.len(), 240 * 1024 + 1);
-    let f = to_b(&g, "complete_over", "dev-phone");
-    g.seal_raw(
-        "complete_over",
-        "a complete whose plaintext is a byte over the bound; no builder seals it",
-        f,
-        over.as_bytes(),
-        "host-b-enc-1",
-    );
+    for (label, note, bytes) in [
+        (
+            "task_max",
+            "a task whose plaintext is 245,760 bytes, the bound (a 128 KiB snapshot whose quotes JSON escapes): the object fits a 512 KiB mailbox call, and its context is over a task's; no builder seals it",
+            240 * 1024,
+        ),
+        (
+            "task_over",
+            "a task whose plaintext is a byte over the bound; no builder seals it",
+            240 * 1024 + 1,
+        ),
+    ] {
+        let f = to_b(&g, label, "dev-phone");
+        let text = task_of(&f, bytes - task_of(&f, 0).len());
+        assert_eq!(text.len(), bytes);
+        g.seal_raw(label, note, f, text.as_bytes(), "host-b-enc-1");
+    }
     let f = g.fields(
         "task_newmac",
         "dev-newmac",
@@ -1253,7 +1251,7 @@ fn native_envelope_vectors() -> Value {
         ),
         (
             "cancel_v5",
-            "a cancel naming a UUID v5 (a selector task's id): a native's stops name a UUID v4",
+            "a cancel naming a UUID v5: a task's id is a UUID v4",
             format!(r#"{{"kind":"cancel","task_id":"{v5}"}}"#),
             "plaintext_malformed",
         ),
@@ -1329,6 +1327,25 @@ fn native_envelope_vectors() -> Value {
             "attachments_not_allowed",
         ),
         (
+            "task_mark",
+            "a task carrying a mark, its screenshot no file of this version",
+            with_task(&task_plain(&f), |task, _| {
+                task.mark = Some(MarkTask {
+                    mark_id: "mark_1".into(),
+                    url: "http://localhost:3000/".into(),
+                    title: "Orders".into(),
+                    screenshot: atem_client::session::attachments::Attachment {
+                        attachment_id: id("screenshot"),
+                        digest: digest(b"png"),
+                        size: 68,
+                        media_type: "image/png".into(),
+                    },
+                    annotations: vec![],
+                })
+            }),
+            "attachments_not_allowed",
+        ),
+        (
             "task_blank_prompt",
             "a task whose prompt is blank: not a WorkTask work_enqueue takes",
             with_task(&task_plain(&f), |task, _| task.prompt = "  ".into()),
@@ -1343,20 +1360,12 @@ fn native_envelope_vectors() -> Value {
     }
     // A task's ids out of their grammar, written as JSON: nothing builds it.
     let task_text = |edit: &dyn Fn(&mut Value)| {
-        let NativePlain::Task {
-            host,
-            route_id,
-            route_revision,
-            task,
-        } = task_plain(&f)
-        else {
+        let NativePlain::Task { host, task } = task_plain(&f) else {
             unreachable!()
         };
         let mut task = serde_json::to_value(task).unwrap();
         edit(&mut task);
-        jcs(&json!({"kind": "task", "host": host, "route_id": route_id,
-                    "route_revision": route_revision, "task": task}))
-        .unwrap()
+        jcs(&json!({"kind": "task", "host": host, "task": task})).unwrap()
     };
     for (label, note, text) in [
         (
@@ -1481,13 +1490,17 @@ fn native_envelope_vectors() -> Value {
         created_at: T0,
         expires_at: EXPIRES,
         signed_at_head: g.list(&B).head(),
+        item: Some(MailItem {
+            kind: Kind::Task,
+            project_id: id("project"),
+        }),
     };
     let ikm_label = "native-envelope host_cancel".to_owned();
     let host_cancel = seal_envelope_with_ikm(
         &book.provider,
         &KeyId::new("host-a/host_key"),
         &host_fields,
-        &EnvelopePlain::Cancel { task_id: task_id() },
+        &EnvelopePlain::Cancel { id: task_id() },
         &g.public("host-b-enc-1/enc"),
         &ikm(&ikm_label),
     )
@@ -1582,12 +1595,11 @@ fn native_envelope_vectors() -> Value {
             "dev-phone",
             "an interrupt with a rollback",
         ),
-        ("complete_opens", "complete", "dev-phone", "a complete"),
         (
-            "complete_max_opens",
-            "complete_max",
+            "task_to_a_project_opens",
+            "task_to_a_project",
             "dev-phone",
-            "a plaintext at the bound",
+            "a task to an address",
         ),
         (
             "task_resealed_opens",
@@ -1604,11 +1616,11 @@ fn native_envelope_vectors() -> Value {
     ] {
         g.at_b(label, note, object, open_by(device));
     }
-    let e = g.authenticated("complete_over", "plaintext_too_large");
+    let e = g.authenticated("task_over", "plaintext_too_large");
     g.at_b(
-        "complete_over",
+        "task_over",
         "a plaintext a byte over the bound",
-        "complete_over",
+        "task_over",
         e,
     );
     // 1.

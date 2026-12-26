@@ -1,197 +1,202 @@
-//! The sending host's plan of a message to other hosts (the delegated
-//! host-work design II.6, as amended 2026-11-15; host-work-v1 §11.5,
-//! "`select` from host senders"). Pure: it reads only this host's committed
-//! device list.
+//! Where an address leads, on the host that sends (designs/messages-and-tasks.md
+//! §3). Pure: it reads this host's committed device list and the repos
+//! documents it holds (`project_documents.rs`).
 //!
-//! - **`atem:<atem_id>[/<route_id>]`** names one host: this host when the
-//!   id is its own (stage 1's local match), else the current host of the
-//!   list whose `host_id` is that `atem_id` (a host's `host_id` is its
-//!   `atem_id`). An id no current host has is refused.
-//! - **`project:<name>` terms** reach the hosts every named signed project
-//!   lists, other than this host, when each of those projects lists this
-//!   host too (a project lets a host reach the *other* hosts it lists,
-//!   II.2.2); one that doesn't (or isn't in effect) reaches no other host,
-//!   and the selector stays a local one. `tag:` and `self:` terms ride
-//!   along for each receiver to expand against its own labels.
-//! - **Who can be a target:** a current host with a current `host_enc_key`
-//!   whose shared projects grant `message`, `notify` and `prompt`. A host
-//!   an `atem:` selector
-//!   names that isn't one refuses the send with the reason; a `project:`
-//!   fan-out skips one, the reason kept for the send's output and its
-//!   message's record (ruling R40; §11.5: "in each case only hosts with a
-//!   current `host_enc_key`").
-//! - **This host signs only while its own list shows it** a current host
-//!   at its trust generation and `authorized` (§11.5's sender rule).
-//! - **One budget of 32 agents** across every part, local and remote (the
-//!   hosts skipped take none): the
-//!   local part (when a selector can reach this host's agents) first, then
-//!   each planned host by `host_id`, each the same share, the remainder one
-//!   each to the first.
-use atem_client::membership::{HostSenderState, Membership, ProjectOp};
-use atem_client::session::select::{Label, MAX_AGENTS, Selector};
-use std::collections::BTreeMap;
+//! - **project**: a live project by its address, ASCII case ignored, that
+//!   holds this host and has `messaging` on.
+//! - **host**: a host of the project by its id, or by a start of it that no
+//!   other host of the project has. With no host part, every host of the
+//!   project but this one: a message goes to each that has an encryption key,
+//!   the others named as left out; a task goes to one, so there must be one.
+//! - **repo**: a repo of the project's document by its short name (the last
+//!   part of its key), or by its full key. The host that takes the item finds
+//!   its sessions there (`delegated_target.rs`).
+//! - **session**: by its form only; that host knows its sessions.
+//!
+//! A part that matches nothing, or several, refuses the send with the
+//! choices.
+use atem_client::host_mail::HostRef;
+use atem_client::membership::Membership;
+use atem_client::membership::projects::Project;
+use atem_client::session::items::{Kind, ProjectAddress};
+use atem_client::session_project::ProjectRepos;
 
 /// This host as the plan reads it.
 #[derive(Debug, Clone, Copy)]
 pub struct Me<'a> {
-    /// Its `host_id` in the device list (its `atem_device_id`).
     pub host_id: &'a str,
-    /// Its `atem_id`, what stage 1's `atem:` selectors match (the same id
-    /// on a verified host).
-    pub atem_id: &'a str,
     /// Its own trust generation, from its pairing.
     pub host_trust_gen: u64,
 }
 
-impl Me<'_> {
-    fn is(&self, id: &str) -> bool {
-        id == self.host_id || id == self.atem_id
-    }
-}
-
-/// One planned host: where the message's `select` recipient goes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Target {
-    pub host_id: String,
-    /// Its newest `add_host`'s generation.
-    pub host_trust_gen: u64,
-    /// The selectors that planned it, in the send's order.
-    pub selectors: Vec<String>,
-    /// Its share of the message's 32 agents.
-    pub budget: u32,
-}
-
-/// A host a `project:` fan-out planned but can't send to (ruling R40),
-/// and why.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Skipped {
-    pub host_id: String,
-    pub host_trust_gen: u64,
-    pub reason: String,
-}
-
-/// A send's plan: the local part's budget (none: no selector can reach
-/// this host's agents), the other hosts' recipients, and the hosts a
-/// fan-out skipped.
+/// Where a send goes: its hosts, and what narrows the agents there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    pub local: Option<u32>,
-    pub remote: Vec<Target>,
-    pub skipped: Vec<Skipped>,
+    /// The project it is sent under.
+    pub project_id: String,
+    /// Its hosts at their current generation: other hosts, which have an
+    /// encryption key, or this one alone. One for a task.
+    pub hosts: Vec<HostRef>,
+    /// The hosts of the project left out, for they have no encryption key.
+    pub left_out: Vec<String>,
+    pub repo: Option<String>,
+    pub session: Option<String>,
 }
 
-/// The ops a message task needs from a host sender's project (II.2.3).
-const TASK_OPS: [ProjectOp; 3] = [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt];
-
-/// The plan of `to` (already valid selectors) from `me` on `list`; why it
-/// can't be sent otherwise.
-pub fn plan(list: &Membership, me: Me<'_>, to: &[String]) -> Result<Plan, String> {
-    let selectors: Vec<Selector> = to
-        .iter()
-        .map(|s| s.parse::<Selector>())
-        .collect::<Result<_, _>>()
-        .map_err(str::to_owned)?;
-    let mut local = false;
-    let mut hosts: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    // Hosts an `atem:` selector names (refused when unusable; a fan-out's
-    // are skipped).
-    let mut named = std::collections::BTreeSet::new();
-    for (i, selector) in selectors.iter().enumerate() {
-        match selector {
-            Selector::Instance { atem_id, .. } if me.is(atem_id) => local = true,
-            Selector::Instance { atem_id, .. } => {
-                if list.host(atem_id).is_none() {
-                    return Err(format!(
-                        "atem:{atem_id}: no current host of this account's device list has that id"
-                    ));
-                }
-                hosts.entry(atem_id.clone()).or_default().push(i);
-                named.insert(atem_id.clone());
-            }
-            Selector::All(labels) => {
-                local = true;
-                for host in project_hosts(list, me.host_id, labels) {
-                    hosts.entry(host).or_default().push(i);
-                }
-            }
+/// Where an item of `kind` to `address` leads from `me`; why it can't be sent
+/// otherwise.
+pub fn plan(
+    list: &Membership,
+    repos: &ProjectRepos,
+    me: Me<'_>,
+    address: &ProjectAddress,
+    kind: Kind,
+) -> Result<Plan, String> {
+    let project = project(list, me, address.project())?;
+    let (mut hosts, mut left_out) = (Vec::new(), Vec::new());
+    for host_id in to_hosts(project, me, address.host(), kind)? {
+        let entry = list
+            .host(host_id)
+            .ok_or_else(|| format!("{host_id} isn't a current host of the device list"))?;
+        if host_id != me.host_id && list.host_enc_key(host_id).is_none() {
+            left_out.push(host_id.to_owned());
+            continue;
         }
-    }
-    if hosts.is_empty() {
-        return Ok(Plan {
-            local: Some(MAX_AGENTS),
-            remote: Vec::new(),
-            skipped: Vec::new(),
+        hosts.push(HostRef {
+            host_id: host_id.to_owned(),
+            host_trust_gen: entry.host_trust_gen,
         });
     }
-    signs(list, me)?;
-    // Each planned host as a target, or skipped (a fan-out's that can't be
-    // one; ruling R40), or the send refused (a named one that can't).
-    let mut targets = Vec::new();
-    let mut skipped = Vec::new();
-    for (host_id, picked) in hosts {
-        match target(list, me, &host_id) {
-            Ok(t) => targets.push(t.with(picked.iter().map(|&i| to[i].clone()).collect(), 0)),
-            Err(reason) if !named.contains(&host_id) => skipped.push(Skipped {
-                host_trust_gen: list.host(&host_id).map_or(0, |h| h.host_trust_gen),
-                host_id,
-                reason,
-            }),
-            Err(reason) => return Err(reason),
+    match hosts.as_slice() {
+        [] => {
+            return Err(format!(
+                "{} no encryption key in the device list yet; nothing can be sent there",
+                match left_out.as_slice() {
+                    [one] => format!("host {one} has"),
+                    several => format!("hosts {} have", several.join(", ")),
+                }
+            ));
         }
+        [own] if own.host_id == me.host_id => {}
+        _ => signs(list, me)?,
     }
-    let parts = usize::from(local) + targets.len();
-    if parts > MAX_AGENTS as usize {
-        return Err(format!(
-            "a message reaches the agents of at most {MAX_AGENTS} hosts; this one plans {parts}"
-        ));
+    if let Some(part) = address.repo() {
+        repo(project, repos, part)?;
     }
-    let mut shares = (0..parts)
-        .map(|i| MAX_AGENTS / parts as u32 + u32::from((i as u32) < MAX_AGENTS % parts as u32));
-    let local = local.then(|| shares.next().unwrap());
-    let remote = targets
-        .into_iter()
-        .zip(shares)
-        .map(|(t, budget)| Target { budget, ..t })
-        .collect();
     Ok(Plan {
-        local,
-        remote,
-        skipped,
+        project_id: project.id.clone(),
+        hosts,
+        left_out,
+        repo: address.repo().map(str::to_owned),
+        session: address.session().map(str::to_owned),
     })
 }
 
-/// The hosts a label selector's `project:` terms reach: those every named
-/// project lists, other than `me`, when each lists `me` too.
-fn project_hosts(list: &Membership, me: &str, labels: &[Label]) -> Vec<String> {
-    let mut names = labels.iter().filter_map(|l| match l {
-        Label::Project(p) => p.strip_prefix("project:"),
-        _ => None,
-    });
-    let Some(first) = names.next() else {
-        return Vec::new();
-    };
-    let lists_me = |name: &str| list.project_hosts(name).contains(&me);
-    if !lists_me(first) {
-        return Vec::new();
+fn project<'a>(list: &'a Membership, me: Me<'_>, address: &str) -> Result<&'a Project, String> {
+    let holds_me = |p: &&Project| p.hosts.iter().any(|h| h == me.host_id);
+    let project = list
+        .project_by_address(address)
+        .filter(holds_me)
+        .ok_or_else(|| {
+            let mine = list.host_projects(me.host_id);
+            format!(
+                "no project {address} of this host; {}",
+                choices("its projects", mine.iter().map(|p| p.address.as_str()))
+            )
+        })?;
+    if !project.messaging {
+        return Err(format!("messaging is off in project {}", project.address));
     }
-    let mut hosts: Vec<String> = list
-        .project_hosts(first)
-        .into_iter()
-        .filter(|h| *h != me)
-        .map(str::to_owned)
-        .collect();
-    for name in names {
-        if !lists_me(name) {
-            return Vec::new();
-        }
-        let theirs = list.project_hosts(name);
-        hosts.retain(|h| theirs.contains(&h.as_str()));
-    }
-    hosts
+    Ok(project)
 }
 
-/// This host may sign envelopes: a current host at its own trust
-/// generation, `authorized` (§11.5's sender rule).
+/// The hosts of `project` that `part` names, for an item of `kind`.
+fn to_hosts<'a>(
+    project: &'a Project,
+    me: Me<'_>,
+    part: Option<&str>,
+    kind: Kind,
+) -> Result<Vec<&'a str>, String> {
+    let ids = || project.hosts.iter().map(String::as_str);
+    if let Some(host) = ids().find(|h| Some(*h) == part) {
+        return Ok(vec![host]);
+    }
+    let found: Vec<&str> = match part {
+        Some(part) => ids().filter(|h| h.starts_with(part)).collect(),
+        None => ids().filter(|h| *h != me.host_id).collect(),
+    };
+    let address = &project.address;
+    match (found.as_slice(), part) {
+        ([one], _) => Ok(vec![one]),
+        ([], Some(part)) => Err(format!(
+            "no host {part} in project {address}; {}",
+            choices("its hosts", ids())
+        )),
+        ([], None) => Err(format!(
+            "project {address} has no other host; name this one: {address}/{}",
+            me.host_id
+        )),
+        (_, Some(part)) => Err(format!(
+            "{part} is the start of several hosts of project {address}: {}",
+            found.join(", ")
+        )),
+        (_, None) if kind == Kind::Message => Ok(found),
+        (_, None) => Err(format!(
+            "a task goes to one host; name one of project {address}'s: {}",
+            found.join(", ")
+        )),
+    }
+}
+
+/// Checks that `part` names one repo of `project`.
+fn repo(project: &Project, repos: &ProjectRepos, part: &str) -> Result<(), String> {
+    let address = &project.address;
+    let keys: &[String] = match (repos.of(project), project.repos_hash) {
+        (Some(document), _) => document.repos(),
+        (None, None) => &[],
+        (None, Some(_)) => {
+            return Err(format!(
+                "the repos of project {address} aren't read on this host yet; `atem status` says why"
+            ));
+        }
+    };
+    let found: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|key| names_repo(part, key))
+        .collect();
+    match found.as_slice() {
+        [_] => Ok(()),
+        [] => Err(format!(
+            "no repo {part} in project {address}; {}",
+            choices("its repos", keys.iter().map(String::as_str))
+        )),
+        several if several.contains(&part) => Ok(()),
+        several => Err(format!(
+            "{part} names several repos of project {address}; use a full key: {}",
+            several.join(", ")
+        )),
+    }
+}
+
+/// Whether an address's repo part names the repo `key`: its full key, or its
+/// short name (the last part of its key).
+pub fn names_repo(part: &str, key: &str) -> bool {
+    part == key || key.rsplit('/').next() == Some(part)
+}
+
+fn choices<'a>(what: &str, of: impl Iterator<Item = &'a str>) -> String {
+    let mut of: Vec<&str> = of.collect();
+    of.sort_unstable();
+    if of.is_empty() {
+        format!("{what}: none")
+    } else {
+        format!("{what}: {}", of.join(", "))
+    }
+}
+
+/// This host may sign envelopes: a current host at its own trust generation
+/// (host-work-v1 §11.5's sender rule).
 pub fn signs(list: &Membership, me: Me<'_>) -> Result<(), String> {
     if list
         .host(me.host_id)
@@ -202,48 +207,7 @@ pub fn signs(list: &Membership, me: Me<'_>) -> Result<(), String> {
             me.host_trust_gen
         ));
     }
-    match list.host_sender_state(me.host_id) {
-        Some(HostSenderState::Authorized { .. }) => Ok(()),
-        _ => Err(
-            "this host is revoked as a host sender (host_sender_revoke); a native manager readmits it"
-                .into(),
-        ),
-    }
-}
-
-/// `host_id` as a target: a current host with a current key whose shared
-/// projects grant a task's ops.
-fn target(list: &Membership, me: Me<'_>, host_id: &str) -> Result<Target, String> {
-    let host = list.host(host_id).ok_or_else(|| {
-        format!("{host_id}: no current host of this account's device list has that id")
-    })?;
-    // A current key is needed now; the envelope is sealed to the key the
-    // committed list names when the message is accepted (review L6).
-    list.host_enc_key(host_id).ok_or_else(|| {
-        format!(
-            "host {host_id} has no encryption key in the device list yet; it can't receive messages from other hosts"
-        )
-    })?;
-    let ops = list.project_ops_between(me.host_id, host_id);
-    if !TASK_OPS.iter().all(|op| ops.contains(op)) {
-        return Err(format!(
-            "no signed project of this host and {host_id} grants message, notify and prompt"
-        ));
-    }
-    Ok(Target {
-        host_id: host_id.to_owned(),
-        host_trust_gen: host.host_trust_gen,
-        selectors: Vec::new(),
-        budget: 0,
-    })
-}
-
-impl Target {
-    fn with(mut self, selectors: Vec<String>, budget: u32) -> Target {
-        self.selectors = selectors;
-        self.budget = budget;
-        self
-    }
+    Ok(())
 }
 
 #[cfg(test)]

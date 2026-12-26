@@ -1,6 +1,9 @@
 use anyhow::Result;
 use std::net::SocketAddr;
 
+use crate::creds::Exit;
+use crate::creds::agora::{self, Project};
+use crate::creds::cmd::Lookups;
 use crate::web_server::browser::open_browser;
 use crate::web_server::net::{get_lan_ip, sslip_host};
 use crate::web_server::tunnels::field;
@@ -29,7 +32,7 @@ pub struct RtcTestConfig {
 }
 
 /// A registered background server tracked via a JSON file.
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 pub struct ServerEntry {
     pub id: String,
     pub pid: u32,
@@ -39,6 +42,10 @@ pub struct ServerEntry {
     pub local_url: String,
     pub network_url: String,
     pub started_at: u64,
+    /// The App ID the voice agent was started with (convo only):
+    /// `atem serv attach` joins that project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
     /// Last status returned by Agora's GET /agents/{id} (convo only).
     /// Polled by the daemon every 60s. None on initial registration
     /// before the first poll completes.
@@ -47,6 +54,10 @@ pub struct ServerEntry {
     /// Unix seconds when last_status was last updated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<u64>,
+    /// Why the voice agent couldn't be told to leave (convo only), written by
+    /// a daemon that ends: `atem serv kill` says it and removes the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_told: Option<String>,
     /// The page's other URLs as printed at start (`Cloudflared`, `Ngrok`,
     /// `Custom`), each with the access code, filled in once the daemon's
     /// tunnels reported.
@@ -65,13 +76,7 @@ pub struct ServerLink {
 
 /// Directory where server JSON files are stored.
 pub fn servers_dir() -> PathBuf {
-    #[cfg(test)]
-    return crate::test_profile::dir().join("servers");
-    #[cfg(not(test))]
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("atem")
-        .join("servers")
+    crate::paths::ProfilePaths::default_paths().servers
 }
 
 /// Build a deterministic server ID.
@@ -109,9 +114,36 @@ pub fn unregister_server(id: &str) -> Result<()> {
     }
 }
 
-/// Check if a PID is still alive using kill(pid, 0).
+/// The entry of server `id`, `None` when there is none.
+pub fn read_entry(id: &str) -> Result<Option<ServerEntry>> {
+    match std::fs::read(servers_dir().join(format!("{id}.json"))) {
+        Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Changes the entry of server `id`, if it has one: for its daemon, its only
+/// writer.
+pub fn update_entry(id: &str, change: impl FnOnce(&mut ServerEntry)) {
+    if let Ok(Some(mut entry)) = read_entry(id) {
+        change(&mut entry);
+        let _ = register_server(&entry);
+    }
+}
+
+/// What is said when the voice agent of server `id` couldn't be told to
+/// leave.
+pub fn not_told(id: &str, why: &str) -> String {
+    format!("The voice agent of '{id}' wasn't told to leave ({why}); it ends at its idle timeout.")
+}
+
+/// Whether process `pid` runs. On Linux one that ended and is never reaped
+/// (a container without an init) doesn't.
 fn is_pid_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+    let ended = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| stat.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')));
+    !ended && unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
 /// List all registered servers, filtering out dead PIDs.
@@ -146,30 +178,36 @@ fn list_servers() -> Vec<ServerEntry> {
     servers
 }
 
-/// Kill a single server by ID.
-fn kill_server(id: &str) -> Result<()> {
-    let path = servers_dir().join(format!("{}.json", id));
-    if !path.exists() {
-        anyhow::bail!("No server with id '{}'", id);
+/// Ends `servers` and removes their entries. A ConvoAI daemon first tells its
+/// voice agent to leave; one that couldn't is said.
+fn kill_servers(servers: &[ServerEntry]) -> Result<()> {
+    for s in servers.iter().filter(|s| is_pid_alive(s.pid)) {
+        unsafe { libc::kill(s.pid as i32, libc::SIGTERM); }
     }
-    let data = std::fs::read_to_string(&path)?;
-    let server: ServerEntry = serde_json::from_str(&data)?;
-    if is_pid_alive(server.pid) {
-        unsafe { libc::kill(server.pid as i32, libc::SIGTERM); }
+    for s in servers {
+        if s.kind == "convo" && let Some(why) = daemon_ended(s) {
+            println!("{}", not_told(&s.id, &why));
+        }
+        // The daemon may have removed it itself.
+        unregister_server(&s.id)?;
     }
-    // The daemon may unregister itself as soon as SIGTERM is delivered.
-    unregister_server(id)?;
     Ok(())
 }
 
-/// Kill all registered servers.
-fn kill_all_servers() -> Result<()> {
-    let servers = list_servers();
-    for s in &servers {
-        unsafe { libc::kill(s.pid as i32, libc::SIGTERM); }
-        let _ = unregister_server(&s.id);
+/// Waits until the ConvoAI daemon of `server` is done with its voice agent:
+/// it removed its entry, or wrote there why the agent wasn't told to leave,
+/// or it ended before it had an agent.
+fn daemon_ended(server: &ServerEntry) -> Option<String> {
+    loop {
+        let alive = is_pid_alive(server.pid);
+        match read_entry(&server.id) {
+            Ok(None) => return None,
+            Ok(Some(entry)) if entry.not_told.is_some() => return entry.not_told,
+            // Unchanged, or read while it was written.
+            _ if !alive => return None,
+            _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
     }
-    Ok(())
 }
 
 // ── CLI command handlers ────────────────────────────────────────────────
@@ -200,7 +238,6 @@ pub fn cmd_list_servers() -> Result<()> {
     // not narrower than 24 chars (legacy rtc-* ids fit in that).
     let id_width = servers.iter().map(|s| s.id.len()).max().unwrap_or(24).max(24);
     let statuses: Vec<String> = servers.iter().map(server_status).collect();
-    let dir = servers_dir();
     let status_width = statuses.iter().map(|s| s.chars().count()).max().unwrap_or(6).max(6);
     println!(
         "{:>3}  {:<width$} {:>8} {:>6}  {:<swidth$}  {}",
@@ -209,7 +246,7 @@ pub fn cmd_list_servers() -> Result<()> {
     for (i, (s, status)) in servers.iter().zip(&statuses).enumerate() {
         println!(
             "{:>3}  {:<width$} {:>8} {:>6}  {:<swidth$}  {}",
-            i + 1, s.id, s.pid, s.port, status, list_url(s, &dir).as_deref().unwrap_or("—"),
+            i + 1, s.id, s.pid, s.port, status, list_url(s).unwrap_or("—"),
             width = id_width, swidth = status_width
         );
     }
@@ -222,59 +259,25 @@ fn page_url(s: &ServerEntry) -> Option<&str> {
     [s.network_url.as_str(), s.local_url.as_str()].into_iter().find(|u| !u.is_empty())
 }
 
-/// The Custom URLs the server printed (`extra_hostnames`): its registry
-/// `links`, else, for an entry from before they were stored, the `Custom:`
-/// lines at the start of its log (what it printed, matching its
-/// certificate; never rebuilt from today's config).
-fn custom_urls(s: &ServerEntry, dir: &std::path::Path) -> Vec<String> {
-    use std::io::Read;
-    if !s.links.is_empty() {
-        return s.links.iter().filter(|l| l.label == "Custom").map(|l| l.url.clone()).collect();
-    }
-    let mut head = String::new();
-    if let Ok(file) = std::fs::File::open(dir.join(format!("{}.log", s.id))) {
-        let _ = file.take(64 * 1024).read_to_string(&mut head);
-    }
-    head.lines()
-        .filter_map(|line| line.trim_start().strip_prefix("Custom:"))
-        .filter_map(|rest| rest.split_whitespace().next())
-        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
-        .map(str::to_string)
-        .collect()
-}
-
 /// `serv list`'s URL: a Custom one (the user's own hostname) if the server
 /// has one, else the page URL (LAN, else local).
-fn list_url(s: &ServerEntry, dir: &std::path::Path) -> Option<String> {
-    custom_urls(s, dir)
-        .into_iter()
-        .next()
-        .or_else(|| page_url(s).map(str::to_string))
-}
-
-/// The URL carries an access code (`?t=`, servers started by 0.8.1 or later).
-fn has_access_code(url: &str) -> bool {
-    url.split_once('?')
-        .is_some_and(|(_, query)| query.split('&').any(|kv| kv.starts_with("t=")))
+fn list_url(s: &ServerEntry) -> Option<&str> {
+    let custom = s.links.iter().find(|link| link.label == "Custom");
+    custom.map(|link| link.url.as_str()).or_else(|| page_url(s))
 }
 
 /// STATUS: a ConvoAI agent's state from its daemon's 60 s poll (`—` before
-/// the first); any other listed server is running (dead ones are pruned),
-/// flagged when its page has no access code (started before 0.8.1, open to
-/// anyone on the network).
+/// the first); any other listed server is running (dead ones are pruned).
 fn server_status(s: &ServerEntry) -> String {
     if s.kind == "convo" {
         return s.last_status.clone().unwrap_or_else(|| "—".into());
     }
-    match page_url(s) {
-        Some(url) if !has_access_code(url) => "running (no access code)".into(),
-        _ => "running".into(),
-    }
+    "running".into()
 }
 
-/// `atem serv info <id|#>`: everything the registry knows about one
+/// `atem serv list <id|#>`: everything the registry knows about one
 /// server: kind, process, status, start, channel, its URLs (with the access
-/// code when it has one) and its log.
+/// code) and its log.
 pub fn cmd_server_info(id: &str) -> Result<()> {
     let id = resolve_id_or_index(id)?;
     let servers = list_servers();
@@ -293,7 +296,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// `serv info`'s text for `s` at `now` (unix seconds).
+/// `serv list <id>`'s text for `s` at `now` (unix seconds).
 fn server_info(s: &ServerEntry, now: u64, dir: &std::path::Path) -> String {
     use crate::memory::model::format_datetime;
     let ago = |secs: u64| {
@@ -322,6 +325,9 @@ fn server_info(s: &ServerEntry, now: u64, dir: &std::path::Path) -> String {
     if !s.channel.is_empty() {
         line("Channel:", s.channel.clone());
     }
+    if let Some(app_id) = &s.app_id {
+        line("App ID:", app_id.clone());
+    }
     if !s.local_url.is_empty() {
         line("Local:", s.local_url.clone());
     }
@@ -331,22 +337,11 @@ fn server_info(s: &ServerEntry, now: u64, dir: &std::path::Path) -> String {
     for link in &s.links {
         line(&format!("{}:", link.label), link.url.clone());
     }
-    if s.links.is_empty() {
-        // An entry from before links were stored: its log's Custom lines.
-        for url in custom_urls(s, dir) {
-            line("Custom:", url);
-        }
-    }
     match page_url(s) {
         None => line("Page:", format!("none (a ConvoAI background agent: `atem serv attach {}`)", s.id)),
-        Some(url) if has_access_code(url) => {
-            line("Access:", "access code in every URL (`?t=…`); open them as printed".into())
-        }
         Some(_) => line(
             "Access:",
-            "no access code (started before 0.8.1): anyone on the network can open it; \
-             restart it to get one"
-                .into(),
+            "access code in every URL (`?t=…`); open them as printed".into(),
         ),
     }
     line("Log:", dir.join(format!("{}.log", s.id)).display().to_string());
@@ -355,8 +350,8 @@ fn server_info(s: &ServerEntry, now: u64, dir: &std::path::Path) -> String {
 
 pub fn cmd_kill_server(id: &str) -> Result<()> {
     let id = resolve_id_or_index(id)?;
-    let id = id.as_str();
-    kill_server(id)?;
+    let server = read_entry(&id)?.ok_or_else(|| anyhow::anyhow!("No server with id '{id}'"))?;
+    kill_servers(&[server])?;
     println!("Killed server '{}'", id);
     Ok(())
 }
@@ -367,16 +362,18 @@ pub fn cmd_kill_all_servers() -> Result<()> {
         println!("No running servers.");
         return Ok(());
     }
-    let count = servers.len();
-    kill_all_servers()?;
-    println!("Killed {} server(s).", count);
+    kill_servers(&servers)?;
+    println!("Killed {} server(s).", servers.len());
     Ok(())
 }
 
 /// Run the HTTPS server for RTC testing.
 pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
-    let app_id = crate::config::ProjectCache::resolve_app_id(None)?;
-    let app_certificate = crate::config::ProjectCache::resolve_app_certificate(None)?;
+    let lookups = Arc::new(if config._daemon { Lookups::handed() } else { Lookups::default() });
+    let project = Project::resolve(&lookups, agora::DEFAULT)
+        .await
+        .map_err(|failure| Exit::of("atem serv rtc", &failure))?;
+    let app_id = project.app_id().to_string();
 
     // Resolve channel: explicit --channel wins, else auto-generate
     // `atem-rtc-<app_id[..12]>-<ts>-<rand4>` so each run gets a unique
@@ -457,14 +454,16 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
         // The daemon must bind this port before it can announce its tunnels.
         drop(listener);
         let tunnels = crate::web_server::tunnels::BackgroundReport::new()?;
-        let mut child = std::process::Command::new(exe)
+        let mut daemon = std::process::Command::new(exe);
+        daemon
             .args(&daemon_args)
             .env(crate::web_server::access::ENV, access.code())
             .env(crate::web_server::tunnels::REPORT_ENV, tunnels.path())
             .stdin(std::process::Stdio::null())
             .stdout(log_file.try_clone()?)
-            .stderr(log_file)
-            .spawn()?;
+            .stderr(log_file);
+        lookups.hand_to(&mut daemon);
+        let mut child = daemon.spawn()?;
 
         let mut entry = ServerEntry {
             id: sid.clone(),
@@ -478,16 +477,14 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            ..Default::default()
         };
         register_server(&entry)?;
 
         println!("RTC server started in background:");
         let report = tunnels.read(&mut child).await;
         // Every URL it printed (after the daemon's own registration), for
-        // `atem serv info`.
+        // `atem serv list <id>`.
         entry.links = report.links(&access, "/", &custom_urls);
         register_server(&entry)?;
         report.print_urls(&access, "/", &local_url, &network_url, &custom_urls);
@@ -516,19 +513,15 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            ..Default::default()
         };
         register_server(&entry)?;
     }
 
     // ── Foreground output ───────────────────────────────────────────────
-    let project_name = crate::config::ProjectCache::name_for_app_id(&app_id);
     println!("RTC Test Server running:");
 
-    let app_id = Arc::new(app_id);
-    let app_certificate = Arc::new(app_certificate);
+    let project = Arc::new(project);
     let channel = Arc::new(channel);
     let expire_secs = config.expire_secs;
     let rtc_user_id = Arc::new(config.rtc_user_id);
@@ -539,8 +532,7 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
         loop {
             let (stream, peer) = listener.accept().await?;
             let acceptor = acceptor.clone();
-            let app_id = app_id.clone();
-            let app_certificate = app_certificate.clone();
+            let project = project.clone();
             let channel = channel.clone();
             let rtc_user_id = rtc_user_id.clone();
             let rtm_user_id = rtm_user_id.clone();
@@ -560,8 +552,7 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
                     tls_stream,
                     peer,
                     &access,
-                    &app_id,
-                    &app_certificate,
+                    &project,
                     &channel,
                     expire_secs,
                     rtc_user_id.as_deref(),
@@ -579,8 +570,8 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
         report.print_urls(&access, "/", &local_url, &network_url, &custom_urls);
         println!();
         field("App ID", &app_id);
-        if let Some(ref name) = project_name {
-            field("Project", name);
+        if let Some(connection) = project.connection() {
+            field("Connection", connection);
         }
         field("Channel", &channel);
         println!();
@@ -604,8 +595,7 @@ async fn handle_connection(
     mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     _peer: SocketAddr,
     access: &crate::web_server::access::AccessCode,
-    app_id: &str,
-    app_certificate: &str,
+    project: &Project,
     default_channel: &str,
     expire_secs: u32,
     rtc_user_id: Option<&str>,
@@ -643,7 +633,7 @@ async fn handle_connection(
             let default_uid = rtc_user_id.unwrap_or("0");
             let default_rtm_uid = rtm_user_id.unwrap_or(default_uid);
             let html = build_html_page(
-                app_id, default_channel, default_uid, with_rtm, default_rtm_uid,
+                project.app_id(), project.connection(), default_channel, default_uid, with_rtm, default_rtm_uid,
             );
             crate::web_server::request::send_response(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes()).await?;
         }
@@ -664,7 +654,7 @@ async fn handle_connection(
         ("POST", "/api/token") => {
             let body = crate::web_server::request::extract_body(&request);
             crate::web_server::token_endpoint::handle_token_api(
-                &mut stream, &body, app_id, app_certificate, expire_secs, with_rtm, rtm_user_id,
+                &mut stream, &body, project, expire_secs, with_rtm, rtm_user_id,
             )
             .await?;
         }
@@ -679,6 +669,7 @@ async fn handle_connection(
 /// Build the self-contained HTML page for RTC testing.
 fn build_html_page(
     app_id: &str,
+    connection: Option<&str>,
     default_channel: &str,
     default_uid: &str,
     with_rtm: bool,
@@ -688,13 +679,7 @@ fn build_html_page(
     // into Agora Console / SDK params, and the truncated `abc...wxyz`
     // form caused enough "is that the right project?" confusion.
     let app_id_display = app_id.to_string();
-    // "App ID" or "App ID (Project Name)" — project name comes from the
-    // project cache when the active app_id matches a known project. The
-    // parenthetical is omitted when app_id came from --app-id / env var.
-    let app_id_label = match crate::config::ProjectCache::name_for_app_id(app_id) {
-        Some(name) => format!("App ID ({})", crate::web_server::html::escape(&name)),
-        None => "App ID".to_string(),
-    };
+    let app_id_label = crate::web_server::html::app_id_label(connection);
 
     // Fragments that are only rendered when --with-rtm is active.
     let rtm_css = if with_rtm {
@@ -1610,23 +1595,17 @@ mod tests {
             local_url: local.into(),
             network_url: lan.into(),
             started_at: 1_000_000,
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            ..Default::default()
         }
     }
 
     /// STATUS: a ConvoAI agent's polled state; any other listed server is
-    /// running, flagged when its page has no access code.
+    /// running.
     #[test]
     fn status_and_url_of_each_kind() {
         let coded = entry("files", "https://localhost:1/?t=abc", "https://lan:1/a.md?x=1&t=abc");
         assert_eq!(server_status(&coded), "running");
         assert_eq!(page_url(&coded), Some("https://lan:1/a.md?x=1&t=abc"));
-        let old = entry("files", "https://localhost:1/", "https://lan:1/");
-        assert_eq!(server_status(&old), "running (no access code)");
-        // A query named like the code isn't one.
-        assert!(!has_access_code("https://lan:1/?at=1&tt=2"));
         // Webhooks: the console is local only.
         let hooks = entry("webhooks", "http://127.0.0.1:9090/?t=abc", "");
         assert_eq!(page_url(&hooks), Some("http://127.0.0.1:9090/?t=abc"));
@@ -1638,8 +1617,7 @@ mod tests {
         assert_eq!(page_url(&convo), None);
     }
 
-    /// `serv info` shows every URL the server printed, each with its code,
-    /// and says whether it has one.
+    /// `serv list <id>` shows every URL the server printed, each with its code.
     #[test]
     fn info_shows_every_url() {
         let mut s = entry("files", "https://localhost:1/?t=abc", "https://lan:1/?t=abc");
@@ -1663,49 +1641,26 @@ mod tests {
              Access:      access code in every URL (`?t=…`); open them as printed\n\
              Log:         /srv/files-1.log\n"
         );
-        let old = server_info(&entry("files", "https://localhost:1/", ""), 1_000_000, std::path::Path::new("/srv"));
-        assert!(old.contains("Access:      no access code (started before 0.8.1)"), "{old}");
         let convo = server_info(&entry("convo", "", ""), 1_000_000, std::path::Path::new("/srv"));
         assert!(convo.contains("Page:        none (a ConvoAI background agent: `atem serv attach convo-1`)"), "{convo}");
     }
 
-    /// The list shows a Custom URL first (stored links; for an older entry,
-    /// its log's `Custom:` lines), else LAN, else local.
+    /// The list shows a Custom URL first, else LAN, else local.
     #[test]
     fn the_list_prefers_custom_urls() {
-        let dir = tempfile::tempdir().unwrap();
         let mut s = entry("files", "https://localhost:1/a.md?t=abc", "https://lan:1/a.md?t=abc");
-        assert_eq!(list_url(&s, dir.path()).as_deref(), Some("https://lan:1/a.md?t=abc"));
+        assert_eq!(list_url(&s), Some("https://lan:1/a.md?t=abc"));
         s.links = vec![
             ServerLink { label: "Cloudflared".into(), url: "https://x.trycloudflare.com/a.md?t=abc".into() },
             ServerLink { label: "Custom".into(), url: "https://box.vpn:1/a.md?t=abc".into() },
         ];
-        assert_eq!(list_url(&s, dir.path()).as_deref(), Some("https://box.vpn:1/a.md?t=abc"));
-        // An older entry: no links; its log has what it printed.
-        let old = entry("files", "https://localhost:2/", "https://lan:2/");
-        std::fs::write(
-            dir.path().join("files-1.log"),
-            "atem serv files\n  Local:   https://localhost:2/\n  Network: https://lan:2/\n  Custom:  https://genie.vpn:2/\nGET /\n",
-        )
-        .unwrap();
-        assert_eq!(list_url(&old, dir.path()).as_deref(), Some("https://genie.vpn:2/"));
-        let info = server_info(&old, 1_000_000, dir.path());
-        assert!(info.contains("Custom:      https://genie.vpn:2/\n"), "{info}");
-    }
-
-    /// Entries written before `links` existed still parse.
-    #[test]
-    fn entries_without_links_still_parse() {
-        let old = r#"{"id":"files-1","pid":7,"kind":"files","port":1,"channel":"","local_url":"","network_url":"","started_at":1}"#;
-        let e: ServerEntry = serde_json::from_str(old).unwrap();
-        assert!(e.links.is_empty());
+        assert_eq!(list_url(&s), Some("https://box.vpn:1/a.md?t=abc"));
     }
 
     #[test]
     fn server_entry_round_trip_with_status_field() {
         // Regression: serializing/deserializing must preserve the new
-        // last_status / last_checked_at fields. Also: entries written
-        // before this field existed (no key in JSON) must still parse.
+        // last_status / last_checked_at fields.
         let e = ServerEntry {
             id: "atem-convo-x".into(),
             pid: 1234,
@@ -1717,28 +1672,12 @@ mod tests {
             started_at: 1700000000,
             last_status: Some("RUNNING".into()),
             last_checked_at: Some(1700000060),
-            links: Vec::new(),
+            ..Default::default()
         };
         let json = serde_json::to_string(&e).unwrap();
         let back: ServerEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(back.last_status.as_deref(), Some("RUNNING"));
         assert_eq!(back.last_checked_at, Some(1700000060));
-
-        // Pre-status-field entries (no last_status / last_checked_at
-        // keys) — serde defaults them to None thanks to #[serde(default)].
-        let legacy = r#"{
-            "id": "rtc-x",
-            "pid": 1,
-            "kind": "rtc",
-            "port": 8443,
-            "channel": "x",
-            "local_url": "https://localhost:8443",
-            "network_url": "https://192-168-1-1.sslip.io:8443",
-            "started_at": 1700000000
-        }"#;
-        let parsed: ServerEntry = serde_json::from_str(legacy).unwrap();
-        assert!(parsed.last_status.is_none());
-        assert!(parsed.last_checked_at.is_none());
     }
 
     #[test]
@@ -1762,7 +1701,7 @@ mod tests {
     fn html_page_contains_app_id_and_channel() {
         let _profile = crate::test_profile::temp();
         let html = build_html_page(
-            "abc123def456ghij", "my-test-channel", "0", false, "0",
+            "abc123def456ghij", None, "my-test-channel", "0", false, "0",
         );
         // Full App ID is shown in both the visible header and the
         // JS config — truncation was removed; operators want to copy
@@ -1777,7 +1716,7 @@ mod tests {
     fn html_page_has_rtm_section_when_enabled() {
         let _profile = crate::test_profile::temp();
         let html = build_html_page(
-            "abc123def456ghij", "chan", "42", true, "alice",
+            "abc123def456ghij", None, "chan", "42", true, "alice",
         );
         // RTM SDK loaded
         assert!(html.contains("agora-rtm"), "RTM SDK script missing");
@@ -1793,7 +1732,7 @@ mod tests {
     fn html_page_has_no_rtm_section_when_disabled() {
         let _profile = crate::test_profile::temp();
         let html = build_html_page(
-            "abc123def456ghij", "chan", "42", false, "0",
+            "abc123def456ghij", None, "chan", "42", false, "0",
         );
         assert!(!html.contains("Signaling"),   "RTM UI should not render without --with-rtm");
         assert!(!html.contains("rtmLoginBtn"), "RTM button should not render");
@@ -1806,11 +1745,8 @@ mod tests {
     }
 
     #[test]
-    fn servers_dir_under_config() {
-        let _profile = crate::test_profile::temp();
-        let dir = servers_dir();
-        let dir_str = dir.to_string_lossy();
-        assert!(dir_str.contains("atem"));
-        assert!(dir_str.ends_with("servers"));
+    fn the_servers_are_in_the_profile_on_every_system() {
+        let (profile, _scope) = crate::test_profile::temp();
+        assert_eq!(servers_dir(), profile.path().join("servers"));
     }
 }

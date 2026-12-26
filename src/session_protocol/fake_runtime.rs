@@ -5,8 +5,8 @@
 //!
 //! The fixtures describe clients that are already attached; the harness
 //! attaches each one as the runtime attaches an admitted r9 channel
-//! (`connect_welcomed`: `connect`, then `welcome_r9`; the session host
-//! admits no r8 `hello`, session-v1 "No r8 admission") and, for
+//! (`connect_welcomed`: `connect`, then `welcome_r9`; session-v1
+//! "Channels only") and, for
 //! `holds_lease_epoch`, sends a real `acquire`, so every lease and
 //! attachment comes from the host's own rules. Each client name is its own
 //! principal (r8 §H).
@@ -34,8 +34,8 @@ use super::host::{
 };
 use super::journal::{Journal, MemJournal, TurnIds};
 use super::wire::{
-    self, ApprovalCloseReason, ApprovalDecision, Binding, ClientKind, DecodeError, Envelope,
-    ErrorCode, Op, Permission, ReceiptKind, SessionMessage, Target,
+    self, ApprovalCloseReason, ApprovalDecision, Binding, DecodeError, Envelope, ErrorCode, Op,
+    Permission, ReceiptKind, SessionMessage, Target,
 };
 use crate::chat::adapter::{ApprovalCard, ApprovalCardState, Outcome, Part};
 use crate::chat::history::{self, Conversations, HistoryCall, HistoryKey, Opening, is_card};
@@ -53,9 +53,8 @@ pub const AUTHORIZATION_MS: u64 = 24 * 60 * 60 * 1000;
 pub const DRAFT_REFUSAL: &str = "the terminal has unsent input; finish or clear it there";
 
 /// Attaches a client as the runtime attaches an admitted r9 channel:
-/// `connect`, then `welcome_r9` (session-v1 R9.8; the session host admits
-/// no r8 `hello`, "No r8 admission"). How the harness and the tests attach
-/// every client. Returns the effects of both, in order, and the welcome's
+/// `connect`, then `welcome_r9` (session-v1 R9.8, "Channels only").
+/// How the harness and the tests attach every client. Returns the effects of both, in order, and the welcome's
 /// refusal, if any (`busy` once the journal halted, r8 §I: the attachment
 /// then stays connected, unwelcomed). `Err`: the host refused the connect.
 pub fn connect_welcomed<J: Journal>(
@@ -132,7 +131,6 @@ impl Pty {
 struct Client {
     attachment_gen: String,
     permissions: Vec<Permission>,
-    client_kind: ClientKind,
 }
 
 /// Fixture failure injection on a journal (r8 schema: `fail_next_fsync`
@@ -488,16 +486,9 @@ impl<J: Journal> FakeRuntime<J> {
                 Client {
                     attachment_gen: c.attachment_gen.clone(),
                     permissions: c.permissions.clone(),
-                    client_kind: c.client_kind,
                 },
             );
-            if c.welcome == Some(false) {
-                // Connected, never welcomed: nothing the steps send it is a
-                // request (no `hello` welcomes it).
-                rt.connect_unwelcomed(&c.name, &c.attachment_gen)?;
-            } else {
-                rt.attach(&c.name, &c.attachment_gen)?;
-            }
+            rt.attach(&c.name, &c.attachment_gen)?;
             if let Some(epoch) = c.holds_lease_epoch {
                 rt.setup_lease(&c.name, epoch)?;
             }
@@ -555,7 +546,6 @@ impl<J: Journal> FakeRuntime<J> {
         let c = Client {
             attachment_gen: attachment_gen.to_string(),
             permissions: permissions.clone(),
-            client_kind: ClientKind::Native,
         };
         self.clients.insert(client.to_string(), c);
         Attach {
@@ -563,7 +553,6 @@ impl<J: Journal> FakeRuntime<J> {
             principal: client.to_string(),
             attachment_gen: attachment_gen.to_string(),
             permissions,
-            client_kind: ClientKind::Native,
             authorization_ms,
         }
     }
@@ -594,19 +583,8 @@ impl<J: Journal> FakeRuntime<J> {
             principal: client.to_string(),
             attachment_gen: attachment_gen.to_string(),
             permissions: c.permissions.clone(),
-            client_kind: c.client_kind,
             authorization_ms: AUTHORIZATION_MS,
         })
-    }
-
-    /// A new attachment for `client`, never welcomed (fencing the previous
-    /// one).
-    fn connect_unwelcomed(&mut self, client: &str, attachment_gen: &str) -> Result<(), String> {
-        let attach = self.reattach(client, attachment_gen)?;
-        let fx = self.host.connect(attach)?;
-        self.register(client, attachment_gen);
-        self.apply(fx);
-        Ok(())
     }
 
     /// A new attachment for `client`, connected and welcomed
@@ -1100,6 +1078,7 @@ impl<J: Journal> FakeRuntime<J> {
                         created_at_ms: 0,
                         parts: text("run the task".into()),
                         task: None,
+                        error: false,
                     },
                 );
                 let fill = if *control { "\u{1}" } else { "x" };
@@ -1115,6 +1094,7 @@ impl<J: Journal> FakeRuntime<J> {
                             created_at_ms: 0,
                             parts: text(fill.repeat(*text_bytes)),
                             task: None,
+                            error: false,
                         },
                     );
                 }
@@ -1155,6 +1135,7 @@ impl<J: Journal> FakeRuntime<J> {
                         created_at_ms: 0,
                         parts: text_part(&format!("recovered {id}")),
                         task: None,
+                        error: false,
                     })
                     .collect();
                 let c = self.chats.get_mut(session_id).unwrap();
@@ -1226,6 +1207,7 @@ impl<J: Journal> FakeRuntime<J> {
                 created_at_ms: 0,
                 parts: vec![Part::Approval(card)],
                 task: None,
+                error: false,
             },
         );
     }

@@ -10,6 +10,7 @@ use super::*;
 use crate::runtime::keys::carrier::Done;
 use crate::runtime::keys::need::{NeedAction, NeedFacts};
 use crate::runtime::keys::{REFRESH_MS, log as keys_log};
+use atem_client::push::KeyPlain;
 
 impl HostBridge {
     /// Whether the host serves for its keys: a pinned list (paired), neither
@@ -56,29 +57,6 @@ impl HostBridge {
             }
             (None, None) => crate::runtime::keys::STATUS_NOT_READ.to_string(),
         })
-    }
-
-    /// Whether an open key need would be cut short by the idle exit (review
-    /// 2 of PR B, I4): the host lacks the current kid's `K` or a state, a
-    /// manager's `on` is asked for, or a migration isn't reported yet (due,
-    /// running, or tried again after a failure). The server holds the exit
-    /// then, for a bounded time, as custody's. Never on a status the agent
-    /// can't give now (re-review of PR B, M-1: no agent, a damaged book, a
-    /// failed read: no need, and `Memory key:` says why).
-    pub fn keys_holds_runtime(&self) -> bool {
-        if !self.keys_serving() || self.keys.unreadable.is_some() {
-            return false;
-        }
-        self.keys.migration.is_running()
-            || self.keys.report.as_ref().is_some_and(|report| {
-                let status = &report.status;
-                // A migration not reported yet (due now, or again after a
-                // failure) holds it too.
-                !status.locked
-                    && (status.need.is_some()
-                        || (status.state == Some(atem_client::account_key::KeyMode::Enabling)
-                            && report.migration.is_none()))
-            })
     }
 
     /// The keys pass (the module docs).
@@ -165,7 +143,7 @@ impl HostBridge {
         };
         // Push's own suppression (a halted journal, the recovery wait)
         // opens no episode either (review 2 of PR B, M2).
-        let suppressed = self.r9_call(|r9, parts| r9.key_hints_suppressed(parts));
+        let suppressed = self.r9_call(|r9, parts| r9.hints_suppressed(parts));
         let facts = NeedFacts {
             status,
             link_up: self.r9_link.is_some() && self.r9.relay_up(),
@@ -179,7 +157,7 @@ impl HostBridge {
                     created_at,
                 } => {
                     let opened = self.r9_call(|r9, parts| {
-                        r9.key_need_opened(&need_id, created_at, plain, parts)
+                        r9.episode_opened(&need_id, created_at, plain, &[], parts)
                     });
                     match opened {
                         Ok(custodians) => self.keys.asked = custodians,
@@ -191,7 +169,9 @@ impl HostBridge {
                     }
                 }
                 NeedAction::Close { need_ids, reason } => {
-                    self.r9_call(|r9, parts| r9.key_need_closed(&need_ids, reason, parts));
+                    self.r9_call(|r9, parts| {
+                        r9.episodes_closed::<KeyPlain, _>(&need_ids, reason, parts)
+                    });
                     self.keys.asked.clear();
                 }
             }

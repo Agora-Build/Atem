@@ -26,7 +26,7 @@
 #           are checked before it is packaged.
 #
 # Next to them: the shared host-work vectors (atem-client-<version>-host-work-
-# {requests,prompt-framing,framing-size,framing-host-result}-v1.json),
+# {requests,items,prompt-framing,framing-size,framing-host-result}-v1.json),
 # atem-client-<version>-SOURCE.json
 # (commit, crate versions, features, toolchains; scripts/atem-client-source-pin.sh)
 # and atem-client-<version>-SHA256SUMS.txt over every file. Archives are
@@ -160,7 +160,7 @@ if want android; then
     SYMS=$("$READELF" --dyn-syms -W "$SO")
     # Never in an Android build, as check-atem-client-packages.sh checks too:
     # test-only exports and the `host` role's. The same list as there.
-    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data|field_seal_with_nonce|project_repos_build_with_salt|project_repos_seal_with_nonce|cred_seal_with_nonce|cred_seal_grant_with_ikm|seal_native_envelope_with_ikm|open_native_envelope|native_?fields_?data|native_?verdict_?info|native_?closed_?data|custody_seal_copy|sign_unlock_hint|sign_unlock_resolved_hint|unlock_get_read|unlock_answer_read|with_ikm' <<<"$SYMS"; then
+    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data|field_seal_with_nonce|project_repos_build_with_salt|project_repos_seal_with_nonce|cred_seal_with_nonce|cred_seal_grant_with_ikm|seal_native_envelope_with_ikm|open_native_envelope|native_?fields_?data|native_?verdict_?info|native_?closed_?data|custody_seal_copy|sign_unlock_hint|sign_unlock_resolved_hint|unlock_get_read|unlock_answer_read|sign_cred_request_hint|sign_cred_request_resolved_hint|cred_request_json|creds_request_read|cred_requests_result_message|cred_answer_result_message|host_lock_result_message|cred_state_json|cred_state_read|machine_proof_input|machine_proof_signed|unlock_pending_message|with_ikm' <<<"$SYMS"; then
       echo "android $ABI: a test-only or host-role symbol is exported" >&2
       exit 1
     fi
@@ -203,6 +203,17 @@ FILES+=("$PIN")
 WORK_VECTOR="atem-client-${VERSION}-host-work-requests-v1.json"
 cp designs/protocol/fixtures/host-work/requests-v1.json "$OUT/$WORK_VECTOR"
 FILES+=("$WORK_VECTOR")
+# v0.20.0's items (designs/messages-and-tasks.md): statuses, reasons,
+# receipts, addresses, targets, the seven requests and the activity list.
+ITEMS_VECTOR="atem-client-${VERSION}-host-work-items-v1.json"
+cp designs/protocol/fixtures/host-work/items-v1.json "$OUT/$ITEMS_VECTOR"
+FILES+=("$ITEMS_VECTOR")
+REPOS_VECTOR="atem-client-${VERSION}-projects-project-repos-v1.json"
+cp designs/protocol/fixtures/projects/project-repos-v1.json "$OUT/$REPOS_VECTOR"
+FILES+=("$REPOS_VECTOR")
+ROWS_VECTOR="atem-client-${VERSION}-rows-rows-v1.json"
+cp designs/protocol/fixtures/rows/rows-v1.json "$OUT/$ROWS_VECTOR"
+FILES+=("$ROWS_VECTOR")
 # Session descriptors and what a client reads from each (session-v1 §4;
 # `last_message`, `model`, `models`, `sign_in`), for apps that decode them.
 DESCRIPTOR_VECTOR="atem-client-${VERSION}-session-descriptors-v1.json"
@@ -231,7 +242,7 @@ FILES+=("$FRAMING_HOST_VECTOR")
 CONTROL_VECTOR="atem-client-${VERSION}-r9-vectors-host-work-control.json"
 cp designs/protocol/fixtures/r9-vectors-host-work-control.json "$OUT/$CONTROL_VECTOR"
 FILES+=("$CONTROL_VECTOR")
-# The push hints (approvals and outcome_unknown alerts, R9.9) and the
+# The push hints (R9.9) and the
 # delegated wire shapes (R9.14): apps and relays verify these strictly.
 PUSH_VECTOR="atem-client-${VERSION}-r9-vectors-push-hint.json"
 cp designs/protocol/fixtures/r9-vectors-push-hint.json "$OUT/$PUSH_VECTOR"
@@ -279,6 +290,16 @@ FILES+=("$CRED_VECTOR")
 CRED_LIST_VECTOR="atem-client-${VERSION}-credentials-device-list-v1.json"
 cp designs/protocol/fixtures/credentials/device-list-v1.json "$OUT/$CRED_LIST_VECTOR"
 FILES+=("$CRED_LIST_VECTOR")
+# The host lock statement (designs/credentials.md, "Lock by hand, and the off
+# switch"), over that device list.
+HOST_LOCK_VECTOR="atem-client-${VERSION}-credentials-host-lock-v1.json"
+cp designs/protocol/fixtures/credentials/host-lock-v1.json "$OUT/$HOST_LOCK_VECTOR"
+FILES+=("$HOST_LOCK_VECTOR")
+# Credential requests, lock states and automatic unlock (designs/
+# credentials.md "Requests", "Lock states", "Unlock"), over that list too.
+CRED_REQUESTS_VECTOR="atem-client-${VERSION}-credentials-cred-requests-v1.json"
+cp designs/protocol/fixtures/credentials/cred-requests-v1.json "$OUT/$CRED_REQUESTS_VECTOR"
+FILES+=("$CRED_REQUESTS_VECTOR")
 # Unlock custody's formats (e2e-encryption.md "Unlock custody (#234)"): the
 # custody object, the Station's rule, unlock requests and grants, with
 # their device list.

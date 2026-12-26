@@ -1,14 +1,18 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json), the host-work request, result_id, answers, reply
-// result, routes result and workspace result vectors
-// (fixtures/host-work/requests-v1.json) and the session descriptor vectors
+// result and workspace result vectors
+// (fixtures/host-work/requests-v1.json), the item vectors
+// (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json), the unlock custody vectors
+// (fixtures/credentials/credentials-v1.json), the host lock vectors
+// (fixtures/credentials/host-lock-v1.json), the credential request vectors
+// (fixtures/credentials/cred-requests-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json) and the project repos document vectors
-// (fixtures/projects/project-repos-v1.json) run through the Kotlin binding
+// (fixtures/keys/keys-v1.json), the project repos document vectors
+// (fixtures/projects/project-repos-v1.json) and the memory, skill and vault
+// row vectors (fixtures/rows/rows-v1.json) run through the Kotlin binding
 // (UniFFI + JNA), the same checks as the WASM
 // (bindings/js/conformance.mjs) and Swift runs. Usage:
 //   java -Djna.library.path=<dir of libatem_client_ffi.so> -cp … \
@@ -181,11 +185,16 @@ fun main(args: Array<String>) {
         for (v in vectors) {
             val label = v["label"].s()
             if (label == "K7_current_no_kit_sig") continue
-            // A set out of order: the signed-object parse itself refuses it.
-            if (v.obj()["reason"] == "array_not_canonical") {
-                throwsCode("array_not_canonical") { signedObjectInfo(Json.write(v["entry"])) }
+            // A set out of order, a body over the size cap: the signed-object
+            // parse itself refuses it.
+            val reason = v.obj()["reason"]
+            if (reason == "array_not_canonical" || reason == "too_large") {
+                throwsCode(reason as String) { signedObjectInfo(Json.write(v["entry"])) }
                 continue
             }
+            // An entry of an action this verifier doesn't know is read by the
+            // log alone (designs/projects.md §8).
+            if (v.obj().containsKey("hold")) continue
             val info = signedObjectInfo(Json.write(v["entry"]))
             v.obj()["jcs"]?.let { eq(info.bodyJcs, it, "$label jcs") }
             v.obj()["signing_input_hex"]?.let { eq(hex(info.signingInput), it, "$label input") }
@@ -238,12 +247,15 @@ fun main(args: Array<String>) {
     // hello_refusals; #234 item 2): a busy naming a recovery is a host paired
     // during the account's recovery and waiting for it,
     // HostWaitsForRecovery(entryHash, effectiveAt on the host's clock), apart
-    // from this device's own WaitForRecovery; a record the connection
-    // wouldn't read throws malformed.
-    check("hello refusals: the next step, a waiting host's recovery among them") {
+    // from this device's own WaitForRecovery; a busy carrying unknown_action
+    // is a host held at an entry of an action its verifier doesn't know
+    // (designs/projects.md §8), HostNeedsUpdate(seq, action); a record the
+    // connection wouldn't read throws malformed.
+    check("hello refusals: the next step, a waiting host's recovery and a host that needs an update among them") {
         val refusals = load("r9-vectors-held-tail")["hello_refusals"].arr()
-        eq(refusals.size, 12)
+        eq(refusals.size, 20)
         var waits = 0
+        var updates = 0
         for (c in refusals) {
             val error = Json.write(c["error"])
             val next = c["next"]
@@ -257,6 +269,10 @@ fun main(args: Array<String>) {
                     NextStep.HostWaitsForRecovery(next["entry_hash"].s(), next["effective_at"].l().toULong())
                 }
                 "wait_for_recovery" -> NextStep.WaitForRecovery(next["entry_hash"].s(), next["effective_at"].l().toULong())
+                "host_needs_update" -> {
+                    updates++
+                    NextStep.HostNeedsUpdate(next["seq"].l().toULong(), next["action"].s())
+                }
                 "reconnect" -> NextStep.Reconnect((next["need_before"] as Long?)?.toULong())
                 "retry_later" -> NextStep.RetryLater
                 "stop" -> NextStep.Stop
@@ -264,7 +280,7 @@ fun main(args: Array<String>) {
             }
             eq(refusedNextStep(error), want, c["case"].s())
         }
-        eq(waits, 2)
+        eq(waits to updates, 2 to 3)
     }
     check("the log's durable snapshot restores against the app's anchors") {
         val log = logL()
@@ -390,12 +406,11 @@ fun main(args: Array<String>) {
         val svcKey = PublicKeyData(KeyAlg.ED25519, unhex(keys["svc-discord"]["auth"]["pub_hex"].s()))
         fun strs(v: Any?) = v.arr().map { it.s() }
         val hosts = strs(svc["scope"]["hosts"])
-        val projects = strs(svc["scope"]["projects"])
         val ops = strs(svc["scope"]["ops"])
         // E5's member, rebuilt from its parts in another order: the vector's bytes.
-        val shuffled = ServiceScopeInfo(hosts, projects.reversed(), null, listOf("prompt", "interrupt"))
+        val shuffled = ServiceScopeInfo(hosts, null, null, ops.reversed().filter { it != "view" })
         eq(serviceAddAction("svc-discord", svcKey, shuffled, exp, at), canonicalJson(Json.write(mapOf("action" to "add", "member" to svc))))
-        eq(log.serviceGrant("svc-discord"), ServiceGrantInfo(ServiceScopeInfo(hosts, projects, null, ops), exp))
+        eq(log.serviceGrant("svc-discord"), ServiceGrantInfo(ServiceScopeInfo(hosts, null, null, ops), exp))
         eq(log.serviceGrant("dev-phone"), null)
         val newSvc = serviceAddAction("svc-new", svcKey, ServiceScopeInfo(listOf("host-a"), null, listOf("ses-bbbbbbbbbbbb", "ses-aaaaaaaaaaaa"), listOf("prompt")), at + 3_600_000uL, at)
         eq(Json.write(Json.parse(newSvc)["member"]["scope"]), "{\"hosts\":[\"host-a\"],\"ops\":[\"prompt\",\"view\"],\"sessions\":[\"ses-aaaaaaaaaaaa\",\"ses-bbbbbbbbbbbb\"]}")
@@ -407,13 +422,13 @@ fun main(args: Array<String>) {
         val renew = log.serviceRenewalAction("svc-discord", exp + day, at + day)
         eq(renew, change(ops, exp + day), "renewal")
         eq(log.checkChange(renew, at + 3_600_000uL), ChangeRefusalInfo.ServiceChangeTooSoon(at, at + day), "a renewal is paced")
-        val viewOnly = ServiceScopeInfo(hosts, projects, null, listOf("view"))
+        val viewOnly = ServiceScopeInfo(hosts, null, null, listOf("view"))
         val narrow = log.serviceNarrowingAction("svc-discord", viewOnly, null, at + 3_600_000uL)
         eq(narrow, change(listOf("view"), exp), "narrowing")
         eq(log.checkChange(narrow, at + 3_600_000uL), null, "a narrowing isn't paced")
         eq(serviceSetRolesAction("svc-discord", viewOnly, exp, at), narrow)
-        throwsCode("not_a_narrowing") { log.serviceNarrowingAction("svc-discord", ServiceScopeInfo(hosts, projects, null, listOf("stop", "view")), null, at) }
-        throwsCode("not_a_narrowing") { log.serviceNarrowingAction("svc-discord", ServiceScopeInfo(hosts, projects, null, ops), null, at) }
+        throwsCode("not_a_narrowing") { log.serviceNarrowingAction("svc-discord", ServiceScopeInfo(hosts, null, null, listOf("stop", "view")), null, at) }
+        throwsCode("not_a_narrowing") { log.serviceNarrowingAction("svc-discord", ServiceScopeInfo(hosts, null, null, ops), null, at) }
         throwsCode("not_a_renewal") { log.serviceRenewalAction("svc-discord", exp, at) }
         throwsCode("not_a_service") { log.serviceRenewalAction("dev-phone", exp + day, at) }
         throwsCode("bad_scope") { serviceSetRolesAction("svc-discord", ServiceScopeInfo(listOf(), null, null, listOf("view")), exp, at) }
@@ -439,38 +454,47 @@ fun main(args: Array<String>) {
     // The host's own vector (src/memory/account_keys.rs H1_VECTOR): h1. of
     // "github.com/agora/atem" under K = [7; 32], kid 0123abcd.
     val h1Vector = "h1.0123abcd.777eda018c9c9736a84728e10308571167773f209924bf052477a1283cfd7cb6"
-    check("project keys and hashes (§R9.6)") {
-        eq(projectKeyOfRemote("git@github.com:Agora-Build/Atem.git"), "github.com/agora-build/atem")
-        eq(projectKeyOfRemote("https://user:tok@github.com/Agora-Build/Atem.git/"), "github.com/agora-build/atem")
-        eq(projectKeyOfRemote("file:///srv/repo.git"), null)
-        eq(localProjectKey("Scratch"), "local:Scratch")
-        eq(hex(projectHashInput("github.com/agora/atem")), hex(utf8("github.com/agora/atem")))
-        eq(projectHash(AccountKey("0123abcd", ByteArray(32) { 7 }), "github.com/agora/atem"), h1Vector)
+    check("repo keys and their keyed hashes") {
+        eq(repoKeyOfRemote("git@github.com:Agora-Build/Atem.git"), "github.com/agora-build/atem")
+        eq(repoKeyOfRemote("https://user:tok@github.com/Agora-Build/Atem.git/"), "github.com/agora-build/atem")
+        eq(repoKeyOfRemote("file:///srv/repo.git"), null)
+        eq(localFolderKey("Scratch"), "local:Scratch")
+        eq(hex(repoKeyHashInput("github.com/agora/atem")), hex(utf8("github.com/agora/atem")))
+        eq(repoKeyHash(AccountKey("0123abcd", ByteArray(32) { 7 }), "github.com/agora/atem"), h1Vector)
         val hmac = javax.crypto.Mac.getInstance("HmacSHA256")
         hmac.init(javax.crypto.spec.SecretKeySpec(ByteArray(32) { 7 }, "HmacSHA256"))
-        val mac = hmac.doFinal(projectHashInput("github.com/agora/atem"))
-        eq(projectHashFromMac("0123abcd", mac), h1Vector)
-        throwsCode("malformed") { projectHashFromMac("01.23", mac) }
-        throwsCode("malformed") { projectHashFromMac("0123abcd", ByteArray(31)) }
-        eq(isProjectHash(byLabel.getValue("E5")["entry"]["body"]["member"]["scope"]["projects"][0].s()), true)
-        eq(isProjectHash("h1.0123abcd.zz"), false)
+        val mac = hmac.doFinal(repoKeyHashInput("github.com/agora/atem"))
+        eq(repoKeyHashFromMac("0123abcd", mac), h1Vector)
+        throwsCode("malformed") { repoKeyHashFromMac("01.23", mac) }
+        throwsCode("malformed") { repoKeyHashFromMac("0123abcd", ByteArray(31)) }
+        eq(isRepoKeyHash(h1Vector), true)
+        eq(isRepoKeyHash("h1.0123abcd.zz"), false)
     }
 
-    // ------------------------------- delegated host work: device-list actions
-    // The vectors of `others` that follow a `chain` on log L (P*, EK*, HS*): a
-    // valid one carries `expect`, the state a verifier derives after it (read
-    // here through the log's queries); a refused one `valid: false` and
-    // `reason` (`evaluate` stops with it at index 0; a body the signed-object
-    // parse refuses, `array_not_canonical`, never reaches the log: `evaluate`
-    // throws). The five actions are also rebuilt by their builders, byte for
-    // byte, where a builder can write the body, and a manager signs them
-    // through the foreign provider under purposes that name them.
-    val fiveActions = setOf("project_set", "project_remove", "host_sender_revoke", "host_sender_readmit", "host_enc_key")
-    val delegated = mlog["others"].arr().filter { it.obj().containsKey("chain") }
+    // --------------------- the device list: projects, a host's encryption key
+    // The vectors of `others` that follow a `chain` on log L (P*, F*, H*,
+    // SV*, U*, EK*; designs/projects.md): a valid one may carry `expect`, the
+    // state a verifier derives after it (read here through the log's
+    // queries: the live projects, the removed ones, the hosts that may
+    // message each other, a host's machine proof and its encryption keys); a
+    // held one `hold`, the entry of an action this verifier doesn't know that
+    // the list is held at (`evaluate` and `extend` stop there,
+    // `unknownAction` says where); a refused one `valid: false` and `reason`
+    // (`evaluate` stops with it at index 0; a body the signed-object parse
+    // refuses, `array_not_canonical` or `too_large`, never reaches the log:
+    // `evaluate` throws). `project_set`, `project_remove` and `host_enc_key`
+    // are also rebuilt by their builders, byte for byte, where a builder can
+    // write the body, and a manager signs them through the foreign provider
+    // under purposes that name them.
+    val builtActions = setOf("project_set", "project_remove", "host_enc_key")
+    // The projects the P* vectors use.
+    val projectIds = listOf("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3", "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2", "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15")
+    val chained = mlog["others"].arr().filter { it.obj().containsKey("chain") }
     fun strs(v: Any?) = v.arr().map { it.s() }
     fun logAfter(chain: List<String>): MembershipLog {
         val log = logL()
-        eq(log.extend(chain.map(::entry), now).stop, null, "chain $chain")
+        // A carriage holds at most 64 entries.
+        for (part in chain.chunked(32)) eq(log.extend(part.map(::entry), now).stop, null, "chain $chain")
         return log
     }
     fun hostKeyName(hostId: String, gen: Long) = if (gen == 1L) hostId else "$hostId-gen-$gen"
@@ -484,27 +508,41 @@ fun main(args: Array<String>) {
             else -> error(alg)
         },
         b64u(k["pub"].s()))
+    fun pubOut(raw: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
+    fun algName(alg: KeyAlg) = when (alg) {
+        KeyAlg.P256 -> "p256"
+        KeyAlg.ED25519 -> "ed25519"
+        KeyAlg.X25519 -> "x25519"
+    }
+    fun idsOf(projects: List<ProjectInfo>) = projects.map { it.id }
+    // A project as the vectors' `expect` states it.
+    fun projectOut(p: ProjectInfo): Map<String, Any?> {
+        val out = linkedMapOf<String, Any?>("name" to p.name, "address" to p.address, "hosts" to p.hosts, "messaging" to p.messaging)
+        p.reposHash?.let { out["repos_hash"] = it }
+        return out
+    }
+    // What the vectors' `expect` writes down, read through the queries.
     fun stateOf(log: MembershipLog): Map<String, Any?> {
         val hosts = LinkedHashMap<String, Any?>()
-        val senders = LinkedHashMap<String, Any?>()
+        val machines = LinkedHashMap<String, Any?>()
         val encKeys = LinkedHashMap<String, Any?>()
         fun keyOut(k: HostEncKeyInfo) = linkedMapOf<String, Any?>(
             "enc_kid" to k.encKid,
-            "pub" to Base64.getUrlEncoder().withoutPadding().encodeToString(k.key.raw),
+            "pub" to pubOut(k.key.raw),
             "seq" to k.seq.toLong(),
             "host_trust_gen" to k.hostTrustGen.toLong())
         for (id in listOf("host-a", "host-b")) {
-            log.host(id)?.let { hosts[id] = it.hostTrustGen.toLong() }
-            val sender = log.hostSenderState(id)
+            val host = log.host(id)
             val epoch = log.hostMembershipEpoch(id)
-            if (sender != null) {
-                val entry = linkedMapOf<String, Any?>()
-                when (sender) {
-                    is HostSenderStateInfo.Authorized -> { entry["state"] = "authorized"; entry["seq"] = sender.generation.toLong() }
-                    is HostSenderStateInfo.Revoked -> { entry["state"] = "revoked"; entry["seq"] = sender.seq.toLong() }
+            if (host != null) {
+                hosts[id] = host.hostTrustGen.toLong()
+                if (epoch == null) throw AssertionError("$id: a host without a membership epoch")
+                host.machine?.let { m ->
+                    val machine = linkedMapOf<String, Any?>("kind" to m.kind)
+                    m.key?.let { machine["key"] = mapOf("alg" to algName(it.alg), "pub" to pubOut(it.raw)) }
+                    m.value?.let { machine["value"] = it }
+                    machines[id] = machine
                 }
-                if (epoch != null) entry["membership_epoch"] = epoch.toLong()
-                senders[id] = entry
             } else {
                 eq(epoch, null, "$id epoch without an add_host")
             }
@@ -517,25 +555,68 @@ fun main(args: Array<String>) {
             }
         }
         val projects = LinkedHashMap<String, Any?>()
-        for (p in log.projects()) projects[p.name] = mapOf("hosts" to p.hosts, "members" to p.members, "ops" to p.ops)
-        return mapOf("hosts" to hosts, "projects" to projects, "host_senders" to senders, "host_enc_keys" to encKeys)
+        for (p in log.projects()) projects[p.id] = projectOut(p)
+        val granted = idsOf(log.messagingProjects("host-a", "host-b"))
+        val messaging = if (granted.isEmpty()) emptyList<Any?>() else listOf(mapOf("hosts" to listOf("host-a", "host-b"), "projects" to granted))
+        val state = linkedMapOf<String, Any?>(
+            "hosts" to hosts,
+            "projects" to projects,
+            "removed_projects" to projectIds.filter { log.projectRemoved(it) },
+            "messaging" to messaging,
+            "host_enc_keys" to encKeys)
+        if (machines.isNotEmpty()) state["machines"] = machines
+        return state
     }
-    fun opsBetween(expect: Any?, a: String, b: String): List<String> {
-        if (a == b) return listOf()
-        val ops = java.util.TreeSet<String>()
-        for (p in expect["projects"].obj().values) if (strs(p["members"]).containsAll(listOf(a, b))) ops.addAll(strs(p["ops"]))
-        return ops.toList()
-    }
-    check("device-list actions: the queries read every vector's expect, refusals carry their reason") {
+    check("device list: the queries read every vector's expect, refusals carry their reason, a held list says where it is held") {
         var valid = 0
+        var stated = 0
         var refused = 0
-        for (v in delegated) {
+        var thrown = 0
+        var held = 0
+        for (v in chained) {
             val label = v["label"].s()
-            val log = logAfter(strs(v["chain"]))
+            val chain = strs(v["chain"])
+            val log = logAfter(chain)
+            val before = log.head()
+            val hold = v.obj()["hold"]
+            if (hold != null) {
+                held++
+                val unknown = UnknownActionInfo(hold["seq"].l().toULong(), hold["action"].s())
+                val stop = CarriageStop.UnknownAction(0uL, unknown.seq, unknown.action)
+                // A look changes nothing; an extend remembers where it stopped.
+                val looked = log.evaluate(listOf(entry(label)), now)
+                eq(looked.stop, stop, label)
+                eq(looked.appended, 0uL, label)
+                eq(log.unknownAction(), null, label)
+                val r = log.extend(listOf(entry(label)), now)
+                eq(r.stop, stop, label)
+                eq(r.appended, 0uL, label)
+                eq(log.head(), before, "$label: nothing committed")
+                eq(log.frozen(), null, "$label: nothing frozen")
+                eq(log.unknownAction(), unknown, label)
+                eq(log.snapshot().unknownAction(), unknown, label)
+                // The whole chain read at once: the entries before it, and the hold.
+                val read = MembershipLog.verify(account, genesis, l + chain.map(::entry) + entry(label), now)
+                eq(read.head(), before, label)
+                eq(read.unknownAction(), unknown, label)
+                continue
+            }
             if (v.obj()["valid"] == false) {
                 refused++
-                if (v["reason"].s() == "array_not_canonical") throwsCode("array_not_canonical") { log.evaluate(listOf(entry(label)), now) }
-                else eq(log.evaluate(listOf(entry(label)), now).stop, CarriageStop.Invalid(0uL, v["reason"].s()), label)
+                val reason = v["reason"].s()
+                try {
+                    val r = log.evaluate(listOf(entry(label)), now)
+                    eq(r.stop, CarriageStop.Invalid(0uL, reason), label)
+                    eq(r.appended, 0uL, label)
+                } catch (e: AtemException) {
+                    // The parse refuses it before the log sees it: `evaluate`
+                    // throws that code, nothing is carried.
+                    if (e.codeOf() != reason || reason !in setOf("array_not_canonical", "too_large")) {
+                        throw AssertionError("$label: ${e.codeOf()}/${e.detailOf()}")
+                    }
+                    thrown++
+                }
+                eq(log.unknownAction(), null, "$label: no hold")
                 continue
             }
             valid++
@@ -543,50 +624,128 @@ fun main(args: Array<String>) {
             eq(r.stop, null, label)
             eq(r.appended, 1uL, label)
             eq(r.head.hash, v["entry_hash"], label)
-            eq(stateOf(log), v["expect"].obj(), label)
-            for ((a, b) in listOf("host-a" to "host-b", "host-b" to "host-a", "host-a" to "host-a")) {
-                eq(log.projectOpsBetween(a, b), opsBetween(v["expect"], a, b), "$label $a $b")
+            eq(log.unknownAction(), null, label)
+            val expect = v.obj()["expect"] ?: continue
+            stated++
+            eq(stateOf(log), expect.obj(), label)
+            val granted = expect["messaging"].arr().firstOrNull()?.let { strs(it["projects"]) } ?: emptyList()
+            for ((a, b) in listOf("host-a" to "host-b", "host-b" to "host-a")) {
+                eq(idsOf(log.messagingProjects(a, b)), granted, "$label $a $b")
+                eq(log.mayMessage(a, b), granted.isNotEmpty(), "$label $a $b")
             }
+            // A host and itself are not two hosts.
+            eq(log.mayMessage("host-a", "host-a"), false, label)
+            eq(log.messagingProjects("host-a", "host-a"), emptyList<ProjectInfo>(), label)
             for (id in listOf("host-a", "host-b")) {
-                val inEffect = v["expect"]["projects"].obj().filter { strs(it.value["members"]).contains(id) }.keys.sorted()
-                eq(log.hostProjects(id), inEffect, "$label $id")
+                val ofHost = expect["projects"].obj().filter { strs(it.value["hosts"]).contains(id) }.keys.sorted()
+                eq(idsOf(log.hostProjects(id)), ofHost, "$label $id")
             }
+            for (p in log.projects()) {
+                eq(log.project(p.id), p, label)
+                eq(log.projectByAddress(p.address.uppercase()), p, "$label: an address is compared ignoring ASCII case")
+                eq(log.projectRemoved(p.id), false, label)
+            }
+            for (id in strs(expect["removed_projects"])) eq(log.project(id), null, label)
         }
-        check(valid >= 34 && refused >= 35) { "$valid valid, $refused refused" }
+        eq(held, 3)
+        // The sets out of order of the actions this verifier knows, and the
+        // body over the size cap.
+        eq(thrown, 5)
+        check(valid >= 100 && stated >= 29 && refused >= 87) { "$valid valid ($stated with expect), $refused refused" }
+    }
+    check("device list: a carriage commits up to an unknown action and stops there; the hold ends when the head moves; one that doesn't hold is refused") {
+        val log = logL()
+        val r = log.extend(listOf("P7_add_host_b", "P8_set", "U9_hold").map(::entry), now)
+        eq(r.appended, 2uL)
+        eq(r.stop, CarriageStop.UnknownAction(2uL, 9uL, "project_archive"))
+        eq(log.head().seq, 8uL)
+        eq(log.unknownAction(), UnknownActionInfo(9uL, "project_archive"))
+        // The entries before it count: the project is live.
+        eq(log.projects().size, 1)
+        // Nothing behind the held entry is read.
+        val again = log.extend(listOf("U9_hold", "P9_second").map(::entry), now)
+        eq(again.appended, 0uL)
+        eq(log.head().seq, 8uL)
+        // Another entry at that seq this verifier knows moves the head: the
+        // hold it remembered names no next entry any more.
+        val moved = log.extend(listOf(entry("P9_second")), now)
+        eq(moved.appended, 1uL)
+        eq(moved.stop, null)
+        eq(log.unknownAction(), null)
+        // An unknown action that doesn't hold (not one past the head) refuses
+        // the chain it is read in, and a carriage whole.
+        try {
+            MembershipLog.verify(account, genesis, l + entry("U7_wrong_seq"), now)
+            throw AssertionError("a chain with an unknown action that doesn't hold verified")
+        } catch (e: AtemException.Membership) {
+            eq(e.detail, "malformed")
+            eq(e.index, 6uL)
+        }
+        val fresh = logL()
+        val refused = fresh.extend(listOf("P7_add_host_b", "U7_wrong_seq").map(::entry), now)
+        eq(refused.appended, 0uL)
+        eq(refused.stop, CarriageStop.Invalid(1uL, "malformed"))
+        eq(fresh.head().seq, 6uL)
+        eq(fresh.unknownAction(), null)
+    }
+    // The project a `project_set` body carries, when every field has the
+    // type the builder takes (null for a body no caller of the builder can
+    // express: a field missing or of another type).
+    fun projectOf(project: Any?): ProjectInfo? {
+        val o = project as? Map<*, *> ?: return null
+        val hosts = (o["hosts"] as? List<*> ?: return null).map { it as? String ?: return null }
+        val reposHash = if (o.containsKey("repos_hash")) (o["repos_hash"] as? String ?: return null) else null
+        return ProjectInfo(
+            o["id"] as? String ?: return null,
+            o["name"] as? String ?: return null,
+            o["address"] as? String ?: return null,
+            hosts,
+            o["messaging"] as? Boolean ?: return null,
+            reposHash)
     }
     fun buildAction(body: Any?): String {
         val at = body["signed_at"].l().toULong()
         return when (val action = body["action"].s()) {
-            "project_set" -> projectSetAction(body["project"]["name"].s(), strs(body["project"]["hosts"]), strs(body["project"]["ops"]), at)
-            "project_remove" -> projectRemoveAction(body["name"].s(), at)
-            "host_sender_revoke" -> hostSenderRevokeAction(body["host_id"].s(), body["interrupt_running"] as Boolean, at)
-            "host_sender_readmit" -> hostSenderReadmitAction(body["host_id"].s(), at)
+            "project_set" -> projectSetAction(projectOf(body["project"])!!, at)
+            "project_remove" -> projectRemoveAction(body["project_id"].s(), at)
             "host_enc_key" -> hostEncKeyAction(body["host_id"].s(), body["host_trust_gen"].l().toULong(), keyOf(body["enc_key"]), body["enc_sig"].s(), body["retire_previous"] == true, at)
             else -> error(action)
         }
     }
     // A body no builder writes: another signer's entry (a builder's action is
     // drafted for the signer that asks), or a shape outside the builders'
-    // inputs (`retire_previous: false`, a revoke without `interrupt_running`,
-    // a field the action doesn't have, a set out of order).
+    // inputs (`retire_previous: false`, a field of another type or missing, a
+    // field the action doesn't have, a set out of order).
     fun unbuildable(v: Any?): Boolean {
         val body = v["entry"]["body"]
         return body["signer"] != "dev-mac" ||
             body["retire_previous"] == false ||
-            (body["action"] == "host_sender_revoke" && body["interrupt_running"] !is Boolean) ||
+            (body["action"] == "project_set" && projectOf(body["project"]) == null) ||
+            (body["action"] == "project_remove" && body["project_id"] !is String) ||
             v.obj()["reason"] in setOf<Any?>("unknown_field", "array_not_canonical")
     }
-    check("device-list actions: the builders reproduce the vectors; check_change advises on a redundant revoke or readmit and a reused key; change_advisories on an early second rotation") {
+    val unbuiltWant = listOf(
+        "P9_bad_before_signer", "P11_signer_before_removed", "P8_id_missing", "P8_name_number", "P8_hosts_missing", "P8_messaging_missing",
+        "P8_messaging_string", "P8_project_string", "P8_hosts_unsorted", "P8_hosts_duplicate", "P8_unknown_field", "P9_remove_with_project",
+        "P9_set_by_service", "P9_set_by_recovery", "P9_set_by_phone", "EK8_retire_false")
+    check("device list: the builders reproduce the vectors; check_change advises on a new project beside 64 live ones and a reused key; change_advisories on an early second rotation") {
         var built = 0
+        var refusedByBuilder = 0
+        var full = 0
         var advised = 0
-        for (v in delegated.filter { fiveActions.contains(it["entry"]["body"]["action"].s()) }) {
+        val unbuilt = ArrayList<String>()
+        for (v in chained.filter { builtActions.contains(it["entry"]["body"]["action"].s()) }) {
             val label = v["label"].s()
             val body = v["entry"]["body"]
-            if (unbuildable(v)) continue
+            if (unbuildable(v)) {
+                unbuilt.add(label)
+                continue
+            }
             // A shape the verifier refuses by itself is the builder's refusal too.
             val reason = v.obj()["reason"]
             if (reason in setOf<Any?>("bad_project", "malformed", "wrong_alg")) {
                 throwsCode(reason as String) { buildAction(body) }
+                refusedByBuilder++
                 continue
             }
             val log = logAfter(strs(v["chain"]))
@@ -594,13 +753,16 @@ fun main(args: Array<String>) {
             built++
             val signedAt = body["signed_at"].l().toULong()
             eq(log.draftEntry("dev-mac", signedAt, action), v["jcs"], label)
-            val want = when (reason) {
-                "already_revoked" -> ChangeRefusalInfo.AlreadyRevoked
-                "not_revoked" -> ChangeRefusalInfo.NotRevoked
-                "enc_key_reused" -> ChangeRefusalInfo.EncKeyReused
+            // A project that isn't live, beside 64 live ones.
+            val newAtTheLimit = body["action"] == "project_set" && log.projects().size == 64 && log.project(body["project"]["id"].s()) == null
+            if (newAtTheLimit) full++
+            val want = when {
+                newAtTheLimit -> ChangeRefusalInfo.ProjectsFull
+                reason == "enc_key_reused" -> ChangeRefusalInfo.EncKeyReused
                 else -> null
             }
             eq(log.checkChange(action, signedAt), want, "$label check_change")
+            if (reason == "too_many_projects") eq(want, ChangeRefusalInfo.ProjectsFull, label)
             // change_advisories: check_change's refusal, else
             // previous_key_window for a host_enc_key of a host whose previous
             // key isn't retired and was replaced by an entry signed less
@@ -612,26 +774,105 @@ fun main(args: Array<String>) {
             eq(log.changeAdvisories(action, signedAt), ChangeReviewInfo(want, window), "$label change_advisories")
             advised += window.size
         }
-        check(built >= 38) { "$built built" }
+        // A new project beside 64: the one the verifier refuses for it, and
+        // the one it refuses for its address first; one that follows a
+        // removal is let through.
+        eq(full, 2)
+        // Every vector of the three actions reproduces through its builder,
+        // but those no builder writes and the shapes the builder itself
+        // refuses.
+        eq(unbuilt, unbuiltWant)
+        check(built >= 100 && refusedByBuilder >= 20) { "$built built, $refusedByBuilder refused by the builder" }
         check(advised >= 1) { "$advised advised" }
     }
-    check("device-list actions: shapes the verifier refuses by itself") {
-        val two = listOf("host-a", "host-b")
-        throwsCode("bad_project") { projectSetAction("astation", two, listOf("deploy"), 1uL) }
-        throwsCode("bad_project") { projectSetAction("astation", two, listOf(), 1uL) }
-        throwsCode("bad_project") { projectSetAction("astation", listOf("host-a"), listOf("message"), 1uL) }
-        throwsCode("bad_project") { projectSetAction("Astation", two, listOf("message"), 1uL) }
-        throwsCode("bad_project") { projectSetAction("astation", two, listOf("notify", "prompt"), 1uL) }
-        throwsCode("bad_project") { projectRemoveAction("Bad Name", 1uL) }
-        throwsCode("malformed") { hostSenderRevokeAction("Not an id", false, 1uL) }
-        throwsCode("malformed") { hostSenderReadmitAction("", 1uL) }
+    check("device list: shapes the verifier refuses by itself") {
+        fun good() = ProjectInfo(projectIds[0], "Atem", "atem", listOf("host-b", "host-a", "host-b"), true, null)
+        // A project's hosts are a set, in any order.
+        eq(projectSetAction(good(), 1uL),
+            "{\"action\":\"project_set\",\"project\":{\"address\":\"atem\",\"hosts\":[\"host-a\",\"host-b\"],\"id\":\"${projectIds[0]}\",\"messaging\":true,\"name\":\"Atem\"}}")
+        val edits = listOf<(ProjectInfo) -> ProjectInfo>(
+            { it.copy(id = it.id.uppercase()) },
+            { it.copy(id = "atem") },
+            { it.copy(name = "") },
+            { it.copy(name = "a\nb") },
+            { it.copy(address = "astation") },
+            { it.copy(address = "AStation") },
+            { it.copy(address = "a_b") },
+            { it.copy(hosts = listOf("Not an id")) },
+            { it.copy(reposHash = "AB".repeat(32)) },
+            { it.copy(reposHash = "ab".repeat(31)) })
+        for ((i, edit) in edits.withIndex()) {
+            try {
+                projectSetAction(edit(good()), 1uL)
+                throw AssertionError("edit $i built")
+            } catch (e: AtemException.Membership) {
+                eq(e.code, "membership_invalid", "edit $i")
+                eq(e.detail, "bad_project", "edit $i")
+            }
+        }
+        throwsCode("bad_project") { projectRemoveAction("atem", 1uL) }
+        throwsCode("bad_project") { projectRemoveAction(projectIds[0].uppercase(), 1uL) }
+        eq(projectRemoveAction(projectIds[0], 1uL), "{\"action\":\"project_remove\",\"project_id\":\"${projectIds[0]}\"}")
         val ek = byLabel.getValue("EK7_set")["entry"]["body"]
         val hostA = PublicKeyData(KeyAlg.ED25519, unhex(keys["host-a"]["host_key"]["pub_hex"].s()))
         throwsCode("wrong_alg") { hostEncKeyAction("host-a", 1uL, hostA, ek["enc_sig"].s(), false, 1uL) }
         throwsCode("malformed") { hostEncKeyAction("host-a", 1uL, encKeyOf(ek["enc_key"]), "AAAA", false, 1uL) }
         throwsCode("malformed") { hostEncKeyAction("host-a", 1uL, encKeyOf(ek["enc_key"]), ek["enc_sig"].s() + "=", false, 1uL) }
     }
-    check("device-list actions: verifyHostEncSig binds every field of a host's enc_sig") {
+    // The address an app gives a project (designs/projects.md §2; the
+    // vectors' `addresses`): through the export, and the log's own form,
+    // which passes its live projects' addresses.
+    check("device list: an address is made from a name") {
+        val cases = mlog["addresses"].arr()
+        check(cases.size >= 18) { "${cases.size} cases" }
+        for (c in cases) eq(projectAddressFromName(c["name"].s(), strs(c["taken"])), c["address"].s(), c["name"].s())
+        // P8_set's project has the address `atem`.
+        val log = logAfter(listOf("P7_add_host_b", "P8_set"))
+        eq(log.projectAddress("Atem"), "Atem-2")
+        eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie")
+        eq(log.projectAddress("Atem"), projectAddressFromName("Atem", listOf("atem")))
+    }
+    // A service scope's `projects` are project ids (the SV7* vectors): the
+    // builder writes their bodies and refuses what the verifier refuses, and
+    // the log reads the grant back.
+    check("device list: a service scope lists project ids") {
+        var built = 0
+        var refused = 0
+        for (v in chained.filter { it["label"].s().startsWith("SV7_") }) {
+            val label = v["label"].s()
+            val reason = v.obj()["reason"] as String?
+            // A set out of order: the builder sorts what it is given.
+            if (reason == "array_not_canonical") continue
+            val body = v["entry"]["body"]
+            val scope = body["scope"].obj()
+            val info = ServiceScopeInfo(strs(scope["hosts"]), scope["projects"]?.let { strs(it) }, scope["sessions"]?.let { strs(it) }, strs(scope["ops"]))
+            val signedAt = body["signed_at"].l().toULong()
+            fun action() = serviceSetRolesAction(body["device_id"].s(), info, body["expires_at"].l().toULong(), signedAt)
+            if (reason != null) {
+                refused++
+                throwsCode(reason) { action() }
+                continue
+            }
+            built++
+            val log = logL()
+            eq(log.draftEntry("dev-mac", signedAt, action()), v["jcs"], label)
+            eq(log.extend(listOf(entry(label)), now).stop, null, label)
+            eq(log.serviceGrant("svc-discord")!!.scope, info, label)
+        }
+        eq(built to refused, 3 to 5)
+    }
+    // What a host replays from an entry: its effects.
+    check("device list: the effects name a project set or removed and a host's key") {
+        fun effects(label: String): List<MembershipEffect> {
+            val r = logAfter(strs(byLabel.getValue(label)["chain"])).evaluate(listOf(entry(label)), now)
+            eq(r.stop, null, label)
+            return r.effects
+        }
+        eq(effects("P8_set").contains(MembershipEffect.ProjectSet(projectIds[0])), true, "P8_set")
+        eq(effects("P10_remove").contains(MembershipEffect.ProjectRemoved(projectIds[0])), true, "P10_remove")
+        eq(effects("EK9_rotate_retire").contains(MembershipEffect.HostEncKeySet("host-a", true)), true, "EK9_rotate_retire")
+    }
+    check("device list: verifyHostEncSig binds every field of a host's enc_sig") {
         val ek = byLabel.getValue("EK7_set")["entry"]["body"]
         val sig = ek["enc_sig"].s()
         fun hostKey(name: String) = PublicKeyData(KeyAlg.ED25519, unhex(keys[name]["host_key"]["pub_hex"].s()))
@@ -652,7 +893,7 @@ fun main(args: Array<String>) {
         eq(verify(hostKey("host-a"), account, genesis, "host-a", 1uL, key, "AAAA"), false, "a short signature")
         // Every enc_sig of the vectors whose binding fields parse (they carry
         // enc_sig_input_hex) verifies under the host key of its generation, but the bad one.
-        for (v in delegated.filter { it.obj().containsKey("enc_sig_input_hex") }) {
+        for (v in chained.filter { it.obj().containsKey("enc_sig_input_hex") }) {
             val b = v["entry"]["body"]
             val gen = b["host_trust_gen"].l()
             eq(verify(hostKey(hostKeyName(b["host_id"].s(), gen)), account, genesis, b["host_id"].s(), gen.toULong(), encKeyOf(b["enc_key"]), b["enc_sig"].s()),
@@ -662,31 +903,30 @@ fun main(args: Array<String>) {
     // The verifier's own inventory: r9-vectors-delegated-wire's `verifier`,
     // what this binding's verifier reports about itself (session-v1 R9.2 "How
     // a verifier reports itself"; Atem's proposal, for Astation's
-    // agreement): version 2, the sixteen actions, sorted by bytes (ASCII,
+    // agreement): version 3, the fourteen actions, sorted by bytes (ASCII,
     // so String order), each once; every action the membership-log vectors
-    // sign is one of them.
+    // sign is one of them, but the unknown action of the U* vectors.
     val wireShapes = load("r9-vectors-delegated-wire")
     check("verifier inventory: version and known actions (R9.2)") {
         val ours = verifierInventory()
         eq(ours.version.toLong(), wireShapes["verifier"]["version"].l(), "version")
         eq(ours.actions, wireShapes["verifier"]["actions"].arr().map { it.s() }, "actions")
-        eq(ours.version, 2u)
-        eq(ours.actions.size, 16)
+        eq(ours.version, 3u)
+        eq(ours.actions.size, 14)
         for ((a, b) in ours.actions.zipWithNext()) if (a >= b) throw AssertionError("not sorted at $b")
+        val unknown = setOf("project_archive", "Project-Archive")
         for (v in vectors) {
             val action = v["entry"]["body"]["action"].s()
-            if (action !in ours.actions) throw AssertionError("${v["label"].s()}: $action isn't listed")
+            if ((action in ours.actions) == (action in unknown)) throw AssertionError("${v["label"].s()}: $action")
         }
-        for (a in listOf("project_set", "project_remove", "host_sender_revoke", "host_sender_readmit", "host_enc_key")) {
-            if (a !in ours.actions) throw AssertionError("$a isn't listed")
-        }
+        for (a in builtActions) if (a !in ours.actions) throw AssertionError("$a isn't listed")
     }
-    // The signing gate's requirement of each unsigned body (session-v1 R9.2
-    // "How the signing gate uses it"; Atem's proposal, for Astation's
-    // agreement): r9-vectors-required-verifier's requirement, or its refusal
-    // as Membership(membership_invalid, the case's reason).
+    // The device check's requirement of each unsigned body (session-v1 R9.2
+    // "The device check's helper"; designs/projects.md §9):
+    // r9-vectors-required-verifier's requirement, or its refusal as
+    // Membership(membership_invalid, the case's reason).
     val requirements = load("r9-vectors-required-verifier")["cases"].arr()
-    check("required verifier: the cases") { eq(requirements.size, 56) }
+    check("required verifier: the cases") { eq(requirements.size, 58) }
     for (value in requirements) {
         check("required verifier: ${value["label"].s()}") {
             if (value.obj()["reject"] == true) {
@@ -1031,7 +1271,7 @@ fun main(args: Array<String>) {
         keysUsed.addP256("dev-phone/auth", unhex(k["secret_hex"].s()), unhex(k["pub_hex"].s()))
         val report = signSignerReport(keysUsed, log, Json.write(c["challenge"]), c["signer"].s(), c["slot"].s(), c["station"].s(),
             journalIn(c), "dev-phone/auth", c["now_ms"].l().toULong())
-        val records = listOf("phone_revoke", "phone_interrupt", "phone_host_interrupt").map { label ->
+        val records = listOf("phone_revoke", "phone_interrupt", "phone_plain_revoke").map { label ->
             canonicalJson(Json.write(srep["records"].arr().first { it["label"] == label }["record"]))
         }
         val roster = journalIn(c).processes
@@ -1220,19 +1460,18 @@ fun main(args: Array<String>) {
                 sbindClaims(c["expected"]), "dev-mac/auth", c["now_ms"].l().toULong())
         }
     }
-    check("device-list actions: a manager signs each under a purpose that names it (R9.6 rule 4)") {
+    check("device list: a manager signs each action under a purpose that names it (R9.6 rule 4)") {
         val mac = JdkKeys()
         mac.addP256("dev-mac/auth", unhex(keys["dev-mac"]["auth"]["secret_hex"].s()), unhex(keys["dev-mac"]["auth"]["pub_hex"].s()))
-        // L plus host-b (P7_add_host_b), so a project can list two hosts.
+        // L plus host-b (P7_add_host_b), so a project can hold two hosts.
         val log = logAfter(listOf("P7_add_host_b"))
         val ek = byLabel.getValue("EK7_set")["entry"]["body"]
         val at = 1_793_620_800_000uL
+        val project = ProjectInfo(projectIds[1], "Truck and Genie", log.projectAddress("Truck and Genie"), listOf("host-b", "host-a"), true, null)
         val steps = listOf(
-            Triple(projectSetAction("astation", listOf("host-b", "host-a"), listOf("prompt", "message"), at + 8000uL), SigningPurpose.PROJECT, "project_set"),
-            Triple(hostSenderRevokeAction("host-b", true, at + 9000uL), SigningPurpose.HOST_SENDER, "host_sender_revoke"),
-            Triple(hostSenderReadmitAction("host-b", at + 10000uL), SigningPurpose.HOST_SENDER, "host_sender_readmit"),
-            Triple(hostEncKeyAction("host-a", 1uL, encKeyOf(ek["enc_key"]), ek["enc_sig"].s(), false, at + 11000uL), SigningPurpose.HOST_ENC_KEY, "host_enc_key"),
-            Triple(projectRemoveAction("astation", at + 12000uL), SigningPurpose.PROJECT, "project_remove"))
+            Triple(projectSetAction(project, at + 8000uL), SigningPurpose.PROJECT, "project_set"),
+            Triple(hostEncKeyAction("host-a", 1uL, encKeyOf(ek["enc_key"]), ek["enc_sig"].s(), false, at + 9000uL), SigningPurpose.HOST_ENC_KEY, "host_enc_key"),
+            Triple(projectRemoveAction(project.id, at + 10000uL), SigningPurpose.PROJECT, "project_remove"))
         for ((action, purpose, name) in steps) {
             eq(log.checkChange(action, at), null, name)
             val body = log.draftEntry("dev-mac", at, action)
@@ -1246,10 +1485,18 @@ fun main(args: Array<String>) {
             eq(sent.label, "atem-membership-entry-v1", name)
             eq(p.replyStored(log, now) is PublishOutcome.Committed, true, name)
             p.destroy()
+            if (name == "project_set") {
+                // The two hosts are in one live project whose messaging is on.
+                eq(log.mayMessage("host-a", "host-b"), true, name)
+                eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie-2", name)
+            }
         }
-        eq(log.head().seq, 12uL)
+        eq(log.head().seq, 10uL)
+        // The project is gone for good; host-a has its key.
         eq(log.projects().isEmpty(), true)
-        eq(log.hostSenderState("host-b"), HostSenderStateInfo.Authorized(10uL))
+        eq(log.projectRemoved(project.id), true)
+        eq(log.mayMessage("host-a", "host-b"), false)
+        eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie")
         val keysOf = log.hostEncKey("host-a")!!
         eq(keysOf.current.encKid, encKid(encKeyOf(ek["enc_key"])))
         eq(keysOf.previous, null)
@@ -1271,30 +1518,30 @@ fun main(args: Array<String>) {
     val ctlRecords = ctl["records"].arr()
     val ctlByLabel = ctlRecords.associateBy { it["label"].s() }
     val controlFields = setOf("type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key",
-        "signer", "action", "interrupt_running", "revoke_seq", "record_id", "issued_at", "about")
-    // The typed body of a record's body JSON (null: a field the body doesn't have).
+        "signer", "action", "interrupt_running", "record_id", "issued_at", "about")
+    // The typed body of a record's body JSON (null for a body it can't
+    // express: a field the body doesn't have, or one it requires missing).
     fun controlBodyOf(b: Any?): ControlRecordBody? {
         val o = b.obj()
         if (!controlFields.containsAll(o.keys)) return null
         return ControlRecordBody(
             accountId = o["account_id"].s(),
             genesisHash = o["genesis_hash"].s(),
-            origin = o["origin"] as String?,
-            feedId = o["feed_id"] as String?,
+            origin = o["origin"] as? String ?: return null,
+            feedId = o["feed_id"] as? String ?: return null,
             principal = o["principal"].s(),
-            principalKey = o["principal_key"] as String?,
+            principalKey = o["principal_key"] as? String ?: return null,
             signer = o["signer"].s(),
             action = o["action"].s(),
             interruptRunning = o["interrupt_running"] as Boolean?,
-            revokeSeq = (o["revoke_seq"] as Long?)?.toULong(),
             recordId = o["record_id"].s(),
             issuedAt = o["issued_at"].l().toULong(),
-            integrationId = o["about"].obj()["integration_id"] as String?,
+            integrationId = o["about"].obj()["integration_id"] as? String ?: return null,
             by = o["about"]["by"].s())
     }
-    // A test key by name: a member's auth key, or a host's host_key.
+    // A test key by name: a member's auth key.
     fun testKeyOf(name: String): Triple<KeyAlg, ByteArray, ByteArray> {
-        val k = keys[name].obj()["auth"] ?: keys[name]["host_key"]
+        val k = keys[name]["auth"]
         val alg = if (k["alg"].s() == "p256") KeyAlg.P256 else KeyAlg.ED25519
         return Triple(alg, unhex(k["pub_hex"].s()), unhex(k["secret_hex"].s()))
     }
@@ -1344,11 +1591,14 @@ fun main(args: Array<String>) {
     }
     check("control records: the builders reproduce every record; a body the parse refuses is refused") {
         var built = 0
+        val unbuilt = ArrayList<String>()
         for (r in ctlRecords) {
             val label = r["label"].s()
             val body = controlBodyOf(r["record"]["body"])
             if (body == null) {
-                eq(r["parse_error"], "unknown_field", label)
+                // An unknown field, or no feed or integration.
+                check(r.obj()["parse_error"] in setOf<Any?>("unknown_field", "malformed")) { "$label: ${r.obj()["parse_error"]}" }
+                unbuilt.add(label)
                 continue
             }
             val (alg, pub, secret) = testKeyOf(r["signed_with"].s())
@@ -1372,6 +1622,7 @@ fun main(args: Array<String>) {
             built++
         }
         check(built >= 44) { "$built built" }
+        eq(unbuilt, listOf("P3_no_feed", "P4_unknown_field", "P6_no_integration_id"))
     }
     fun controlActionOf(a: ControlHostAction): Map<String, Any?> = when (a) {
         is ControlHostAction.Revoke -> mapOf("type" to "revoke", "principal" to a.principal)
@@ -1416,7 +1667,7 @@ fun main(args: Array<String>) {
                 val r = ctlByLabel.getValue(step["record"].s())
                 val principal = r["record"]["body"]["principal"].s()
                 val record = Json.write(r["record"])
-                val t = state.apply(record, logAfter(strs(step["chain"])), ctlPos(step.obj()["pos"]), step["host_applied_seq"].l().toULong())
+                val t = state.apply(record, logAfter(strs(step["chain"])), ctlPos(step.obj()["pos"]))
                 eq(controlAppliedOf(t.applied), step["expect"].obj(), "$label step ${i + 1}")
                 eq(controlStandingOf(t.next.standing(principal)), step["standing"].obj(), "$label step ${i + 1} standing")
                 val changed = state.part(principal) != t.next.part(principal)
@@ -1435,31 +1686,34 @@ fun main(args: Array<String>) {
         throwsCode("malformed") { ControlStateHandle.fromJson(logL(), "[") }
     }
     check("control records: a state's parts per principal load in any order, only as written") {
+        // Q17 holds two services' parts.
         val q = ctl["sequences"].arr().first { it["label"].s() == "Q17_record_ids_per_principal" }
         val state = ControlStateHandle.fromJson(logL(), canonicalJson(Json.write(q["state"])))
         val parts = controlPartsOf(state)
-        eq(parts.map { it.principal }, listOf("host:host-a", "service:svc-discord"))
+        eq(parts.map { it.principal }, listOf("service:svc-discord", "service:svc-other"))
         for (part in parts) eq(part.partJson, canonicalJson(Json.write(q["state"]["principals"][part.principal])), part.principal)
         eq(controlStateFromParts(logL(), parts.reversed()).state.toJson(), state.toJson(), "any order")
         eq(controlStateFromParts(logL(), emptyList()).state.toJson(), ControlStateHandle(logL()).toJson(), "none")
-        eq(state.part("service:svc-other"), null)
-        eq(controlStandingOf(state.standing("member:dev-mac")), mapOf("held" to false, "interrupted" to emptyList<String>()))
-        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(parts[1], parts[1])) }
+        eq(state.part("service:svc-none"), null)
+        eq(controlStandingOf(state.standing("member:dev-mac")), mapOf("held" to false, "interrupted" to false))
+        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(parts[0], parts[0])) }
         throwsCode("malformed") { controlStateFromParts(logL(), listOf(ControlStatePart("service:svc-discord", "{"))) }
-        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("service:svc-discord", parts[0].partJson))) }
-        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("svc-discord", parts[1].partJson))) }
+        // A key that names no service.
+        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("host:host-a", parts[0].partJson))) }
+        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("member:dev-mac", parts[0].partJson))) }
+        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("svc-discord", parts[0].partJson))) }
         // A part whose device list can't be read might be this list's: it fails.
-        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("host:host-a", parts[0].partJson.replace(ctl["genesis_hash"].s(), "zz")))) }
+        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("service:svc-other", parts[1].partJson.replace(ctl["genesis_hash"].s(), "zz")))) }
         // Each part names its device list: another list's (an earlier pairing's
         // leftovers) is skipped and reported for deletion, this list's loads.
-        val otherAccount = ControlStatePart("service:svc-discord", parts[1].partJson.replace("\"acct-test-1\"", "\"acct-other\""))
-        val otherGenesis = ControlStatePart("host:host-a", parts[0].partJson.replace(ctl["genesis_hash"].s(), "11".repeat(32)))
-        val mixed = controlStateFromParts(logL(), listOf(otherGenesis, parts[1]))
-        eq(mixed.foreign, listOf("host:host-a"))
+        val otherAccount = ControlStatePart("service:svc-discord", parts[0].partJson.replace("\"acct-test-1\"", "\"acct-other\""))
+        val otherGenesis = ControlStatePart("service:svc-other", parts[1].partJson.replace(ctl["genesis_hash"].s(), "11".repeat(32)))
+        val mixed = controlStateFromParts(logL(), listOf(otherGenesis, parts[0]))
+        eq(mixed.foreign, listOf("service:svc-other"))
         eq(mixed.state.principals(), listOf("service:svc-discord"))
-        eq(mixed.state.part("service:svc-discord"), parts[1].partJson)
+        eq(mixed.state.part("service:svc-discord"), parts[0].partJson)
         val foreign = controlStateFromParts(logL(), listOf(otherAccount, otherGenesis))
-        eq(foreign.foreign, listOf("host:host-a", "service:svc-discord"))
+        eq(foreign.foreign, listOf("service:svc-discord", "service:svc-other"))
         eq(foreign.state.toJson(), ControlStateHandle(logL()).toJson())
     }
     check("control records: a failed commit loses no effect (apply leaves its handle as it was)") {
@@ -1468,15 +1722,15 @@ fun main(args: Array<String>) {
         val record = Json.write(ctlByLabel.getValue("S5_revoke_interrupt")["record"])
         val a = ctl["stations"]["A"]
         val pos = ControlFeedPos(a["origin"].s(), a["feed_id"].s(), 1uL)
-        val first = state.apply(record, logL(), pos, 6uL)
+        val first = state.apply(record, logL(), pos)
         eq(first.applied.actions.size, 2)
         // The caller's transaction failed: apply again to the handle it kept.
         eq(state.toJson(), before)
-        val again = state.apply(record, logL(), pos, 6uL)
+        val again = state.apply(record, logL(), pos)
         eq(again.applied, first.applied, "the same results and actions")
         eq(again.next.toJson(), first.next.toJson())
         // Committed: the next state goes on, and the record is a duplicate.
-        eq(again.next.apply(record, logL(), pos, 6uL).applied.result, ControlResultKind.DUPLICATE)
+        eq(again.next.apply(record, logL(), pos).applied.result, ControlResultKind.DUPLICATE)
     }
     check("control records: a Station's service key signs with no confirmation, a native manager's asks a fresh one") {
         val station = JdkKeys()
@@ -1488,7 +1742,7 @@ fun main(args: Array<String>) {
             Triple("S1_cover", "svc-discord/auth", SigningPurpose.SERVICE_CONTROL),
             Triple("S4_revoke", "svc-discord/auth", SigningPurpose.SERVICE_CONTROL),
             Triple("M1_revoke", "dev-mac/auth", SigningPurpose.CONTROL_RECORD),
-            Triple("H1_interrupt_7", "dev-mac/auth", SigningPurpose.CONTROL_RECORD))) {
+            Triple("M2_interrupt", "dev-mac/auth", SigningPurpose.CONTROL_RECORD))) {
             val r = ctlByLabel.getValue(label)
             val made = buildControlRecord(station, keyId, controlBodyOf(r["record"]["body"])!!)
             val sent = station.requests.last()
@@ -1695,7 +1949,6 @@ fun main(args: Array<String>) {
             a.recordId?.let { v["record_id"] = it }
             a.reason?.let { v["reason"] = it }
             a.effect?.let { v["effect"] = it }
-            a.revokeSeq?.let { v["revoke_seq"] = it.toLong() }
         }
     }
     fun snapshotRun(c: Any?, origin: String = c["origin"].s(), candidate: String = c["candidate_feed_id"].s(),
@@ -1760,7 +2013,7 @@ fun main(args: Array<String>) {
                 verdicts++
             }
         }
-        check(verdicts >= 100) { "$verdicts verdicts" }
+        check(verdicts >= 84) { "$verdicts verdicts" }
     }
     check("resigned copy: every case through checkResignedCopy") {
         eq(resignedCopyCodes(), strs(rcopy["codes"]), "codes")
@@ -1777,7 +2030,7 @@ fun main(args: Array<String>) {
             }
             val v = judge()
             val out = linkedMapOf<String, Any?>("original_record_id" to v.originalRecordId, "copy_record_id" to v.copyRecordId,
-                "signer" to v.signer, "principal" to v.principal, "action" to v.action).also { o -> v.feed?.let { o["feed"] = it } }
+                "signer" to v.signer, "principal" to v.principal, "action" to v.action, "feed" to v.feed)
             eq(canon(out), canon(expect), c["label"].s())
         }
         eq(codes.toList(), strs(rcopy["codes"]).sorted(), "every code")
@@ -1883,6 +2136,38 @@ fun main(args: Array<String>) {
         throwsCode("wrong_message") { relayDecodeToHost(relayControlSync(request, origin, null, 0uL)) }
         throwsCode("wrong_message") { relayDecodeToStation("{\"type\":\"relay\",\"op\":\"push_hint\",\"hints\":[]}") }
         throwsCode("not_strict") { relayDecodeToStation("{") }
+    }
+    // designs/protocol/fixtures/r9-vectors-host-route.json's `removed`
+    // section (designs/projects.md §10): a route proof checked as a removed
+    // host's.
+    check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (projects.md §10)") {
+        val route = load("r9-vectors-host-route")
+        val own = route["entries"].arr().associate { it["label"].s() to Json.write(it["entry"]) }
+        fun logOf(chain: Any?) = MembershipLog.verify(account, genesis, l + chain.arr().map { own.getValue(it.s()) }, now)
+        val challenge = route["challenge"]
+        val nonce = unhex(challenge["nonce_hex"].s())
+        val room = challenge["room"].s()
+        val atemId = challenge["atem_id"].s()
+        fun run(c: Any?) = verifyRemovedHostRoute(logOf(c["chain"]), Json.write(c["message"]["proof"]), nonce, room, atemId)
+        val valid = route["removed"]["valid"].arr()
+        eq(valid.size, 4, "valid cases")
+        for (c in valid) {
+            val e = c["expect"]
+            eq(run(c), RemovedHostRoute(e["host_id"].s(), e["host_trust_gen"].l().toULong(), e["removed_at_seq"].l().toULong()), c["label"].s())
+        }
+        val invalid = route["removed"]["invalid"].arr()
+        eq(invalid.size, 16, "invalid cases")
+        for (c in invalid) {
+            try {
+                run(c)
+                throw AssertionError("${c["label"].s()}: nothing thrown")
+            } catch (e: AtemException.Invalid) {
+                eq(e.code, c["code"].s(), c["label"].s())
+            }
+        }
+        throwsCode("malformed") {
+            verifyRemovedHostRoute(logOf(valid[0]["chain"]), Json.write(valid[0]["message"]["proof"]), nonce.copyOf(31), room, atemId)
+        }
     }
     check("Station calls: the three refusals exactly and read strictly; a stale-association ack refused without disclosure or ledger advance") {
         val refusals: List<Triple<(RelayRefusalCode) -> String, String, RelayToHost>> = listOf(
@@ -2000,14 +2285,7 @@ fun main(args: Array<String>) {
                         "account_id" to ack.accountId, "cursor" to ack.cursor.toLong(), "feed_id" to ack.feedId,
                         "genesis_hash" to ack.genesisHash, "host_id" to ack.hostId,
                         "host_trust_gen" to ack.hostTrustGen.toLong(), "origin" to ack.origin,
-                        "results" to ack.results.map { r ->
-                            when (r) {
-                                is RelayAckResult.Record -> mapOf("effects" to effectsOf(r.effects), "record_id" to r.recordId)
-                                is RelayAckResult.Entry -> mapOf(
-                                    "applied_seq" to r.appliedSeq.toLong(), "effects" to effectsOf(r.effects),
-                                    "entry" to mapOf("entry_hash" to r.entryHash, "seq" to r.seq.toLong()))
-                            }
-                        })
+                        "results" to ack.results.map { r -> mapOf("effects" to effectsOf(r.effects), "record_id" to r.recordId) })
                     eq(decoded, f.obj(), "$name decoded")
                 }
                 "membership_fetch" -> {
@@ -2138,13 +2416,15 @@ fun main(args: Array<String>) {
     fun mailFields(b: Any?) = MailFieldsData(
         b["account_id"].s(), b["genesis_hash"].s(), mailHost(b["sender"]), mailHost(b["recipient"]),
         b["recipient"]["enc_kid"].s(), b["id"].s(), b["created_at"].l().toULong(), b["expires_at"].l().toULong(),
-        LogHead(b["signed_at_head"]["seq"].l().toULong(), b["signed_at_head"]["hash"].s()))
+        LogHead(b["signed_at_head"]["seq"].l().toULong(), b["signed_at_head"]["hash"].s()),
+        // An envelope's item; a result has none.
+        b["kind"]?.let { MailItemData(if (it == "task") ItemKind.TASK else ItemKind.MESSAGE, b["project_id"].s()) })
     // The keys it accepts, and every key it made (`generated`), by their key ids.
     fun mailRecipient(r: Any?) = MailRecipientData(
         r["host_id"].s(), r["host_trust_gen"].l().toULong(), r["keys"].arr().map { MailKeyData(it.s(), encKid(encKey(it.s()))) },
         r["generated"].arr().map { encKid(encKey(it.s())) })
     fun mailOutbox(o: Any?) = MailOutboxData(
-        mailHost(o["recipient"]), o["message_id"].s(), o["cancel_complete_ids"].arr().map { it.s() }, o["task_ids"].arr().map { it.s() })
+        mailHost(o["recipient"]), o["item_id"].s())
     fun sha256(text: String) = hex(java.security.MessageDigest.getInstance("SHA-256").digest(utf8(text)))
     // A verdict as `expect` writes it; an open's plaintext against the object's.
     fun mailExpect(c: Any?, verdict: Map<String, Any?>, plain: String?) {
@@ -2195,7 +2475,7 @@ fun main(args: Array<String>) {
             built++
         }
         check(built >= 20) { "$built built" }
-        val b = listOf("M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil")
+        val b = listOf("M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil", "M11_project")
         val toB = MailRecipientData("host-b", 1uL, listOf(MailKeyData("host-b-enc-1", encKid(encKey("host-b-enc-1")))), listOf(encKid(encKey("host-b-enc-1"))))
         val req = mailObject.getValue("request")
         val plain = req["sealed"]["plaintext"].s()
@@ -2205,14 +2485,14 @@ fun main(args: Array<String>) {
         val loose = mailObject.getValue("plaintext_not_canonical")
         val canonical = sealEnvelope(store, "host-a", mailFields(loose["object"]["body"]), loose["sealed"]["plaintext"].s(), encKey("host-b-enc-1"))
         eq((openEnvelope(canonical, mailList(b), toB, store, mailNow) as EnvelopeVerdictInfo.Open).plainJson, canonicalJson(loose["sealed"]["plaintext"].s()))
-        val status = mailObject.getValue("status")
-        val freshResult = sealResult(store, "host-b", mailFields(status["object"]["body"]), status["sealed"]["plaintext"].s(), encKey("host-a-enc-1"))
+        val receipt = mailObject.getValue("delivered")
+        val freshResult = sealResult(store, "host-b", mailFields(receipt["object"]["body"]), receipt["sealed"]["plaintext"].s(), encKey("host-a-enc-1"))
         val toA = MailRecipientData("host-a", 1uL, listOf(MailKeyData("host-a-enc-1", encKid(encKey("host-a-enc-1")))), listOf(encKid(encKey("host-a-enc-1"))))
-        val row = mailOutbox(mail["checks"].arr().first { it["label"] == "status_accepted" }["outbox"])
+        val row = mailOutbox(mail["checks"].arr().first { it["label"] == "delivered_accepted" }["outbox"])
         check(acceptResult(freshResult, mailList(b), toA, row, store, mailNow) is ResultVerdictInfo.Accepted) { "a fresh result is accepted" }
         val nul = mailObject.getValue("plaintext_null")
         throwsCode("null_value") { sealEnvelope(store, "host-a", mailFields(nul["object"]["body"]), nul["sealed"]["plaintext"].s(), encKey("host-b-enc-1")) }
-        val dropped = mailObject.getValue("dropped_reply")
+        val dropped = mailObject.getValue("receipt_dropped_answer")
         throwsCode("malformed") { sealResult(store, "host-b", mailFields(dropped["object"]["body"]), dropped["sealed"]["plaintext"].s(), encKey("host-a-enc-1")) }
         // The enc_kid names the key sealed to.
         throwsCode("malformed") { sealEnvelope(store, "host-a", mailFields(req["object"]["body"]), plain, encKey("host-a-enc-1")) }
@@ -2329,8 +2609,7 @@ fun main(args: Array<String>) {
         val taskId = v["task_id"].s()
         return when (v["kind"].s()) {
             "cancel" -> NativeStopData.Cancel(taskId)
-            "interrupt" -> NativeStopData.Interrupt(taskId, v.obj()["rollback"]?.let { it["task_id"].s() })
-            else -> NativeStopData.Complete(taskId, Json.write(v["result"]))
+            else -> NativeStopData.Interrupt(taskId, v.obj()["rollback"]?.let { it["task_id"].s() })
         }
     }
     fun toHostB() = mailRecipient(mapOf("host_id" to "host-b", "host_trust_gen" to 1L, "keys" to listOf("host-b-enc-1"), "generated" to listOf("host-b-enc-1")))
@@ -2415,11 +2694,11 @@ fun main(args: Array<String>) {
             eq(got, want, label)
         }
         val t = Json.parse(natObject.getValue("task")["sealed"]["plaintext"].s())
-        val task = nativeMailSealTask(phone, "dev-phone/auth", natList(natB), natMail("task"), t["route_id"].s(), t["route_revision"].l().toULong(), Json.write(t["task"]))
+        val task = nativeMailSealTask(phone, "dev-phone/auth", natList(natB), natMail("task"), Json.write(t["task"]))
         sameBody(task, "task")
         check(utf8(task.objectJson).size > 4096) { "a task over 4 KiB" }
         eq(opened(task), NativeVerdictInfo.Open(unpadded(natObject.getValue("task")["sealed"]["plaintext"].s()), "member:dev-phone"))
-        for (label in listOf("cancel", "interrupt", "interrupt_rollback", "complete")) {
+        for (label in listOf("cancel", "interrupt", "interrupt_rollback")) {
             val text = natObject.getValue(label)["sealed"]["plaintext"].s()
             val stop = nativeMailSealStop(phone, "dev-phone/auth", natList(natB), natMail(label), natStop(text))
             sameBody(stop, label)
@@ -2427,10 +2706,10 @@ fun main(args: Array<String>) {
             eq(opened(stop), NativeVerdictInfo.Open(text, "member:dev-phone"), label)
         }
         val d = Json.parse(natObject.getValue("task_desk")["sealed"]["plaintext"].s())
-        val deskTask = nativeMailSealTask(phone, "dev-desk/auth", natList(natB), natMail("task_desk"), d["route_id"].s(), d["route_revision"].l().toULong(), Json.write(d["task"]))
+        val deskTask = nativeMailSealTask(phone, "dev-desk/auth", natList(natB), natMail("task_desk"), Json.write(d["task"]))
         eq((opened(deskTask) as NativeVerdictInfo.Open).sender, "member:dev-desk")
         // Every signature a routine NativeMail one, its body shown.
-        eq(phone.requests.size, 6)
+        eq(phone.requests.size, 5)
         for (r in phone.requests) {
             eq(r.purpose, SigningPurpose.NATIVE_MAIL)
             eq(r.freshConfirmation, false)
@@ -2629,75 +2908,7 @@ fun main(args: Array<String>) {
             eq(hint.open(keysJdk, "enc", device), HintContent.Approval(plain["tool"].s(), plain["summary"].s()))
             val other = if (device == "dev-phone") "dev-mac" else "dev-phone"
             throwsCode("malformed") { hint.open(keysJdk, "enc", other) }
-            throwsCode("malformed") { hint.alert() }
         }
-    }
-    check("outcome_unknown hints verify and open for their device only") {
-        push["outcome_unknown"].arr().forEachIndexed { i, h ->
-            val d = push["outcome_unknown_details"][i]
-            val hint = verifyPushHint(Json.write(h), logL(), nowP, PushVerifier.CLIENT)
-            eq(hint.state(), HintStateInfo.OutcomeUnknown(d["device_id"].s(), d["enc_kid"].s(), d["sealed_hash"].s()))
-            eq(hex(signedObjectInfo(Json.write(h)).signingInput), d["signing_input_hex"])
-            hint.checkSealed()
-            eq(hint.createdAt(), h["body"]["created_at"].l().toULong())
-            eq(hint.expiresAt(), h["body"]["expires_at"].l().toULong())
-            val b = h["body"]
-            eq(hint.alert(), AlertRef(b["account_id"].s(), b["genesis_hash"].s(), b["host_id"].s(), b["host_trust_gen"].l().toULong(), b["alert_id"].s()))
-            throwsCode("malformed") { hint.approval() }
-            eq(Json.parse(hint.ackJson()), push["outcome_unknown_acks"][i])
-            val device = d["device_id"].s()
-            val keysJdk = JdkKeys()
-            keysJdk.addX25519("enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
-            val f = d["facts"]
-            eq(hint.open(keysJdk, "enc", device), HintContent.OutcomeUnknown(f["task_id"].s(), f["session_id"].s(), f["sender"].s(), f["reason"].s()))
-            val other = if (device == "dev-phone") "dev-mac" else "dev-phone"
-            throwsCode("malformed") { hint.open(keysJdk, "enc", other) }
-        }
-    }
-    check("outcome_unknown hints: refusals, dedup and acks") {
-        for (c in push["outcome_unknown_invalid"].arr()) {
-            val code = c["code"].s()
-            if (code in listOf("malformed", "binding", "invalid_times", "skew")) {
-                for (verifier in listOf(PushVerifier.CLIENT, PushVerifier.RELAY)) {
-                    throwsCode(code) { verifyPushHint(Json.write(c["hint"]), logL(), nowP, verifier) }
-                }
-            }
-        }
-        fun verified(h: Any?) = verifyPushHint(Json.write(h), logL(), nowP, PushVerifier.CLIENT)
-        val book = PushHintBook()
-        eq(book.offer(verified(push["outcome_unknown"][0])), HintOffer.ACCEPTED)
-        eq(book.offer(verified(push["outcome_unknown"][0])), HintOffer.IDEMPOTENT)
-        eq(book.offer(verified(push["outcome_unknown"][1])), HintOffer.ACCEPTED)
-        val cases = push["outcome_unknown_invalid"].arr()
-        val duplicate = cases.first { it["code"].s() == "duplicate" }
-        throwsCode("duplicate") { book.offer(verified(duplicate["hint"])) }
-        // A swapped sealed part verifies (its body and signature are the
-        // host's) and is refused where the sealed part counts.
-        val swapped = verified(cases.first { it["code"].s() == "bad_sealed" }["hint"])
-        throwsCode("bad_sealed") { swapped.checkSealed() }
-        throwsCode("bad_sealed") { PushHintBook().offer(swapped) }
-        val keysJdk = JdkKeys()
-        keysJdk.addX25519("enc", unhex(push["recipient_secrets"]["dev-phone"].s()), unhex(keys["dev-phone"]["enc"]["pub_hex"].s()))
-        throwsCode("open_failed") { swapped.open(keysJdk, "enc", "dev-phone") }
-        // Well signed and well sealed, but the sealed facts aren't a
-        // delegated sender's UUID v4 task, or the reason is blank: verified
-        // and kept, refused at open.
-        for (c in push["outcome_unknown_invalid_facts"].arr()) {
-            for (verifier in listOf(PushVerifier.CLIENT, PushVerifier.RELAY)) {
-                verifyPushHint(Json.write(c["hint"]), logL(), nowP, verifier)
-            }
-            val hint = verified(c["hint"])
-            hint.checkSealed()
-            val device = c["device_id"].s()
-            val keysFor = JdkKeys()
-            keysFor.addX25519("enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
-            throwsCode(c["code"].s()) { hint.open(keysFor, "enc", device) }
-        }
-        // The ack entries, and an approval hint is no alert.
-        val acks = push["outcome_unknown"].arr().map { verified(it).ackJson() }
-        eq(parsePushAck(pushAckMessage(acks)), acks)
-        eq(acks.map { Json.parse(it) }, push["outcome_unknown_acks"].arr())
-        throwsCode("malformed") { verified(push["open"][0]).alert() }
     }
     // The task_status hints (designs/offline-tasks.md §4.4).
     check("task_status hints verify and open for their sender only") {
@@ -2712,13 +2923,14 @@ fun main(args: Array<String>) {
             val b = h["body"]
             eq(hint.task(), TaskHintRef(b["account_id"].s(), b["genesis_hash"].s(), b["host_id"].s(), b["host_trust_gen"].l().toULong(), b["hint_id"].s()))
             throwsCode("malformed") { hint.approval() }
-            throwsCode("malformed") { hint.alert() }
             eq(Json.parse(hint.ackJson()), push["task_status_acks"][i])
             val device = d["device_id"].s()
             val keysJdk = JdkKeys()
             keysJdk.addX25519("enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
             val f = d["facts"]
-            eq(hint.open(keysJdk, "enc", device), HintContent.TaskStatus(f["task_id"].s(), f["state"].s(), f["detail"].s()))
+            val status = itemStatusRead(f["state"].s())!!
+            val reason = if (f["detail"].s() == "") null else itemReasonRead(status, f["detail"].s())!!
+            eq(hint.open(keysJdk, "enc", device), HintContent.TaskStatus(f["task_id"].s(), status, reason))
             val other = if (device == "dev-phone") "dev-mac" else "dev-phone"
             throwsCode("malformed") { hint.open(keysJdk, "enc", other) }
         }
@@ -2772,6 +2984,118 @@ fun main(args: Array<String>) {
         eq(parsePushAck(pushAckMessage(acks)), acks)
         eq(acks.map { Json.parse(it) }, push["task_status_acks"].arr())
         for (c in push["task_status_invalid_acks"].arr()) {
+            throwsCode("malformed") { pushAckMessage(listOf(Json.write(c["ack"]))) }
+        }
+    }
+    // The astation_message hints (designs/messages-and-tasks.md §4.3): an
+    // agent's message to the people in Astation, one hint to each member
+    // device holding manage; its own verifier and object, as an unlock's and
+    // a key need's.
+    check("astation_message hints verify and open for their recipient only") {
+        val hints = push["astation_message"].arr()
+        eq(hints.size, 4)
+        hints.forEachIndexed { i, h ->
+            val d = push["astation_message_details"][i]
+            val hint = verifyAstationMessageHint(Json.write(h), logL(), nowP, PushVerifier.CLIENT)
+            eq(verifyAstationMessageHint(Json.write(h), logL(), nowP, PushVerifier.RELAY).json(), hint.json())
+            eq(hex(signedObjectInfo(Json.write(h)).signingInput), d["signing_input_hex"])
+            hint.checkSealed()
+            val b = h["body"]
+            eq(hint.createdAt(), b["created_at"].l().toULong())
+            eq(hint.expiresAt(), b["expires_at"].l().toULong())
+            eq(hint.hint(), TaskHintRef(b["account_id"].s(), b["genesis_hash"].s(), b["host_id"].s(), b["host_trust_gen"].l().toULong(), b["hint_id"].s()))
+            val device = d["device_id"].s()
+            eq(hint.deviceId(), device)
+            eq(hint.encKid(), d["enc_kid"])
+            eq(hint.sealedHash(), d["sealed_hash"])
+            eq(Json.parse(hint.ackJson()), push["astation_message_acks"][i])
+            val keysJdk = JdkKeys()
+            keysJdk.addX25519("enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
+            val f = d["facts"]
+            eq(hint.open(keysJdk, "enc", device), AstationMessageInfo(f["message_id"].s(), f.obj()["from_session"] as String?, f["text"].s()))
+            val other = if (device == "dev-phone") "dev-mac" else "dev-phone"
+            throwsCode("malformed") { hint.open(keysJdk, "enc", other) }
+        }
+    }
+    check("astation_message hints: refusals, sequences, refused facts, the other kinds and acks") {
+        val hints = push["astation_message"].arr()
+        fun verdict(offer: HintOffer) = when (offer) {
+            HintOffer.ACCEPTED -> "accepted"
+            HintOffer.IDEMPOTENT -> "idempotent"
+            HintOffer.IGNORED_AFTER_RESOLVED -> "ignored_after_resolved"
+        }
+        val invalid = push["astation_message_invalid"].arr()
+        eq(invalid.size, 29)
+        for (c in invalid) {
+            for (field in listOf("client", "relay")) {
+                val v = if (field == "client") PushVerifier.CLIENT else PushVerifier.RELAY
+                val at = c["now"].l().toULong()
+                val book = PushHintBook()
+                for (i in c["book"].arr()) book.offerAstationMessage(verifyAstationMessageHint(Json.write(hints[(i as Long).toInt()]), logL(), at, v))
+                val got = try {
+                    verdict(book.offerAstationMessage(verifyAstationMessageHint(Json.write(c["hint"]), logL(), at, v)))
+                } catch (e: AtemException) {
+                    e.codeOf()
+                }
+                eq(got, c[field], "${c["name"]} ($field)")
+            }
+        }
+        // Nothing dominates a message's hint: the same bytes again are
+        // idempotent, another hint for the same message and device a
+        // duplicate.
+        val sequences = push["astation_message_sequences"].arr()
+        eq(sequences.size, 6)
+        for (seq in sequences) {
+            val book = PushHintBook()
+            val verdicts = seq["hints"].arr().map {
+                try {
+                    verdict(book.offerAstationMessage(verifyAstationMessageHint(Json.write(hints[(it as Long).toInt()]), logL(), nowP, PushVerifier.RELAY)))
+                } catch (e: AtemException) {
+                    e.codeOf()
+                }
+            }
+            eq(verdicts, seq["verdicts"], seq["name"].s())
+        }
+        // Well signed and well sealed, but sealed facts the recipient
+        // refuses: verified and kept, refused at open.
+        val refusedFacts = push["astation_message_invalid_facts"].arr()
+        eq(refusedFacts.size, 11)
+        for (c in refusedFacts) {
+            for (verifier in listOf(PushVerifier.CLIENT, PushVerifier.RELAY)) {
+                verifyAstationMessageHint(Json.write(c["hint"]), logL(), nowP, verifier)
+            }
+            val hint = verifyAstationMessageHint(Json.write(c["hint"]), logL(), nowP, PushVerifier.CLIENT)
+            hint.checkSealed()
+            val device = c["device_id"].s()
+            val keysFor = JdkKeys()
+            keysFor.addX25519("enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
+            throwsCode(c["code"].s()) { hint.open(keysFor, "enc", device) }
+        }
+        // Each kind's verifier refuses the other kinds' hints (approvals
+        // and task hints share verifyPushHint).
+        val crossKind = push["astation_message_cross_kind"].arr()
+        eq(crossKind.size, 9)
+        for (c in crossKind) {
+            val source = push[c["from"].s()]
+            val hint = Json.write(if (c["index"] != null) source[(c["index"] as Long).toInt()] else source)
+            for (v in listOf(PushVerifier.CLIENT, PushVerifier.RELAY)) {
+                throwsCode(c["code"].s()) {
+                    when (c["verifier"].s()) {
+                        "astation_message" -> verifyAstationMessageHint(hint, logL(), nowP, v)
+                        "unlock" -> verifyUnlockHint(hint, logL(), nowP, v)
+                        "key" -> verifyKeyHint(hint, logL(), nowP, v)
+                        else -> verifyPushHint(hint, logL(), nowP, v)
+                    }
+                }
+            }
+        }
+        // The ack entries, and those of the kind that don't read.
+        val acks = hints.map { verifyAstationMessageHint(Json.write(it), logL(), nowP, PushVerifier.CLIENT).ackJson() }
+        eq(parsePushAck(pushAckMessage(acks)), acks)
+        eq(acks.map { Json.parse(it) }, push["astation_message_acks"].arr())
+        val badAcks = push["astation_message_invalid_acks"].arr()
+        eq(badAcks.size, 9)
+        for (c in badAcks) {
             throwsCode("malformed") { pushAckMessage(listOf(Json.write(c["ack"]))) }
         }
     }
@@ -2885,7 +3209,7 @@ fun main(args: Array<String>) {
         val tag = framing["tag"].s()
         val bits = tagBitsOf(tag)
         val prompts = framing["prompts"].arr()
-        eq(prompts.size, 9)
+        eq(prompts.size, 12)
         for (p in prompts) {
             val name = p["name"].s()
             val rendered = framingRenderForVectors(Json.write(p["input"]), bits)
@@ -2945,10 +3269,10 @@ fun main(args: Array<String>) {
         }
         // What is never rendered: a host result naming a session, a sender
         // that isn't a host principal, and anything but another host's reply
-        // as the runtime delivers it (a context read back, another closing,
+        // as the runtime delivers it (a context read back, a closing line,
         // a mark, a screenshot).
         val refused = framingHost["refused"].arr()
-        eq(refused.size, 14)
+        eq(refused.size, 12)
         for (r in refused) throwsCode(r["code"].s()) { framingRenderForVectors(Json.write(r["input"]), bits) }
         // The longest first and last lines are within the worst case the
         // size checks count, which is prompt-framing-v1.json's: the bound
@@ -3026,26 +3350,23 @@ fun main(args: Array<String>) {
         val replies = requests["answers"].arr().filter {
             it["result"]["result"]["kind"] == "reply" && it["request"]["data"]["op"] == "reply_query"
         }
-        eq(replies.size, 9)
+        eq(replies.size, 7)
         for (c in replies) {
             val reply = c["result"]["result"]["reply"]
             val ok = reply == null || reply["result_id"].s() == hostWorkResultId(c["request"]["data"]["task_id"].s())
             eq(ok, c["answers"] as Boolean, c["name"].s())
         }
     }
-    // Every request case read as the core reads it (what sendJson seals):
-    // the owner's work_query, reply_query, work_interrupt and work_resolve
-    // name a host sender's selector task (its UUID v5, host-work-v1 §11.2,
-    // §11.5), read as strictly as a UUID v4; the other task ops keep a UUID
-    // v4. And every answers case correlated as the connection correlates a
+    // Every request case read as the core reads it (what sendJson seals).
+    // And every answers case correlated as the connection correlates a
     // result it reads.
-    check("host work: request vectors and result correlation (§11.2, §11.5)") {
+    check("host work: request vectors and result correlation") {
         val cases = requests["cases"].arr()
         for (c in cases) {
             val text = if (c.obj().containsKey("raw")) c["raw"].s() else Json.write(c["message"])
             eq(hostWorkRequestValid(text), c["valid"] as Boolean, c["name"].s())
         }
-        for (name in listOf("work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "list_workspace_routes", "list_workspace_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model")) {
+        for (name in listOf("enqueue_to_a_project", "enqueue_with_a_mark", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model")) {
             eq(cases.any { it["name"] == name && it["valid"] == true }, true, name)
         }
         // A launch without its workspace isn't sealed any more (host.workspaces).
@@ -3054,7 +3375,7 @@ fun main(args: Array<String>) {
         }
         eq(hostWorkRequestValid("not json"), false)
         val answers = requests["answers"].arr()
-        eq(answers.size, 90)
+        eq(answers.size, 58)
         for (c in answers) {
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
         }
@@ -3065,69 +3386,69 @@ fun main(args: Array<String>) {
         eq(hostWorkResultAnswers(Json.write(answering["request"]), doubled), false, "a duplicate key")
     }
 
-    // The owner's reply_query of a host sender's selector task (host-work-v1
-    // §11.2; Astation's ask, #120 comment 7082465179): the request reads and
-    // its uppercase, version 3 and variant forms don't; no reply yet and a
-    // reply in each state answer it, each with the selector task's own
+    // A reply_query of a task (host-work-v1 §4 "Reply"): the request reads
+    // and its UUID v5, uppercase, version 3 and variant forms don't; no reply
+    // yet and a reply in each state answer it, each with the task's own
     // result_id; another task's reply, the same reply to a work_query and a
-    // status to the reply_query answer nothing.
-    check("host work: the owner's reply_query of a selector task (§11.2)") {
+    // task's status to the reply_query answer nothing.
+    check("host work: a task's replies answer its reply_query (§4)") {
         fun named(list: String, name: String) =
             requests[list].arr().firstOrNull { it["name"] == name } ?: throw AssertionError("$name missing")
         for ((name, valid) in listOf(
-            "reply_query_selector_task" to true,
-            "reply_query_selector_task_upper_case" to false,
+            "reply_query" to true,
+            "reply_query_task_id_version_5" to false,
+            "reply_query_task_id_upper_case" to false,
             "reply_query_task_id_version_3" to false,
             "reply_query_task_id_variant" to false,
         )) {
             eq(named("cases", name)["valid"], valid, name)
             eq(hostWorkRequestValid(Json.write(named("cases", name)["message"])), valid, name)
         }
-        val selector = named("cases", "reply_query_selector_task")["message"]["data"]["task_id"].s()
+        val task = named("cases", "reply_query")["message"]["data"]["task_id"].s()
         for ((name, state) in listOf(
-            "null_reply_answers_its_selector_task" to null,
-            "reply_publishing_answers_its_selector_task" to "publishing",
-            "reply_submitted_answers_its_selector_task" to "submitted",
-            "reply_refused_answers_its_selector_task" to "refused",
-            "reply_dropped_answers_its_selector_task" to "submitted",
+            "null_reply_answers" to null,
+            "reply_publishing_answers_its_task" to "publishing",
+            "reply_submitted_answers_its_task" to "submitted",
+            "reply_refused_answers_its_task" to "refused",
+            "reply_dropped_answers_its_task" to "submitted",
         )) {
             val c = named("answers", name)
             eq(c["request"]["data"]["op"], "reply_query", name)
-            eq(c["request"]["data"]["task_id"], selector, name)
+            eq(c["request"]["data"]["task_id"], task, name)
             val reply = c["result"]["result"]["reply"]
             if (state == null) {
                 eq(reply, null, name)
             } else {
                 eq(reply["state"], state, name)
-                eq(reply["result_id"], hostWorkResultId(selector), name)
+                eq(reply["result_id"], hostWorkResultId(task), name)
             }
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), true, name)
         }
-        eq(named("answers", "reply_dropped_answers_its_selector_task")["result"]["result"]["reply"]["dropped"], true)
+        eq(named("answers", "reply_dropped_answers_its_task")["result"]["result"]["reply"]["dropped"], true)
         for (name in listOf(
-            "another_tasks_reply_does_not_answer_a_selector_task",
+            "reply_for_another_task_does_not_answer",
             "a_reply_does_not_answer_a_work_query",
-            "a_work_status_does_not_answer_a_reply_query",
+            "an_item_does_not_answer_a_reply_query",
         )) {
             val c = named("answers", name)
-            eq(c["request"]["data"]["task_id"], selector, name)
+            eq(c["request"]["data"]["task_id"], task, name)
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), false, name)
         }
     }
 
     // Every reply result of the vectors (results, host-work-v1 §4 "Reply")
-    // through hostWorkResultAnswers, as the answer to the owner's reply_query
-    // of the selector task (reply_query_selector_task, whose id and host every
+    // through hostWorkResultAnswers, as the answer to the reply_query of the
+    // task (reply_query, whose id and host every
     // result names): as written, a case answers exactly when it is valid and
-    // its result_id is the selector task's (reply_submitted's and
-    // reply_dropped's name no task, so they don't); moved to the selector
+    // its result_id is the task's (reply_submitted's and
+    // reply_dropped's name no task, so they don't); moved to the
     // task's result_id (each case whose own is a lowercase UUID v5: not the two
     // about the id's form), exactly when it is valid.
-    check("host work: reply results read as the core reads them (§4, §11.2)") {
-        val request = requests["cases"].arr().first { it["name"] == "reply_query_selector_task" }["message"]
+    check("host work: reply results read as the core reads them (§4)") {
+        val request = requests["cases"].arr().first { it["name"] == "reply_query" }["message"]
         val derived = hostWorkResultId(request["data"]["task_id"].s())
         val replies = requests["results"].arr().filter { it["result"]["result"]["kind"] == "reply" }
-        eq(replies.size, 15)
+        eq(replies.size, 13)
         val lowercaseV5 = Regex("[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
         var moved = 0
         for (c in replies) {
@@ -3137,71 +3458,29 @@ fun main(args: Array<String>) {
             if (lowercaseV5.matches(id)) {
                 val text = Json.write(c["result"]).replace("\"result_id\":\"$id\"", "\"result_id\":\"$derived\"")
                 eq(text.contains("\"result_id\":\"$derived\""), true, c["name"].s())
-                eq(hostWorkResultAnswers(Json.write(request), text), valid, "${c["name"].s()}: as the selector task's")
+                eq(hostWorkResultAnswers(Json.write(request), text), valid, "${c["name"].s()}: as the task's")
                 moved++
             }
         }
-        eq(moved, 13)
+        eq(moved, 11)
     }
 
-    // Every work result of the vectors (results, host-work-v1 §4 "Status")
-    // through hostWorkResultAnswers, as the answer to the work_query of its
-    // own task (work_query, whose id and host every result names, with the
-    // result's task_id): it answers exactly when it is valid. Among them a
-    // completed status whose result is the snapshot naming its task's own
-    // reply, with the reply's digest and without, a selector task's too
-    // (designs/task-results.md §1.2, agreed with Astation, #120 7689758065),
-    // and every other result snapshot refused.
-    check("host work: work results read as the core reads them (task results)") {
+    // Every item result of the vectors (results,
+    // designs/messages-and-tasks.md §4.2) through hostWorkResultAnswers, as
+    // the answer to the work_query of its own task (work_query, whose id and
+    // host every result names, with the item's id): it answers exactly when
+    // it is valid.
+    check("host work: item results read as the core reads them") {
         val query = Json.write(requests["cases"].arr().first { it["name"] == "work_query" }["message"])
         eq(hostWorkRequestValid(query), true, "work_query")
         val asked = "\"task_id\":\"22222222-2222-4222-8222-222222222222\""
         eq(query.contains(asked), true, "work_query's task")
-        val works = requests["results"].arr().filter { it["result"]["result"]["kind"] == "work" }
-        eq(works.size, 48)
-        var naming = 0
-        for (c in works) {
-            val valid = c["valid"] as Boolean
-            val work = c["result"]["result"]["work"]
-            val request = query.replace(asked, "\"task_id\":\"${work["task_id"].s()}\"")
-            eq(hostWorkResultAnswers(request, Json.write(c["result"])), valid, c["name"].s())
-            val result = work["result"]
-            if (valid && result != null && result["kind"] == "result") naming++
+        val results = requests["results"].arr().filter { it["result"]["result"]["kind"] == "item" }
+        eq(results.size, 12)
+        for (c in results) {
+            val request = query.replace(asked, "\"task_id\":\"${c["result"]["result"]["item"]["id"].s()}\"")
+            eq(hostWorkResultAnswers(request, Json.write(c["result"])), c["valid"] as Boolean, c["name"].s())
         }
-        eq(naming, 5)
-        for (name in listOf("work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version")) {
-            eq(works.any { it["name"] == name && it["valid"] == false }, true, name)
-        }
-    }
-
-    // Every routes result of the vectors (results; host_routes, agreed with
-    // Astation, #120 comment 7370905131) through hostWorkResultAnswers, as
-    // the answer to host_routes (list_routes, whose id and host every result
-    // names): it answers exactly when it is valid; asked for one session
-    // (list_routes_of_a_session), a valid result answers only when every
-    // route lists that session at the process generation asked.
-    check("host work: routes results read as the core reads them (host_routes)") {
-        fun named(name: String) = requests["cases"].arr().first { it["name"] == name }["message"]
-        val all = named("list_routes")
-        val one = named("list_routes_of_a_session")
-        eq(hostWorkRequestValid(Json.write(all)), true, "list_routes")
-        eq(hostWorkRequestValid(Json.write(one)), true, "list_routes_of_a_session")
-        val routes = requests["results"].arr().filter { it["result"]["result"]["kind"] == "routes" }
-        eq(routes.size, 36)
-        var listed = 0
-        for (c in routes) {
-            val valid = c["valid"] as Boolean
-            eq(hostWorkResultAnswers(Json.write(all), Json.write(c["result"])), valid, c["name"].s())
-            if (!valid) continue
-            val listsIt = c["result"]["result"]["routes"].arr().all { r ->
-                r["sessions"].arr().any {
-                    it["session_id"] == one["data"]["session_id"] && it["process_gen"] == one["data"]["process_gen"]
-                }
-            }
-            if (listsIt) listed++
-            eq(hostWorkResultAnswers(Json.write(one), Json.write(c["result"])), listsIt, "${c["name"].s()}: asked for one session")
-        }
-        eq(listed > 0, true, "a result listing the session")
     }
 
     // Every workspaces, browse, workspace_deleted, launch and launch_report
@@ -3216,7 +3495,7 @@ fun main(args: Array<String>) {
     // take a credentials launch past the key proxy).
     check("host work: workspace results read as the core reads them (host.workspaces)") {
         for ((kind, name, count) in listOf(
-            Triple("workspaces", "workspace_list", 73),
+            Triple("workspaces", "workspace_list", 76),
             Triple("browse", "workspace_browse_subdirectory", 44),
             Triple("workspace_deleted", "workspace_delete", 6),
             Triple("launch", "recover_launch", 22),
@@ -3241,64 +3520,12 @@ fun main(args: Array<String>) {
         )
     }
 
-    // host_routes' workspace form (include_workspace: true; Astation's
-    // choice, #120 comment 7476817767): every workspace_routes result through
-    // hostWorkResultAnswers as the answer to list_workspace_routes (whose id
-    // and host every result names) answers exactly when it is valid, and one
-    // naming a session only when every route lists it; no valid result of
-    // either form answers the other form's request;
-    // hostWorkWorkspaceRoutesAllowed holds only with both host.routes and
-    // host.workspaces listed.
-    check("host work: workspace routes results read as the core reads them (include_workspace)") {
-        fun named(name: String) = requests["cases"].arr().first { it["name"] == name }["message"]
-        val opted = named("list_workspace_routes")
-        val plain = named("list_routes")
-        val one = named("list_workspace_routes_of_a_session")
-        eq(hostWorkRequestValid(Json.write(opted)), true, "list_workspace_routes")
-        eq(hostWorkRequestValid(Json.write(one)), true, "list_workspace_routes_of_a_session")
-        eq(hostWorkRequestValid(Json.write(named("host_routes_include_workspace_false"))), false, "include_workspace false")
-        val routes = requests["results"].arr().filter { it["result"]["result"]["kind"] == "workspace_routes" }
-        eq(routes.size, 46)
-        var listed = 0
-        for (c in routes) {
-            val valid = c["valid"] as Boolean
-            eq(hostWorkResultAnswers(Json.write(opted), Json.write(c["result"])), valid, c["name"].s())
-            eq(hostWorkResultAnswers(Json.write(plain), Json.write(c["result"])), false, "${c["name"].s()}: the ordinary request")
-            if (!valid) continue
-            val listsIt = c["result"]["result"]["routes"].arr().all { r ->
-                r["sessions"].arr().any {
-                    it["session_id"] == one["data"]["session_id"] && it["process_gen"] == one["data"]["process_gen"]
-                }
-            }
-            if (listsIt) listed++
-            eq(hostWorkResultAnswers(Json.write(one), Json.write(c["result"])), listsIt, "${c["name"].s()}: asked for one session")
-        }
-        eq(listed > 0, true, "a result listing the session")
-        // One session runs in one workspace: in two workspaces across
-        // routes, the whole list is refused, for every request; in one, it
-        // answers both.
-        fun result(name: String) = Json.write(routes.first { it["name"] == name }["result"])
-        for (name in listOf("workspace_routes_one_session_in_two_workspaces", "workspace_routes_named_session_in_two_workspaces")) {
-            for (request in listOf(opted, one)) eq(hostWorkResultAnswers(Json.write(request), result(name)), false, name)
-        }
-        for (request in listOf(opted, one)) {
-            eq(hostWorkResultAnswers(Json.write(request), result("workspace_routes_one_session_in_two_routes_one_workspace")), true, "one workspace")
-        }
-        for (c in requests["results"].arr().filter { it["result"]["result"]["kind"] == "routes" && it["valid"] == true }) {
-            eq(hostWorkResultAnswers(Json.write(opted), Json.write(c["result"])), false, "${c["name"].s()}: the workspace request")
-        }
-        eq(hostWorkWorkspaceRoutesAllowed(listOf("host.routes", "host.workspaces")), true, "both features")
-        eq(hostWorkWorkspaceRoutesAllowed(listOf("host.routes")), false, "host.routes alone")
-        eq(hostWorkWorkspaceRoutesAllowed(listOf("host.workspaces")), false, "host.workspaces alone")
-        eq(hostWorkWorkspaceRoutesAllowed(listOf()), false, "none")
-    }
-
     // work_interrupt's rollback (host.interrupt_rollback; owner decision
     // 2026-12-15, for Astation's agreement) and every gate case: whether a
     // host whose welcome lists `features` takes the named request, as
     // sendJson checks it before sealing (its op's feature, and each gated
     // form's own: rollback needs host.interrupt_rollback beside
-    // host.delegated). hostWorkInterruptRollbackAllowed holds only with both
+    // host.work). hostWorkInterruptRollbackAllowed holds only with both
     // listed.
     check("host work: the gates, work_interrupt's rollback among them") {
         val cases = requests["cases"].arr()
@@ -3308,14 +3535,14 @@ fun main(args: Array<String>) {
             eq(named(name)["valid"], false, name)
         }
         val gates = requests["gates"].arr()
-        eq(gates.size, 14)
+        eq(gates.size, 8)
         for (g in gates) {
             val features = g["features"].arr().map { it.s() }
             eq(hostWorkRequestAvailable(Json.write(named(g["request"].s())["message"]), features), g["available"] as Boolean, g["name"].s())
         }
-        eq(hostWorkRequestAvailable("not json", listOf("host.delegated")), false, "not json")
-        eq(hostWorkInterruptRollbackAllowed(listOf("host.delegated", "host.interrupt_rollback")), true, "both features")
-        eq(hostWorkInterruptRollbackAllowed(listOf("host.delegated")), false, "host.delegated alone")
+        eq(hostWorkRequestAvailable("not json", listOf("host.work")), false, "not json")
+        eq(hostWorkInterruptRollbackAllowed(listOf("host.work", "host.interrupt_rollback")), true, "both features")
+        eq(hostWorkInterruptRollbackAllowed(listOf("host.work")), false, "host.work alone")
         eq(hostWorkInterruptRollbackAllowed(listOf("host.interrupt_rollback")), false, "host.interrupt_rollback alone")
         eq(hostWorkInterruptRollbackAllowed(listOf()), false, "none")
     }
@@ -3327,7 +3554,7 @@ fun main(args: Array<String>) {
     // prefix.
     check("host work: rollback refusals") {
         val refusals = requests["rollback_refusals"].arr()
-        eq(refusals.size, 11)
+        eq(refusals.size, 9)
         for (c in refusals) {
             eq(hostWorkRollbackRefused(c["detail"].s()), c["rollback_refused"] as Boolean, c["name"].s())
         }
@@ -3335,7 +3562,322 @@ fun main(args: Array<String>) {
         fun detail(name: String) = refusals.first { it["name"] == name }["detail"].s()
         eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback")
         eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back")
-        eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused")
+    }
+
+    // ----------------------------------------------------------------- items
+    // Items of v0.20.0 (designs/messages-and-tasks.md) over
+    // designs/protocol/fixtures/host-work/items-v1.json: a message or a
+    // task, its eight statuses and their reasons, an item's status and an
+    // activity entry as an app reads them, addresses, a channel request's
+    // target, and the eight requests (work_resume, work_done, work_cancel,
+    // work_query, message_publish, message_query, work_interrupt and
+    // activity_list) with their results and activity_changed. A refused value
+    // is `malformed` with the core's reason (the vectors' `why`) as its
+    // detail.
+    val items = loadWork("items-v1")
+    fun refusedFor(why: String, what: String, f: () -> Unit) {
+        try {
+            f()
+        } catch (e: AtemException) {
+            if (e.codeOf() == "malformed" && e.detailOf() == why) return
+            throw AssertionError("$what: expected malformed/$why, got ${e.codeOf()}/${e.detailOf()}")
+        }
+        throw AssertionError("$what: expected malformed/$why, nothing thrown")
+    }
+    // What was read, written again as the vectors write it.
+    fun reasonObject(r: ItemReason): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        out["name"] = r.kind.name.lowercase()
+        r.host?.let { out["host"] = it }
+        val k = r.k
+        val n = r.n
+        if (k != null && n != null) {
+            out["k"] = k.toLong()
+            out["n"] = n.toLong()
+        }
+        if (r.sessions.isNotEmpty()) out["sessions"] = r.sessions
+        r.turnOver?.let { out["turn_over"] = it }
+        return out
+    }
+    fun itemObject(i: ItemInfo): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        out["id"] = i.id
+        out["kind"] = i.kind.name.lowercase()
+        out["status"] = itemStatusInfo(i.status).name
+        out["n"] = i.n.toLong()
+        out["at"] = i.at.toLong()
+        i.reason?.let { out["reason"] = it.text }
+        i.content?.let { content ->
+            out["text"] = content.text
+            out["context"] = content.context.map { Json.parse(it) }
+            content.fromSession?.let { out["from_session"] = it }
+        }
+        return out
+    }
+    fun entryObject(e: ActivityEntry): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        out["seq"] = e.seq.toLong()
+        out["id"] = e.id
+        out["kind"] = e.kind.name.lowercase()
+        out["status"] = itemStatusInfo(e.status).name
+        out["n"] = e.n.toLong()
+        out["created_at"] = e.createdAt.toLong()
+        out["changed_at"] = e.changedAt.toLong()
+        e.projectId?.let { out["project_id"] = it }
+        val from = LinkedHashMap<String, Any?>()
+        from["sender"] = e.from.sender
+        e.from.session?.let { from["session"] = it }
+        out["from"] = from
+        val to = LinkedHashMap<String, Any?>()
+        when (val target = e.to) {
+            is ActivityTo.Astation -> to["astation"] = true
+            is ActivityTo.Host -> {
+                to["host_id"] = target.hostId
+                if (target.sessions.isNotEmpty()) to["sessions"] = target.sessions
+            }
+        }
+        out["to"] = to
+        e.reason?.let { out["reason"] = it.text }
+        return out
+    }
+    // The builder call for a `target` object's members; null for one the
+    // builders' arguments can't express (a member of another type or one
+    // they don't have, both forms or neither).
+    fun targetBuilder(target: Any?): (() -> String)? {
+        if (target !is Map<*, *>) return null
+        val t = target.obj()
+        val known = listOf("account_id", "atem_device_id", "host_trust_gen", "session_id", "process_gen", "project_id", "repo", "session")
+        if (t.keys.any { !known.contains(it) }) return null
+        fun text(k: String) = t[k] as? String
+        val account = text("account_id") ?: return null
+        val device = text("atem_device_id") ?: return null
+        val generation = (t["host_trust_gen"] as? Long)?.takeIf { it >= 0 }?.toULong() ?: return null
+        val aimed = listOf("session_id", "process_gen", "project_id", "repo", "session").filter { t.containsKey(it) }
+        if (t.containsKey("session_id") || t.containsKey("process_gen")) {
+            val sessionId = text("session_id") ?: return null
+            val processGen = text("process_gen") ?: return null
+            if (aimed.size != 2) return null
+            return { itemTargetSession(account, device, generation, sessionId, processGen) }
+        }
+        val project = text("project_id") ?: return null
+        if (aimed.any { text(it) == null }) return null
+        return { itemTargetProject(account, device, generation, project, text("repo"), text("session")) }
+    }
+    check("items: every status and reason reads as the vectors say (§5, §6)") {
+        val statuses = items["statuses"].arr()
+        eq(statuses.size, 8)
+        for (c in statuses) {
+            val status = itemStatusRead(c["status"].s())!!
+            val info = itemStatusInfo(status)
+            val finished = mapOf("finished_message" to itemFinished(ItemKind.MESSAGE, status), "finished_task" to itemFinished(ItemKind.TASK, status))
+            eq(mapOf("status" to info.name, "receipt" to info.inReceipt, "message" to info.message, "task" to info.task) + finished, c, c["status"].s())
+        }
+        for (name in listOf("", "Sent", "done", "failed")) eq(itemStatusRead(name), null, name)
+        val reasons = items["reasons"].arr()
+        eq(reasons.size, 28)
+        for (c in reasons) {
+            val reason = itemReasonRead(itemStatusRead(c["status"].s())!!, c["text"].s())!!
+            eq(reason.text, c["text"])
+            eq(reasonObject(reason), c["reason"], c["text"].s())
+        }
+        // A text the table doesn't hold beside that status keeps its text.
+        val unknown = items["reasons_unknown"].arr()
+        eq(unknown.size, 30)
+        for (c in unknown) {
+            val reason = itemReasonRead(itemStatusRead(c["status"].s())!!, c["text"].s())!!
+            eq(reason, ItemReason(c["text"].s(), ItemReasonKind.UNKNOWN, null, null, null, listOf(), null), c["text"].s())
+        }
+        val refused = items["reasons_refused"].arr()
+        eq(refused.size, 10)
+        for (c in refused) {
+            for (s in statuses) {
+                eq(itemReasonRead(itemStatusRead(s["status"].s())!!, c["text"].s()), null, "${c["name"]} beside ${s["status"]}")
+            }
+        }
+    }
+    check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)") {
+        val read = items["items"].arr()
+        eq(read.size, 26)
+        for (c in read) eq(itemObject(itemRead(Json.write(c["result"]["item"]))), c["result"]["item"], c["name"].s())
+        // A sending host's own status of an item it sent, before the
+        // target's first receipt: sent, relayed, or a cancelled it
+        // recorded, with n 0.
+        val own = read.map { itemRead(Json.write(it["result"]["item"])) }.filter { it.n == 0uL }
+        eq(own.size, 7)
+        eq(own.map { itemStatusInfo(it.status).name }.toSortedSet().toList(), listOf("cancelled", "relayed", "sent"))
+        val refused = items["items_refused"].arr()
+        eq(refused.size, 47)
+        for (c in refused) refusedFor(c["why"].s(), c["name"].s()) { itemRead(Json.write(c["result"]["item"])) }
+        throwsCode("not_strict_json") { itemRead("{\"n\":1,\"n\":2}") }
+        // Of two statuses of one item on one host, the higher counter is kept.
+        eq(itemReplaces(2uL, 1uL), true)
+        eq(itemReplaces(1uL, 1uL), false)
+        eq(itemReplaces(1uL, 2uL), false)
+        val entries = items["entries"].arr()
+        eq(entries.size, 11)
+        for (c in entries) eq(entryObject(activityEntryRead(Json.write(c["entry"]))), c["entry"], c["name"].s())
+        val entriesRefused = items["entries_refused"].arr()
+        eq(entriesRefused.size, 40)
+        for (c in entriesRefused) refusedFor(c["why"].s(), c["name"].s()) { activityEntryRead(Json.write(c["entry"])) }
+        val addresses = items["addresses"].arr()
+        eq(addresses.size, 15)
+        for (c in addresses) {
+            val text = c["text"].s()
+            val address = itemAddressParse(text)
+            if (c["astation"] == true) {
+                eq(address, ItemAddress.Astation, text)
+                continue
+            }
+            val parts = c.obj()
+            val want = ItemAddress.Project(c["project"].s(), parts["host"] as String?, parts["repo"] as String?, parts["session"] as String?)
+            eq(address, want, text)
+            eq(itemAddressFormat(want.project, want.host, want.repo, want.session), text, "$text: formatted")
+        }
+        eq(itemAddressParse("Astation"), ItemAddress.Astation, "the word in any case")
+        val addressesRefused = items["addresses_refused"].arr()
+        eq(addressesRefused.size, 27)
+        for (c in addressesRefused) refusedFor(c["why"].s(), c["text"].s()) { itemAddressParse(c["text"].s()) }
+        refusedFor("host", "a repo part with no host part") { itemAddressFormat("atem", null, "atem", null) }
+        refusedFor("project", "the word is no project") { itemAddressFormat("astation", null, null, null) }
+        val targets = items["targets"].arr()
+        eq(targets.size, 6)
+        for (c in targets) eq(targetBuilder(c["target"])!!(), canonicalJson(Json.write(c["target"])), c["name"].s())
+        // The refused targets the builders' arguments can express, each with
+        // its reason; the others can't be asked of a builder at all.
+        val targetsRefused = items["targets_refused"].arr()
+        eq(targetsRefused.size, 22)
+        val built = ArrayList<String>()
+        for (c in targetsRefused) {
+            val build = targetBuilder(c["target"]) ?: continue
+            refusedFor(c["why"].s(), c["name"].s()) { build() }
+            built.add(c["name"].s())
+        }
+        eq(built.size, 10, "the refused targets a builder is asked for: $built")
+    }
+    // A `work_interrupt` that carries a `rollback`: it needs
+    // `host.interrupt_rollback` beside its feature, and a gate names it
+    // with `rollback: true`.
+    fun asksRollback(c: Any?) = c["message"]["data"].obj().containsKey("rollback")
+    check("items: the eight requests, their results and activity_changed (§4.2, §9, §12)") {
+        fun session(data: Any?) = Json.write(mapOf("type" to "session", "data" to data))
+        val asked = items["requests"].arr()
+        eq(asked.size, 13)
+        for (c in asked) {
+            val message = Json.write(c["message"])
+            itemRequestCheck(message)
+            eq(itemRequestAvailable(message, listOf(c["feature"].s())), !asksRollback(c), "${c["name"]}: its feature")
+            eq(itemRequestAvailable(message, listOf(c["feature"].s(), "host.interrupt_rollback")), true, "${c["name"]}: its feature and a rollback's")
+            eq(itemRequestAvailable(message, listOf()), false, "${c["name"]}: no feature")
+        }
+        val askedRefused = items["requests_refused"].arr()
+        eq(askedRefused.size, 47)
+        for (c in askedRefused) {
+            val message = Json.write(c["message"])
+            refusedFor(c["why"].s(), c["name"].s()) { itemRequestCheck(message) }
+            eq(itemRequestAvailable(message, listOf("host.work", "host.activity")), false, c["name"].s())
+        }
+        val gates = items["gates"].arr()
+        eq(gates.size, 20)
+        for (g in gates) {
+            val rollback = g.obj()["rollback"] == true
+            val request = asked.first { it["message"]["data"]["op"] == g["request"] && asksRollback(it) == rollback }
+            eq(itemRequestAvailable(Json.write(request["message"]), g["features"].arr().map { it.s() }), g["available"] as Boolean, Json.write(g))
+        }
+        throwsCode("not_strict_json") { itemRequestCheck("not json") }
+        refusedFor("not a session message", "a request's data alone") { itemRequestCheck(Json.write(asked[0]["message"]["data"])) }
+        // A result as the Family event carries it: the whole session message.
+        val results = items["results"].arr()
+        eq(results.size, 18)
+        for (c in results) {
+            val data = c["result"]
+            val read = itemResultRead(session(data))
+            eq(read.id, data["id"], c["name"].s())
+            eq(read.re, data["re"], c["name"].s())
+            val body = LinkedHashMap<String, Any?>()
+            when (val result = read.result) {
+                is ItemResult.Item -> {
+                    body["kind"] = "item"
+                    body["item"] = itemObject(result.item)
+                }
+                is ItemResult.Activity -> {
+                    body["kind"] = "activity"
+                    body["entries"] = result.page.entries.map { entryObject(it) }
+                    body["next"] = result.page.next.toLong()
+                    body["more"] = result.page.more
+                }
+            }
+            eq(body, data["result"], c["name"].s())
+            refusedFor("not a session message", c["name"].s()) { itemResultRead(Json.write(data)) }
+        }
+        val resultsRefused = items["results_refused"].arr()
+        eq(resultsRefused.size, 19)
+        for (c in resultsRefused) refusedFor(c["why"].s(), c["name"].s()) { itemResultRead(session(c["result"])) }
+        val answers = items["answers"].arr()
+        eq(answers.size, 48)
+        for (c in answers) eq(itemResultAnswers(Json.write(c["request"]), session(c["result"])), c["answers"] as Boolean, c["name"].s())
+        val changes = items["activity_changed"].arr()
+        eq(changes.size, 3)
+        for (c in changes) {
+            val changed = activityChangedRead(Json.write(c["message"]))
+            eq(changed.id, c["message"]["data"]["id"], c["name"].s())
+            eq(entryObject(changed.entry), c["message"]["data"]["entry"], c["name"].s())
+        }
+        val changesRefused = items["activity_changed_refused"].arr()
+        eq(changesRefused.size, 8)
+        for (c in changesRefused) refusedFor(c["why"].s(), c["name"].s()) { activityChangedRead(Json.write(c["message"])) }
+        // The typed sends: a connection that isn't attached refuses each
+        // (`request`); the bindings' Rust tests send them to a host.
+        val conn = ClientConnection("host-a", ClientIdentity(PrincipalKind.NATIVE, "dev-phone", "dev-phone/auth", null), null)
+        val task = asked[0]["message"]["data"]["task_id"].s()
+        val decision = asked[0]["message"]["data"]["request_id"].s()
+        throwsCode("request") { conn.sendWorkResume(task, decision, 1000uL) }
+        throwsCode("request") { conn.sendWorkDone(task, decision, 1000uL) }
+        throwsCode("request") { conn.sendActivityList(null, 0uL, 1000uL) }
+    }
+    check("items: work_cancel, work_query, message_query and work_interrupt, answered with the one status shape (§4.2, §10)") {
+        fun session(data: Any?) = Json.write(mapOf("type" to "session", "data" to data))
+        // Each of the four with the feature a host lists to serve it.
+        val features = mapOf("work_cancel" to "host.work", "work_query" to "host.work", "message_query" to "host.messages", "work_interrupt" to "host.work")
+        val four = items["requests"].arr().filter { it["message"]["data"]["op"].s() in features }
+        eq(four.size, 6)
+        for (c in four) eq(c["feature"], features[c["message"]["data"]["op"].s()], c["name"].s())
+        eq(four.count { it["message"]["data"]["op"] == "work_cancel" }, 2, "a cancel of a task, and one of a message")
+        // An interrupt's rollback goes only to a host listing
+        // host.interrupt_rollback too.
+        val rollback = four.filter { asksRollback(it) }
+        eq(rollback.size, 1)
+        eq(rollback[0]["message"]["data"]["op"], "work_interrupt")
+        val asked = Json.write(rollback[0]["message"])
+        eq(itemRequestAvailable(asked, listOf("host.work", "host.interrupt_rollback")), true)
+        eq(itemRequestAvailable(asked, listOf("host.work")), false)
+        eq(itemRequestAvailable(asked, listOf("host.interrupt_rollback")), false)
+        eq(itemRequestAvailable(asked, listOf("host.reply", "host.interrupt_rollback")), false)
+        // The answers: the status of the item the request names.
+        val answers = items["answers"].arr().filter { it["request"]["data"]["op"].s() in features }
+        eq(answers.size, 22)
+        eq(answers.count { it["answers"] == true }, 12)
+        for (c in answers) {
+            eq(itemResultAnswers(Json.write(c["request"]), session(c["result"])), c["answers"] as Boolean, c["name"].s())
+            if (c["answers"] != true) continue
+            val result = itemResultRead(session(c["result"])).result as ItemResult.Item
+            val d = c["request"]["data"]
+            eq(result.item.id, if (d["op"] == "message_query") d["message_id"] else d["task_id"], c["name"].s())
+        }
+        // A cancel names a task or a message; only a message's query brings
+        // a message's content.
+        val content = answers.filter { (it["result"]["result"]["item"] as? Map<*, *>)?.containsKey("text") == true }
+        eq(content.map { listOf(it["request"]["data"]["op"], it["answers"]) }, listOf(listOf("message_query", true), listOf("work_cancel", false)))
+        eq(answers.any { it["answers"] == true && it["request"]["data"]["op"] == "work_cancel" && it["result"]["result"]["item"]["kind"] == "message" }, true)
+        // The typed sends: a connection that isn't attached refuses each
+        // (`request`); the bindings' Rust tests send them to a host.
+        val conn = ClientConnection("host-a", ClientIdentity(PrincipalKind.NATIVE, "dev-phone", "dev-phone/auth", null), null)
+        val task = rollback[0]["message"]["data"]["task_id"].s()
+        val message = four.first { it["message"]["data"]["op"] == "message_query" }["message"]["data"]["message_id"].s()
+        throwsCode("request") { conn.sendWorkCancel(task, 1000uL) }
+        throwsCode("request") { conn.sendWorkQuery(task, 1000uL) }
+        throwsCode("request") { conn.sendMessageQuery(message, 1000uL) }
+        throwsCode("request") { conn.sendWorkInterrupt(task, null, 1000uL) }
+        throwsCode("request") { conn.sendWorkInterrupt(task, rollback[0]["message"]["data"]["rollback"]["task_id"].s(), 1000uL) }
     }
 
     // --------------------------------------------------- session descriptors
@@ -3343,11 +3885,12 @@ fun main(args: Array<String>) {
     // each descriptor refused (null), or read with its optional fields as
     // the case says (model, models, signIn and lastMessage,
     // session.last_message): a value the core doesn't know reads as absent,
-    // never a refused descriptor.
+    // never a refused descriptor; projectId (projects.md §4) in another form
+    // than a UUID v4 refuses it.
     val descriptors = Json.parse(File(File(dir, "session"), "descriptors-v1.json").readText())
     check("session descriptors: each read as the vectors say") {
         val cases = descriptors["cases"].arr()
-        eq(cases.size, 49)
+        eq(cases.size, 56)
         for (c in cases) {
             val name = c["name"].s()
             val text = if (c.obj().containsKey("raw")) c["raw"].s() else {
@@ -3369,6 +3912,7 @@ fun main(args: Array<String>) {
                 mapOf("message_id" to it.messageId, "role" to it.role, "at" to it.at.toLong(), "preview" to it.preview)
             }
             eq(last, read["last_message"], "$name: last_message")
+            eq(info.projectId, read["project_id"], "$name: project_id")
         }
     }
 
@@ -3398,14 +3942,18 @@ fun main(args: Array<String>) {
     }
 
     // --------------------------------------------------- account Credentials
-    // designs/protocol/fixtures/credentials/credentials-v1.json (e2e-encryption
-    // "Test vectors (build step 5)"), with credentials/device-list-v1.json, its
-    // inputs.device_list signed: the derivations, the c1. seals, the four
-    // statements built and verified against that log, the grants' seals,
-    // every refusal (class and reason), the cap, the whole reads, the floor,
-    // the base-URL and key rules, and a manager's CredStatementRequest and
-    // synchronous signer. JDK ECDSA is randomized, so its signatures verify
-    // (the RFC 6979 ones are the vectors' own).
+    // designs/protocol/fixtures/credentials/credentials-v1.json (designs/
+    // credentials.md; e2e-encryption "Test vectors (build step 5)"), with
+    // credentials/device-list-v1.json, its inputs.device_list signed: the
+    // four scopes and the references, a sealed value of each kind and the
+    // list of names, the c1. seals, the four statements built and verified
+    // against that log, the grants' seals, every refusal (class and reason),
+    // the cap, the whole reads, the floor, the base-URL and key rules, a
+    // manager's CredStatementRequest and synchronous signer, a whole commit
+    // through CredCommit (byte for byte, and which confirmation it asks), a
+    // commit's keys granted to hosts, and who holds which key. JDK ECDSA is
+    // randomized, so its signatures verify (the RFC 6979 ones are the
+    // vectors' own).
     val cred = Json.parse(File(File(dir, "credentials"), "credentials-v1.json").readText())
     val credList = Json.parse(File(File(dir, "credentials"), "device-list-v1.json").readText())
     fun credLog() = MembershipLog.verify(
@@ -3433,47 +3981,233 @@ fun main(args: Array<String>) {
     }
     fun credSigned(v: Any?) = CredSigned(unhex(v["statement"].s()), unhex(v["signature"].s()))
     fun credFloor(f: Any?) = CredFloor(f["counter"].l().toULong(), f["hash"] as String?)
-    check("credentials: derivations, remotes and names") {
-        eq(credScopeHmac(credIndex, null), credScope("global"))
-        eq(credScopeHmac(credIndex, cred["inputs"]["project_key"].s()), credScope("project"))
-        for (c in cred["remotes"]["same_scope"].arr()) {
-            eq(credScopeHmac(credIndex, projectKeyOfRemote(c["remote"].s())), c["scope_hmac"].s(), c["remote"].s())
+    // The vectors' shapes as the records an app passes: a scope
+    // `{scope, id?}`, a content `{kind, …}`, a names list, a key `{kid, key}`.
+    val credGlobal = CredScope(CredScopeKind.GLOBAL, null)
+    fun credScopeKind(k: String) = when (k) {
+        "global" -> CredScopeKind.GLOBAL
+        "host" -> CredScopeKind.HOST
+        "project" -> CredScopeKind.PROJECT
+        "repo" -> CredScopeKind.REPO
+        else -> null
+    }
+    fun credScopeOf(j: Any?) = CredScope(credScopeKind(j["scope"].s())!!, j["id"] as String?)
+    fun credScopesOf(a: Any?) = a.arr().map { credScopeOf(it) }
+    fun credScopeNamed(kind: String) = CredScope(credScopeKind(kind)!!, when (kind) {
+        "host" -> cred["inputs"]["host_id"].s()
+        "project" -> cred["inputs"]["project_id"].s()
+        "repo" -> cred["inputs"]["repo_key"].s()
+        else -> null
+    })
+    fun credStrings(a: Any?) = (a as List<Any?>?)?.map { it.s() } ?: emptyList()
+    fun credListOf(j: Any?) = CredNamesList(
+        j["entries"].arr().map { CredListEntry(it["ref"].s(), it["service"] as String?, it["description"].s(), credScopesOf(it["scopes"])) },
+        j["defaults"].arr().map { CredListDefault(it["service"].s(), it["ref"].s(), it["project_id"] as String?) })
+    fun credFieldsOf(o: Any?) = o.obj().entries.sortedBy { it.key }.map { CredField(it.key, it.value.s()) }
+    fun credContentOf(j: Any?): CredContent = when (j["kind"].s()) {
+        "value" -> CredContent.Value(j["value"].s(), credStrings(j["sessions"]))
+        "connection" -> CredContent.Connection(credFieldsOf(j["public"]), credFieldsOf(j["secret"]), credStrings(j["sessions"]))
+        "names" -> CredContent.Names(credListOf(j))
+        else -> throw AssertionError("no such kind: ${j["kind"]}")
+    }
+    fun credKeyOf(j: Any?) = CredKey(j["kid"].s(), unhex(j["key"].s()))
+    val credStartFloor = CredFloor(0uL, null)
+    // The binding a sealed row of the vectors is under.
+    fun credRowBinding(r: Any?): CredTextBinding {
+        val scopeHmac = credScopeHmac(credIndex, credScopeOf(r["scope"]))
+        val nameHmac = credNameHmac(credIndex, scopeHmac, r["ref"].s())
+        eq(nameHmac, r["name_hmac"].s(), r["ref"].s())
+        return CredTextBinding(credAccount, scopeHmac, r["kid"].s(), nameHmac, r["version"].l().toULong())
+    }
+    // The device list's keys as the app's provider.
+    fun credManagers() = JdkKeys().also { keys ->
+        for (m in cred["inputs"]["device_list"].arr()) {
+            if (m["alg"] == "p256") keys.addP256(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
+            else keys.addEd25519(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
         }
-        eq(credCode { credScopeHmac(credIndex, cred["remotes"]["label_is_never_hashed"]["label"].s()) }.first, "malformed")
-        for (k in cred["remotes"]["no_scope"].arr()) eq(credCode { credScopeHmac(credIndex, k.s()) }.first, "malformed")
+    }
+    check("credentials: derivations, remotes and names") {
+        for (kind in listOf("global", "host", "project", "repo")) eq(credScopeHmac(credIndex, credScopeNamed(kind)), credScope(kind), kind)
+        fun repo(id: String) = CredScope(CredScopeKind.REPO, id)
+        for (c in cred["remotes"]["same_scope"].arr()) {
+            eq(repoKeyOfRemote(c["remote"].s()), c["repo_key"].s(), c["remote"].s())
+            eq(credScopeHmac(credIndex, repo(c["repo_key"].s())), c["scope_hmac"].s(), c["remote"].s())
+        }
+        eq(credCode { credScopeHmac(credIndex, repo(cred["remotes"]["label_is_never_hashed"]["label"].s())) }.first, "malformed")
+        for (k in cred["remotes"]["no_scope"].arr()) {
+            eq(credCode { credScopeHmac(credIndex, repo(k.s())) }.first, "malformed", k.s())
+            // A `local:` key is no repo: the lookup has no repo scope.
+            eq(credReadOrder(k.s(), null, null), listOf(credGlobal), k.s())
+        }
         for (n in cred["names"]["valid"].arr()) eq(credNameValid(n.s()), true, n.s())
         for (n in cred["names"]["invalid"].arr()) eq(credNameValid(n.s()), false, n.s())
         val same = cred["names"]["same_hmac"]
-        for (sp in same["spellings"].arr()) eq(credNameHmac(credIndex, credScope("project"), sp.s()), same["name_hmac"].s())
+        eq(same["scope"], "repo")
+        for (sp in same["spellings"].arr()) eq(credNameHmac(credIndex, credScope("repo"), sp.s()), same["name_hmac"].s())
         val per = cred["names"]["per_scope"]
-        eq(credNameHmac(credIndex, credScope("global"), per["name"].s()), per["global"].s())
-        eq(credNameHmac(credIndex, credScope("project"), per["name"].s()), per["project"].s())
+        for (scope in listOf("global", "repo")) eq(credNameHmac(credIndex, credScope(scope), per["name"].s()), per[scope].s(), scope)
+        for ((service, valid) in listOf("Agora" to true, "Fish Audio" to true, "" to false, " Agora" to false, "Agora:" to false)) {
+            eq(credServiceValid(service), valid, service)
+        }
+    }
+    check("credentials: the four scopes, the lookup's order and the references") {
+        // A scope takes its own id. The two kinds this typed binding can't
+        // write are no scope at all.
+        val invalid = cred["scopes"]["invalid"].arr()
+        eq(invalid.size, 21)
+        var typed = 0
+        for (c in invalid) {
+            val kind = credScopeKind(c["scope"].s()) ?: continue
+            typed++
+            eq(credCode { credScopeHmac(credIndex, CredScope(kind, c["id"] as String?)) }.first, "malformed", Json.write(c))
+        }
+        eq(typed, 19)
+        val order = cred["scopes"]["order"].arr()
+        eq(order.size, 6)
+        for (c in order) {
+            eq(credReadOrder(c["repo"] as String?, c["project"] as String?, c["host"] as String?), credScopesOf(c["order"]), Json.write(c))
+        }
+        eq(credCode { credReadOrder(null, "not-a-uuid", null) }.first, "malformed")
+        val repo = credScope("repo")
+        val r = cred["references"]
+        eq(r["valid"].arr().size, 14)
+        for (c in r["valid"].arr()) {
+            val kind = when (c["kind"].s()) {
+                "value" -> CredRefKind.VALUE
+                "connection" -> CredRefKind.CONNECTION
+                else -> CredRefKind.NAMES
+            }
+            eq(credReference(c["ref"].s()), CredReference(kind, c["service"] as String?, c["lower"].s()), c["ref"].s())
+            eq(credNameHmac(credIndex, repo, c["ref"].s()), c["name_hmac"].s(), c["ref"].s())
+        }
+        eq(r["invalid"].arr().size, 17)
+        for (c in r["invalid"].arr()) {
+            val refusal = Pair("malformed", c["reason"].s())
+            eq(credCode { credReference(c["ref"].s()) }, refusal, Json.write(c))
+            eq(credCode { credNameHmac(credIndex, repo, c["ref"].s()) }, refusal, Json.write(c))
+        }
+        for (sp in r["same_hmac"]["spellings"].arr()) eq(credNameHmac(credIndex, repo, sp.s()), r["same_hmac"]["name_hmac"].s(), sp.s())
+        val apart = r["not_the_same"]
+        apart["refs"].arr().forEachIndexed { i, ref -> eq(credNameHmac(credIndex, repo, ref.s()), apart["name_hmacs"][i].s(), ref.s()) }
+    }
+    check("credentials: a sealed value of each kind, written and read strictly") {
+        val sv = cred["sealed_values"]
+        eq(sv["valid"].arr().size, 12)
+        for (c in sv["valid"].arr()) {
+            val content = credContentOf(c["content"])
+            eq(credContentJson(c["ref"].s(), credScopeOf(c["scope"]), content), c["json"].s(), c["ref"].s())
+            eq(credContentParse(c["json"].s()), content, c["json"].s())
+        }
+        eq(sv["reads_as"].arr().size, 4)
+        for (c in sv["reads_as"].arr()) eq(credContentParse(c["json"].s()), credContentOf(c["content"]), c["json"].s())
+        eq(sv["invalid"].arr().size, 54)
+        for (c in sv["invalid"].arr()) eq(credCode { credContentParse(c["json"].s()) }, Pair("malformed", c["reason"].s()), c["json"].s())
+        eq(sv["refused_for"].arr().size, 14)
+        for (c in sv["refused_for"].arr()) {
+            val content = credContentParse(c["json"].s())
+            eq(credCode { credContentJson(c["ref"].s(), credScopeOf(c["scope"]), content) }, Pair("malformed", c["reason"].s()), c["json"].s())
+        }
+        // The bound is on the JSON as written.
+        fun value(bytes: Int) = CredContent.Value("x".repeat(bytes), emptyList())
+        val fit = sv["bound"]["value_bytes_that_fit"].l().toInt()
+        eq(credContentJson("NAME", credGlobal, value(fit)).length.toLong(), sv["bound"]["bytes"].l())
+        eq(credCode { credContentJson("NAME", credGlobal, value(fit + 1)) }, Pair("malformed", "a sealed value is at most 65,536 bytes"))
+    }
+    check("credentials: the list of names") {
+        val nl = cred["names_list"]
+        fun listJson(content: CredContent) = credContentJson("atem.names", credGlobal, content)
+        eq(nl["valid"].arr().size, 2)
+        for (c in nl["valid"].arr()) {
+            val content = credContentOf(c["content"])
+            eq(listJson(content), c["json"].s())
+            eq(credContentParse(c["json"].s()), content)
+        }
+        eq(nl["invalid"].arr().size, 44)
+        for (c in nl["invalid"].arr()) eq(credCode { credContentParse(c["json"].s()) }, Pair("malformed", c["reason"].s()), c["json"].s())
+        // The counts' bounds.
+        eq(nl["bounds"].arr().size, 4)
+        for (c in nl["bounds"].arr()) {
+            fun entry(reference: String) = CredListEntry(reference, null, "", listOf(credGlobal))
+            val count = c["count"].l().toInt()
+            val list = if (c["what"] == "entries") {
+                CredNamesList((0 until count).map { entry("N%04d".format(it)) }, emptyList())
+            } else {
+                CredNamesList(listOf(entry("Agora:dev")),
+                    (0 until count).map { CredListDefault("Agora", "Agora:dev", "%08x-0000-4000-8000-000000000000".format(it)) })
+            }
+            val what = "${c["what"]} $count"
+            if (c["reason"] == null) {
+                val text = utf8(listJson(CredContent.Names(list)))
+                eq(text.size.toLong(), c["bytes"].l(), what)
+                eq(credStatementHash(text), c["sha256"].s(), what)
+            } else {
+                eq(credCode { credNamesHasName(list, "N0000") }, Pair("malformed", c["reason"].s()), what)
+            }
+        }
+        // What a service alone means, and which word is a named value.
+        val lookup = nl["lookup"]
+        val list = (credContentParse(lookup["json"].s()) as CredContent.Names).list
+        eq(lookup["service_alone"].arr().size, 9)
+        for (c in lookup["service_alone"].arr()) {
+            eq(credNamesServiceAlone(list, c["service"].s(), c["project_id"] as String?),
+                CredServiceAlone(c["project_default"] as String?, c["default"] as String?, credStrings(c["credentials"]), c["only"] as String?),
+                Json.write(c))
+        }
+        eq(lookup["has_name"].arr().size, 9)
+        for (c in lookup["has_name"].arr()) eq(credNamesHasName(list, c["word"].s()), c["named_value"], c["word"].s())
+        // An entry is found by its reference in a scope it lists, and in no other.
+        for (e in list.entries) for (scope in e.scopes) eq(credNamesEntry(list, e.reference, scope), e, e.reference)
+        eq(credNamesEntry(list, list.entries[0].reference, CredScope(CredScopeKind.HOST, "host-elsewhere")), null)
     }
     check("credentials: rows, c1. texts and their statements") {
         val log = credLog()
         for (r in cred["rows"].arr()) {
-            val scope = r["scope"].s()
-            val sk = cred["inputs"]["scope_keys"][scope]
-            val binding = CredTextBinding(credAccount, credScope(scope), sk["kid"].s(), r["name_hmac"].s(), r["version"].l().toULong())
+            val scopeName = r["scope"].s()
+            val sk = cred["inputs"]["scope_keys"][scopeName]
+            val binding = CredTextBinding(credAccount, credScope(scopeName), sk["kid"].s(), r["name_hmac"].s(), r["version"].l().toULong())
             val key = unhex(sk["key"].s())
+            val scope = credScopeNamed(scopeName)
+            val name = r["name"].s()
+            // The row's value is the sealed JSON of a named value.
+            val content = CredContent.Value(r["value"].s(), emptyList())
+            eq(credContentJson(name, scope, content), r["sealed"].s())
             eq(hex(credAssociatedData(CredTextKind.VALUE, binding)), r["value_aad"].s())
             eq(hex(credAssociatedData(CredTextKind.DISPLAY_NAME, binding)), r["name_aad"].s())
-            eq(credSealWithNonce(CredTextKind.VALUE, key, binding, r["value"].s(), unhex(r["value_nonce"].s())), r["value_c1"].s())
-            eq(credSealWithNonce(CredTextKind.DISPLAY_NAME, key, binding, r["name"].s(), unhex(r["name_nonce"].s())), r["name_c1"].s())
+            eq(credSealValueWithNonce(key, binding, name, scope, content, unhex(r["value_nonce"].s())), r["value_c1"].s())
+            eq(credSealNameWithNonce(key, binding, name, unhex(r["name_nonce"].s())), r["name_c1"].s())
             eq(credCtHash(r["value_c1"].s()), r["ct_hash"].s())
             eq(credCtHash(r["name_c1"].s()), r["name_ct_hash"].s())
-            eq(credOpen(CredTextKind.VALUE, key, binding, r["value_c1"].s()), r["value"].s())
-            eq(credOpen(CredTextKind.DISPLAY_NAME, key, binding, r["name_c1"].s()), r["name"].s())
-            eq(credCode { credOpen(CredTextKind.DISPLAY_NAME, key, binding, r["value_c1"].s()) }.first, "mismatch")
-            val fresh = credSeal(CredTextKind.VALUE, key, binding, r["value"].s())
-            eq(credOpen(CredTextKind.VALUE, key, binding, fresh), r["value"].s())
-            val row = CredStatement.Row(CredRow(credAccount, credSigner, credScope(scope), sk["kid"].s(), r["name_hmac"].s(),
+            eq(credOpenValue(key, binding, name, scope, r["value_c1"].s()), content)
+            eq(credOpenName(key, binding, r["name_c1"].s()), name)
+            eq(credCode { credOpenName(key, binding, r["value_c1"].s()) }.first, "mismatch")
+            eq(credOpenValue(key, binding, name, scope, credSealValue(key, binding, name, scope, content)), content)
+            eq(credOpenName(key, binding, credSealName(key, binding, name)), name)
+            val row = CredStatement.Row(CredRow(credAccount, credSigner, credScope(scopeName), sk["kid"].s(), r["name_hmac"].s(),
                 r["version"].l().toULong(), r["ct_hash"].s(), r["name_ct_hash"].s()))
             val bytes = credStatementEncode(row)
             eq(hex(bytes), r["statement"].s())
             eq(credStatementParse(CredStatementKind.ROW, bytes), row)
             eq(verifyCredStatement(log, CredStatementKind.ROW, bytes, unhex(r["signature"].s()), null, r["value_c1"].s()), row)
         }
+        // A connection, one for a session, and the list of names.
+        val sealedRows = cred["sealed_values"]["rows"].arr()
+        eq(sealedRows.size, 3)
+        for (r in sealedRows) {
+            val key = unhex(r["key"].s())
+            val scope = credScopeOf(r["scope"])
+            val binding = credRowBinding(r)
+            val content = credContentOf(r["content"])
+            val reference = r["ref"].s()
+            eq(credSealValueWithNonce(key, binding, reference, scope, content, unhex(r["value_nonce"].s())), r["value_c1"].s(), reference)
+            eq(credSealNameWithNonce(key, binding, reference, unhex(r["name_nonce"].s())), r["name_c1"].s(), reference)
+            eq(credOpenValue(key, binding, reference, scope, r["value_c1"].s()), content, reference)
+            eq(credOpenName(key, binding, r["name_c1"].s()), reference)
+        }
+        // A row whose value isn't a sealed value's JSON: an integrity failure.
+        val bare = cred["sealed_values"]["not_sealed_json"]
+        eq(credCode { credOpenValue(unhex(bare["key"].s()), credRowBinding(bare), bare["ref"].s(), credScopeOf(bare["scope"]), bare["value_c1"].s()) },
+            Pair(bare["class"].s(), bare["reason"].s()))
+        eq(credRefusalExit(bare["class"].s())?.toInt(), 6)
     }
     check("credentials: manifests, the directory and grants") {
         val log = credLog()
@@ -3554,7 +4288,7 @@ fun main(args: Array<String>) {
         val log = credLog()
         val grants = cred["grants"].arr().map { credSigned(it) }
         val reads = cred["reads"].arr()
-        eq(reads.size, 13)
+        eq(reads.size, 15)
         for (c in reads) {
             val o = credCheckRead(log, CredReadInput(credDevice, credFloor(c["floor"]),
                 c["grant_refs"].arr().map { grants[it.l().toInt()] }, credSigned(c["directory"]),
@@ -3623,11 +4357,7 @@ fun main(args: Array<String>) {
     }
     check("credentials: a manager's request and synchronous signer (a fresh confirmation)") {
         val log = credLog()
-        val managers = JdkKeys()
-        for (m in cred["inputs"]["device_list"].arr()) {
-            if (m["alg"] == "p256") managers.addP256(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
-            else managers.addEd25519(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
-        }
+        val managers = credManagers()
         for ((kind, v) in listOf(CredStatementKind.ROW to cred["rows"][2], CredStatementKind.MANIFEST to cred["manifests"][1],
                 CredStatementKind.DIRECTORY to cred["directory"], CredStatementKind.GRANT to cred["grants"][0])) {
             val statement = unhex(v["statement"].s())
@@ -3656,6 +4386,447 @@ fun main(args: Array<String>) {
         }
         eq(credTakeoverCounter(7uL), 7uL + (1uL shl 32))
         eq(credCode { credCheckCounter(7uL, 7uL) }.first, "counter_refused")
+    }
+    // A commit case's input (the directory and each scope's state as the
+    // Station gave them, the app's floor at its start) and its changes.
+    fun credCommitInput(c: Any?) = CredCommitInput(
+        c["signer"].s(), credKeyOf(cred["commits"]["index"]), credStartFloor,
+        c["directory"]?.let { credSigned(it) },
+        c["scopes"].arr().map { s ->
+            CredScopeState(credScopeOf(s["scope"]), credKeyOf(s), credSigned(s["manifest"]),
+                s["rows"].arr().map { CredStoredRow(credSigned(it), it["value_c1"].s(), it["name_c1"].s()) })
+        })
+    fun credChangeOf(j: Any?): CredChange {
+        val scope = j["scope"]?.let { credScopeOf(it) }
+        return when (j["change"].s()) {
+            "put" -> CredChange.Put(scope!!, j["ref"].s(), credContentOf(j["content"]))
+            "delete" -> CredChange.Delete(scope!!, j["ref"].s())
+            "add_scope" -> CredChange.AddScope(scope!!, credKeyOf(j))
+            "delete_scope" -> CredChange.DeleteScope(scope!!)
+            "new_key" -> CredChange.NewKey(scope!!, credKeyOf(j))
+            "new_index_key" -> CredChange.NewIndexKey(credKeyOf(j))
+            "names" -> CredChange.Names(credListOf(j["content"]))
+            "remove_sessions" -> CredChange.RemoveSessions(scope!!, j["ref"].s(), credStrings(j["sessions"]))
+            else -> throw AssertionError("no such change: ${j["change"]}")
+        }
+    }
+    fun credChangesOf(c: Any?) = c["changes"].arr().map { credChangeOf(it) }
+    fun credKeyToGrantOf(j: Any?) = CredKeyToGrant(
+        if (j["type"] == "index") CredGrantType.INDEX else CredGrantType.SCOPE,
+        j["scope"]?.let { credScopeOf(it) }, j["scope_hmac"] as String?, j["kid"].s(), j["dir_counter"].l().toULong())
+    check("credentials: a commit, byte for byte, says which confirmation it asks") {
+        val log = credLog()
+        val managers = credManagers()
+        val cases = cred["commits"]["cases"].arr()
+        eq(cases.size, 21)
+        val routine = ArrayList<String>()
+        for (c in cases) {
+            val name = c["name"].s()
+            val e = c["expect"]
+            val isRoutine = e["confirmation"] == "routine"
+            val nonces = c["nonces"].arr().map { unhex(it.s()) }
+            val commit = CredCommit.withNonces(log, credCommitInput(c), credChangesOf(c), "mgr-1", nonces)
+            eq(commit.confirmation(), if (isRoutine) CredConfirmation.ROUTINE else CredConfirmation.FRESH, name)
+            if (commit.confirmation() == CredConfirmation.ROUTINE) routine.add(name)
+            val rows = commit.rows()
+            val expectRows = e["rows"].arr()
+            eq(rows.size, expectRows.size, name)
+            rows.forEachIndexed { i, row ->
+                val x = expectRows[i]
+                eq(row.scope, credScopeOf(x["scope"]), name)
+                eq(listOf(row.scopeHmac, row.nameHmac, row.valueC1, row.nameC1, hex(row.statement)),
+                    listOf(x["scope_hmac"], x["name_hmac"], x["value_c1"], x["name_c1"], x["statement"]), name)
+                eq((credStatementParse(CredStatementKind.ROW, row.statement) as CredStatement.Row).row.version, x["version"].l().toULong(), name)
+            }
+            eq(commit.deletedRows(), e["deleted_rows"].arr().map { CredDeletedRow(it["scope_hmac"].s(), it["name_hmac"].s()) }, name)
+            eq(commit.manifests().map { hex(it) }, e["manifests"].arr().map { it["statement"].s() }, name)
+            eq(commit.deletedScopes(), credStrings(e["deleted_scopes"]), name)
+            eq(hex(commit.directory()), e["directory"]["statement"].s(), name)
+            eq(commit.grants(), e["grants"].arr().map { credKeyToGrantOf(it) }, name)
+            eq(commit.size().toLong(), e["size"].l(), name)
+            // What the signer's key is asked: one request per statement, in
+            // the commit's order, its purpose the commit's confirmation.
+            val signed = expectRows + e["manifests"].arr() + listOf(e["directory"])
+            eq(commit.statements().map { hex(it) }, signed.map { it["statement"].s() }, name)
+            val purpose = if (isRoutine) SigningPurpose.CREDENTIALS_ROUTINE else SigningPurpose.CREDENTIALS
+            val requests = commit.signRequests()
+            eq(requests.size, signed.size, name)
+            requests.forEachIndexed { i, sr ->
+                eq(sr.purpose, purpose, name)
+                eq(sr.freshConfirmation, !isRoutine, name)
+                eq(sr.keyId, "mgr-1")
+                eq(sr.bodyJson, null, "no body")
+                eq(hex(sr.input), signed[i]["statement"].s(), name)
+            }
+            // The vectors' signatures (RFC 6979) through finish; a signature
+            // of another statement, or another number of them, is refused.
+            val signatures = signed.map { unhex(it["signature"].s()) }
+            eq(commit.finish(signatures).map { hex(it.statement) to hex(it.signature) },
+                signed.map { it["statement"].s() to it["signature"].s() }, name)
+            eq(credCode { commit.finish(signatures.drop(1)) }, Pair("malformed", "a commit takes one signature for each of its statements"), name)
+            eq(credCode { commit.finish(signatures.drop(1) + listOf(signatures[0])) }.first, "bad_signature", name)
+            // Through the provider: it is asked the commit's purpose for
+            // every statement, and its signatures verify.
+            val asked = managers.requests.size
+            eq(signCredCommit(managers, commit).map { hex(it.statement) }, signed.map { it["statement"].s() }, name)
+            eq(managers.requests.drop(asked).map { it.purpose }, signed.map { purpose }, name)
+            // Two nonces for every row it seals.
+            eq(credCode { CredCommit.withNonces(log, credCommitInput(c), credChangesOf(c), "mgr-1", nonces + listOf(ByteArray(24))) },
+                Pair("malformed", "a commit takes two nonces for every row it seals"), name)
+            // With nonces of its own: the same confirmation, other seals, and
+            // a reader takes it (the directory above the one before, each
+            // manifest its pin, each row its manifest's entry).
+            val fresh = CredCommit(log, credCommitInput(c), credChangesOf(c), "mgr-1")
+            eq(fresh.confirmation(), commit.confirmation(), name)
+            val freshRows = fresh.rows()
+            freshRows.forEachIndexed { i, row -> eq(row.valueC1 != expectRows[i]["value_c1"], true, name) }
+            val all = signCredCommit(managers, fresh)
+            val floor = c["directory"]?.let { credCheckDirectory(log, credStartFloor, credSigned(it)).floor } ?: credStartFloor
+            val directory = all.last()
+            val checked = credCheckDirectory(log, floor, directory)
+            eq(checked.floor.counter, floor.counter + 1uL, name)
+            for (manifest in all.subList(freshRows.size, all.size - 1)) {
+                val scopeHmac = (credStatementParse(CredStatementKind.MANIFEST, manifest.statement) as CredStatement.Manifest).manifest.scopeHmac
+                eq(credCheckManifest(log, checked.floor, directory, scopeHmac, manifest) is CredManifestPin.Pinned, true, name)
+                freshRows.forEachIndexed { i, row ->
+                    if (row.scopeHmac == scopeHmac) {
+                        credCheckRow(log, checked.floor, directory, scopeHmac, manifest, row.nameHmac, all[i], row.valueC1, row.nameC1)
+                    }
+                }
+            }
+        }
+        eq(routine, listOf("a_new_key_from_the_service", "a_session_ended", "a_new_key_with_its_sessions_row",
+            "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
+            "only_the_secret_changed"))
+    }
+    check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused") {
+        val log = credLog()
+        val refused = cred["commits"]["refused"].arr()
+        eq(refused.size, 42)
+        // A manifest that isn't the directory's pin, or isn't its scope's,
+        // is refused by the binding's own check of the state, in the
+        // reader's words.
+        val bindingsWords = mapOf(
+            "a_stale_manifest" to "the manifest counter isn't the directory's pin",
+            "a_manifest_of_another_scope" to "the manifest's scope_hmac isn't the scope asked for (not in the directory)")
+        for (c in refused) {
+            val name = c["name"].s()
+            val (code, detail) = credCode { CredCommit(log, credCommitInput(c), credChangesOf(c), c["signer"].s()) }
+            eq(code, c["class"].s(), name)
+            eq(detail, bindingsWords[name] ?: c["reason"].s(), name)
+        }
+        // What the binding checks itself before the core builds: the
+        // directory against the app's floor, each manifest as the
+        // directory's pin, and a first commit only on a floor that saw no
+        // directory.
+        val c = cred["commits"]["cases"].arr().first { it["name"] == "a_new_key_from_the_service" }
+        fun build(of: Any?, edit: (CredCommitInput) -> CredCommitInput) = CredCommit(log, edit(credCommitInput(of)), credChangesOf(of), "mgr-1")
+        fun forged(s: CredSigned) = CredSigned(s.statement, s.signature.copyOf().also { it[7] = (it[7].toInt() xor 1).toByte() })
+        build(c) { it }
+        eq(credCode { build(c) { it.copy(directory = forged(it.directory!!)) } }.first, "bad_signature", "a forged directory")
+        eq(credCode { build(c) { it.copy(floor = CredFloor(1uL shl 40, null)) } }.first, "mismatch", "below the floor")
+        eq(credCode { build(c) { i -> i.copy(scopes = listOf(i.scopes[0].copy(manifest = forged(i.scopes[0].manifest))) + i.scopes.drop(1)) } }.first,
+            "bad_signature", "a forged manifest")
+        eq(credCode { build(c) { it.copy(directory = null) } }, Pair("mismatch", "a scope's manifest isn't the directory's pin"))
+        val first = cred["commits"]["cases"][0]
+        eq(first["directory"], null, "the account's first commit")
+        eq(credCode { build(first) { it.copy(floor = CredFloor(3uL, null)) } }.first, "counter_refused")
+        eq(credCode { build(first) { it.copy(index = CredKey(it.index.kid, it.index.key.copyOfRange(1, it.index.key.size))) } }.first,
+            "malformed", "a short index key")
+    }
+    check("credentials: a commit at its size is taken, one over it refused") {
+        val z = cred["commits"]["size"]
+        val scope = credScopeOf(z["scope"])
+        val rows = z["rows"].l().toInt()
+        fun put(i: Int, length: Long): CredChange = CredChange.Put(scope, "LARGE_" + i.toString().padStart(3, '0'),
+            CredContent.Value("x".repeat(length.toInt()), listOf(z["session"].s())))
+        fun build(last: Long) = CredCommit(credLog(),
+            CredCommitInput(credSigner, credKeyOf(cred["commits"]["index"]), credStartFloor, null, listOf()),
+            listOf<CredChange>(CredChange.AddScope(scope, credKeyOf(z))) +
+                (0 until rows).map { put(it, if (it == rows - 1) last else z["largest"].l()) },
+            credSigner)
+        val (at, over) = z["cases"].arr()
+        eq(at["size"], z["max"])
+        eq(build(at["last"].l()).size().toLong(), at["size"].l())
+        eq(credCode { build(over["last"].l()) }, Pair(over["class"].s(), over["reason"].s()))
+    }
+    check("credentials: a commit's keys, granted to current hosts") {
+        val log = credLog()
+        val managers = credManagers()
+        val grants = cred["commits"]["grants"].arr()
+        eq(grants.size, 4)
+        for (g in grants) {
+            eq(g["device_id"].s(), credDevice.deviceId)
+            val toGrant = credKeyToGrantOf(g["grant"])
+            // The vector's ephemeral: its seal and its statement byte for
+            // byte; signed as any one statement, with a fresh confirmation.
+            val made = credGrantRequestWithIkm(log, "mgr-1", toGrant, credKeyOf(g), credDevice, unhex(g["ikm_e"].s()))
+            eq(listOf(hex(made.sealed.encappedKey), hex(made.sealed.ciphertext), hex(made.statement)),
+                listOf(g["encapped_key"], g["ciphertext"], g["statement"]))
+            val request = CredStatementRequest(log, CredStatementKind.GRANT, made.statement, "mgr-1", "mgr-1")
+            val sr = request.signRequest()
+            eq(sr.purpose to sr.freshConfirmation, SigningPurpose.CREDENTIALS to true)
+            eq(hex(request.finish(unhex(g["signature"].s()))), g["signature"].s())
+            // A fresh ephemeral: another seal, which its statement names; the
+            // host takes it.
+            val fresh = credGrantRequest(log, "mgr-1", toGrant, credKeyOf(g), credDevice)
+            eq(hex(fresh.sealed.encappedKey) != g["encapped_key"], true)
+            val parsed = (credStatementParse(CredStatementKind.GRANT, fresh.statement) as CredStatement.Grant).grant
+            eq(listOf(parsed.sealedHash, parsed.kid, parsed.scopeHmac, parsed.dirCounter, parsed.grantType, parsed.deviceId, hex(parsed.devicePub)),
+                listOf(fresh.sealed.sealedHash, toGrant.kid, toGrant.scopeHmac, toGrant.dirCounter, toGrant.grantType, credDevice.deviceId,
+                    cred["derived"]["device_pub"].s()))
+            val signature = signCredStatement(managers, log, CredStatementKind.GRANT, fresh.statement, "mgr-1", "mgr-1")
+            verifyCredStatement(log, CredStatementKind.GRANT, fresh.statement, signature, credDevice, null)
+        }
+        val refused = cred["commits"]["grants_refused"].arr()
+        eq(refused.size, 4)
+        for (g in refused) {
+            val to = CredDevice(g["device_id"].s(), unhex(g["device_pub"].s()))
+            eq(credCode { credGrantRequest(log, "mgr-1", credKeyToGrantOf(g["grant"]), credKeyOf(g), to) },
+                Pair(g["class"].s(), g["reason"].s()), g["about"].s())
+        }
+        // A signer a reader refuses signs no grant.
+        val g0 = grants[0]
+        eq(credCode { credGrantRequest(log, "viewer-1", credKeyToGrantOf(g0["grant"]), credKeyOf(g0), credDevice) }.first, "signer_not_manager")
+        // The keys a committed directory pins; never from one the app didn't verify.
+        val held = cred["commits"]["held"]
+        eq(held["keys"].arr().size, 5)
+        for (k in held["keys"].arr()) {
+            fun get() = k["scope"]?.let {
+                credKeyToGrantScope(log, credStartFloor, credSigned(held["directory"]), credKeyOf(cred["commits"]["index"]), credScopeOf(it))
+            } ?: credKeyToGrantIndex(log, credStartFloor, credSigned(held["directory"]))
+            if (k["expect"] != null) eq(get(), credKeyToGrantOf(k["expect"]), Json.write(k))
+            else eq(credCode { get() }, Pair(k["class"].s(), k["reason"].s()), Json.write(k))
+        }
+        val forged = credSigned(held["directory"]).also { it.signature[9] = (it.signature[9].toInt() xor 1).toByte() }
+        eq(credCode { credKeyToGrantIndex(log, credStartFloor, forged) }.first, "bad_signature")
+    }
+    check("credentials: who holds which key, and what a list's change calls for") {
+        val h = cred["holders"]
+        fun view(j: Any?) = CredListView(credStrings(j["hosts"]),
+            j["projects"].arr().map { CredLiveProject(it["project_id"].s(), credStrings(it["hosts"]), credStrings(it["repos"])) })
+        val good = view(h["called_for"][0]["view"])
+        eq(h["invalid"].arr().size, 10)
+        for (c in h["invalid"].arr()) {
+            val refusal = Pair("malformed", c["reason"].s())
+            eq(credCode { credKeysCalledFor(view(c), emptyList()) }, refusal, Json.write(c))
+            // As either side of a change, too.
+            eq(credCode { credChangeCallsFor(good, view(c), emptyList()) }, refusal, Json.write(c))
+            eq(credCode { credChangeCallsFor(view(c), good, emptyList()) }, refusal, Json.write(c))
+        }
+        eq(h["called_for"].arr().size, 4)
+        for (c in h["called_for"].arr()) {
+            eq(credKeysCalledFor(view(c["view"]), credScopesOf(c["scopes"])),
+                c["expect"].arr().map { CredHostKeys(it["host_id"].s(), credScopesOf(it["scopes"])) }, c["about"].s())
+        }
+        eq(h["changes"].arr().size, 6)
+        for (c in h["changes"].arr()) {
+            val e = c["expect"]
+            eq(credChangeCallsFor(view(c["before"]), view(c["after"]), credScopesOf(c["scopes"])),
+                CredKeyChanges(e["index_key"] as Boolean, credScopesOf(e["new_keys"]), credScopesOf(e["deleted"])), c["name"].s())
+        }
+    }
+
+    // The host lock statement over designs/protocol/fixtures/credentials/
+    // host-lock-v1.json (designs/credentials.md, "Lock by hand, and the off
+    // switch"), against the credentials vectors' device list: the statement
+    // read strictly, a manager's HostLockRequest (the host's previous
+    // statement passed as a Station gave it, a CredSigned or null; its
+    // counter, the confirmation the core says it asks and the purpose its
+    // signRequest() carries), the synchronous signer, and the three
+    // verifiers (a Station's, a custodian's, the host's own), every refusal
+    // by class and reason. JDK ECDSA is randomized, so its signatures verify
+    // (the RFC 6979 ones are the vectors' own).
+    val hl = Json.parse(File(File(dir, "credentials"), "host-lock-v1.json").readText())
+    fun hlFrozen() = credLog().also { frozen ->
+        val n = credList["now"]
+        frozen.extend(listOf(Json.write(credList["fork"])), HostClock(n["wall_ms"].l().toULong(), n["mono_ms"].l().toULong(), n["boot_id"].s()))
+        eq(frozen.frozen() != null, true, "the fork freezes the list")
+    }
+    // The vectors' signers as the app's provider.
+    fun hlManagers() = JdkKeys().also { keys ->
+        for (m in hl["inputs"]["signers"].arr()) {
+            if (m["alg"] == "p256") keys.addP256(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
+            else keys.addEd25519(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
+        }
+    }
+    fun hlRefusal(c: Any?) = Pair(c["class"].s(), c["reason"].s())
+    check("host lock: statements read strictly, and refused by every function that takes one") {
+        val log = credLog()
+        eq(hl["statements"].arr().size, 10)
+        for (c in hl["statements"].arr()) {
+            eq(hostLockParse(unhex(c["statement"].s())),
+                HostLock(c["account"].s(), c["signer"].s(), c["host_id"].s(), c["counter"].s().toULong(),
+                    c["locked"] as Boolean, c["auto"] as Boolean, c["time"].s().toULong()),
+                c["name"].s())
+        }
+        eq(hl["parse_refused"].arr().size, 28)
+        for (c in hl["parse_refused"].arr()) {
+            val statement = unhex(c["statement"].s())
+            val expect = hlRefusal(c)
+            eq(credCode { hostLockParse(statement) }, expect, c["name"].s())
+            eq(credCode { verifyHostLock(log, statement, ByteArray(64), 0uL) }, expect, c["name"].s())
+            eq(credCode { verifyHostLockForCustodian(log, statement, ByteArray(64), 0uL) }, expect, c["name"].s())
+            eq(credCode { verifyHostLockForHost(log, statement, ByteArray(64), "dev-1", 0uL) }, expect, c["name"].s())
+            val previous = CredSigned(statement, ByteArray(64))
+            eq(credCode { HostLockRequest(log, "mgr-1", "dev-1", true, true, 1uL, previous, "mgr-1") }, expect, c["name"].s())
+        }
+    }
+    check("host lock: a manager's request sets the counter and says its confirmation (routine, or fresh toward access)") {
+        val log = credLog()
+        val frozen = hlFrozen()
+        val managers = hlManagers()
+        eq(hl["requests"].arr().size, 89)
+        var routine = 0
+        var fresh = 0
+        var refused = 0
+        // After a previous statement that can't be checked (its signer isn't
+        // a current manager): how many asked the fresh confirmation, how
+        // many none.
+        val unchecked = intArrayOf(0, 0)
+        for (c in hl["requests"].arr()) {
+            val name = c["name"].s()
+            val list = if (c["frozen"] == true) frozen else log
+            val signer = c["signer"].s()
+            val locked = c["locked"] as Boolean
+            val auto = c["auto"] as Boolean
+            val time = c["time"].s().toULong()
+            // The previous statement, passed through as a Station gave it.
+            val previous = c["previous"]?.let { credSigned(it) }
+            fun build() = HostLockRequest(list, signer, c["host_id"].s(), locked, auto, time, previous, signer)
+            val e = c["expect"]
+            if (e.obj().containsKey("class")) {
+                eq(credCode { build() }, hlRefusal(e), name)
+                refused++
+                continue
+            }
+            val request = build()
+            // The confirmation, and the purpose the key is asked with.
+            val isFresh = e["confirmation"].s() == "fresh"
+            eq(request.confirmation(), if (isFresh) CredConfirmation.FRESH else CredConfirmation.ROUTINE, name)
+            if (isFresh) fresh++ else routine++
+            val sr = request.signRequest()
+            eq(sr.purpose, if (isFresh) SigningPurpose.HOST_LOCK else SigningPurpose.HOST_LOCK_ROUTINE, name)
+            eq(sr.freshConfirmation, isFresh, name)
+            eq(sr.keyId, signer, name)
+            eq(sr.label, "atem-host-lock-v1")
+            eq(sr.bodyJson, null, "no body")
+            eq(hex(sr.input), e["statement"].s(), "the statement is the input")
+            // The statement: the counter set, the fields as asked.
+            eq(hex(request.statementBytes()), e["statement"].s(), name)
+            val lock = request.statement()
+            eq(lock, HostLock(hl["inputs"]["account"].s(), signer, c["host_id"].s(), e["counter"].s().toULong(), locked, auto, time), name)
+            eq(hostLockParse(request.statementBytes()), lock, name)
+            // The vectors' signature, which a Station takes; and signed at
+            // once, the provider asked exactly that request.
+            val signature = unhex(e["signature"].s())
+            eq(hex(request.finish(signature)), e["signature"].s(), name)
+            eq(verifyHostLock(list, request.statementBytes(), signature, lock.counter - 1uL), lock, name)
+            val asked = managers.requests.size
+            val synced = signHostLock(managers, request)
+            eq(managers.requests.size, asked + 1, name)
+            eq(managers.requests[asked].purpose, sr.purpose, name)
+            eq(managers.requests[asked].freshConfirmation, isFresh, name)
+            eq(hex(managers.requests[asked].input), e["statement"].s(), name)
+            eq(verifyHostLock(list, request.statementBytes(), synced, lock.counter - 1uL), lock, name)
+            // A custodian that saw the previous statement takes it, and
+            // again once seen.
+            for (seen in listOf(lock.counter - 1uL, lock.counter)) {
+                eq(verifyHostLockForCustodian(list, request.statementBytes(), signature, seen), lock, name)
+            }
+            if (previous == null) {
+                eq(Pair(lock.counter, isFresh), Pair(1uL, false), name)
+                continue
+            }
+            val beforeCounter = hostLockParse(previous.statement).counter
+            eq(lock.counter, beforeCounter + 1uL, name)
+            // One a custodian can't check leaves only `locked` set with
+            // `auto` clear routine.
+            val cantBeChecked = try {
+                verifyHostLockForCustodian(list, previous.statement, previous.signature, beforeCounter)
+                null
+            } catch (e: AtemException.Credential) {
+                e.code
+            }
+            if (cantBeChecked != null) {
+                eq(cantBeChecked, "signer_not_manager", name)
+                eq(!isFresh, locked && !auto, name)
+                unchecked[if (isFresh) 0 else 1]++
+            }
+        }
+        eq(listOf(routine, fresh, refused), listOf(25, 23, 41))
+        eq(unchecked.toList(), listOf(14, 7))
+        // finish takes only the signer's signature over the held statement.
+        val request = HostLockRequest(log, "mgr-1", "dev-1", false, true, 7uL, null, "mgr-1")
+        eq(credCode { request.finish(ByteArray(63)) }, Pair("bad_signature", "a signature is 64 bytes"))
+        val other = HostLockRequest(log, "mgr-1", "dev-1", false, true, 7uL, null, "mgr-old")
+        eq(credCode { signHostLock(managers, other) }.first, "bad_signature")
+    }
+    check("host lock: a Station verifies, each refusal by its class and reason") {
+        val log = credLog()
+        val frozen = hlFrozen()
+        eq(hl["verify"].arr().size, 40)
+        var accepted = 0
+        for (c in hl["verify"].arr()) {
+            val statement = unhex(c["statement"].s())
+            fun verify() = verifyHostLock(if (c["frozen"] == true) frozen else log, statement, unhex(c["signature"].s()), c["held_counter"].s().toULong())
+            if (c["expect"]["accepted"] == true) {
+                eq(verify(), hostLockParse(statement), c["name"].s())
+                accepted++
+            } else {
+                eq(credCode { verify() }, hlRefusal(c["expect"]), c["name"].s())
+            }
+        }
+        eq(accepted, 8)
+    }
+    check("host lock: a custodian verifies the statement it read, its counter not below the highest it has seen") {
+        val log = credLog()
+        val frozen = hlFrozen()
+        eq(hl["verify_for_custodian"].arr().size, 42)
+        var accepted = 0
+        var again = 0
+        for (c in hl["verify_for_custodian"].arr()) {
+            val statement = unhex(c["statement"].s())
+            val seen = c["highest_seen"].s().toULong()
+            fun verify() = verifyHostLockForCustodian(if (c["frozen"] == true) frozen else log, statement, unhex(c["signature"].s()), seen)
+            if (c["expect"]["accepted"] == true) {
+                val lock = verify()
+                eq(lock, hostLockParse(statement), c["name"].s())
+                eq(lock.counter >= seen, true, c["name"].s())
+                if (lock.counter == seen) again++
+                accepted++
+            } else {
+                eq(credCode { verify() }, hlRefusal(c["expect"]), c["name"].s())
+            }
+        }
+        // Two of them the statement the custodian saw already, read again.
+        eq(listOf(accepted, again), listOf(11, 2))
+    }
+    check("host lock: the host verifies its own, a past manager's only when it takes access away, on a frozen list too") {
+        val log = credLog()
+        val frozen = hlFrozen()
+        eq(hl["verify_for_host"].arr().size, 48)
+        var accepted = 0
+        // On a frozen list: accepted, and refused by another code than
+        // list_frozen.
+        val onFrozen = intArrayOf(0, 0)
+        for (c in hl["verify_for_host"].arr()) {
+            val statement = unhex(c["statement"].s())
+            val isFrozen = c["frozen"] == true
+            fun verify() = verifyHostLockForHost(if (isFrozen) frozen else log, statement, unhex(c["signature"].s()),
+                c["host_id"].s(), c["applied_counter"].s().toULong())
+            if (c["expect"]["accepted"] == true) {
+                eq(verify(), hostLockParse(statement), c["name"].s())
+                accepted++
+                if (isFrozen) onFrozen[0]++
+            } else {
+                eq(credCode { verify() }, hlRefusal(c["expect"]), c["name"].s())
+                eq(c["expect"]["class"].s() != "list_frozen", true, c["name"].s())
+                if (isFrozen) onFrozen[1]++
+            }
+        }
+        eq(accepted, 13)
+        eq(onFrozen.toList(), listOf(3, 8))
     }
 
     // Unlock custody (#234) over designs/protocol/fixtures/custody/
@@ -3710,6 +4881,8 @@ fun main(args: Array<String>) {
         eq(custodyStanding(custLogs.getValue(13), "dev-desk"), CustodyStanding.NOT_P256)
         eq(custodyStanding(custLogs.getValue(13), "dev-newmac"), CustodyStanding.CUSTODIAN)
         eq(custodyReadLabel(), "astation-custody-read-v1")
+        eq(rowsRequestLabel(), "astation-rows-request-v1")
+        eq(hostUnlockedLabel(), "astation-host-unlocked-v1")
     }
     check("custody: every object reads with its derived values") {
         var read = 0
@@ -3863,7 +5036,7 @@ fun main(args: Array<String>) {
         for (c in cust["request_checks"].arr()) {
             val name = c["name"].s()
             val r = custRequest(c["request"].s())
-            val mode = when (c["mode"].s()) { "prompt" -> UnlockMode.PROMPT; "stale" -> UnlockMode.STALE; else -> UnlockMode.AUTO }
+            val mode = if (c["mode"].s() == "prompt") UnlockMode.PROMPT else UnlockMode.STALE
             val now = custodianNow(c["custodian_wall"].l().toULong(), c["custodian_high_water"].l().toULong())
             val expect = c["expect"]
             try {
@@ -4284,6 +5457,230 @@ fun main(args: Array<String>) {
         eq(book.offerKey(verifyKeyHint(Json.write(hints[1]), logL(), nowK, PushVerifier.CLIENT)), HintOffer.IGNORED_AFTER_RESOLVED)
     }
 
+    // Credential requests, lock states and automatic unlock over
+    // designs/protocol/fixtures/credentials/cred-requests-v1.json (designs/
+    // credentials.md "Requests", "Lock states", "Unlock"), against the
+    // credentials vectors' device list with the file's own hosts, and
+    // r9-vectors-push-hint's cred part.
+    val cq = Json.parse(File(File(dir, "credentials"), "cred-requests-v1.json").readText())
+    val cqLog = MembershipLog.verify(credList["account_id"].s(), credList["genesis_hash"].s(),
+        (credList["entries"].arr() + cq["inputs"]["entries"].arr()).map { Json.write(it) },
+        HostClock(credList["now"]["wall_ms"].l().toULong(), credList["now"]["mono_ms"].l().toULong(), credList["now"]["boot_id"].s()))
+    // What `read` makes of the case's JSON: its value, or null once the
+    // refusal's reason is the case's.
+    fun <T> cqRead(c: Any?, read: (String) -> T): T? {
+        val got = try {
+            read(c["json"].s())
+        } catch (e: AtemException.Invalid) {
+            eq(e.code, "malformed", c["name"].s())
+            eq(mapOf("refused" to e.detail), c["expect"], c["name"].s())
+            return null
+        }
+        eq(c["expect"], mapOf("accepted" to true), c["name"].s())
+        return got
+    }
+    // The host's message is the case's but for its fresh id.
+    fun cqSame(c: Any?, message: String) {
+        fun parts(json: String): Triple<Any?, Any?, Any?> {
+            val m = Json.parse(json)
+            return Triple(m["type"], m["data"].obj().filterKeys { it != "id" }, m["data"]["id"])
+        }
+        val (got, want) = parts(message) to parts(c["json"].s())
+        eq(got.first to got.second, want.first to want.second, c["name"].s())
+        eq(got.third != want.third, true, "a fresh id")
+    }
+    fun cqProof(p: Any?) = when (p["kind"].s()) {
+        "secure_enclave" -> MachineProof.SecureEnclave(Base64.getDecoder().decode(p["sig"].s()))
+        "tpm2" -> MachineProof.Tpm2(Base64.getDecoder().decode(p["sig"].s()))
+        else -> MachineProof.Fingerprint(p["value"].s())
+    }
+    // As its wire form writes it.
+    fun cqProofWire(p: MachineProof?) = when (p) {
+        is MachineProof.SecureEnclave -> mapOf("kind" to "secure_enclave", "sig" to Base64.getEncoder().encodeToString(p.sig))
+        is MachineProof.Tpm2 -> mapOf("kind" to "tpm2", "sig" to Base64.getEncoder().encodeToString(p.sig))
+        is MachineProof.Fingerprint -> mapOf("kind" to "fingerprint", "value" to p.value)
+        null -> null
+    }
+    check("credential requests: the access requests, read and written") {
+        for (c in cq["requests"].arr()) {
+            val request = cqRead(c, ::credRequestRead) ?: continue
+            eq(request.expiresAt - request.createdAt, 86400000uL, c["name"].s())
+            eq(credRequestJson(request), c["json"], c["name"].s())
+        }
+    }
+    check("credential requests: the host.creds messages both ways") {
+        for (c in cq["messages"].arr()) {
+            when (c["op"].s().takeIf { c["to"] == "client" }) {
+                "cred_requests_result" -> cqRead(c, ::credRequestsResultRead)?.let { cqSame(c, credRequestsResultMessage(it.re, it.requests)) }
+                "cred_answer_result" -> cqRead(c, ::credAnswerResultRead)?.let { cqSame(c, credAnswerResultMessage(it.re, it.requestId, it.outcome)) }
+                "host_lock_result" -> cqRead(c, ::hostLockResultRead)?.let { cqSame(c, hostLockResultMessage(it.re, it.counter)) }
+                else -> {
+                    val request = cqRead(c, ::credsRequestRead) ?: continue
+                    val data = Json.parse(c["json"].s())["data"]
+                    val got = when (request) {
+                        is CredsRequest.CredRequests -> listOf("cred_requests", request.id)
+                        is CredsRequest.CredAnswer -> listOf("cred_answer", request.id, request.requestId, request.answer.name.lowercase())
+                        is CredsRequest.HostLock -> listOf("host_lock", request.id, Base64.getEncoder().encodeToString(request.lock.statement),
+                            Base64.getEncoder().encodeToString(request.lock.signature))
+                        is CredsRequest.UnlockBegin -> listOf("unlock_begin", request.id)
+                    }
+                    val want = listOf(data["op"], data["id"]) + when (data["op"]) {
+                        "cred_answer" -> listOf(data["request_id"], data["answer"])
+                        "host_lock" -> listOf(data["lock"]["statement"], data["lock"]["signature"])
+                        else -> listOf()
+                    }
+                    eq(got, want, c["name"].s())
+                }
+            }
+        }
+    }
+    check("unlock: what an unlock_pending says of itself") {
+        for (c in cq["asks"].arr()) {
+            val pending = cqRead(c, ::unlockPendingRead) ?: continue
+            val ask = Json.parse(c["json"].s())["data"]["ask"].obj()
+            val by = pending.ask.by
+            eq(when (by) {
+                is UnlockAskedBy.Auto -> listOf("auto", null)
+                is UnlockAskedBy.Person -> listOf("person", null)
+                is UnlockAskedBy.Session -> listOf("session", by.sessionId)
+            }, listOf(ask["by"], ask["session_id"]), c["name"].s())
+            eq(pending.ask.why, ask["why"], c["name"].s())
+            eq(cqProofWire(pending.ask.machine), ask["machine"], c["name"].s())
+            cqSame(c, unlockPendingMessage(pending.re, pending.unlockId, pending.request, pending.signature, pending.ask))
+        }
+    }
+    check("unlock: the machine proofs") {
+        for (c in cq["machine_proofs"].arr()) {
+            val (host, requestHash) = c["host_id"].s() to c["request_hash"].s()
+            val proof = cqProof(c["proof"])
+            if (c["expect"].obj()["accepted"] == true) verifyMachineProof(cqLog, host, requestHash, proof)
+            else eq(custodyCode { verifyMachineProof(cqLog, host, requestHash, proof) }.first, c["expect"]["refused"], c["name"].s())
+            val raw = c.obj()["key_signature"] ?: continue
+            eq(hex(machineProofInput(cq["inputs"]["account"].s(), host, requestHash)), c["input"], c["name"].s())
+            // The hardware key's own signature has a high S; the proof's is low.
+            eq(cqProofWire(machineProofSigned(c["proof"]["kind"].s(), unhex(raw.s()))), c["proof"], c["name"].s())
+        }
+        throwsCode("malformed") { verifyMachineProof(cqLog, "host-tpm", "ab".repeat(32), MachineProof.Tpm2(ByteArray(63))) }
+    }
+    check("unlock: automatic unlock, and its grant that asks nobody") {
+        val managers = hlManagers()
+        var released = 0
+        for (c in cq["auto"]["cases"].arr()) {
+            val name = c["name"].s()
+            val pending = unlockPendingRead(c["pending"].s())
+            val evidence = c["evidence"]
+            val at = c["now"].l().toULong()
+            val expect = c["expect"].obj()
+            fun run() = unlockCheckRequestAuto(cqLog, c["custodian"].s(), c["held"]?.let { cq["auto"]["copies"][it.s()].s() },
+                pending.request, pending.signature, at, pending.ask,
+                AutoUnlockEvidence(evidence["own_channel"] as Boolean,
+                    evidence["lock"]?.let { StationLock.Statement(credSigned(it)) } ?: StationLock.HasNone,
+                    evidence["highest_seen"].s().toULong(), evidence["same_network"] as Boolean, evidence["only_link"] as Boolean))
+            if (expect["refused"] != null) {
+                val (code, _, denied) = custodyCode { run() }
+                eq(code, expect["refused"], name)
+                eq(denied != null, true, "$name: the denial to send")
+                continue
+            }
+            when (val decided = run()) {
+                is AutoUnlock.AskPerson -> {
+                    eq(decided.condition.toLong() to decided.reason, expect["condition"] to expect["reason"], name)
+                }
+                is AutoUnlock.Release -> {
+                    eq(expect["released"], true, name)
+                    eq(decided.checked.verdict() is UnlockVerdict.AutoRelease, true, name)
+                    eq(decided.checked.mode(), null, name)
+                    val request = UnlockGrantRequest(cqLog, decided.checked, unhex(cq["auto"]["storage_key"].s()), at, "mgr-1")
+                    val sr = request.signRequest()
+                    eq(sr.purpose to sr.freshConfirmation, SigningPurpose.UNLOCK_GRANT_ROUTINE to false, name)
+                    eq(request.confirmations(), listOf<UnlockConfirmation>(), name)
+                    val clock = object : CustodianClock {
+                        override fun nowMs(): ULong = at
+                    }
+                    val grant = signUnlockGrant(managers, request, listOf(), cqLog, clock)
+                    eq(unlockCheckGrant(cqLog, grant, pending.request, cq["inputs"]["account"].s(), "host-tpm").signer(), "mgr-1", name)
+                    released++
+                }
+            }
+        }
+        eq(released, 4)
+    }
+    check("lock states: read and written") {
+        for (c in cq["states"].arr()) {
+            val state = cqRead(c, ::credStateRead) ?: continue
+            val wire = Json.parse(c["json"].s()).obj()
+            val lock = state.state
+            eq(when (lock) {
+                is LockState.Locked -> listOf("locked", null)
+                is LockState.Unlocked -> listOf("unlocked", null)
+                is LockState.Session -> listOf("session", lock.sessions)
+            }, listOf(wire["state"], wire["sessions"]), c["name"].s())
+            eq(listOf(state.cause.name.lowercase(), state.since.toLong(), state.by, state.lock.toLong()),
+                listOf(wire["cause"], wire["since"], wire["by"], wire["lock"]), c["name"].s())
+            eq(state.defaults.map {
+                val scope = it.scope
+                listOf(it.service, it.reference, (scope as? DefaultScope.Project)?.projectId, (scope as? DefaultScope.Session)?.sessionId)
+            }, wire["defaults"].arr().map { listOf(it["service"], it["ref"], it.obj()["project_id"], it.obj()["session_id"]) }, c["name"].s())
+            eq(credStateJson(state), c["json"], c["name"].s())
+        }
+    }
+    check("cred_requested hints: verify, open, acks, refusals and the other kinds") {
+        val hints = push["cred_requested"].arr()
+        val at = push["verifier_now"].l().toULong()
+        val hintKeys = JdkKeys()
+        for (device in listOf("dev-mac", "dev-phone")) {
+            hintKeys.addX25519("$device/enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
+        }
+        fun read(h: Any?, now: ULong = at, verifier: PushVerifier = PushVerifier.CLIENT) = verifyCredRequestHint(Json.write(h), logL(), now, verifier)
+        for ((i, h) in hints.withIndex()) {
+            read(h, verifier = PushVerifier.RELAY)
+            val hint = read(h)
+            hint.checkSealed()
+            eq(Json.parse(hint.ackJson()), push["cred_requested_acks"][i])
+            eq(hint.expiresAt() - hint.createdAt(), 900000uL)
+            eq(hint.request().requestId, h["body"]["request_id"])
+            when (val state = hint.state()) {
+                is CredRequestHintStateInfo.Open -> {
+                    val request = hint.open(hintKeys, "${state.deviceId}/enc", state.deviceId)
+                    eq(credRequestJson(request), push["cred_requested_details"][i]["plain_jcs"])
+                    val other = if (state.deviceId == "dev-mac") "dev-phone" else "dev-mac"
+                    throwsCode("malformed") { hint.open(hintKeys, "$other/enc", other) }
+                }
+                is CredRequestHintStateInfo.Resolved ->
+                    eq(state.reason.name.lowercase() to state.resolvedAt.toLong(), h["body"]["reason"] to h["body"]["resolved_at"])
+            }
+            throwsCode("malformed") { verifyPushHint(Json.write(h), logL(), at, PushVerifier.CLIENT) }
+            throwsCode("malformed") { verifyUnlockHint(Json.write(h), logL(), at, PushVerifier.CLIENT) }
+            throwsCode("malformed") { verifyKeyHint(Json.write(h), logL(), at, PushVerifier.CLIENT) }
+        }
+        for (c in push["cred_requested_invalid"].arr()) {
+            for ((field, verifier) in listOf("client" to PushVerifier.CLIENT, "relay" to PushVerifier.RELAY)) {
+                val then = c["now"].l().toULong()
+                val book = PushHintBook()
+                for (i in c["book"].arr()) book.offerCredRequest(read(hints[(i as Long).toInt()], then, verifier))
+                val got = try {
+                    book.offerCredRequest(read(c["hint"], then, verifier))
+                    "accepted"
+                } catch (e: AtemException) {
+                    e.codeOf()
+                }
+                eq(got, c[field], "${c["name"]} ($field)")
+            }
+        }
+        for (c in push["cred_cross_kind"].arr()) {
+            if (c["verifier"] == "cred") throwsCode(c["code"].s()) { read(push[c["from"].s()].arr()[(c["index"] as Long).toInt()]) }
+        }
+        for (c in push["cred_requested_invalid_acks"].arr()) throwsCode("malformed") { pushAckMessage(listOf(Json.write(c["ack"]))) }
+        val book = PushHintBook()
+        val about = read(hints[0]).request()
+        eq(book.offerCredRequest(read(hints[0])), HintOffer.ACCEPTED)
+        eq(book.offerCredRequest(read(hints[0])), HintOffer.IDEMPOTENT)
+        eq(book.isCredRequestResolved(about), false)
+        eq(book.offerCredRequest(read(hints[3])), HintOffer.ACCEPTED)
+        eq(book.isCredRequestResolved(about), true)
+        eq(book.offerCredRequest(read(hints[1])), HintOffer.IGNORED_AFTER_RESOLVED)
+    }
+
     // --------------------------- the field seal and a project's repos document
     val pr = Json.parse(File(File(dir, "projects"), "project-repos-v1.json").readText())
     fun prK(kid: String) = unhex(pr["inputs"]["k"][kid]["secret"].s())
@@ -4343,7 +5740,7 @@ fun main(args: Array<String>) {
             }
         }
         for (c in pr["remotes"].arr()) {
-            val key = projectKeyOfRemote(c["remote"].s())
+            val key = repoKeyOfRemote(c["remote"].s())
             eq(key, c["key"], c["remote"].s())
             if (key != null) eq(projectReposBuild(pr["documents"][0]["project_id"].s(), listOf(key)).repos, listOf(key))
         }
@@ -4379,6 +5776,189 @@ fun main(args: Array<String>) {
             else eq(reposRefusal { accept() }, c["code"].s() to c["reason"].s(), c["name"].s())
         }
         throwsCode("malformed") { projectReposAccept(utf8("{}"), "AB", "") }
+    }
+
+    // session_projects of host-work/requests-v1.json (projects.md §4): which
+    // projects match a session, and which one it belongs to.
+    check("session projects: the matches and the session's project") {
+        val group = requests["session_projects"]
+        val projects = group["projects"].arr().map { p ->
+            ProjectInfo(p["id"].s(), p["name"].s(), p["address"].s(), prStrings(p["hosts"]), p["messaging"] == true, p.obj()["repos_hash"]?.s())
+        }
+        val documents = prStrings(group["documents"]).map { utf8(it) }
+        val cases = group["cases"].arr()
+        eq(cases.size, 17)
+        for (c in cases) {
+            val matches = matchingProjects(projects, documents, c["host_id"].s(), c["repo_key"]?.s())
+            eq(matches.map { it.id }, prStrings(c["matches"]), c["name"].s())
+            eq(sessionProject(matches, c["named"]?.s())?.id, c["project_id"], c["name"].s())
+        }
+        eq(reposRefusal { matchingProjects(projects, listOf(utf8("{}")), "h", null) }.first, "malformed")
+    }
+
+    // ------------------------------------------ memory, skill and vault rows
+    val rw = Json.parse(File(File(dir, "rows"), "rows-v1.json").readText())
+    val rwKid = rw["inputs"]["kid"].s()
+    fun rwK(kid: String = rwKid) = unhex(rw["inputs"]["k"][kid]["secret"].s())
+    fun rowScope(v: Any?) = RowScopeData(v["scope"].s(), v["host"].s(), v["project"].s(), v["repo"].s())
+    fun textMap(v: Any?) = v.obj().entries.associate { (key, value) -> key to value.s() }
+    // A freshly sealed text, opened as the record and field of a listed one.
+    fun boundAs(text: String, listed: Any?) =
+        eq(hex(fieldOpen(rwKid, rwK(), listed["record"].s(), listed["field"].s(), text)), listed["plain_hex"])
+    check("rows: the four scope fields, built, read and refused") {
+        for (c in rw["scopes"].arr()) {
+            val want = rowScope(c["scope"])
+            val built = when (want.scope) {
+                "global" -> rowScopeGlobal()
+                "host" -> rowScopeHost(want.host)
+                "project" -> rowScopeProject(want.project)
+                else -> rowScopeRepo(rwKid, rwK(), c["repo_key"].s())
+            }
+            eq(built, want, c["name"].s())
+            rowScopeCheck(want)
+        }
+        for (c in rw["scopes_refused"].arr()) {
+            val scope = rowScope(c["scope"])
+            eq(fieldCode { rowScopeCheck(scope) }, "bad_row", c["name"].s())
+            eq(fieldCode { factSeal(rwKid, rwK(), "mem-1", scope, "text") }, "bad_row", c["name"].s())
+        }
+        for (key in rw["repo_keys_refused"].arr()) eq(fieldCode { rowScopeRepo(rwKid, rwK(), key.s()) }, "bad_row", key.s())
+        eq(fieldCode { rowScopeRepo(rwKid, ByteArray(31), "github.com/a/b") }, "bad_key")
+    }
+    check("rows: a fact, sealed, hashed and opened") {
+        val c = rw["fact"]
+        val (id, content) = c["id"].s() to c["content"].s()
+        val scope = rowScope(c["scope"])
+        eq(factOpen(rwKid, rwK(), id, c["sealed"]["text"].s()), content)
+        val sealed = factSeal(rwKid, rwK(), id, scope, content)
+        eq(sealed.scope, scope)
+        eq(sealed.contentHash, c["content_hash"])
+        boundAs(sealed.content, c["sealed"])
+        eq(fieldCode { factSeal(rwKid, rwK(), id, scope, "") }, "bad_row")
+    }
+    check("rows: a skill version, sealed, hashed and opened") {
+        val c = rw["skill"]
+        val (scope, name, version) = Triple(rowScope(c["scope"]), c["skill"].s(), c["version"].l().toULong())
+        val plain = c["files"].arr().map { it["path"].s() to it["bytes_hex"].s() }
+        fun seal(files: List<SkillFileData>) = skillSeal(rwKid, rwK(), scope, name, version, files)
+        val sealed = seal(plain.map { (path, bytes) -> SkillFileData(path, unhex(bytes)) })
+        eq(sealed.contentHash, c["content_hash"])
+        val listed = c["files"].arr().associate { it["sealed_path"]["text"].s() to it["sealed_file"]["text"].s() }
+        for (files in listOf(listed, sealed.files)) {
+            eq(files.values.count { it.isEmpty() }, 1, "the empty file")
+            val opened = skillOpen(rwKid, rwK(), scope, name, version, files)
+            eq(opened.map { it.path to hex(it.bytes) }, plain)
+        }
+        for (r in rw["skills_refused"].arr()) {
+            val kid = r["kid"].s()
+            val got = fieldCode {
+                skillOpen(kid, rwK(kid), rowScope(r["scope"]), r["skill"].s(), r["version"].l().toULong(), textMap(r["files"]))
+            }
+            eq(got, r["code"], r["name"].s())
+        }
+        for (r in rw["skill_seals_refused"].arr()) {
+            val files = r["paths"].arr().map { SkillFileData(it.s(), utf8("text")) }
+            eq(fieldCode { seal(files) }, "bad_row", r["name"].s())
+        }
+    }
+    check("rows: a vault and the directory of repo names") {
+        for (name in listOf("vault", "directory")) {
+            val c = rw[name]
+            val directory = name == "directory"
+            val (id, summary) = c["id"].s() to c["summary"]["plain"].s()
+            eq(summary == repoDirectorySummary(), directory)
+            eq(vaultSummaryOpen(rwKid, rwK(), id, c["summary"]["sealed"]["text"].s()), summary)
+            boundAs(vaultSummarySeal(rwKid, rwK(), id, summary), c["summary"]["sealed"])
+            for (entry in c["entries"].arr()) {
+                val plain = entry["plain"].s()
+                eq(vaultEntryOpen(rwKid, rwK(), id, entry["sealed"]["text"].s()), plain)
+                val fresh = if (directory) repoDirectoryEntrySeal(rwKid, rwK(), id, plain) else vaultEntrySeal(rwKid, rwK(), id, plain)
+                boundAs(fresh, entry["sealed"])
+            }
+        }
+        val id = rw["directory"]["id"].s()
+        val read = rw["directory"]["read"]
+        val got = repoDirectoryRead(rwKid, rwK(), id, read["entries"].arr().map { it.s() })
+        eq(got.names, read["names"].arr().associate { it["repo"].s() to it["name"].s() })
+        eq(got.skipped, read["skipped"].l().toUInt())
+        for (key in rw["repo_keys_refused"].arr()) {
+            eq(fieldCode { repoDirectoryEntrySeal(rwKid, rwK(), id, key.s()) }, "bad_row", key.s())
+        }
+        for (c in rw["texts_refused"].arr()) {
+            val (kid, record, text) = listOf(c["kid"].s(), c["id"].s(), c["text"].s())
+            val code = fieldCode {
+                when (c["row"]) {
+                    "fact" -> factOpen(kid, rwK(kid), record, text)
+                    "summary" -> vaultSummaryOpen(kid, rwK(kid), record, text)
+                    else -> vaultEntryOpen(kid, rwK(kid), record, text)
+                }
+            }
+            eq(code, c["code"], c["name"].s())
+        }
+    }
+    check("rows: a stored row, sealed again under a new account key") {
+        val cases = rw["reseal"]
+        val held = cases["kids"].arr().map { AccountKey(it.s(), rwK(it.s())) }
+        val repoKeys = cases["repo_keys"].arr().map { it.s() }
+        fun reseal(kind: String, row: Any?, keys: List<AccountKey>): ResealedRowData {
+            val scope = rowScope(row["scope"])
+            return when (kind) {
+                "facts" -> {
+                    val fact = StoredFactData(row["id"].s(), scope, row["content"].s(), row["content_hash"].s())
+                    factReseal(keys, rwKid, repoKeys, fact)
+                }
+                "skills" -> {
+                    val version = row["version"].l().toULong()
+                    val skill = StoredSkillData(scope, row["skill"].s(), version, textMap(row["files"]), row["content_hash"].s())
+                    skillReseal(keys, rwKid, repoKeys, skill)
+                }
+                else -> {
+                    val entries = row["entries"].arr().map {
+                        StoredVaultEntryData(it["entry_no"].l().toUInt(), it["version"].l().toUInt(), it["content"].s())
+                    }
+                    vaultReseal(keys, rwKid, repoKeys, StoredVaultData(row["id"].s(), scope, row["summary"].s(), entries))
+                }
+            }
+        }
+        // A body's sealed texts, opened, in place of them.
+        fun opened(kind: String, row: Any?, body: Any?): Map<String, Any?> = body.obj() + when (kind) {
+            "facts" -> mapOf("content" to factOpen(rwKid, rwK(), row["id"].s(), body["content"].s()))
+            "skills" -> {
+                val version = body["version"].l().toULong()
+                val files = skillOpen(rwKid, rwK(), rowScope(body), body["name"].s(), version, textMap(body["files"]))
+                mapOf("files" to files.map { it.path to hex(it.bytes) })
+            }
+            else -> mapOf(
+                "summary" to vaultSummaryOpen(rwKid, rwK(), row["id"].s(), body["summary"].s()),
+                "entries" to body["entries"].arr().map {
+                    it.obj() + ("content" to vaultEntryOpen(rwKid, rwK(), row["id"].s(), it["content"].s()))
+                },
+            )
+        }
+        for (kind in listOf("facts", "skills", "vaults")) {
+            for (c in cases[kind].arr()) {
+                val name = c["name"].s()
+                if (c["gives"] == "refused") {
+                    eq(fieldCode { reseal(kind, c["row"], held) }, c["code"], name)
+                    continue
+                }
+                when (val got = reseal(kind, c["row"], held)) {
+                    is ResealedRowData.Unchanged -> eq("unchanged", c["gives"], name)
+                    is ResealedRowData.UnnamedRepo -> eq("unnamed_repo", c["gives"], name)
+                    is ResealedRowData.Rewrite -> {
+                        eq("rewrite", c["gives"], name)
+                        eq(opened(kind, c["row"], Json.parse(got.body)), opened(kind, c["row"], c["body"]), name)
+                    }
+                }
+            }
+            for ((keys, code) in listOf(
+                held + AccountKey("0123abcd", ByteArray(31)) to "bad_key",
+                held + AccountKey(held[0].kid, ByteArray(32)) to "key_conflict",
+                held.filter { it.kid != rwKid } to "unavailable_kid",
+            )) {
+                eq(fieldCode { reseal(kind, cases[kind].arr()[0]["row"], keys) }, code, kind)
+            }
+        }
     }
 
     println("kotlin conformance: $passed passed, ${failures.size} failed")

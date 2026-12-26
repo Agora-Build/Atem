@@ -20,9 +20,9 @@
 //!   envelope are refused `malformed` under the SHA-256 of the bytes as
 //!   fetched, unless they read as one of a host's own objects (a Station
 //!   that misroutes): `wrong_kind`, under its `object_hash`.
-//! - **Opened** (`task`, `cancel`, `interrupt`, `complete`): an inbox row
-//!   waiting for admission (§3.3), its plaintext, the body's `expires_at`
-//!   and `signed_at_head.seq`, and its claim.
+//! - **Opened** (`task`, `cancel`, `interrupt`): an inbox row waiting for
+//!   admission (§3.3), its plaintext, the body's `expires_at` and
+//!   `signed_at_head.seq`, and its claim.
 //! - **Refused after the copy proved its sender's** (§1.9): its claim and
 //!   a refusal row with the sender and id. When the refusal carries what a
 //!   closed record needs ([`NativeClosed`]: a task refused
@@ -42,8 +42,8 @@
 //! - **Back-pressure** (§3.2): the inbox holds 32 per sending native and
 //!   128 in all ([`Limits`]); an object that doesn't fit is left on the
 //!   Station, charged to its sender's quota, unclaimed and not done, and
-//!   read again once room frees. Every such object holds the native
-//!   mailbox's gate part: each would start or stop a native's work.
+//!   read again once room frees. A stop left there holds the native
+//!   mailbox's gate part; a task starts nothing there and holds none.
 //! - **Admission's side** (designs/offline-tasks.md §3.3 to §3.5; the
 //!   bridge's `admit_native.rs`): the inbox rows read back as their objects
 //!   ([`inbox`]), taken with their decision ([`take_row`]) or held
@@ -56,7 +56,6 @@ use super::mailbox_store::{
     Book, Claimed, Decision, Judge, KEEP_MARGIN_MS, Limits, Sender, Tables, claim, claimed,
     inbox_room, inbox_row, pend, refuse,
 };
-use crate::runtime::host_work::Store;
 use anyhow::Result;
 use atem_client::KeyProvider;
 use atem_client::SignedObject;
@@ -77,18 +76,16 @@ pub mod kind {
     pub const TASK: &str = "task";
     pub const CANCEL: &str = "cancel";
     pub const INTERRUPT: &str = "interrupt";
-    pub const COMPLETE: &str = "complete";
     pub const CLOSED: &str = "closed";
 }
 
-/// The native mailbox's tables, made by [`prepare`] (only with
-/// `host.native_mail`): host senders' mailbox's shape
+/// The native mailbox's tables: host senders' mailbox's shape
 /// (`mailbox_store::TABLES`) under the `native_mailbox_` prefix, each
 /// row's sender a `device_id`, the waiting objects counted per claimed
 /// device; no results table. `native_mailbox_kept` is the refusals' kept
 /// bytes, kept by triggers; `freed` counts the inbox rows gone (admission's
 /// removals), which a rewind waits for.
-const TABLES: &str = "
+pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS native_mailbox_cursor (
         one INTEGER PRIMARY KEY CHECK (one = 1), identity TEXT NOT NULL,
         mailbox_id TEXT NOT NULL, cursor INTEGER NOT NULL, skip_at INTEGER,
@@ -105,7 +102,7 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS native_mailbox_inbox (
         n INTEGER PRIMARY KEY, device_id TEXT NOT NULL, object_id TEXT NOT NULL,
         kind TEXT NOT NULL, plain BLOB NOT NULL, object_hash TEXT NOT NULL,
-        at_ms INTEGER NOT NULL, expires_at INTEGER, signed_seq INTEGER,
+        at_ms INTEGER NOT NULL, created_at INTEGER, expires_at INTEGER, signed_seq INTEGER,
         held INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS native_mailbox_inbox_sender ON native_mailbox_inbox(device_id);
     CREATE TABLE IF NOT EXISTS native_mailbox_refused (
@@ -143,16 +140,14 @@ const TABLES: &str = "
         mailbox_id TEXT NOT NULL, position INTEGER NOT NULL, expires_at INTEGER NOT NULL,
         bytes BLOB NOT NULL, no_room INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;";
 
-/// Admission's table beside the native mailbox's (made by [`prepare`],
-/// outside the `native_mailbox_` prefix as host senders' `mail_stops` is
+/// Admission's table beside the native mailbox's (outside the `native_mailbox_` prefix as host senders' `mail_stops` is
 /// outside `mailbox_`): natives' early stops (designs/offline-tasks.md
 /// §3.5), each its sender's device, its own object id, the task it names,
 /// its kind, its object's expiry and the head it was signed at. No
 /// plaintext: applying one reads nothing more (a `cancel` cancels its
-/// task; an `interrupt` or a `complete` finds a task just admitted neither
-/// running nor awaiting its result, so an early `complete`'s result is
-/// never used and isn't kept; row 6 review, M2).
-const ADMISSION: &str = "
+/// task; an `interrupt` finds a task just admitted not running; row 6
+/// review, M2).
+pub(crate) const ADMISSION: &str = "
     CREATE TABLE IF NOT EXISTS native_stops (
         device_id TEXT NOT NULL, object_id TEXT NOT NULL, task_id TEXT NOT NULL,
         kind TEXT NOT NULL, expires_at INTEGER NOT NULL, signed_seq INTEGER NOT NULL,
@@ -160,34 +155,10 @@ const ADMISSION: &str = "
     CREATE INDEX IF NOT EXISTS native_stops_task ON native_stops(device_id, task_id);
     CREATE INDEX IF NOT EXISTS native_stops_expiry ON native_stops(expires_at);";
 
-/// The native mailbox's tables in `store`, and admission's, made if
-/// missing.
-pub fn prepare(store: &Store) -> Result<()> {
-    let tx = store.immediate()?;
-    tx.execute_batch(TABLES)?;
-    tx.execute_batch(ADMISSION)?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// Whether `store` has any of the native mailbox's tables (only a host that
-/// ran `host.native_mail` does).
-#[cfg(test)]
-pub fn made_in(store: &Store) -> bool {
-    store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'native_mailbox_*')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false)
-}
-
 /// An inbox row of kind `closed` ([`kind::CLOSED`]), its `plain`: what a
 /// closed record of a refused task needs (§3.4, for admission, §8 row 6):
 /// the task's ids as read and the body's `expires_at` ([`NativeClosed`]),
-/// and the refusal's reason (its `detail` is `not admitted: <reason>`).
+/// and the refusal's reason, for the log.
 /// The row's `device_id` and `signed_seq` are its sender's and the head it
 /// signed at, for the sender's standing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,15 +251,9 @@ impl Judge for NativeCx<'_> {
         self.record(tx, &object, bytes, verdict, mailbox_id, entry.position)
     }
 
-    /// Every object a native's mailbox leaves on the Station would start or
-    /// stop a native's work: each holds the gate's part.
-    fn skipped(&self, entry: &MailboxEntry) -> (Option<u64>, bool) {
-        let expires = entry
-            .parse_native_object()
-            .ok()
-            .and_then(|o| NativeBody::from_object(&o).ok())
-            .map(|body| body.fields.expires_at);
-        (expires, true)
+    fn expires_at(&self, entry: &MailboxEntry) -> Option<u64> {
+        let object = entry.parse_native_object().ok()?;
+        Some(NativeBody::from_object(&object).ok()?.fields.expires_at)
     }
 
     fn rejudge(
@@ -393,6 +358,7 @@ impl NativeCx<'_> {
             id: &f.device_id,
             object_id: &f.id,
             sealed_hash: &body.sealed_hash,
+            created_at: f.created_at,
             expires_at: f.expires_at,
         };
         Ok(Some(match verdict {
@@ -414,14 +380,15 @@ impl NativeCx<'_> {
                 Some(decision) => decision,
                 // No room in its sender's share or in all: left on the
                 // Station, unclaimed (ruling R31, §3.2).
-                None if !inbox_room(tx, &book, sender.id)? => Decision::Skipped,
+                None if !inbox_room(tx, &book, sender.id)? => Decision::Skipped {
+                    stop: !matches!(plain, NativePlain::Task { .. }),
+                },
                 None => {
                     claim(tx, &book, &sender)?;
                     let kind = match &plain {
                         NativePlain::Task { .. } => kind::TASK,
                         NativePlain::Cancel { .. } => kind::CANCEL,
                         NativePlain::Interrupt { .. } => kind::INTERRUPT,
-                        NativePlain::Complete { .. } => kind::COMPLETE,
                     };
                     inbox_row(
                         tx,
@@ -441,7 +408,7 @@ impl NativeCx<'_> {
                     // A refused task a closed record is made of needs its
                     // inbox row: no room, left on the Station, unclaimed.
                     None if closed.is_some() && !inbox_room(tx, &book, sender.id)? => {
-                        Decision::Skipped
+                        Decision::Skipped { stop: false }
                     }
                     None => {
                         claim(tx, &book, &sender)?;
@@ -489,7 +456,7 @@ pub const MAX_EARLY_STOPS: u64 = super::admit::MAX_EARLY_STOPS;
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum RowObject {
-    /// An opened object (`task`, `cancel`, `interrupt`, `complete`).
+    /// An opened object (`task`, `cancel`, `interrupt`).
     Plain(NativePlain),
     /// A refused task a closed record is made of ([`kind::CLOSED`]).
     Closed(ClosedRow),
@@ -506,10 +473,13 @@ pub struct NativeRow {
     /// None when its bytes no longer read as its kind (a stricter reader
     /// than the one that wrote it).
     pub object: Option<RowObject>,
-    /// Its object's `expires_at` (the body's) and `signed_at_head.seq`.
+    /// Its object's `created_at` and `expires_at` (the body's) and
+    /// `signed_at_head.seq`.
+    pub created_at: u64,
     pub expires_at: u64,
     pub signed_seq: u64,
-    /// Held: a stop waiting for room among its sender's early stops.
+    /// Held: a stop waiting for room among its sender's early stops, or a
+    /// task waiting for room among the unfinished ones.
     pub held: bool,
 }
 
@@ -518,7 +488,7 @@ pub struct NativeRow {
 pub fn inbox(db: &Connection, limit: usize) -> Result<Vec<NativeRow>> {
     let mut q = db.prepare(
         "SELECT n, device_id, object_id, kind, plain, coalesce(expires_at, 0),
-            coalesce(signed_seq, 0), held, object_hash
+            coalesce(signed_seq, 0), held, object_hash, coalesce(created_at, 0)
         FROM native_mailbox_inbox ORDER BY n LIMIT ?1",
     )?;
     let rows = q.query_map([limit as i64], |r| {
@@ -533,6 +503,7 @@ pub fn inbox(db: &Connection, limit: usize) -> Result<Vec<NativeRow>> {
             signed_seq: r.get(6)?,
             held: r.get(7)?,
             object_hash: r.get(8)?,
+            created_at: r.get(9)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -548,7 +519,6 @@ fn read_object(kind: &str, plain: &[u8]) -> Option<RowObject> {
         NativePlain::Task { .. } => kind == kind::TASK,
         NativePlain::Cancel { .. } => kind == kind::CANCEL,
         NativePlain::Interrupt { .. } => kind == kind::INTERRUPT,
-        NativePlain::Complete { .. } => kind == kind::COMPLETE,
     };
     agrees.then_some(RowObject::Plain(plain))
 }
@@ -559,7 +529,8 @@ pub fn take_row(tx: &Transaction, n: i64) -> Result<bool> {
 }
 
 /// Inbox row `n` held: a stop waiting for room among its sender's early
-/// stops, holding that sender's starts as every row does.
+/// stops, holding that sender's starts as every row does, or a task waiting
+/// for room among the unfinished ones, which holds none.
 pub fn hold_row(tx: &Transaction, n: i64) -> Result<()> {
     tx.execute("UPDATE native_mailbox_inbox SET held=1 WHERE n=?1", [n])?;
     Ok(())
@@ -643,22 +614,12 @@ pub fn stops_full(db: &Connection, device_id: &str) -> Result<bool> {
 /// An early stop taken by its task's admission ([`take_stops`]).
 #[derive(Debug, Clone)]
 pub struct NativeStop {
-    /// `cancel`, `interrupt` or `complete`.
+    /// `cancel` or `interrupt`.
     pub kind: String,
     /// Its object's expiry and the head it was signed at: whether it still
     /// applies is the taker's (`native_standing` at that head, `D`).
     pub expires_at: u64,
     pub signed_seq: u64,
-}
-
-/// Whether `db` has the native early stops' table (only a host that ran
-/// `host.native_mail` made it).
-pub fn stops_made(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_stops')",
-        [],
-        |r| r.get(0),
-    )?)
 }
 
 /// The early stops native `device_id` kept for `task_id`, taken (all of

@@ -65,14 +65,10 @@ const OTHER_ENC_SEED: &str = "native mail other host enc";
 const STATION: &str = "http://127.0.0.1:1";
 const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
-/// What a native's task waits with while the native mailbox holds it
+/// What a native's task is Delivered with while the native mailbox holds it
 /// (§3.7: its part closed, or its own inbox row waiting).
-const MAILBOX_WAIT: &str = "waiting for the Station's mailbox";
-const BEHIND: &str = "waiting for an earlier task on this session";
-/// A task that completed at its turn's end with its final text as its
-/// answer (designs/task-results.md §1.4).
-const TURN_DONE: &str = "turn done; its final answer is the reply";
-const CANCELLED: &str = "cancelled before submission";
+const MAILBOX_WAIT: &str = "host not ready";
+const BEHIND: &str = "agent working";
 /// A refused mailbox sync's backoff on the host's monotonic clock (§11.4's
 /// 30 s), and a margin.
 const PAST_BACKOFF: u64 = 31_000;
@@ -119,10 +115,7 @@ struct Rig {
 
 impl Rig {
     /// A verified host whose pinned list is [`device_list`], agent hosting
-    /// on (the profile and route `backend` for the Mac, the phone and the
-    /// tablet; natives' tasks name the implied route `direct`), its
-    /// encryption key the one the list sets, the runtime
-    /// running. The fake Station holds the same list and
+    /// on, its encryption key the one the list sets, the runtime running. The fake Station holds the same list and
     /// requires the host's relay proof at connect; it answers only
     /// once a test puts it online ([`Rig::online`]).
     fn start() -> Rig {
@@ -155,14 +148,9 @@ impl Rig {
             &env_file,
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
         );
-        let principals = [
-            format!("member:{MAC}"),
-            format!("member:{PHONE}"),
-            format!("member:{TABLET}"),
-        ];
         private(
             &sandbox.config().join("runtime.toml"),
-            &hosting_toml(&sandbox.home, &env_file, &principals),
+            &hosting_toml(&sandbox.home, &env_file),
         );
         std::fs::create_dir_all(sandbox.dir.path().join("faults")).unwrap();
         // A paired host connects only through the relay (the owner's
@@ -381,10 +369,10 @@ impl Rig {
         self.station().store_native(object)
     }
 
-    /// `device`'s task `t` (`work_enqueue`'s `task`) through the implied
-    /// route `direct`, sealed from the rig's list as it is now.
+    /// `device`'s task `t` (`work_enqueue`'s `task`), sealed from the
+    /// rig's list as it is now.
     fn task_object(&self, device: &str, t: &Value) -> SignedObject {
-        Phone::new(device).task(&self.log.log, HOST, "direct", 1, t)
+        Phone::new(device).task(&self.log.log, HOST, t)
     }
 
     /// The host's native `mailbox_done`s so far: `(link, mailbox_id,
@@ -402,7 +390,7 @@ impl Rig {
 
     /// The host-work store, if the runtime made it.
     fn store_db(&self) -> Option<rusqlite::Connection> {
-        open_db(&self.sandbox.config().join("runtime/host-work.sqlite"))
+        support::open_store(&self.sandbox.config().join("runtime/host-work.sqlite"))
     }
 
     /// The host-work store (made by the runtime).
@@ -556,21 +544,6 @@ impl Drop for Rig {
     }
 }
 
-/// A host-work store at `path`, if there is one.
-fn open_db(path: &std::path::Path) -> Option<rusqlite::Connection> {
-    use rusqlite::OpenFlags;
-    if !path.exists() {
-        return None;
-    }
-    let db = rusqlite::Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
-    Some(db)
-}
-
 fn count_in(db: &rusqlite::Connection, table: &str) -> u64 {
     db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
         .unwrap_or(0)
@@ -600,23 +573,19 @@ fn reply_query(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
     dev.request(r, json!({"op":"reply_query","host":host(),"task_id":tid}))
 }
 
-/// `dev` enqueues `t` over its channel through the implied route `direct`
-/// (as a phone re-sends what the mailbox may also carry, §3.8): the reply.
-fn enqueue_direct(dev: &mut Dev, r: &mut Router, t: &Value) -> Value {
-    dev.request(
-        r,
-        json!({"op":"work_enqueue","host":host(),"route_id":"direct","route_revision":1,
-            "task":t}),
-    )
+/// `dev` enqueues `t` over its channel (as a phone re-sends what the
+/// mailbox may also carry, §3.8): the reply.
+fn enqueue_by_channel(dev: &mut Dev, r: &mut Router, t: &Value) -> Value {
+    dev.request(r, json!({"op":"work_enqueue","host":host(),"task":t}))
 }
 
 /// Waits until the host has a record of task `tid` (a mailbox's task is
-/// stored only at its admission), then until it is stored in `state`,
-/// with `detail`.
+/// stored only at its admission), then until it is stored `status`, with
+/// `reason`.
 #[track_caller]
-fn wait_task(rig: &Rig, tid: &Value, state: &str, detail: &str) {
+fn wait_task(rig: &Rig, tid: &Value, status: &str, reason: &str) {
     rig.within("the task's record", || rig.has_task(tid));
-    wait_stored(rig, tid, state, detail);
+    wait_stored(rig, tid, status, reason);
 }
 
 /// The ends of task `tid`'s attempts, in order.
@@ -659,7 +628,7 @@ fn the_fake_station_takes_natives_puts_by_the_shared_check() {
     let now = support::r9log::host_now().wall_ms;
     let launch = json!({"session_id": "ses-aaaaaaaaaaaa", "process_gen": uuid()});
     let t = support::delegated::task_until(IDS, &launch, "FAKE_TASK", now + HOUR);
-    let object = phone.task(&log.log, HOST, "direct", 1, &t);
+    let object = phone.task(&log.log, HOST, &t);
     assert_eq!(Phone::put_stored(&mut station, &object), 1);
     assert_eq!(Phone::put(&mut station, &object), Put::Stored, "again");
     assert_eq!(station.native_positions(), [1], "stored once");
@@ -803,9 +772,8 @@ fn the_fake_station_takes_a_done_for_an_earlier_generation_of_the_same_host() {
 /// host's runtime is down (its worker lives on). Started again, the host
 /// proves itself to its Station, announces `host.native_mail`, reads its
 /// native mailbox and marks the object done (the Station keeps nothing),
-/// admits the task (a delegated task of the phone's, on the implied route
-/// `direct`, its admission naming the mailbox object it came in), and runs
-/// it on the fake agent once its gate opens; at its turn's end it completes
+/// admits the task (a delegated task of the phone's, its admission naming
+/// the mailbox object it came in), and runs it on the fake agent once its gate opens; at its turn's end it completes
 /// with its answer. The phone, back on a channel, reads it with
 /// `work_query` and `reply_query`. One attempt, the prompt written once.
 #[test]
@@ -833,7 +801,7 @@ fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer
     rig.start_again();
     in_turn(&rig, tid, "NATIVE_WHILE_DOWN");
     answer_turn(&rig, tid, "NATIVE_ANSWER");
-    wait_stored(&rig, tid, "completed", TURN_DONE);
+    wait_stored(&rig, tid, "completed", "");
     // What the host holds: a delegated task of the phone's, its mailbox
     // provenance, nothing left in the inbox, the object claimed and done.
     let admitted = record(&rig, tid);
@@ -842,7 +810,6 @@ fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer
         format!("member:{PHONE}"),
         "{admitted}"
     );
-    assert_eq!(admitted["route_id"], "direct", "{admitted}");
     assert_eq!(
         admitted["delegated"]["mailbox"],
         json!({"object_id": object_id(&object), "signed_seq": signed_seq}),
@@ -861,26 +828,18 @@ fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer
     let mut r = rig.router();
     let mut phone = rig.dev(&mut r, PHONE);
     let status = work(&mut phone, &mut r, tid);
-    assert_eq!(
-        (
-            &status["result"]["work"]["state"],
-            &status["result"]["work"]["detail"]
-        ),
-        (&json!("completed"), &json!(TURN_DONE)),
-        "{status}"
-    );
+    assert_eq!(status["result"]["item"]["status"], "completed", "{status}");
     let read = reply_query(&mut phone, &mut r, tid);
     assert_eq!(read["result"]["reply"]["text"], "NATIVE_ANSWER", "{read}");
     assert_eq!(input(&rig).matches("NATIVE_WHILE_DOWN").count(), 1);
     assert_eq!(ends(&rig, tid), [Some("started".to_string())]);
 }
 
-/// The task hint (designs/offline-tasks.md §4.4, §8 row 9;
-/// `host.task_hints`): a task put through the native mailbox while the host
-/// runs gets its `hint_id` at admission, and the phone, its sender, alone gets
-/// a sealed `task_status` hint at its admission and one at its settling
-/// (`completed`), under the same `hint_id`, the second later; nothing of the
-/// task in clear.
+/// The task hint (designs/messages-and-tasks.md §7; `host.task_hints`): a
+/// task put through the native mailbox while the host runs gets its `hint_id`
+/// at admission, and the phone, its sender, alone gets a sealed `task_status`
+/// hint when it is Delivered and one when it is Completed, under the same
+/// `hint_id`, the second later; nothing of the task in clear.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -888,7 +847,7 @@ fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer
 )]
 fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
     use atem_client::push::{TASK_KIND, TaskHint, Verifier};
-    use atem_client::session::host_work::{TASK_HINTS_FEATURE, WorkState};
+    use atem_client::session::{host_work::TASK_HINTS_FEATURE, items::Status};
     let rig = Rig::start();
     rig.online();
     let mut r = rig.router();
@@ -908,7 +867,7 @@ fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
     rig.put(&rig.task_object(PHONE, &t));
     in_turn(&rig, tid, "NATIVE_HINTED");
     answer_turn(&rig, tid, "NATIVE_HINT_ANSWER");
-    wait_stored(&rig, tid, "completed", TURN_DONE);
+    wait_stored(&rig, tid, "completed", "");
     let hint_id: String = rig
         .db()
         .query_row(
@@ -923,11 +882,11 @@ fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
     while !hints.iter().any(|h| {
         h.open(&rig.log.keys, &support::r9log::enc(PHONE), PHONE)
             .unwrap()
-            .state
-            == WorkState::Completed
+            .status
+            == Status::Completed
     }) {
         let left = deadline.saturating_duration_since(Instant::now());
-        let message = r.other_within(left).expect("the settling's task hint");
+        let message = r.other_within(left).expect("its Completed's hint");
         if message["type"] != "relay" || message["op"] != "push_hint" {
             continue;
         }
@@ -958,9 +917,13 @@ fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
             .all(|h| h.device_id() == PHONE && h.key().hint_id == hint_id)
     );
     assert!(opened.iter().all(|p| p.task_id == tid.as_str().unwrap()));
-    assert!(!opened[0].state.terminal(), "{opened:?}");
-    assert_eq!(opened[1].state, WorkState::Completed);
-    assert_eq!(opened[1].detail, TURN_DONE);
+    // The status it has when the host signs the hint.
+    let taken = [Status::Delivered, Status::Consumed, Status::Working];
+    assert!(taken.contains(&opened[0].status), "{opened:?}");
+    assert_eq!(
+        (opened[1].status, opened[1].reason.as_ref()),
+        (Status::Completed, None)
+    );
     assert!(hints[1].created_at() > hints[0].created_at());
 }
 
@@ -969,9 +932,9 @@ fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
 /// §3.5, §3.7: the phone's `cancel` put behind its task while the host is
 /// down. Started again, the host reads the task's page and admits it, and
 /// the Station holds the cancel's page: the native mailbox not read to its
-/// head, the task waits `blocked`, `waiting for the Station's mailbox`,
-/// never attempted. The cancel's page read, the cancel admitted: the task
-/// is `cancelled` and never runs. Then an early cancel: the phone's
+/// head, the task waits, `host not ready`, never attempted. The cancel's page
+/// read, the cancel admitted: the task is Cancelled, `by sender`, and never
+/// runs. Then an early cancel: the phone's
 /// `cancel` of a task the host doesn't have yet, put first, is kept as an
 /// early stop (`native_stops`), and the task put after it is cancelled at
 /// its admission; it never runs and the early stop is used up.
@@ -1008,15 +971,14 @@ fn a_cancel_put_before_its_task_is_admitted_stops_it() {
     );
     rig.within("the task admitted, waiting for the mailbox", || {
         rig.station().serve(rig.link());
-        rig.has_task(tid) && stored(&rig, tid)["detail"] == MAILBOX_WAIT
+        rig.has_task(tid) && stored(&rig, tid)["reason"] == MAILBOX_WAIT
     });
-    assert_eq!(stored(&rig, tid)["state"], "blocked");
     rig.two_passes();
     assert!(attempts(&rig, tid).is_empty(), "never attempted");
     // The cancel's page.
     let _ = rig.station().answer_held(held);
     rig.online();
-    wait_task(&rig, tid, "cancelled", CANCELLED);
+    wait_task(&rig, tid, "cancelled", "by sender");
     rig.within("both done", || rig.station().native_positions().is_empty());
     never_ran(&rig, tid, "NATIVE_CANCELLED");
     assert_eq!(rig.count("native_stops"), 0);
@@ -1029,7 +991,7 @@ fn a_cancel_put_before_its_task_is_admitted_stops_it() {
     });
     assert!(!rig.has_task(early_id));
     rig.put(&rig.task_object(PHONE, &early));
-    wait_task(&rig, early_id, "cancelled", CANCELLED);
+    wait_task(&rig, early_id, "cancelled", "by sender");
     never_ran(&rig, early_id, "NATIVE_EARLY_CANCELLED");
     rig.within("the early stop used", || rig.count("native_stops") == 0);
     assert!(rig.refused().is_empty(), "{:?}", rig.refused());
@@ -1039,18 +1001,17 @@ fn a_cancel_put_before_its_task_is_admitted_stops_it() {
     in_turn(&rig, &next["task_id"], "NATIVE_AFTER_CANCELS");
 }
 
-// ── Closed records (§3.4) ──
+// ── A session that isn't there (designs/messages-and-tasks.md §6, §10) ──
 
-/// §3.4 (owner decision 2026-12-14): the phone's task names a session that
-/// ended before the host took it. The host makes a closed record: the
-/// phone's, `failed`, `not admitted: target session ended`, the envelope's
-/// deadline, no attempt; the phone reads it over its channel.
+/// The phone's task names a session that ended before the host took it: it
+/// is Delivered, `no agent running`, with the envelope's expiry, which
+/// cancels it. The phone reads each over its channel; nothing ran.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_task_to_an_ended_session_is_a_closed_record() {
+fn a_task_to_an_ended_session_waits_until_its_expiry() {
     let rig = Rig::start();
     rig.online();
     let mut r = rig.router();
@@ -1068,23 +1029,19 @@ fn a_task_to_an_ended_session_is_a_closed_record() {
     let t = task(IDS, &launch, "NATIVE_ENDED_SESSION", HOUR);
     let tid = &t["task_id"];
     rig.put(&rig.task_object(PHONE, &t));
-    wait_task(&rig, tid, "failed", "not admitted: target session ended");
-    let closed = record(&rig, tid);
-    assert_eq!(closed["principal"], format!("member:{PHONE}"), "{closed}");
-    assert_eq!(closed["task"]["expires_at"], t["expires_at"], "{closed}");
+    wait_task(&rig, tid, "delivered", "no agent running");
+    let taken = record(&rig, tid);
+    assert_eq!(taken["principal"], format!("member:{PHONE}"), "{taken}");
+    assert_eq!(taken["task"]["expires_at"], t["expires_at"], "{taken}");
+    let mut reads = |reason: &str| {
+        let read = work(&mut phone, &mut r, tid);
+        assert_eq!(read["result"]["item"]["reason"], reason, "{read}");
+    };
+    reads("no agent running");
+    rig.clock.advance(HOUR);
+    wait_task(&rig, tid, "cancelled", "expired");
+    reads("expired");
     assert!(attempts(&rig, tid).is_empty());
-    let read = work(&mut phone, &mut r, tid);
-    assert_eq!(
-        (
-            &read["result"]["work"]["state"],
-            &read["result"]["work"]["detail"]
-        ),
-        (
-            &json!("failed"),
-            &json!("not admitted: target session ended")
-        ),
-        "{read}"
-    );
     assert!(!input(&rig).contains("NATIVE_ENDED_SESSION"));
 }
 
@@ -1175,7 +1132,7 @@ fn a_replayed_object_is_a_duplicate_and_runs_once() {
     rig.put(&object);
     in_turn(&rig, tid, "NATIVE_REPLAYED");
     complete_turn(&rig, tid);
-    wait_stored(&rig, tid, "completed", TURN_DONE);
+    wait_stored(&rig, tid, "completed", "");
     let mailbox_id = rig.station().native_mailbox_id();
     rig.within("its done", || rig.station().native_positions().is_empty());
     // The same bytes again.
@@ -1195,7 +1152,7 @@ fn a_replayed_object_is_a_duplicate_and_runs_once() {
         &rig.log.log,
         HOST,
         &object_id(&object),
-        &support::phone::task_plain(&rig.log.log, HOST, "direct", 1, &other),
+        &support::phone::task_plain(&rig.log.log, HOST, &other),
         other["expires_at"].as_u64().unwrap(),
     );
     assert_eq!(rig.put(&reused), 3);
@@ -1208,7 +1165,7 @@ fn a_replayed_object_is_a_duplicate_and_runs_once() {
     assert_eq!(input(&rig).matches("NATIVE_REPLAYED").count(), 1);
     assert!(!input(&rig).contains("NATIVE_ID_REUSED"));
     assert_eq!(ends(&rig, tid), [Some("started".to_string())]);
-    assert_eq!(stored(&rig, tid)["state"], "completed");
+    assert_eq!(stored(&rig, tid)["status"], "completed");
 }
 
 /// §1.6, §3.8 (Atem's reading, agreed with Astation, #120 7689760742, item
@@ -1233,8 +1190,8 @@ fn the_channel_and_the_mailbox_copy_are_one_task_in_either_order() {
     rig.fault("hold_host_work");
     // The channel first.
     let first = task(IDS, &launch, "NATIVE_CHANNEL_FIRST", HOUR);
-    let reply = enqueue_direct(&mut phone, &mut r, &first);
-    assert_eq!(reply["result"]["work"]["state"], "queued", "{reply}");
+    let reply = enqueue_by_channel(&mut phone, &mut r, &first);
+    assert_eq!(reply["result"]["item"]["status"], "delivered", "{reply}");
     let before = record(&rig, &first["task_id"]);
     assert!(before["delegated"]["mailbox"].is_null(), "{before}");
     rig.put(&rig.task_object(PHONE, &first));
@@ -1255,12 +1212,12 @@ fn the_channel_and_the_mailbox_copy_are_one_task_in_either_order() {
         object_id(&object),
         "{admitted}"
     );
-    let reply = enqueue_direct(&mut phone, &mut r, &second);
+    let reply = enqueue_by_channel(&mut phone, &mut r, &second);
     let now = stored(&rig, &second["task_id"]);
-    let answer = &reply["result"]["work"];
+    let answer = &reply["result"]["item"];
     assert_eq!(
-        (&answer["task_id"], &answer["state"], &answer["detail"]),
-        (&second["task_id"], &now["state"], &now["detail"]),
+        (&answer["id"], &answer["status"], &answer["n"]),
+        (&second["task_id"], &now["status"], &now["n"]),
         "the task's status: {reply}"
     );
     assert_eq!(record(&rig, &second["task_id"]), admitted, "nothing again");
@@ -1283,8 +1240,7 @@ fn the_channel_and_the_mailbox_copy_are_one_task_in_either_order() {
 /// holds a native's tasks sent over its channel too. The Station refuses
 /// the host's native mailbox sync (an object of the phone's waits there):
 /// the native part closes, and the phone's task, enqueued over its
-/// caught-up channel, waits `blocked`, `waiting for the Station's mailbox`,
-/// never attempted, until the Station serves the mailbox again (a sync
+/// caught-up channel, waits, `host not ready`, never attempted, until the Station serves the mailbox again (a sync
 /// asked after the refusal's backoff) and the host reads it: then it runs.
 /// Then a reset: the Station's native mailbox gets a new `mailbox_id` while
 /// it refuses the sync again; the next task waits the same way until the
@@ -1317,13 +1273,13 @@ fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads(
     );
     let t = task(IDS, &launch, "NATIVE_HELD_BY_FAULT", HOUR);
     let tid = &t["task_id"];
-    let reply = enqueue_direct(&mut phone, &mut r, &t);
-    assert_eq!(reply["result"]["work"]["state"], "queued", "{reply}");
-    wait_stored(&rig, tid, "blocked", MAILBOX_WAIT);
+    let reply = enqueue_by_channel(&mut phone, &mut r, &t);
+    assert_eq!(reply["result"]["item"]["status"], "delivered", "{reply}");
+    wait_stored(&rig, tid, "delivered", MAILBOX_WAIT);
     rig.two_passes();
     assert!(attempts(&rig, tid).is_empty(), "never attempted");
     let read = work(&mut phone, &mut r, tid);
-    assert_eq!(read["result"]["work"]["detail"], MAILBOX_WAIT, "{read}");
+    assert_eq!(read["result"]["item"]["reason"], MAILBOX_WAIT, "{read}");
     rig.station()
         .refuse_mailbox(MailboxRefusedCall::Sync, false);
     rig.clock.add_mono(PAST_BACKOFF);
@@ -1356,8 +1312,8 @@ fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads(
         rig.native_part()
     );
     let next = task(IDS, &launch, "NATIVE_HELD_BY_RESET", HOUR);
-    enqueue_direct(&mut phone, &mut r, &next);
-    wait_stored(&rig, &next["task_id"], "blocked", MAILBOX_WAIT);
+    enqueue_by_channel(&mut phone, &mut r, &next);
+    wait_stored(&rig, &next["task_id"], "delivered", MAILBOX_WAIT);
     rig.two_passes();
     assert!(attempts(&rig, &next["task_id"]).is_empty());
     rig.station()
@@ -1373,7 +1329,7 @@ fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads(
 /// longer opens its gate, and its own inbox row holds only its own starts
 /// (II.5's proviso). The phone's cancel of another task is committed to
 /// the inbox (admission held): the phone's task, enqueued over its
-/// caught-up channel, waits `waiting for the Station's mailbox`, while the
+/// caught-up channel, waits, `host not ready`, while the
 /// tablet's task, queued behind it on the same session, runs (a wait for
 /// the mailbox doesn't hold the session). Admitted, the row lets the
 /// phone's task run.
@@ -1396,9 +1352,9 @@ fn an_announced_native_mailbox_holds_a_caught_up_native_by_its_own_rows_only() {
     assert_eq!(rig.native()["undecided"], json!([PHONE]));
     let mine = task(IDS, &launch, "NATIVE_HELD_BY_ITS_ROW", HOUR);
     let theirs = task(IDS, &launch, "NATIVE_TABLETS_TASK", HOUR);
-    enqueue_direct(&mut phone, &mut r, &mine);
-    enqueue_direct(&mut tablet, &mut r, &theirs);
-    wait_stored(&rig, &mine["task_id"], "blocked", MAILBOX_WAIT);
+    enqueue_by_channel(&mut phone, &mut r, &mine);
+    enqueue_by_channel(&mut tablet, &mut r, &theirs);
+    wait_stored(&rig, &mine["task_id"], "delivered", MAILBOX_WAIT);
     in_turn(&rig, &theirs["task_id"], "NATIVE_TABLETS_TASK");
     complete_turn(&rig, &theirs["task_id"]);
     rig.two_passes();
@@ -1413,12 +1369,12 @@ fn an_announced_native_mailbox_holds_a_caught_up_native_by_its_own_rows_only() {
 /// §3.5 with `rollback` (owner decision 2026-12-15): while the phone's
 /// task runs (another of its tasks queued behind it), the phone puts an
 /// `interrupt` with `rollback`. The host admits it by `work_interrupt`'s
-/// own path: the rollback task (the phone's, through `direct`, its
+/// own path: the rollback task (the phone's, its
 /// admission naming the interrupt's object) and its durable stop intent
-/// stored with the row's removal, then one Esc. The stopped turn ends
-/// (`failed`, `turn interrupted`); the rollback task runs next on the same
-/// session, ahead of the task queued behind, and completes at its turn's
-/// end; then the queued task runs. One Esc in all.
+/// stored with the row's removal, then one Esc. The stopped task is Paused,
+/// `interrupted`; the rollback task runs next on the same session, ahead of
+/// the task queued behind, and completes at its turn's end; then the queued
+/// task runs. One Esc in all.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -1433,10 +1389,10 @@ fn an_interrupt_with_rollback_by_mail_stops_the_turn_and_the_rollback_runs_next(
     let running = task(IDS, &launch, "NATIVE_TO_ROLL_BACK", HOUR);
     let behind = task(IDS, &launch, "NATIVE_QUEUED_BEHIND", HOUR);
     let tid = &running["task_id"];
-    enqueue_direct(&mut phone, &mut r, &running);
+    enqueue_by_channel(&mut phone, &mut r, &running);
     in_turn(&rig, tid, "NATIVE_TO_ROLL_BACK");
-    enqueue_direct(&mut phone, &mut r, &behind);
-    wait_stored(&rig, &behind["task_id"], "blocked", BEHIND);
+    enqueue_by_channel(&mut phone, &mut r, &behind);
+    wait_stored(&rig, &behind["task_id"], "delivered", BEHIND);
     let rb = json!(uuid());
     let object = Phone::new(PHONE).interrupt(
         &rig.log.log,
@@ -1450,36 +1406,33 @@ fn an_interrupt_with_rollback_by_mail_stops_the_turn_and_the_rollback_runs_next(
     assert_eq!(
         (
             &rollback["principal"],
-            &rollback["route_id"],
             &rollback["rollback_of"]["task_id"],
             &rollback["task"]["target"],
             &rollback["delegated"]["mailbox"]["object_id"],
         ),
         (
             &json!(format!("member:{PHONE}")),
-            &json!("direct"),
             tid,
             &running["target"],
             &json!(object_id(&object)),
         ),
         "{rollback}"
     );
-    let stops: Vec<String> = intents(&rig, tid).into_iter().map(|i| i.reason).collect();
-    assert_eq!(stops.len(), 1, "its durable stop: {stops:?}");
+    assert_eq!(intents(&rig, tid).len(), 1, "its durable stop");
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "failed", "turn interrupted");
+    wait_stored(&rig, tid, "paused", "interrupted");
     let line = format!(
         "Undo the changes you made for task {}, if any; its request follows as data",
         tid.as_str().unwrap()
     );
     within("the rollback's prompt", || input(&rig).contains(&line));
-    wait_stored(&rig, &rb, "submitted", "in the agent's turn");
+    wait_stored(&rig, &rb, "working", "");
     assert!(
         !input(&rig).contains("NATIVE_QUEUED_BEHIND"),
         "the rollback first"
     );
     complete_turn(&rig, &rb);
-    wait_stored(&rig, &rb, "completed", TURN_DONE);
+    wait_stored(&rig, &rb, "completed", "");
     in_turn(&rig, &behind["task_id"], "NATIVE_QUEUED_BEHIND");
     let written = input(&rig);
     assert!(written.find('\x1b').unwrap() < written.find(&line).unwrap());
@@ -1507,7 +1460,7 @@ fn a_plain_interrupt_put_while_the_host_is_down_stops_the_running_turn_once() {
         let mut phone = rig.dev(&mut r, PHONE);
         let launch = phone.session(&mut r, &rig);
         let running = task(IDS, &launch, "NATIVE_STOPPED_ACROSS", HOUR);
-        enqueue_direct(&mut phone, &mut r, &running);
+        enqueue_by_channel(&mut phone, &mut r, &running);
         running
     };
     let tid = &running["task_id"];
@@ -1520,7 +1473,7 @@ fn a_plain_interrupt_put_while_the_host_is_down_stops_the_running_turn_once() {
         rig.inbox().is_empty() && rig.station().native_positions().is_empty()
     });
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "failed", "turn interrupted");
+    wait_stored(&rig, tid, "paused", "interrupted");
     rig.two_passes();
     assert_eq!(escs(&rig), 1, "once");
     assert!(rig.refused().is_empty(), "{:?}", rig.refused());
@@ -1552,16 +1505,14 @@ fn astation_saw(rig: &Rig, kind: &str) -> (u64, Value) {
     }
 }
 
-/// `atem pair verify` run in a terminal against the rig's runtime on its
+/// `atem pair` (a new verification) run in a terminal against the rig's runtime on its
 /// live link (as host_mail_binary's): it moves the pairing to the next host
 /// trust generation on that link and waits at the safety-code question.
 fn start_reverify(rig: &Rig) -> support::Frontend {
     use base64::Engine;
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     support::astation::write_unverified_trust(&rig.sandbox.config());
-    let cli = rig
-        .sandbox
-        .spawn(&["pair", "verify"], &rig.sandbox.home, &[]);
+    let cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, &[]);
     let (on, commit) = astation_saw(rig, "verifyCommit");
     assert_eq!(on, rig.link(), "on the live link");
     assert_eq!(commit["data"]["host_trust_gen"], 2, "{commit}");
@@ -1588,8 +1539,10 @@ fn start_reverify(rig: &Rig) -> support::Frontend {
 fn finish_reverify(rig: &mut Rig) {
     let seed = secret("native mail host, verified again");
     rig.log.add_host(HOST, 2, &seed);
-    write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed);
-    support::astation::write_verified_trust(&rig.sandbox.config(), ACCOUNT, HOST);
+    let config = rig.sandbox.config();
+    support::r9::write_pin_live(&config, &rig.log, HOST, 2, &seed, || {
+        support::astation::write_verified_trust(&config, ACCOUNT, HOST);
+    });
     rig.station().set_log(&rig.log);
     let opened = format!(
         "device list: opened at seq {} for {HOST}",
@@ -1626,7 +1579,7 @@ fn retired_stores(rig: &Rig) -> Vec<PathBuf> {
 
 /// §5, §6.1 (row 5's owed dones at a re-verify): the phone's task is read
 /// and committed to the native inbox (its done sent), but not admitted
-/// (admission held), when `atem pair verify` moves the host to its next
+/// (admission held), when a new verification moves the host to its next
 /// trust generation on the live link. The object is retired with the
 /// store (`host-work.sqlite` moved aside, its inbox row in it): the new
 /// identity's store has no row and no record of the task. The new link
@@ -1663,7 +1616,7 @@ fn a_reverify_retires_an_object_committed_but_not_admitted() {
     let verify = start_reverify(&rig);
     finish_reverify(&mut rig);
     rig.within("the store retired", || !retired_stores(&rig).is_empty());
-    let retired = open_db(&retired_stores(&rig)[0]).unwrap();
+    let retired = support::open_store(&retired_stores(&rig)[0]).unwrap();
     assert_eq!(
         inbox_of(&retired),
         [(PHONE.to_string(), object_id(&object), "task".to_string())],
@@ -1722,8 +1675,8 @@ fn a_reverify_retires_an_object_committed_but_not_admitted() {
 
 /// Astation's answer (b) to the owed dones at a re-verify (#120
 /// 7808168877): the phone's object is read and committed, its done refused
-/// (owed in the store, the object kept on the Station), when `atem pair
-/// verify` moves the host to its next trust generation: the owed done goes
+/// (owed in the store, the object kept on the Station), when a new
+/// verification moves the host to its next trust generation: the owed done goes
 /// aside with the retired store. The new link, once its `heads` announced
 /// the new native mailbox and that mailbox owes no done, sends the retired
 /// store's owed done, naming the earlier generation's mailbox; the Station
@@ -1755,7 +1708,7 @@ fn a_reverify_sends_the_retired_stores_owed_done_on_the_new_link() {
     let retired = retired_stores(&rig)[0].clone();
     let before = std::fs::read(&retired).unwrap();
     let owed_there: Vec<(String, u64)> = {
-        let db = open_db(&retired).unwrap();
+        let db = support::open_store(&retired).unwrap();
         let mut q = db
             .prepare("SELECT mailbox_id, position FROM native_mailbox_dones")
             .unwrap();
@@ -1894,7 +1847,7 @@ fn a_kill_between_a_native_pages_commit_and_its_done_sends_the_done_once() {
 /// row's removal committed, before anything that follows the commit (the
 /// debug crash point `crash_after_native_admission_commit`; host work's
 /// scheduling held, so it hadn't started). The store holds the task,
-/// `queued`, and no inbox row. Started again, nothing is applied twice: no
+/// Delivered, and no inbox row. Started again, nothing is applied twice: no
 /// row is admitted again, no refusal, one record; the task runs once.
 #[test]
 #[cfg_attr(
@@ -1920,7 +1873,7 @@ fn a_kill_after_a_native_admission_applies_nothing_twice() {
     assert!(rig.runtime_log().contains(
         "test hook: killed after a native mailbox object's admission commit, before what follows it"
     ));
-    assert_eq!(stored(&rig, tid)["state"], "queued");
+    assert_eq!(stored(&rig, tid)["status"], "delivered");
     assert!(rig.inbox().is_empty(), "removed with its admission");
     assert_eq!(rig.count("native_mailbox_claims"), 1);
     rig.start_again();
@@ -1957,7 +1910,7 @@ fn a_kill_after_a_mailbox_rollback_is_admitted_stops_the_turn_once() {
         let mut phone = rig.dev(&mut r, PHONE);
         let launch = phone.session(&mut r, &rig);
         let running = task(IDS, &launch, "NATIVE_CRASH_ROLLBACK", HOUR);
-        enqueue_direct(&mut phone, &mut r, &running);
+        enqueue_by_channel(&mut phone, &mut r, &running);
         (launch, running)
     };
     let _ = launch;
@@ -1978,14 +1931,14 @@ fn a_kill_after_a_mailbox_rollback_is_admitted_stops_the_turn_once() {
     rig.start_again();
     within("the Esc", || escs(&rig) == 1);
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "failed", "turn interrupted");
+    wait_stored(&rig, tid, "paused", "interrupted");
     let line = format!(
         "Undo the changes you made for task {}, if any; its request follows as data",
         tid.as_str().unwrap()
     );
     within("the rollback's prompt", || input(&rig).contains(&line));
     complete_turn(&rig, &rb);
-    wait_stored(&rig, &rb, "completed", TURN_DONE);
+    wait_stored(&rig, &rb, "completed", "");
     rig.two_passes();
     assert_eq!(escs(&rig), 1, "one Esc");
     assert_eq!(input(&rig).matches(&line).count(), 1, "one rollback");
@@ -2028,13 +1981,13 @@ fn forged_misrouted_and_unauthorized_objects_get_no_record() {
     let unknown_key_task = made("NATIVE_UNKNOWN_KEY");
     let stranger_task = made("NATIVE_STRANGER");
     let viewer_task = made("NATIVE_VIEWER");
-    let plain = |t: &Value| support::phone::task_plain(list, HOST, "direct", 1, t);
+    let plain = |t: &Value| support::phone::task_plain(list, HOST, t);
     let expires = |t: &Value| t["expires_at"].as_u64().unwrap();
     let forged = phone.forged(list, HOST, &plain(&forged_task), expires(&forged_task));
     let misrouted = phone.for_other_host(
         list,
         OTHER_HOST,
-        &support::phone::task_plain(list, OTHER_HOST, "direct", 1, &misrouted_task),
+        &support::phone::task_plain(list, OTHER_HOST, &misrouted_task),
         expires(&misrouted_task),
     );
     let unknown_key = phone.to_unknown_key(

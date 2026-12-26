@@ -12,30 +12,17 @@
 //!   ([`principal_key_of`]), so a Station can cross-check records against
 //!   the Portal feed.
 //! - **A current native manager** (`member:<device_id>`) signs `revoke`
-//!   and `interrupt_running` only, for any principal: a `native` member
-//!   holding `manage` at this list's head, under its pinned algorithm
+//!   and `interrupt_running` only: a `native` member holding `manage` at
+//!   this list's head, under its pinned algorithm
 //!   ([`Membership::current_manager_key`]). It never signs `cover`, `hold`
-//!   or `release`. A service record it signs still names the principal's
-//!   key.
+//!   or `release`. A record it signs still names the principal's key.
 //! - **Removed managers** (the strict rule): a record whose native signer
 //!   was removed or lost `manage` in the list it is checked against is
 //!   refused; Astation re-signs it with a current manager.
-//! - **Host principals** (`host:<host_id>`): the only record is a native
-//!   manager's `interrupt_running`; the host's own key signs nothing. The
-//!   host must have an `add_host` in the log, current or removed, and the
-//!   record's `revoke_seq` must name this list's `host_sender_revoke` of
-//!   that host: beyond the head it is pending, any other entry is
-//!   refused. A readmit since changes nothing: the interrupt is for
-//!   the tasks admitted before that revoke (II.3.1). Whether the host
-//!   applied that revoke (its applied device-list `seq` reached it) is the
-//!   application's (I.5.5). A host principal's `release` (or `cover`,
-//!   `hold`, `revoke`) never gets here: [`ControlRecord::parse`] refuses it
-//!   (`not_for_host_principal`).
 //!
 //! **Pending** (I.5.4, "Verification"): a principal or native signer the
-//! list doesn't hold yet (a `recovery_add` still waiting holds nothing), or
-//! a host principal's `revoke_seq` beyond its head, to be verified again
-//! after every device-list advance.
+//! list doesn't hold yet (a `recovery_add` still waiting holds nothing), to
+//! be verified again after every device-list advance.
 //!
 //! **The verdict is relative to the list given.** It is a pure function of
 //! the record and that list, and another list can give another verdict: a
@@ -47,13 +34,11 @@
 //! **Order.** Nothing the list doesn't hold yet is refused for the signer's
 //! current roles:
 //! 1. the account;
-//! 2. what no later entry can make valid: a host's own key, a manager's
-//!    `cover`, `hold` or `release`, and a `member:` signer that is removed,
-//!    cancelled (ids are never reused) or a service (a member's kind never
-//!    changes);
+//! 2. what no later entry can make valid: a manager's `cover`, `hold` or
+//!    `release`, and a `member:` signer that is removed, cancelled (ids are
+//!    never reused) or a service (a member's kind never changes);
 //! 3. the principal: one the list doesn't hold yet waits; then a native
-//!    principal, the principal's key, a host's `revoke_seq` naming another
-//!    entry (a committed entry never changes) or beyond the head (waits);
+//!    principal and the principal's key;
 //! 4. the signer: one the list doesn't hold yet waits; an active native
 //!    without `manage` is refused;
 //! 5. the signature.
@@ -62,11 +47,9 @@
 //! a record against the head of the transaction that applies it, never a
 //! verdict from before (a manager removed in between is caught).
 use crate::keys::PublicKey;
-use crate::membership::{Action, Head, MemberKind, MemberStatus, Membership};
+use crate::membership::{Head, MemberKind, MemberStatus, Membership};
 
-use super::record::{
-    ControlAction, ControlPrincipal, ControlRecord, ControlSigner, principal_key_of,
-};
+use super::record::{ControlAction, ControlRecord, ControlSigner, principal_key_of};
 
 /// The verdict on a record, against one device list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,28 +82,22 @@ pub enum VerifiedSigner {
     Manager { device_id: String },
 }
 
-/// Why a record waits. [`verify_control`] gives the first three;
+/// Why a record waits. [`verify_control`] gives the first two;
 /// [`ControlState::apply`](super::state::ControlState::apply) the others,
 /// for a record that verified (or one it never verifies, on a frozen list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingReason {
-    /// The list has no member `service:<id>` names, or no `add_host` of the
-    /// host `host:<host_id>` names, yet.
+    /// The list has no member `service:<id>` names yet.
     PrincipalUnknown,
     /// The list has no native member `member:<device_id>` names yet, or one
     /// whose `recovery_add` is still waiting.
     SignerUnknown,
-    /// A host principal's `revoke_seq` is beyond the list's head.
-    RevokeNotInList,
     /// The device list is frozen (R9.4): nothing new applies until it is
     /// reconciled.
     ListFrozen,
-    /// A service's `interrupt_running`: the service isn't revoked on this
-    /// host yet (I.5.5 step 3).
+    /// An `interrupt_running`: the service isn't revoked on this host yet
+    /// (I.5.5 step 3).
     NotRevoked,
-    /// A host principal's `interrupt_running`: host-work's applied
-    /// device-list `seq` hasn't reached its `revoke_seq` (II.3.1).
-    RevokeNotApplied,
 }
 
 impl PendingReason {
@@ -129,35 +106,28 @@ impl PendingReason {
         match self {
             PendingReason::PrincipalUnknown => "principal_unknown",
             PendingReason::SignerUnknown => "signer_unknown",
-            PendingReason::RevokeNotInList => "revoke_not_in_list",
             PendingReason::ListFrozen => "list_frozen",
             PendingReason::NotRevoked => "not_revoked",
-            PendingReason::RevokeNotApplied => "revoke_not_applied",
         }
     }
 
     /// Every reason, in declaration order.
-    pub const ALL: [PendingReason; 6] = [
+    pub const ALL: [PendingReason; 4] = [
         PendingReason::PrincipalUnknown,
         PendingReason::SignerUnknown,
-        PendingReason::RevokeNotInList,
         PendingReason::ListFrozen,
         PendingReason::NotRevoked,
-        PendingReason::RevokeNotApplied,
     ];
 }
 
-/// Why a record is refused. A host principal's record other than
-/// `interrupt_running` is refused at parse
-/// (`ControlError::NotForHostPrincipal`), so it has no reason here.
+/// Why a record is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalReason {
     /// Its `account_id` or `genesis_hash` isn't this list's.
     WrongAccount,
     /// The signature doesn't verify under the named signer's key.
     BadSignature,
-    /// A service record's `principal_key` names no key the principal ever
-    /// had.
+    /// The record's `principal_key` names no key the principal ever had.
     KeyMismatch,
     /// A native manager's `cover`, `hold` or `release`, or a `member:`
     /// signer that never was a native manager in this list (a native
@@ -166,15 +136,9 @@ pub enum RefusalReason {
     /// Its native signer was a manager in this list and was removed or lost
     /// `manage` since (its signature verified under its key).
     RemovedManager,
-    /// A host principal's record naming the host as its signer: a host's
-    /// own key signs nothing.
-    HostKeySigned,
     /// `service:<id>` names a native member, which is never a control
     /// record's principal.
     NotAService,
-    /// A host principal's `revoke_seq` names an entry that isn't a
-    /// `host_sender_revoke` of that host.
-    NotARevoke,
 }
 
 impl RefusalReason {
@@ -186,22 +150,18 @@ impl RefusalReason {
             RefusalReason::KeyMismatch => "key_mismatch",
             RefusalReason::SignerNotAllowed => "signer_not_allowed",
             RefusalReason::RemovedManager => "removed_manager",
-            RefusalReason::HostKeySigned => "host_key_signed",
             RefusalReason::NotAService => "not_a_service",
-            RefusalReason::NotARevoke => "not_a_revoke",
         }
     }
 
     /// Every reason, in declaration order.
-    pub const ALL: [RefusalReason; 8] = [
+    pub const ALL: [RefusalReason; 6] = [
         RefusalReason::WrongAccount,
         RefusalReason::BadSignature,
         RefusalReason::KeyMismatch,
         RefusalReason::SignerNotAllowed,
         RefusalReason::RemovedManager,
-        RefusalReason::HostKeySigned,
         RefusalReason::NotAService,
-        RefusalReason::NotARevoke,
     ];
 }
 
@@ -241,10 +201,7 @@ fn pending(reason: PendingReason) -> ControlCheck {
 
 /// Signed by the principal itself: a service's key from the history.
 fn by_principal(rec: &ControlRecord, list: &Membership) -> Verdict<VerifiedSigner> {
-    let ControlPrincipal::Service(id) = rec.principal() else {
-        return Err(refused(RefusalReason::HostKeySigned));
-    };
-    let (key_seq, key) = service_key(rec, list, id)?;
+    let (key_seq, key) = service_key(rec, list)?;
     signed_by(rec, &key)?;
     Ok(VerifiedSigner::Principal { key_seq })
 }
@@ -254,17 +211,12 @@ fn by_principal(rec: &ControlRecord, list: &Membership) -> Verdict<VerifiedSigne
 fn by_manager(rec: &ControlRecord, list: &Membership, device_id: &str) -> Verdict<VerifiedSigner> {
     if !matches!(
         rec.action(),
-        ControlAction::Revoke { .. } | ControlAction::InterruptRunning { .. }
+        ControlAction::Revoke { .. } | ControlAction::InterruptRunning
     ) {
         return Err(refused(RefusalReason::SignerNotAllowed));
     }
     let standing = standing(rec, list, device_id)?;
-    match rec.principal() {
-        ControlPrincipal::Service(id) => {
-            service_key(rec, list, id)?;
-        }
-        ControlPrincipal::Host(host_id) => host_revoke(rec, list, host_id)?,
-    }
+    service_key(rec, list)?;
     let key = match standing {
         Standing::Manager(key) => key,
         Standing::Unknown => return Err(pending(PendingReason::SignerUnknown)),
@@ -324,47 +276,21 @@ fn not_a_manager(rec: &ControlRecord, list: &Membership, device_id: &str) -> Ref
     }
 }
 
-/// The service `id`'s key the record's `principal_key` names, with the
-/// `seq` of the entry that gave it.
-fn service_key(rec: &ControlRecord, list: &Membership, id: &str) -> Verdict<(u64, PublicKey)> {
+/// The principal's key the record's `principal_key` names, with the `seq`
+/// of the entry that gave it.
+fn service_key(rec: &ControlRecord, list: &Membership) -> Verdict<(u64, PublicKey)> {
+    let id = rec.principal().id();
     let state = list
         .member(id)
         .ok_or(pending(PendingReason::PrincipalUnknown))?;
     if !matches!(state.member.kind, MemberKind::Service { .. }) {
         return Err(refused(RefusalReason::NotAService));
     }
-    let named = rec
-        .principal_key()
-        .ok_or(refused(RefusalReason::KeyMismatch))?;
+    let named = rec.principal_key();
     list.keys_ever(id)
         .into_iter()
         .find(|(_, key)| principal_key_of(key).is_ok_and(|hash| hash == named))
         .ok_or(refused(RefusalReason::KeyMismatch))
-}
-
-/// A host principal's `revoke_seq` names this list's `host_sender_revoke`
-/// of `host_id`. An entry there that isn't one is refused,
-/// whatever the list holds later (a committed entry never changes); beyond
-/// the head, the record waits (after an unknown host, which can't have a
-/// revoke in the list yet).
-fn host_revoke(rec: &ControlRecord, list: &Membership, host_id: &str) -> Verdict<()> {
-    // The parse gives a host principal's record exactly this form.
-    let ControlAction::InterruptRunning {
-        revoke_seq: Some(seq),
-    } = rec.action()
-    else {
-        return Err(refused(RefusalReason::NotARevoke));
-    };
-    match list.entry(seq).map(|entry| &entry.action) {
-        Some(Action::HostSenderRevoke {
-            host_id: revoked, ..
-        }) if revoked == host_id => Ok(()),
-        Some(_) => Err(refused(RefusalReason::NotARevoke)),
-        None if list.host_sender_state(host_id).is_none() => {
-            Err(pending(PendingReason::PrincipalUnknown))
-        }
-        None => Err(pending(PendingReason::RevokeNotInList)),
-    }
 }
 
 fn signed_by(rec: &ControlRecord, key: &PublicKey) -> Verdict<()> {
@@ -377,8 +303,8 @@ fn signed_by(rec: &ControlRecord, key: &PublicKey) -> Verdict<()> {
 mod verify_control_tests {
     use super::*;
     use crate::control::record::{
-        ControlAbout, ControlAction, ControlBody, ControlError, ControlFeed, ControlPrincipal,
-        ControlSigner, build_control, principal_key_of,
+        ControlAbout, ControlAction, ControlBody, ControlFeed, ControlPrincipal, ControlSigner,
+        build_control, principal_key_of,
     };
     use crate::encoding::{Hash32, hex};
     use crate::keys::PublicKey;
@@ -386,13 +312,11 @@ mod verify_control_tests {
         Action, HostRecord, Member, MemberKind, RECOVERY_SIGNER, Role, RolesChange,
     };
     use crate::membership::{
-        Check, HostNow, Invalid, ServiceScope, draft_on, host_sender_readmit, host_sender_revoke,
-        service_add, service_key_fingerprint, service_renewal, sign_entry,
+        Check, HostNow, Invalid, ServiceScope, draft_on, service_add, service_key_fingerprint,
+        service_renewal, sign_entry,
     };
     use crate::provider::{KeyId, KeyProvider};
-    use crate::signed::SignedObject;
     use crate::software::SoftwareKeys;
-    use serde_json::json;
 
     const ACCOUNT: &str = "acct-test-1";
     const T0: u64 = 1_800_000_000_000;
@@ -417,7 +341,7 @@ mod verify_control_tests {
         },
         ControlAction::Hold,
         ControlAction::Release,
-        ControlAction::InterruptRunning { revoke_seq: None },
+        ControlAction::InterruptRunning,
     ];
     const MANAGER_ACTIONS: [ControlAction; 3] = [
         ControlAction::Revoke {
@@ -426,7 +350,7 @@ mod verify_control_tests {
         ControlAction::Revoke {
             interrupt_running: true,
         },
-        ControlAction::InterruptRunning { revoke_seq: None },
+        ControlAction::InterruptRunning,
     ];
 
     /// Every signing key, named by the id it signs as: natives `mac` (P-256,
@@ -445,7 +369,6 @@ mod verify_control_tests {
         keys.insert_ed25519(KeyId::new("svc-ed"), &[7; 32]);
         keys.insert_ed25519(KeyId::new("svc-new"), &[8; 32]);
         keys.insert_ed25519(KeyId::new("host-a"), &[9; 32]);
-        keys.insert_ed25519(KeyId::new("host-b"), &[11; 32]);
         keys.insert_ed25519(KeyId::new("kit"), &[10; 32]);
         for (i, id) in ["mac", "phone", "ipad", "dev-new", "dev-kit"]
             .into_iter()
@@ -529,16 +452,11 @@ mod verify_control_tests {
             host_id: "host-a".into(),
             host_trust_gen: 1,
             host_key: key(keys, "host-a"),
+            machine: None,
         };
         let seq = append(&mut list, keys, "mac", Action::AddHost { host });
         assert_eq!(seq, HOST_A_SEQ);
         list
-    }
-
-    /// `host-a`'s `host_sender_revoke`, signed by `mac`; returns its `seq`.
-    fn revoke_host(list: &mut Membership, keys: &SoftwareKeys, host_id: &str) -> u64 {
-        let action = host_sender_revoke(host_id, false, T0).unwrap();
-        append(list, keys, "mac", action)
     }
 
     /// A record about the service `principal`, signed as `signer` (the
@@ -554,12 +472,12 @@ mod verify_control_tests {
         ControlBody {
             account_id: list.account_id().into(),
             genesis_hash: list.genesis_hash(),
-            feed: Some(ControlFeed {
+            feed: ControlFeed {
                 origin: ORIGIN.into(),
                 feed_id: FEED.into(),
-            }),
-            principal: ControlPrincipal::Service(principal.into()),
-            principal_key: Some(principal_key_of(&key(keys, principal)).unwrap()),
+            },
+            principal: ControlPrincipal::service(principal).unwrap(),
+            principal_key: principal_key_of(&key(keys, principal)).unwrap(),
             signer: if signer == principal {
                 ControlSigner::Principal
             } else {
@@ -569,41 +487,10 @@ mod verify_control_tests {
             record_id: RECORD.into(),
             issued_at: T0 + 2 * HOUR,
             about: ControlAbout {
-                integration_id: Some(INTEGRATION.into()),
+                integration_id: INTEGRATION.into(),
                 by: "owner".into(),
             },
         }
-    }
-
-    /// A host principal's `interrupt_running` after the revoke at
-    /// `revoke_seq`.
-    fn host_body(
-        list: &Membership,
-        host_id: &str,
-        signer: ControlSigner,
-        revoke_seq: u64,
-    ) -> ControlBody {
-        ControlBody {
-            account_id: list.account_id().into(),
-            genesis_hash: list.genesis_hash(),
-            feed: None,
-            principal: ControlPrincipal::Host(host_id.into()),
-            principal_key: None,
-            signer,
-            action: ControlAction::InterruptRunning {
-                revoke_seq: Some(revoke_seq),
-            },
-            record_id: RECORD.into(),
-            issued_at: T0 + 2 * HOUR,
-            about: ControlAbout {
-                integration_id: None,
-                by: "owner".into(),
-            },
-        }
-    }
-
-    fn manager(id: &str) -> ControlSigner {
-        ControlSigner::Member(id.into())
     }
 
     /// `body` signed with the key `key_id`, verified against `list`.
@@ -790,35 +677,26 @@ mod verify_control_tests {
             interrupt_running: false,
         };
         let svc = service_body(&list, &keys, "svc-1", "phone", revoke);
-        let r = revoke_host(&mut list, &keys, "host-a");
-        let host = host_body(&list, "host-a", manager("phone"), r);
         assert_eq!(
             check(&list, &keys, "phone", &svc),
             valid(&list, by_manager("phone"))
         );
-        assert_eq!(
-            check(&list, &keys, "phone", &host),
-            valid(&list, by_manager("phone"))
-        );
 
-        // Removed before the host applies them: refused (the strict rule),
-        // for a service and for a host principal alike.
+        // Removed before the host applies it: refused (the strict rule).
         let remove = Action::Remove {
             device_id: "phone".into(),
         };
         append(&mut list, &keys, "mac", remove);
-        for body in [&svc, &host] {
-            assert_eq!(
-                check(&list, &keys, "phone", body),
-                refused(RefusalReason::RemovedManager)
-            );
-            // One forged in its name: the signature, under its key from the
-            // history, fails first.
-            assert_eq!(
-                check(&list, &keys, "mac", body),
-                refused(RefusalReason::BadSignature)
-            );
-        }
+        assert_eq!(
+            check(&list, &keys, "phone", &svc),
+            refused(RefusalReason::RemovedManager)
+        );
+        // One forged in its name: the signature, under its key from the
+        // history, fails first.
+        assert_eq!(
+            check(&list, &keys, "mac", &svc),
+            refused(RefusalReason::BadSignature)
+        );
         // Refused whatever the principal: it can never become valid.
         let unknown = service_body(&list, &keys, "svc-new", "phone", revoke);
         assert_eq!(
@@ -875,41 +753,30 @@ mod verify_control_tests {
         let revoke = ControlAction::Revoke {
             interrupt_running: true,
         };
-        let r = revoke_host(&mut list, &keys, "host-a");
         let svc = service_body(&list, &keys, "svc-1", "dev-new", revoke);
-        let host = host_body(&list, "host-a", manager("dev-new"), r);
-        for body in [&svc, &host] {
-            assert_eq!(
-                check(&list, &keys, "dev-new", body),
-                pending(PendingReason::SignerUnknown)
-            );
-        }
+        assert_eq!(
+            check(&list, &keys, "dev-new", &svc),
+            pending(PendingReason::SignerUnknown)
+        );
         // Verified again after the list advances.
         let add = Action::Add {
             member: native(&keys, "dev-new", &ALL),
         };
         append(&mut list, &keys, "mac", add);
-        for body in [&svc, &host] {
-            assert_eq!(
-                check(&list, &keys, "dev-new", body),
-                valid(&list, by_manager("dev-new"))
-            );
-        }
+        assert_eq!(
+            check(&list, &keys, "dev-new", &svc),
+            valid(&list, by_manager("dev-new"))
+        );
 
         // A principal the list doesn't know yet, whoever signs.
         let hold = service_body(&list, &keys, "svc-new", "svc-new", ControlAction::Hold);
         let stop = service_body(&list, &keys, "svc-new", "mac", revoke);
-        let host_b = host_body(&list, "host-b", manager("mac"), list.head().seq + 1);
         assert_eq!(
             check(&list, &keys, "svc-new", &hold),
             pending(PendingReason::PrincipalUnknown)
         );
         assert_eq!(
             check(&list, &keys, "mac", &stop),
-            pending(PendingReason::PrincipalUnknown)
-        );
-        assert_eq!(
-            check(&list, &keys, "mac", &host_b),
             pending(PendingReason::PrincipalUnknown)
         );
         let scope = ServiceScope::new(["host-a"]);
@@ -949,7 +816,7 @@ mod verify_control_tests {
         // Another key's fingerprint, by the principal or by a manager.
         for (signer, action) in [("svc-1", ControlAction::Hold), ("mac", revoke)] {
             let mut body = service_body(&list, &keys, "svc-1", signer, action);
-            body.principal_key = Some(principal_key_of(&key(&keys, "svc-ed")).unwrap());
+            body.principal_key = principal_key_of(&key(&keys, "svc-ed")).unwrap();
             assert_eq!(
                 check(&list, &keys, signer, &body),
                 refused(RefusalReason::KeyMismatch),
@@ -959,7 +826,7 @@ mod verify_control_tests {
         // A native's id is no service principal, whatever key it names.
         for signer in ["ipad", "mac"] {
             let mut body = service_body(&list, &keys, "ipad", signer, revoke);
-            body.principal_key = Some(principal_key_of(&key(&keys, "ipad")).unwrap());
+            body.principal_key = principal_key_of(&key(&keys, "ipad")).unwrap();
             assert_eq!(
                 check(&list, &keys, signer, &body),
                 refused(RefusalReason::NotAService),
@@ -991,8 +858,8 @@ mod verify_control_tests {
             let add = service_add(&id, auth_key, &scope, T0 + HOUR, T0).unwrap();
             append(&mut list, &keys, "mac", add);
             let mut body = service_body(&list, &keys, "svc-1", "svc-1", ControlAction::Hold);
-            body.principal = ControlPrincipal::Service(id);
-            body.principal_key = Some(Hash32::from_hex(r9_svc).unwrap());
+            body.principal = ControlPrincipal::service(&id).unwrap();
+            body.principal_key = Hash32::from_hex(r9_svc).unwrap();
             assert_eq!(
                 check(&list, &keys, "svc-1", &body),
                 refused(RefusalReason::BadSignature),
@@ -1001,7 +868,7 @@ mod verify_control_tests {
             );
             let mut other = principal_key.0;
             other[0] ^= 1;
-            body.principal_key = Some(Hash32(other));
+            body.principal_key = Hash32(other);
             assert_eq!(
                 check(&list, &keys, "svc-1", &body),
                 refused(RefusalReason::KeyMismatch),
@@ -1016,7 +883,7 @@ mod verify_control_tests {
         for (id, seq) in [("svc-1", SVC_1_SEQ), ("svc-ed", SVC_ED_SEQ)] {
             let body = service_body(&list, &keys, id, id, ControlAction::Cover);
             assert_eq!(
-                body.principal_key.unwrap().to_hex(),
+                body.principal_key.to_hex(),
                 hex(&crate::encoding::Hash32::of(key(&keys, id).as_bytes()).0)
             );
             assert_eq!(
@@ -1029,12 +896,10 @@ mod verify_control_tests {
     #[test]
     fn wrong_account_refused() {
         let keys = keys();
-        let mut list = account(&keys);
-        let r = revoke_host(&mut list, &keys, "host-a");
+        let list = account(&keys);
         let bodies = [
             service_body(&list, &keys, "svc-1", "svc-1", ControlAction::Hold),
             service_body(&list, &keys, "svc-1", "mac", MANAGER_ACTIONS[0]),
-            host_body(&list, "host-a", manager("mac"), r),
         ];
         for body in bodies {
             let key_id = match &body.signer {
@@ -1054,88 +919,9 @@ mod verify_control_tests {
         }
     }
 
-    #[test]
-    fn host_principal_interrupt_by_manager_valid() {
-        let keys = keys();
-        let mut list = account(&keys);
-        let r = revoke_host(&mut list, &keys, "host-a");
-        for signer in ["mac", "phone"] {
-            let body = host_body(&list, "host-a", manager(signer), r);
-            assert_eq!(
-                check(&list, &keys, signer, &body),
-                valid(&list, by_manager(signer))
-            );
-        }
-        // A removed host is still a principal: a later interrupt reaches the
-        // tasks it sent before its revoke.
-        let remove = Action::RemoveHost {
-            host_id: "host-a".into(),
-        };
-        append(&mut list, &keys, "mac", remove);
-        let body = host_body(&list, "host-a", manager("mac"), r);
-        assert_eq!(
-            check(&list, &keys, "mac", &body),
-            valid(&list, by_manager("mac"))
-        );
-    }
-
-    #[test]
-    fn host_principal_signed_by_host_key_refused() {
-        let keys = keys();
-        let mut list = account(&keys);
-        let r = revoke_host(&mut list, &keys, "host-a");
-        // Signed by the host's own key, or by any other key naming the host
-        // as its signer; a host the list doesn't know too.
-        for (host_id, key_id) in [
-            ("host-a", "host-a"),
-            ("host-a", "mac"),
-            ("host-b", "host-a"),
-        ] {
-            let body = host_body(&list, host_id, ControlSigner::Principal, r);
-            assert_eq!(
-                check(&list, &keys, key_id, &body),
-                refused(RefusalReason::HostKeySigned),
-                "{host_id} {key_id}"
-            );
-        }
-    }
-
-    /// A host principal's `release` (or `cover`,
-    /// `hold`, `revoke`) is refused at parse, as `NotForHostPrincipal`, so
-    /// it never reaches `verify_control`; the caller keeps the bytes as
-    /// evidence (I.5.4).
-    #[test]
-    fn host_principal_release_refused() {
-        let keys = keys();
-        let list = account(&keys);
-        for action in ["release", "cover", "hold", "revoke"] {
-            // A current manager's valid signature over the body.
-            let mut body = host_body(&list, "host-a", manager("mac"), 7).to_json();
-            body["action"] = json!(action);
-            body.as_object_mut().unwrap().remove("revoke_seq");
-            let object = SignedObject::sign(&keys, &KeyId::new("mac"), body).unwrap();
-            object.verify(&key(&keys, "mac")).unwrap();
-            assert_eq!(
-                ControlRecord::from_signed(object.clone()),
-                Err(ControlError::NotForHostPrincipal),
-                "{action}"
-            );
-            let wire = object.to_json().to_string();
-            assert_eq!(
-                ControlRecord::parse(wire.as_bytes()),
-                Err(ControlError::NotForHostPrincipal),
-                "{action}"
-            );
-        }
-        // Nor is one built.
-        let mut body = host_body(&list, "host-a", manager("mac"), 7);
-        body.action = ControlAction::Release;
-        assert!(build_control(&keys, &KeyId::new("mac"), &body).is_err());
-    }
-
-    /// Review fix 1: a native member without `manage` can still be given
-    /// it, so a principal or revoke the list doesn't hold yet waits before
-    /// that signer is refused (I.5.4, "Verification").
+    /// A native member without `manage` can still be given it, so a
+    /// principal the list doesn't hold yet waits before that signer is
+    /// refused (I.5.4, "Verification").
     #[test]
     fn unknown_principal_pending_before_non_manager_refused() {
         let keys = keys();
@@ -1143,47 +929,33 @@ mod verify_control_tests {
         let revoke = ControlAction::Revoke {
             interrupt_running: false,
         };
-        let next = list.head().seq + 1;
         let svc = service_body(&list, &keys, "svc-new", "ipad", revoke);
-        let host_b = host_body(&list, "host-b", manager("ipad"), next + 10);
-        let host_a = host_body(&list, "host-a", manager("ipad"), next);
-        for body in [&svc, &host_b] {
-            assert_eq!(
-                check(&list, &keys, "ipad", body),
-                pending(PendingReason::PrincipalUnknown)
-            );
-        }
         assert_eq!(
-            check(&list, &keys, "ipad", &host_a),
-            pending(PendingReason::RevokeNotInList)
+            check(&list, &keys, "ipad", &svc),
+            pending(PendingReason::PrincipalUnknown)
         );
         // In the list, the signer still without `manage`: refused against
         // this list.
-        assert_eq!(revoke_host(&mut list, &keys, "host-a"), next);
         let scope = ServiceScope::new(["host-a"]);
         let add = service_add("svc-new", key(&keys, "svc-new"), &scope, T0 + HOUR, T0).unwrap();
         append(&mut list, &keys, "mac", add);
-        for body in [&svc, &host_a] {
-            assert_eq!(
-                check(&list, &keys, "ipad", body),
-                refused(RefusalReason::SignerNotAllowed)
-            );
-        }
+        assert_eq!(
+            check(&list, &keys, "ipad", &svc),
+            refused(RefusalReason::SignerNotAllowed)
+        );
         // Given `manage`: valid.
         let promote = Action::SetRoles {
             device_id: "ipad".into(),
             change: RolesChange::Native(ALL.into_iter().collect()),
         };
         append(&mut list, &keys, "mac", promote);
-        for body in [&svc, &host_a] {
-            assert_eq!(
-                check(&list, &keys, "ipad", body),
-                valid(&list, by_manager("ipad"))
-            );
-        }
+        assert_eq!(
+            check(&list, &keys, "ipad", &svc),
+            valid(&list, by_manager("ipad"))
+        );
     }
 
-    /// Review fix 1: the same for a manager that lost `manage`.
+    /// The same for a manager that lost `manage`.
     #[test]
     fn unknown_principal_pending_before_demoted_manager_refused() {
         let keys = keys();
@@ -1200,39 +972,28 @@ mod verify_control_tests {
         let revoke = ControlAction::Revoke {
             interrupt_running: true,
         };
-        // svc-new's add, host-b's add_host, then host-b's revoke follow.
-        let r_b = list.head().seq + 3;
         let svc = service_body(&list, &keys, "svc-new", "dev-new", revoke);
-        let host_b = host_body(&list, "host-b", manager("dev-new"), r_b);
-        for body in [&svc, &host_b] {
-            assert_eq!(
-                check(&list, &keys, "dev-new", body),
-                pending(PendingReason::PrincipalUnknown)
-            );
-        }
+        assert_eq!(
+            check(&list, &keys, "dev-new", &svc),
+            pending(PendingReason::PrincipalUnknown)
+        );
         let scope = ServiceScope::new(["host-a"]);
         let add = service_add("svc-new", key(&keys, "svc-new"), &scope, T0 + HOUR, T0).unwrap();
         append(&mut list, &keys, "mac", add);
-        add_host_b(&mut list, &keys);
-        assert_eq!(revoke_host(&mut list, &keys, "host-b"), r_b);
-        for body in [&svc, &host_b] {
-            assert_eq!(
-                check(&list, &keys, "dev-new", body),
-                refused(RefusalReason::RemovedManager)
-            );
-            // One forged in its name.
-            assert_eq!(
-                check(&list, &keys, "mac", body),
-                refused(RefusalReason::BadSignature)
-            );
-        }
+        assert_eq!(
+            check(&list, &keys, "dev-new", &svc),
+            refused(RefusalReason::RemovedManager)
+        );
+        // One forged in its name.
+        assert_eq!(
+            check(&list, &keys, "mac", &svc),
+            refused(RefusalReason::BadSignature)
+        );
         append(&mut list, &keys, "mac", roles(&ALL));
-        for body in [&svc, &host_b] {
-            assert_eq!(
-                check(&list, &keys, "dev-new", body),
-                valid(&list, by_manager("dev-new"))
-            );
-        }
+        assert_eq!(
+            check(&list, &keys, "dev-new", &svc),
+            valid(&list, by_manager("dev-new"))
+        );
     }
 
     /// What no later entry changes is refused even while the principal is
@@ -1258,113 +1019,6 @@ mod verify_control_tests {
                 check(&list, &keys, signer, &body),
                 refused(RefusalReason::SignerNotAllowed),
                 "{signer}"
-            );
-        }
-    }
-
-    /// Adds the host `host-b` (signed by `mac`); returns its `seq`.
-    fn add_host_b(list: &mut Membership, keys: &SoftwareKeys) -> u64 {
-        let host = HostRecord {
-            host_id: "host-b".into(),
-            host_trust_gen: 1,
-            host_key: key(keys, "host-b"),
-        };
-        append(list, keys, "mac", Action::AddHost { host })
-    }
-
-    /// `revoke_seq` names that host's `host_sender_revoke`.
-    #[test]
-    fn host_interrupt_matching_revoke_valid() {
-        let keys = keys();
-        let mut list = account(&keys);
-        add_host_b(&mut list, &keys);
-        let r_a = revoke_host(&mut list, &keys, "host-a");
-        let r_b = revoke_host(&mut list, &keys, "host-b");
-        for (host_id, r) in [("host-a", r_a), ("host-b", r_b)] {
-            let body = host_body(&list, host_id, manager("phone"), r);
-            assert_eq!(
-                check(&list, &keys, "phone", &body),
-                valid(&list, by_manager("phone")),
-                "{host_id}"
-            );
-        }
-        // A readmit since changes nothing: the interrupt is for the tasks
-        // admitted before that revoke (II.3.1).
-        let readmit = host_sender_readmit("host-a", T0).unwrap();
-        append(&mut list, &keys, "mac", readmit);
-        let body = host_body(&list, "host-a", manager("mac"), r_a);
-        assert_eq!(
-            check(&list, &keys, "mac", &body),
-            valid(&list, by_manager("mac"))
-        );
-    }
-
-    /// A `revoke_seq` beyond the head waits, and verifies once
-    /// the list holds that host's revoke there.
-    #[test]
-    fn host_interrupt_revoke_beyond_head_pending() {
-        let keys = keys();
-        let mut list = account(&keys);
-        let next = list.head().seq + 1;
-        let body = host_body(&list, "host-a", manager("mac"), next);
-        assert_eq!(
-            check(&list, &keys, "mac", &body),
-            pending(PendingReason::RevokeNotInList)
-        );
-        // Far beyond too.
-        let far = host_body(&list, "host-a", manager("mac"), next + 100);
-        assert_eq!(
-            check(&list, &keys, "mac", &far),
-            pending(PendingReason::RevokeNotInList)
-        );
-        assert_eq!(revoke_host(&mut list, &keys, "host-a"), next);
-        assert_eq!(
-            check(&list, &keys, "mac", &body),
-            valid(&list, by_manager("mac"))
-        );
-    }
-
-    /// Another host's revoke is no revoke of this host.
-    #[test]
-    fn host_interrupt_other_hosts_revoke_refused() {
-        let keys = keys();
-        let mut list = account(&keys);
-        add_host_b(&mut list, &keys);
-        let r_b = revoke_host(&mut list, &keys, "host-b");
-        // host-a is still authorized; host-c was never added.
-        for host_id in ["host-a", "host-c"] {
-            let body = host_body(&list, host_id, manager("mac"), r_b);
-            assert_eq!(
-                check(&list, &keys, "mac", &body),
-                refused(RefusalReason::NotARevoke),
-                "{host_id}"
-            );
-        }
-        // Once host-a is revoked as well, r_b still names host-b's.
-        revoke_host(&mut list, &keys, "host-a");
-        let body = host_body(&list, "host-a", manager("mac"), r_b);
-        assert_eq!(
-            check(&list, &keys, "mac", &body),
-            refused(RefusalReason::NotARevoke)
-        );
-    }
-
-    /// An entry that isn't a `host_sender_revoke` at all: the
-    /// genesis, the host's own `add_host`, a service `add`, and a readmit
-    /// of the host.
-    #[test]
-    fn host_interrupt_not_a_revoke_refused() {
-        let keys = keys();
-        let mut list = account(&keys);
-        revoke_host(&mut list, &keys, "host-a");
-        let readmit = host_sender_readmit("host-a", T0).unwrap();
-        let readmit_seq = append(&mut list, &keys, "mac", readmit);
-        for seq in [1, HOST_A_SEQ, SVC_1_SEQ, readmit_seq] {
-            let body = host_body(&list, "host-a", manager("mac"), seq);
-            assert_eq!(
-                check(&list, &keys, "mac", &body),
-                refused(RefusalReason::NotARevoke),
-                "seq {seq}"
             );
         }
     }
@@ -1409,15 +1063,12 @@ mod verify_control_tests {
         let codes = [
             PendingReason::PrincipalUnknown.code(),
             PendingReason::SignerUnknown.code(),
-            PendingReason::RevokeNotInList.code(),
             RefusalReason::WrongAccount.code(),
             RefusalReason::BadSignature.code(),
             RefusalReason::KeyMismatch.code(),
             RefusalReason::SignerNotAllowed.code(),
             RefusalReason::RemovedManager.code(),
-            RefusalReason::HostKeySigned.code(),
             RefusalReason::NotAService.code(),
-            RefusalReason::NotARevoke.code(),
         ];
         let distinct: std::collections::BTreeSet<_> = codes.iter().collect();
         assert_eq!(distinct.len(), codes.len());

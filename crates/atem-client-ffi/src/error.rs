@@ -20,7 +20,11 @@ pub enum AtemError {
     /// `check_resigned_copy`'s refusals too: `malformed`, `not_a_stop`,
     /// `original_invalid`, `copy_invalid`, `same_record_id`,
     /// `intent_mismatch`, `feed_mismatch` (`detail`: what the refusal
-    /// names); `resigned_copy_codes()` lists them.
+    /// names); `resigned_copy_codes()` lists them. And
+    /// `verify_removed_host_route`'s, the route proof's ten in its order:
+    /// `malformed`, `frozen`, `wrong_account`, `unknown_host`,
+    /// `bad_signature`, `stale_log`, `fork`, `nonce_mismatch`,
+    /// `room_mismatch`, `atem_id_mismatch`.
     Invalid { code: String, detail: String },
     /// A membership entry or chain the verifier refuses
     /// (`membership_invalid` details: `bad_signature`, `gap`,
@@ -39,7 +43,9 @@ pub enum AtemError {
     /// error's `code`/`detail`, its JSON, and what to do next. A host paired
     /// during the account's recovery refuses `busy` naming the recovery:
     /// `next` is `NextStep::HostWaitsForRecovery{entry_hash, effective_at}`
-    /// (#234 item 2), when it becomes usable on its clock
+    /// (#234 item 2), when it becomes usable on its clock; a host whose
+    /// list is held at an unknown action refuses `busy` with
+    /// `unknown_action`: `next` is `NextStep::HostNeedsUpdate{seq, action}`
     /// (`refused_next_step` reads an `error_json` the same way).
     Refused {
         code: String,
@@ -99,10 +105,10 @@ pub enum AtemError {
     /// (`malformed`, `signer_unknown`, `signer_not_manager`,
     /// `signer_not_p256`, `bad_signature`, `mismatch`), a read's
     /// `no_grant` and `not_listed`, and a manager's `signer_mismatch`,
-    /// `counter_refused` and `signing_failed`; `detail` the reason, in the
-    /// vectors' words. `cred_refusal_exit(code)` is `atem cred get`'s exit
-    /// code for it. A new variant: an app that switches over `AtemError`
-    /// exhaustively needs a source change.
+    /// `counter_refused`, `too_large` and `signing_failed`; `detail` the
+    /// reason, in the vectors' words. `cred_refusal_exit(code)` is `atem
+    /// cred get`'s exit code for it. A new variant: an app that switches
+    /// over `AtemError` exhaustively needs a source change.
     Credential { code: String, detail: String },
     /// Unlock custody (#234) refused (`atem_client::custody`;
     /// e2e-encryption.md "Unlock custody (#234)"): `code` the core's stable
@@ -119,7 +125,8 @@ pub enum AtemError {
     /// send as it is (its `held` for `storage_kid_not_current`); the host's
     /// check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`,
     /// `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`);
-    /// and a grant's signing (`cancelled`: the owner declined, answer
+    /// a machine proof's (`host_not_current`, `no_machine`, `other_kind`,
+    /// `bad_signature`, `other_fingerprint`); and a grant's signing (`cancelled`: the owner declined, answer
     /// nothing; `signing_failed`: the provider failed otherwise;
     /// `confirmations`: not the owner's confirmations the verdict asks;
     /// `bad_signature`). A new variant: an app that switches over
@@ -140,10 +147,12 @@ pub enum AtemError {
     /// exhaustively needs a source change.
     Keys { code: String, detail: String },
     /// A field sealed under the account key doesn't seal or open
-    /// (`field_seal`): `code` the core's (`malformed`, `unavailable_kid`,
-    /// `invalid`, `too_short`, `auth_failed`; a seal's `bad_kid`,
-    /// `seal_failed`; `project_repos_open`'s `too_long`), or `bad_key` for a key that isn't 32 bytes. A new
-    /// variant: an exhaustive switch needs a source change.
+    /// (`field_seal`, `rows`): `code` the core's (`malformed`,
+    /// `unavailable_kid`, `invalid`, `too_short`, `auth_failed`; a seal's
+    /// `bad_kid`, `seal_failed`; `project_repos_open`'s `too_long`; a
+    /// malformed row's `bad_row`), `bad_key` for a key that isn't 32 bytes,
+    /// or a reseal's `key_conflict` (one kid with two keys). A new variant:
+    /// an exhaustive switch needs a source change.
     Field { code: String, detail: String },
     /// A project's repos document refused (`project_repos`): `code` the
     /// step's (`digest_mismatch`, `malformed`, `unsupported_version`,
@@ -328,8 +337,8 @@ impl From<atem_client::push::Refusal> for AtemError {
 impl From<atem_client::control::ControlError> for AtemError {
     /// A record its parse refuses (delegated host-work I.5.3):
     /// `Invalid{code}` with the signed-object layer's code, or
-    /// `wrong_type`, `unknown_field`, `malformed`, `field_not_allowed`,
-    /// `not_for_host_principal`; `detail` names the field.
+    /// `wrong_type`, `unknown_field`, `malformed`, `field_not_allowed`;
+    /// `detail` names the field.
     fn from(e: atem_client::control::ControlError) -> Self {
         AtemError::Invalid {
             code: e.code().into(),

@@ -44,11 +44,9 @@
 //!   the records and what the expiry and the lists last read of each
 //!   workspace's work (no Git for it), at most every [`STATUS_EVERY`].
 use super::workspace_bridge::{
-    InScope, PROJECT_UNREAD, READING_PROJECT, RECORDS_UNAVAILABLE, ROOTS_UNAVAILABLE,
-    SCOPE_PENDING, busy, forbidden,
+    PROJECT_UNREAD, READING_PROJECT, RECORDS_UNAVAILABLE, busy, forbidden,
 };
 use super::*;
-use crate::runtime::broker::SessionState;
 use crate::runtime::protocol::WorkspacesStatus;
 use crate::runtime::workspaces::git::Git;
 use crate::runtime::workspaces::lifecycle::{
@@ -142,7 +140,7 @@ impl HostBridge {
         let row = row
             .filter(|row| row.state != WorkspaceState::Deleted)
             .ok_or(forbidden(NO_SUCH_WORKSPACE))?;
-        let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
+        let roots = self.work_roots();
         // 1. A scoped caller's projects, by its directory's project now
         // (read again by the job).
         let project = match projects_scoped(a) {
@@ -224,16 +222,14 @@ impl HostBridge {
         };
         let facts = self.dir_facts(&at).ok_or(busy(READING_PROJECT))?;
         let project = facts.project.ok_or(busy(PROJECT_UNREAD))?;
-        match self.project_scope(a, &project, false) {
-            InScope::Yes => Ok(project),
-            InScope::Pending => Err(busy(SCOPE_PENDING)),
-            InScope::No => Err(forbidden(NO_SUCH_WORKSPACE)),
+        match self.project_scope(a, &project) {
+            true => Ok(project),
+            false => Err(forbidden(NO_SUCH_WORKSPACE)),
         }
     }
 
     /// The sessions a removal must not run under (`lifecycle::holds_session`):
-    /// each running, or whose worker can't be trusted (its agent may still
-    /// run), or interrupted while its worker or agent isn't confirmed gone
+    /// each whose agent may still run
     /// (`BrokerSession::may_still_run`), each remote launch handed on and
     /// not yet a session, and each launch waiting for the workspace it
     /// creates (its directory once ready, else where it goes). The local
@@ -244,11 +240,7 @@ impl HostBridge {
     ) -> Vec<LiveSession> {
         let mut live: Vec<LiveSession> = sessions
             .values()
-            .filter(|s| match s.state {
-                SessionState::Exited => false,
-                SessionState::Interrupted => s.may_still_run(),
-                SessionState::Running | SessionState::RecoveryRequired => true,
-            })
+            .filter(|s| s.may_still_run())
             .map(|s| LiveSession {
                 workspace_id: s.workspace_id.clone(),
                 cwd: s.cwd.clone(),
@@ -292,8 +284,8 @@ impl HostBridge {
         if self.work.lifecycle.expiry_due()
             && self.hosting_enabled()
             && self.work.preparing.settled()
-            && let Ok(roots) = self.work_roots()
         {
+            let roots = self.work_roots();
             self.start_expiry(roots, sessions);
         }
         if self.work.status_due || self.work.status_at.elapsed() >= STATUS_EVERY {
@@ -350,8 +342,9 @@ impl HostBridge {
     /// (a Git one whose work the expiry or a list last read as uncommitted,
     /// unpushed or unknown, or whose record the expiry kept with a reason);
     /// and those idle past `idle_days` and last read as safe, with no
-    /// session recorded in them, so due at the next expiry. None with
-    /// hosting off or no created workspace. No Git runs for it.
+    /// session recorded in them, so due at the next expiry. None without
+    /// a pinned device list or with no created workspace. No Git runs for
+    /// it.
     fn refresh_workspaces_status(&mut self, sessions: &BTreeMap<SessionId, BrokerSession>) {
         self.work.status_at = Instant::now();
         self.work.status_due = false;

@@ -1099,10 +1099,11 @@ async fn a_stalled_response_body_is_cut() {
 
 #[tokio::test]
 async fn an_unreachable_upstream_is_a_502() {
-    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let base = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
-    let keys = FakeKeys::new(base, api_key());
+    // Port 1: nothing listens there, and no test can bind it (a listener
+    // bound and dropped frees its port for another test's upstream; a
+    // socket bound and never listening refuses on Linux, but macOS drops
+    // the connection attempt, so the request hangs).
+    let keys = FakeKeys::new("http://127.0.0.1:1".to_string(), api_key());
     let proxy = proxy_for(&keys, limits()).await;
     assert_error(post(&proxy, "/v1/messages").await, 502, "api_error").await;
 }
@@ -1677,4 +1678,109 @@ fn openai_s_v1_goes_once() {
     )
     .unwrap();
     assert_eq!(url.as_str(), "https://openrouter.ai/api/v1/responses");
+}
+
+// ------------------------------------------------- a connection's service
+
+/// A connection's key, its `base_url` with a path.
+async fn connection_proxy(up: &Upstream) -> KeyProxy {
+    let keys = FakeKeys::new(format!("{}/api/v1", up.base()), openai_key());
+    let limits = ProxyLimits {
+        allow_http_loopback: true,
+        ..ProxyLimits::for_api(Api::Connection)
+    };
+    proxy_for(&keys, limits).await
+}
+
+/// `atem cred run`'s local address: any path under the connection's
+/// `base_url` and its methods, with the key as the bearer token in place of
+/// the temporary one, and a redirect passed back.
+#[tokio::test]
+async fn a_connection_s_calls_go_under_its_base_url_with_its_key() {
+    let up = Upstream::start(|req| async move {
+        let answer = Response::builder();
+        if req.uri().path().ends_with("/moved") {
+            let to = answer
+                .status(302)
+                .header("location", "https://other.example/");
+            return to.body(Body::empty()).unwrap();
+        }
+        answer.body(req.into_body()).unwrap()
+    })
+    .await;
+    let proxy = connection_proxy(&up).await;
+    let ask = |method: Method, target: &str| {
+        let ask = client().request(method, url(&proxy, target));
+        ask.bearer_auth(proxy.token()).body("sent").send()
+    };
+    for (method, target) in [
+        (Method::POST, "/chat/completions"),
+        (Method::GET, "/models/a%2Fb?limit=2&x=.."),
+        (Method::DELETE, "/files/a..b/..."),
+        (Method::PATCH, "/"),
+    ] {
+        let resp = ask(method.clone(), target).await.unwrap();
+        assert_eq!(resp.status(), 200, "{method} {target}");
+        assert_eq!(resp.text().await.unwrap(), "sent");
+        let seen = up.seen().pop().unwrap();
+        assert_eq!(
+            (seen.method, seen.target),
+            (method, format!("/api/v1{target}"))
+        );
+        let sent: Vec<_> = seen.headers.get_all("authorization").iter().collect();
+        assert_eq!(sent, [&format!("Bearer {OPENAI_KEY}")]);
+        assert!(!format!("{:?}", seen.headers).contains(proxy.token()));
+    }
+    let resp = ask(Method::GET, "/moved").await.unwrap();
+    assert_eq!(resp.status(), 302);
+    assert_eq!(resp.headers()["location"], "https://other.example/");
+    assert_eq!(up.seen().len(), 5);
+}
+
+/// Nothing goes outside the `base_url`, or by a method that would repeat
+/// the key: a path with a `..` between slashes of either kind, any of them
+/// encoded (once: a second time isn't looked for), is 404, `TRACE` 405, a
+/// WebSocket 426; and the temporary token is asked for.
+#[tokio::test]
+async fn a_connection_s_key_goes_nowhere_else() {
+    let up = Upstream::ok().await;
+    let proxy = connection_proxy(&up).await;
+    let port = proxy.port();
+    let head = |line: &str, token: &str| {
+        format!(
+            "{line} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )
+    };
+    for line in [
+        "GET /../admin",
+        "GET /../../",
+        "GET /x/../../v1x",
+        "GET /x/../models",
+        "GET /%2e%2e/admin",
+        "GET /.%2E/admin",
+        "GET /..%2f..%2fadmin",
+        "GET /%2e%2e%2F%2e%2e%2Fadmin",
+        "GET /..%5cadmin",
+        "GET /x%2F..",
+        "GET /..\\admin",
+        "GET http://127.0.0.1:1/models",
+        "OPTIONS *",
+        "CONNECT 127.0.0.1:1",
+    ] {
+        let status = raw_status(port, &head(line, proxy.token())).await;
+        assert_eq!(status, 404, "{line}");
+    }
+    assert_eq!(
+        raw_status(port, &head("TRACE /models", proxy.token())).await,
+        405
+    );
+    assert_eq!(raw_status(port, &head("GET /models", "another")).await, 401);
+    assert!(up.seen().is_empty());
+    let socket = client()
+        .get(url(&proxy, "/realtime"))
+        .bearer_auth(proxy.token())
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket");
+    let resp = socket.send().await.unwrap();
+    assert_openai_error(resp, 426, "websocket_not_supported").await;
 }

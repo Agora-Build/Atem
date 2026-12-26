@@ -5,17 +5,18 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
-use crate::memory::adapters::{apply_memory, apply_skills, Agent, Ctx, ReportLine};
-use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, ModeRefusal, OpResult, SealState, StoredVersion, MAX_SKILL_VERSION, PULL_LIMIT, TEMPORARY_REFUSALS};
-use crate::memory::crypto::{total, Planner};
-use crate::memory::project_directory::Directory;
+use crate::memory::adapters::{apply_memory, apply_skills, Agent, Ctx, Mark, ReportLine};
+use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, ModeRefusal, OpResult, SealState, MAX_SKILL_VERSION, PULL_LIMIT, TEMPORARY_REFUSALS};
+use crate::memory::crypto::{total, Planner, WireRow};
+use crate::memory::repo_directory::Directory;
 use crate::memory::block::contains_reserved;
-use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Harvested};
-use crate::memory::model::{content_hash, new_memory_id, now_secs, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill};
+use crate::memory::may_hold;
+use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Harvested, NoteScopes};
+use crate::memory::model::{content_hash, new_memory_id, now_secs, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill, WireMemory};
 use crate::memory::secrets::{find_secrets, skill_file_problems};
+use crate::memory::skill_wire::WireSkill;
+use crate::session_protocol::membership::CommittedHost;
 use crate::memory::store::{memory_cursor_key, skill_cursor_key, HarvestEntry, HarvestStatus, PendingOp, RefusedRun, Store, LAST_SYNC_AT, SYNC_RUNS};
-#[cfg(test)]
-use crate::memory::store::{MEMORY_CURSOR, SKILL_CURSOR};
 
 const MEMORY_PUSH_CHUNK: usize = 50;
 const SKILL_PUSH_CHUNK: usize = 8;
@@ -51,6 +52,8 @@ pub struct HarvestSummary {
     /// or deleted.
     pub invalidated: usize,
     pub held_back: Vec<String>,
+    /// Why notes weren't taken in (`Harvested::scope`), each reason once.
+    pub not_saved: Vec<String>,
 }
 
 /// Whether harvest may retire memory `id`, which is linked from `origin`:
@@ -83,7 +86,7 @@ pub fn invalidate_and_queue(store: &Store, id: &str, invalid_at: i64, successor:
     Ok(true)
 }
 
-/// Replace `old` with `content`: same scope/project/machine/confidence. An
+/// Replace `old` with `content`: same scope and confidence. An
 /// existing valid fact with the same text becomes the successor; otherwise
 /// a new memory is added. The add is queued before the invalidate (same
 /// batch unless a chunk boundary splits them). `old` stops being true when
@@ -98,11 +101,11 @@ pub fn replace_memory(store: &Store, old: &Memory, content: &str, valid_at: Opti
         bail!("That is the same fact as {}; nothing to replace.", old.id);
     }
     store.in_transaction(|| {
-        let successor = match store.find_live_by_hash(old.scope, &old.project, &old.machine, &hash)? {
+        let successor = match store.find_live_by_hash(&old.scope, &hash)? {
             Some(existing) => existing.id,
             None => {
                 let m = Memory {
-                    id: new_memory_id(), scope: old.scope, project: old.project.clone(), machine: old.machine.clone(),
+                    id: new_memory_id(), scope: old.scope.clone(),
                     content: content.to_string(), content_hash: hash.clone(), confidence: old.confidence.clone(),
                     source_agent: source_agent.to_string(), source_machine: source_machine.to_string(),
                     created_at: now_secs(), valid_at, ..Default::default()
@@ -122,7 +125,7 @@ pub fn replace_memory(store: &Store, old: &Memory, content: &str, valid_at: Opti
 /// An edited file replaces its memory (the new fact is added, the old one
 /// invalidated with `superseded_by`). A deleted file invalidates it. The
 /// history is kept either way.
-pub fn harvest_into_store(store: &Store, items: &[Harvested], prefix: &str, project_key: &str, atem_id: &str) -> Result<HarvestSummary> {
+pub fn harvest_into_store(store: &Store, items: &[Harvested], prefix: &str, atem_id: &str) -> Result<HarvestSummary> {
     let mut sum = HarvestSummary::default();
     let seen: HashSet<&str> = items.iter().map(|h| h.origin.as_str()).collect();
     for h in items {
@@ -130,6 +133,15 @@ pub fn harvest_into_store(store: &Store, items: &[Harvested], prefix: &str, proj
         if prev.as_ref().is_some_and(|p| p.content_hash == h.hash) {
             continue; // unchanged (synced, held back, or excluded)
         }
+        let scope = match &h.scope {
+            Ok(scope) => scope,
+            Err(why) => {
+                if !sum.not_saved.contains(why) {
+                    sum.not_saved.push(why.clone());
+                }
+                continue;
+            }
+        };
         // The file changed: the memory it used to yield (if harvest owns it) is outdated.
         let outdated = match &prev {
             Some(p) if p.status == HarvestStatus::Synced && !p.memory_id.is_empty()
@@ -152,12 +164,16 @@ pub fn harvest_into_store(store: &Store, items: &[Harvested], prefix: &str, proj
             sum.held_back.push(format!("{} — {}", h.origin, why));
             continue;
         }
-        let project = if h.scope == Scope::Project { project_key.to_string() } else { String::new() };
-        let id = match store.find_live_by_hash(h.scope, &project, "", &h.hash)? {
+        // A text every session gets already isn't saved a second time.
+        let held = match store.find_live_by_hash(scope, &h.hash)? {
+            None => store.find_live_by_hash(&Scope::Global, &h.hash)?,
+            held => held,
+        };
+        let id = match held {
             Some(existing) => existing.id,
             None => {
                 let m = Memory {
-                    id: new_memory_id(), scope: h.scope, project, machine: String::new(),
+                    id: new_memory_id(), scope: scope.clone(),
                     content: h.content.clone(), content_hash: h.hash.clone(), confidence: "medium".into(),
                     source_agent: "claude".into(), source_machine: atem_id.to_string(),
                     created_at: now_secs(), seq: 0, ..Default::default()
@@ -222,7 +238,7 @@ pub fn too_large_note(op: &PendingOp) -> String {
 /// `apply_batch`'s notes.
 #[cfg(test)]
 pub fn apply_push_results(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult]) -> Result<Vec<String>> {
-    Ok(apply_batch(store, sent, results, None)?.notes)
+    Ok(apply_batch(store, &tests::test_ctx().1, sent, results, None)?.notes)
 }
 
 /// What applying a batch's results did (`apply_batch`).
@@ -264,13 +280,12 @@ struct Applied {
 /// the whole batch queued as it was, and the next sync sends it again, as
 /// after a sync that stopped between the POST and its results. Memory ops
 /// are idempotent on the relay (add by id, delete, invalidate); a re-sent
-/// skill push meets its own applied version, which `check_conflicts` finds
-/// (a Station that renumbers, as before Astation PR #76, appends it again). It opens
-/// that transaction itself, so it must not be called inside
+/// skill push meets its own applied version, which `check_conflicts` finds.
+/// It opens that transaction itself, so it must not be called inside
 /// `Store::in_transaction` (not nestable).
 ///
 /// Returns the notes, and what stays queued for a refusal for now.
-fn apply_batch(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], sealed_under: Option<&SealState>) -> Result<Applied> {
+fn apply_batch(store: &Store, ctx: &Ctx, sent: &[(i64, PendingOp)], results: &[OpResult], sealed_under: Option<&SealState>) -> Result<Applied> {
     if results.len() != sent.len() {
         return Ok(Applied {
             notes: vec![format!(
@@ -280,7 +295,7 @@ fn apply_batch(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], s
             ..Default::default()
         });
     }
-    store.in_transaction(|| apply_paired_results(store, sent, results, sealed_under))
+    store.in_transaction(|| apply_paired_results(store, ctx, sent, results, sealed_under))
 }
 
 /// How many syncs in a row, over at least `REFUSED_FOR_NOW_SECS`, may
@@ -290,7 +305,7 @@ fn apply_batch(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], s
 pub const REFUSED_FOR_NOW_SYNCS: i64 = 5;
 pub const REFUSED_FOR_NOW_SECS: i64 = 24 * 3600;
 
-fn apply_paired_results(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], sealed_under: Option<&SealState>) -> Result<Applied> {
+fn apply_paired_results(store: &Store, ctx: &Ctx, sent: &[(i64, PendingOp)], results: &[OpResult], sealed_under: Option<&SealState>) -> Result<Applied> {
     let mut notes = Vec::new();
     let conflicts = settle_conflicts(sent, results);
     // Each refusal for now goes on its op's run, or starts a new one when
@@ -361,15 +376,12 @@ fn apply_paired_results(store: &Store, sent: &[(i64, PendingOp)], results: &[OpR
                     }
                 }
                 PendingOp::PushSkill { skill, .. } => {
-                    if let (Some(v), Some(cur)) = (r.version, store.get_skill(skill.scope, &skill.project, &skill.name)?)
+                    if let (Some(v), Some(cur)) = (r.version, store.get_skill(&skill.scope, &skill.name)?)
                         && cur.version == skill.version && v != skill.version {
                         let mut s = cur.clone();
                         s.version = v;
                         s.seq = r.seq.unwrap_or(s.seq);
                         store.put_skill(&s)?;
-                    }
-                    if r.superseded_concurrent {
-                        notes.push(concurrent_note(skill, r.version.unwrap_or(skill.version)));
                     }
                 }
                 _ => {}
@@ -417,7 +429,7 @@ fn apply_paired_results(store: &Store, sent: &[(i64, PendingOp)], results: &[OpR
         store.ack(*n)?;
     }
     notes.extend(refused_for_now_notes(sent, results, &deferred));
-    notes.extend(settle_skills(store, sent, results, &conflicts)?);
+    notes.extend(settle_skills(store, ctx, sent, results, &conflicts)?);
     Ok(Applied {
         notes,
         retried: deferred.iter().filter(|(_, d)| **d == Deferred::Retry).map(|(&i, _)| sent[i].1.clone()).collect(),
@@ -440,24 +452,28 @@ fn excerpt(content: &str) -> String {
     }
 }
 
+/// ` <lead> <the command that lists the skill's versions>.`; nothing when no
+/// option names its scope (`Ctx::flag`).
+fn see_history(lead: &str, ctx: &Ctx, scope: &Scope, name: &str) -> String {
+    ctx.flag(scope).map(|flag| format!(" {lead} `atem skill history {name} {flag}`.")).unwrap_or_default()
+}
+
 /// The note for a concurrent edit where this machine's edit already
 /// landed as `version` (the latest now).
-fn concurrent_note(skill: &Skill, version: i64) -> String {
-    let scope_flag = if skill.scope == Scope::Project { " --scope project" } else { "" };
+fn concurrent_note(ctx: &Ctx, skill: &Skill, version: i64) -> String {
     format!(
-        "skill {}: another machine pushed an edit at the same time; both versions are kept and v{} is now the latest. See them with `atem skill history {}{}`.",
-        skill.name, version, skill.name, scope_flag
+        "skill {}: another machine pushed an edit at the same time; both versions are kept and v{} is now the latest.{}",
+        skill.name, version, see_history("See them with", ctx, &skill.scope, &skill.name)
     )
 }
 
 /// The note for a concurrent edit settled by coalescing: what is true now
 /// is that the other machine's `current` is the latest, and this machine's
 /// edit goes on top as `next` at the next sync.
-fn concurrent_pending_note(skill: &Skill, current: i64, next: i64) -> String {
-    let scope_flag = if skill.scope == Scope::Project { " --scope project" } else { "" };
+fn concurrent_pending_note(ctx: &Ctx, skill: &Skill, current: i64, next: i64) -> String {
     format!(
-        "skill {}: another machine pushed an edit at the same time; its v{current} is the latest for now, and this machine's edit will be pushed on top as v{next} at the next sync. Both versions are kept: see them with `atem skill history {}{}`.",
-        skill.name, skill.name, scope_flag
+        "skill {}: another machine pushed an edit at the same time; its v{current} is the latest for now, and this machine's edit will be pushed on top as v{next} at the next sync. Both versions are kept.{}",
+        skill.name, see_history("See them with", ctx, &skill.scope, &skill.name)
     )
 }
 
@@ -480,22 +496,23 @@ enum Settled {
     Unchecked,
 }
 
-type SkillKey = (Scope, String, String);
+/// A skill: its scope and name.
+type SkillKey = (Scope, String);
 
-fn skill_key(skill: &Skill) -> (Scope, &str, &str) {
-    (skill.scope, skill.project.as_str(), skill.name.as_str())
+fn skill_key(skill: &Skill) -> (&Scope, &str) {
+    (&skill.scope, skill.name.as_str())
 }
 
 fn owned_key(skill: &Skill) -> SkillKey {
-    (skill.scope, skill.project.clone(), skill.name.clone())
+    (skill.scope.clone(), skill.name.clone())
 }
 
 /// The skill an op writes (its push, delete or purge), if any.
 fn op_skill_key(op: &PendingOp) -> Option<SkillKey> {
     match op {
         PendingOp::PushSkill { skill, .. } => Some(owned_key(skill)),
-        PendingOp::DeleteSkill { scope, project, name } | PendingOp::PurgeSkill { scope, project, name, .. } => {
-            Some((*scope, project.clone(), name.clone()))
+        PendingOp::DeleteSkill { scope, name } | PendingOp::PurgeSkill { scope, name, .. } => {
+            Some((scope.clone(), name.clone()))
         }
         _ => None,
     }
@@ -554,11 +571,11 @@ fn settle_conflicts(sent: &[(i64, PendingOp)], results: &[OpResult]) -> BTreeMap
 fn moots_push(later: &PendingOp, skill: &Skill) -> Option<Settled> {
     match later {
         PendingOp::PushSkill { skill: later, .. } if skill_key(later) == skill_key(skill) => Some(Settled::Superseded),
-        PendingOp::DeleteSkill { scope, project, name } if (*scope, project.as_str(), name.as_str()) == skill_key(skill) => {
+        PendingOp::DeleteSkill { scope, name } if (scope, name.as_str()) == skill_key(skill) => {
             Some(Settled::Withdrawn)
         }
-        PendingOp::PurgeSkill { scope, project, name, versions }
-            if (*scope, project.as_str(), name.as_str()) == skill_key(skill)
+        PendingOp::PurgeSkill { scope, name, versions }
+            if (scope, name.as_str()) == skill_key(skill)
                 && versions.as_ref().is_none_or(|versions| versions.contains(&skill.version)) => Some(Settled::Withdrawn),
         _ => None,
     }
@@ -647,50 +664,39 @@ fn refused_for_now_notes(sent: &[(i64, PendingOp)], results: &[OpResult], deferr
 }
 
 /// Judges the batch's refusals in `TEMPORARY_REFUSALS` (`ModeRefusal`)
-/// against each op as it went out (`wire`; the chunk sealed under `state`).
-fn judge_mode_refusals(wire: &[Value], state: &SealState, posted: std::result::Result<Vec<OpResult>, ApiError>) -> std::result::Result<Vec<OpResult>, ApiError> {
+/// against each op as it went out (`wire`).
+fn judge_mode_refusals(wire: &[Value], posted: std::result::Result<Vec<OpResult>, ApiError>) -> std::result::Result<Vec<OpResult>, ApiError> {
     let mut results = posted?;
     if results.len() != wire.len() {
         return Ok(results);
     }
     for (sent, result) in wire.iter().zip(results.iter_mut()) {
         if !result.ok && result.error.as_deref().is_some_and(|error| TEMPORARY_REFUSALS.contains(&error)) {
-            result.mode_refusal = mode_refusal(sent, state);
+            result.mode_refusal = mode_refusal(sent);
         }
     }
     Ok(results)
 }
 
 /// What a mode refusal of `sent` (an op's wire form) means. The Station
-/// accepts a field only as its mode allows: while it encrypts, an envelope
-/// or keyed hash under its current key (Astation `knowledge_routes.rs`
-/// `allowed_field` at 9eb5320). A sealed op (a keyed `content_hash`) is
-/// refused for good when its project is a hash under another key than the
-/// rest of it (a project this machine can't name, kept as an earlier key's
-/// hash), which never passes under the current key; else the Station's key
-/// or mode isn't the one it was sealed under (for now). A verified host
-/// sends nothing plain, and an unverified device sends nothing.
-fn mode_refusal(sent: &Value, state: &SealState) -> ModeRefusal {
+/// accepts only fields sealed under its current key. An op is refused for
+/// good when its repo is a hash under another key than the rest of it (a repo
+/// this machine can't name, kept as an earlier key's hash), which never passes
+/// under the current key; else the Station's key or mode isn't the one it was
+/// sealed under (for now).
+fn mode_refusal(sent: &Value) -> ModeRefusal {
     let row = match sent["op"].as_str() {
         Some("add") => &sent["memory"],
         Some("push") => &sent["skill"],
         _ => return ModeRefusal::Changing,
     };
-    let field = |name: &str| row[name].as_str().unwrap_or_default();
-    let (project, content_hash) = (field("project"), field("content_hash"));
-    let kid = atem_client::project::kid_of_project_hash;
-    if content_hash.starts_with("h1.") || state.encrypts() {
-        if kid(project).is_some() && kid(content_hash).is_some() && kid(project) != kid(content_hash) {
-            return ModeRefusal::Own(
-                "its project is kept as an earlier key's hash, a project this machine can't name, which the account's current key doesn't accept".into(),
-            );
-        }
-        return ModeRefusal::Changing;
+    let kid = |name: &str| atem_client::repo::kid_of_repo_key_hash(row[name].as_str().unwrap_or_default());
+    match (kid("repo"), kid("content_hash")) {
+        (Some(repo), Some(content)) if repo != content => ModeRefusal::Own(
+            "its repo is kept as an earlier key's hash, a repo this machine can't name, which the account's current key doesn't accept".into(),
+        ),
+        _ => ModeRefusal::Changing,
     }
-    // K rotation v2: a verified host always encrypts (no `off` state), and
-    // an unverified device sends nothing: only the tests' plain baseline
-    // gets here.
-    ModeRefusal::Changing
 }
 
 /// The skills a batch's results coalesced past a concurrent edit: no later
@@ -713,7 +719,7 @@ fn rebased_skills(sent: &[(i64, PendingOp)], posted: &std::result::Result<Vec<Op
 /// `Rebased` and `Unchecked` settle the whole skill once; `Superseded` and
 /// `Withdrawn` are per push (already acked), so a later conflict of the
 /// skill in the batch (a re-add after a delete) is still settled.
-fn settle_skills(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], conflicts: &BTreeMap<usize, Settled>) -> Result<Vec<String>> {
+fn settle_skills(store: &Store, ctx: &Ctx, sent: &[(i64, PendingOp)], results: &[OpResult], conflicts: &BTreeMap<usize, Settled>) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     let mut done: Vec<SkillKey> = Vec::new();
     for (&i, &settled) in conflicts {
@@ -735,18 +741,18 @@ fn settle_skills(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult],
                     .filter_map(|(j, _)| results[*j].current_version)
                     .max()
                     .unwrap_or(0);
-                let latest = coalesce_pushes(store, skill.scope, &skill.project, &skill.name, current)?;
+                let latest = coalesce_pushes(store, &skill.scope, &skill.name, current)?;
                 let ahead = conflicts.iter()
                     .filter(|(j, s)| **s == Settled::Rebased && same(j))
                     .all(|(j, _)| results[*j].check == ConflictCheck::Ahead);
-                notes.push(if ahead { ahead_note(skill, current, latest) } else { concurrent_pending_note(skill, current, latest) });
+                notes.push(if ahead { ahead_note(skill, current, latest) } else { concurrent_pending_note(ctx, skill, current, latest) });
             }
             Settled::Superseded => {
                 let latest = (i + 1..sent.len()).filter(|j| same(j) && results[*j].ok)
                     .filter_map(|j| results[j].version)
                     .max();
                 if results[i].check == ConflictCheck::Concurrent {
-                    notes.push(concurrent_note(skill, latest.unwrap_or(skill.version)));
+                    notes.push(concurrent_note(ctx, skill, latest.unwrap_or(skill.version)));
                 }
             }
             // The delete or purge stands; nothing to add.
@@ -796,11 +802,11 @@ fn unsettled_note(skill: &Skill, (check, current): (ConflictCheck, Option<i64>))
 /// next sync, since `push_group` holds the skill back for the rest of this
 /// one. The local copy moves with it when it is that edit, as the
 /// concurrent-edit handling renumbers it. Returns the version it takes.
-fn coalesce_pushes(store: &Store, scope: Scope, project: &str, name: &str, current: i64) -> Result<i64> {
+fn coalesce_pushes(store: &Store, scope: &Scope, name: &str, current: i64) -> Result<i64> {
     let version = current.checked_add(1).ok_or_else(|| anyhow!("skill version {current} is out of range"))?;
     let pushes: Vec<(i64, Skill)> = store.pending()?.into_iter()
         .filter_map(|(n, op)| match op {
-            PendingOp::PushSkill { skill, .. } if skill_key(&skill) == (scope, project, name) => Some((n, skill)),
+            PendingOp::PushSkill { skill, .. } if skill_key(&skill) == (scope, name) => Some((n, skill)),
             _ => None,
         })
         .collect();
@@ -810,7 +816,7 @@ fn coalesce_pushes(store: &Store, scope: Scope, project: &str, name: &str, curre
     }
     let original = newest.version;
     store.replace_pending(*newest_n, &PendingOp::PushSkill { skill: Skill { version, ..newest.clone() }, base_version: current })?;
-    if let Some(mut local) = store.get_skill(scope, project, name)?
+    if let Some(mut local) = store.get_skill(scope, name)?
         && local.version == original {
         local.version = version;
         store.put_skill(&local)?;
@@ -824,6 +830,9 @@ pub fn cursor_advances(page_max: i64, since: i64, page_len: usize) -> bool {
     page_len < PULL_LIMIT as usize || page_max > since
 }
 
+/// A pull stopped at a page (`pull_pages`): the device list changed what this
+/// host may hold.
+const LIST_CHANGED_NOTE: &str = "the device list changed this host's projects during the sync; the next sync goes on with the rest";
 const STUCK_CURSOR_NOTE: &str = "relay returned a page that doesn't advance the cursor; stopping pull";
 
 /// Returns the highest seq seen (the next cursor).
@@ -847,7 +856,7 @@ pub fn apply_pulled_skills(store: &Store, items: &[Skill]) -> Result<i64> {
     let mut max = 0;
     for s in items {
         max = max.max(s.seq);
-        match store.get_skill(s.scope, &s.project, &s.name)? {
+        match store.get_skill(&s.scope, &s.name)? {
             Some(cur) if s.version < cur.version => {}
             _ => store.put_skill(s)?,
         }
@@ -868,30 +877,30 @@ pub fn apply_pulled_skills(store: &Store, items: &[Skill]) -> Result<i64> {
 ///
 /// Returns the highest seq (the next cursor), held rows included: the pull
 /// moves on; and the notes, given once the page committed.
-pub fn apply_pulled_skill_rows(store: &Store, items: &[PulledSkill]) -> Result<(i64, Vec<String>)> {
+pub fn apply_pulled_skill_rows(store: &Store, ctx: &Ctx, items: &[PulledSkill]) -> Result<(i64, Vec<String>)> {
     let mut max = 0;
     let mut notes = Vec::new();
     for item in items {
         max = max.max(item.seq());
         match item {
             PulledSkill::Row(skill) => {
-                store.clear_held_skills(skill.scope, &skill.project, &skill.name, skill.version)?;
+                store.clear_held_skills(&skill.scope, &skill.name, skill.version)?;
                 // Read in this page's transaction, so another atem process
                 // queuing an edit or acking a push meanwhile is seen.
-                if let Some(local) = store.get_skill(skill.scope, &skill.project, &skill.name)?
+                if let Some(local) = store.get_skill(&skill.scope, &skill.name)?
                     && skill.version >= local.version
-                    && store.has_queued_push(skill.scope, &skill.project, &skill.name)? {
+                    && store.has_queued_push(&skill.scope, &skill.name)? {
                     // Its own push, applied but not acknowledged yet, comes
                     // back with the same content: nothing to say.
                     if skill.content_hash != local.content_hash {
-                        notes.push(shadowed_note(skill));
+                        notes.push(shadowed_note(ctx, skill));
                     }
                     continue;
                 }
                 apply_pulled_skills(store, std::slice::from_ref(skill))?;
             }
             PulledSkill::Held(held) => {
-                let replaced = store.get_skill(held.scope, &held.project, &held.name)?
+                let replaced = store.get_skill(&held.scope, &held.name)?
                     .is_some_and(|read| read.seq > 0 && read.version > held.version);
                 if !replaced {
                     store.hold_skill(held)?;
@@ -904,31 +913,49 @@ pub fn apply_pulled_skill_rows(store: &Store, items: &[PulledSkill]) -> Result<(
 
 /// The note for a pulled version kept out of the local copy because an
 /// edit of that skill here still waits to sync.
-fn shadowed_note(skill: &Skill) -> String {
-    let scope_flag = if skill.scope == Scope::Project { " --scope project" } else { "" };
+fn shadowed_note(ctx: &Ctx, skill: &Skill) -> String {
     format!(
-        "skill {}: another machine pushed an edit (v{}) while this machine's edit waits to sync; this machine's edit stays here and goes out after it, and both versions are kept. See them with `atem skill history {}{}`.",
-        skill.name, skill.version, skill.name, scope_flag
+        "skill {}: another machine pushed an edit (v{}) while this machine's edit waits to sync; this machine's edit stays here and goes out after it, and both versions are kept.{}",
+        skill.name, skill.version, see_history("See them with", ctx, &skill.scope, &skill.name)
     )
 }
 
+/// Writes the agents' files where `ctx` is, the user's own and its
+/// checkout's, once it recorded both. From the rows to the last file it is
+/// one transaction: a comparison (`may_hold::compare`) comes before it, and
+/// its rows aren't written any more, or after it, and the files are due
+/// again. They stay due when one couldn't be written.
 pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
-    let mems = store.live_memories()?;
-    let skills = store.all_skills()?;
-    let mut report = Vec::new();
-    for agent in Agent::all() {
-        if agent.discover(ctx) {
-            report.extend(apply_memory(agent, ctx, &mems));
-            report.extend(apply_skills(agent, ctx, &skills));
-        }
+    let checkout = ctx.repo.as_ref().and_then(|repo| repo.root.to_str());
+    let roots: Vec<&str> = [""].into_iter().chain(checkout).collect();
+    for root in &roots {
+        store.record_checkout(root)?;
     }
-    Ok(report)
+    store.in_transaction(|| {
+        let mems = store.live_memories()?;
+        let skills = store.all_skills()?;
+        let due = store.due_checkouts()?.iter().any(|root| roots.contains(&root.as_str()));
+        let mut report = Vec::new();
+        for agent in Agent::all() {
+            if agent.discover(ctx) {
+                report.extend(apply_memory(agent, ctx, &mems));
+                report.extend(apply_skills(agent, ctx, &skills, due));
+            }
+        }
+        if !report.iter().any(|line| line.mark == Mark::Failed) {
+            for root in &roots {
+                store.checkout_written(root)?;
+            }
+        }
+        Ok(report)
+    })
 }
 
 #[derive(Debug, Clone)]
 pub struct SyncOptions {
-    pub harvest: bool,
-    /// The project-name directory (`project_directory`), once the pull is
+    /// Take in what Claude saved in this checkout, in these scopes.
+    pub harvest: Option<NoteScopes>,
+    /// The directory of repo names (`repo_directory`), once the pull is
     /// over: read when the pull met a hash this host can't name (its names
     /// name it) or this host records names not marked published, then given
     /// those names. Best effort; no request otherwise (`DirectorySync`).
@@ -959,12 +986,12 @@ impl SyncOutcome {
         }
     }
 
-    /// Record a failed request. `single` is the op when exactly one was sent
-    /// (a 413 then means that op alone is too large).
-    fn failed(&mut self, e: ApiError, single: Option<&PendingOp>) {
-        match (e, single) {
+    /// Record a failed request that carried `sent` (a 413 to one op alone
+    /// means that op is too large).
+    fn failed(&mut self, e: ApiError, sent: &[(i64, PendingOp)]) {
+        match (e, sent) {
             (ApiError::Offline(_), _) => self.offline = true,
-            (ApiError::Http(413, _), Some(op)) => {
+            (ApiError::Http(413, _), [(_, op)]) => {
                 self.relay_error = true;
                 self.note(too_large_note(op));
             }
@@ -981,10 +1008,10 @@ impl SyncOutcome {
 /// acked), stop the group; `Err`: the request failed, nothing acked.
 /// Ops refused for now (`Deferred::Retry`) are `held` for the rest of the
 /// sync, and the sync is incomplete.
-fn finish_chunk(store: &Store, chunk: &[(i64, PendingOp)], posted: std::result::Result<Vec<OpResult>, ApiError>, sealed_under: &SealState, held: &mut Held, out: &mut SyncOutcome) -> Result<std::result::Result<bool, ApiError>> {
+fn finish_chunk(store: &Store, ctx: &Ctx, chunk: &[(i64, PendingOp)], posted: std::result::Result<Vec<OpResult>, ApiError>, sealed_under: &SealState, held: &mut Held, out: &mut SyncOutcome) -> Result<std::result::Result<bool, ApiError>> {
     match posted {
         Ok(results) => {
-            let applied = apply_batch(store, chunk, &results, Some(sealed_under))?;
+            let applied = apply_batch(store, ctx, chunk, &results, Some(sealed_under))?;
             for note in applied.notes {
                 out.note(note);
             }
@@ -1049,29 +1076,8 @@ impl Held {
     }
 }
 
-/// The note for a memory batch carrying an invalidation that the relay
-/// rejected as a bad request: a relay from before outdating facts existed.
-pub fn invalidate_unsupported_note(queued: usize) -> String {
-    format!("This relay doesn't support outdating facts yet — update the relay (Astation). {} change(s) stay queued.", queued)
-}
-
-/// Record the request for `sent` failing with `e`; the group stops there.
-fn group_failed(store: &Store, e: ApiError, sent: &[(i64, PendingOp)], is_mem: bool, out: &mut SyncOutcome) -> Result<()> {
-    if is_mem
-        && matches!(e, ApiError::Http(400, _))
-        && sent.iter().any(|(_, op)| matches!(op, PendingOp::InvalidateMemory { .. })) {
-        let queued = store.pending()?.iter().filter(|(_, op)| op.is_memory()).count();
-        out.relay_error = true;
-        out.note(invalidate_unsupported_note(queued));
-        return Ok(());
-    }
-    let single = if sent.len() == 1 { Some(&sent[0].1) } else { None };
-    out.failed(e, single);
-    Ok(())
-}
-
 /// One push group's ops sealed ahead of their POST (F2), by queue `n`: each
-/// with the op as it was sealed (as read, with a project hash named since put
+/// with the op as it was sealed (as read, with a repo hash named since put
 /// under its name: `seal_ops`) and the state its group was sealed under.
 struct ReadAhead {
     sealed: BTreeMap<i64, (PendingOp, Value, Arc<SealState>)>,
@@ -1083,8 +1089,8 @@ struct ReadAhead {
 /// would be sealed now (`KnowledgeClient::seal_state`), is still exactly the
 /// op that was sealed, under the same state (mode, key, data account). An
 /// earlier chunk's results or another writer may have changed the op, and a
-/// project pulled as a hash may have been named since (resolution, or this
-/// Atem hashing that project): either counts as a change, so the op is
+/// repo pulled as a hash may have been named since (resolution, or this
+/// Atem hashing that repo): either counts as a change, so the op is
 /// sealed again, never sent under the hash it was sealed with.
 fn reusable(sealed: &PendingOp, sealed_under: &SealState, op: &PendingOp, state: &SealState) -> bool {
     sealed == op && sealed_under == state
@@ -1145,20 +1151,19 @@ fn read_group(store: &Store, after: i64, is_mem: bool, chunk: usize, first: bool
     }
 }
 
-/// Whether sealing `op` under `state` asked the cred agent: an op with a
-/// protected field (a memory's content or project, a skill, a project-scoped
-/// skill's delete or purge) while the account encrypts. Deletes and
-/// invalidations of memories and a global skill's delete or purge never do,
-/// so they never wait for the unlocked check and never start the agent.
-fn sealed_by_agent(op: &PendingOp, state: &SealState) -> bool {
-    state.encrypts() && seal_cost(op).iter().any(|step| step.ops > 0)
+/// Whether sealing `op` asked the cred agent: a memory, a skill, or the
+/// delete or purge of a repo's skill (its hash). Deletes and invalidations
+/// of memories, and another skill's delete or purge, never do, so they never
+/// wait for the unlocked check and never start the agent.
+fn sealed_by_agent(op: &PendingOp) -> bool {
+    seal_cost(op).iter().any(|step| step.ops > 0)
 }
 
-/// Whether some of `sealed` (as `seal_ops` returned them, under `state`)
-/// asked the cred agent: a `Crypt` request that succeeded, which shows the
-/// agent unlocked when it was answered.
-fn asked_agent(state: &SealState, sealed: &[(PendingOp, Value)]) -> bool {
-    sealed.iter().any(|(op, _)| sealed_by_agent(op, state))
+/// Whether some of `sealed` (as `seal_ops` returned them) asked the cred
+/// agent: a `Crypt` request that succeeded, which shows the agent unlocked
+/// when it was answered.
+fn asked_agent(sealed: &[(PendingOp, Value)]) -> bool {
+    sealed.iter().any(|(op, _)| sealed_by_agent(op))
 }
 
 /// Seals `group` into the read-ahead: whether that asked the cred agent
@@ -1166,7 +1171,7 @@ fn asked_agent(state: &SealState, sealed: &[(PendingOp, Value)]) -> bool {
 async fn seal_ahead(client: &KnowledgeClient, ahead: &mut ReadAhead, group: Vec<(i64, PendingOp)>) -> std::result::Result<bool, ApiError> {
     let (ns, ops): (Vec<i64>, Vec<PendingOp>) = group.into_iter().unzip();
     let (state, sealed) = client.seal_ops(ops).await?;
-    let asked = asked_agent(&state, &sealed);
+    let asked = asked_agent(&sealed);
     ahead.add(state, &ns, sealed);
     Ok(asked)
 }
@@ -1180,11 +1185,11 @@ async fn seal_ahead(client: &KnowledgeClient, ahead: &mut ReadAhead, group: Vec<
 /// now) showed the agent unlocked.
 async fn chunk_wire(client: &KnowledgeClient, ahead: &mut ReadAhead, chunk: &[(i64, PendingOp)], state: &SealState, mut asked: bool) -> std::result::Result<(Vec<Value>, bool), ApiError> {
     let mut wire = ahead.take(chunk, state);
-    let sealed_earlier = chunk.iter().zip(&wire).any(|((_, op), value)| value.is_some() && sealed_by_agent(op, state));
+    let sealed_earlier = chunk.iter().zip(&wire).any(|((_, op), value)| value.is_some() && sealed_by_agent(op));
     let stale: Vec<usize> = (0..chunk.len()).filter(|&i| wire[i].is_none()).collect();
     if !stale.is_empty() {
-        let (now, sealed) = client.seal_ops(stale.iter().map(|&i| chunk[i].1.clone()).collect()).await?;
-        asked |= asked_agent(&now, &sealed);
+        let (_, sealed) = client.seal_ops(stale.iter().map(|&i| chunk[i].1.clone()).collect()).await?;
+        asked |= asked_agent(&sealed);
         for (&i, (_, value)) in stale.iter().zip(sealed) {
             wire[i] = Some(value);
         }
@@ -1214,7 +1219,7 @@ async fn chunk_wire(client: &KnowledgeClient, ahead: &mut ReadAhead, chunk: &[(i
 /// agent must still be unlocked (a status, unless a `Crypt` request since
 /// showed it), so a lock stops the push within one POST, as when each chunk
 /// was sealed just before it. Ops sealed without the agent (deletes,
-/// invalidations, a global skill's delete or purge) go out while it is
+/// invalidations, the delete or purge of a skill in no repo) go out while it is
 /// locked, as before read-ahead. A group that fails to seal stops the push
 /// with that error (after the chunk in flight, whose results are applied
 /// first); nothing is retried. A chunk's results are applied in their own
@@ -1225,7 +1230,7 @@ async fn chunk_wire(client: &KnowledgeClient, ahead: &mut ReadAhead, chunk: &[(i
 /// and a conflict that couldn't be checked stops the push. An op refused
 /// for now (`defer_refusals`) holds back its skill or memory for the rest
 /// of the sync (`Held`); the others go on.
-async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk_size: usize, out: &mut SyncOutcome) -> Result<()> {
+async fn push_group(store: &Store, client: &KnowledgeClient, ctx: &Ctx, is_mem: bool, chunk_size: usize, out: &mut SyncOutcome) -> Result<()> {
     let mut after = i64::MIN;
     let mut ahead = ReadAhead::new();
     let mut held = Held::default();
@@ -1241,18 +1246,24 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
             continue;
         }
         // The state ops are sealed under now, and the chunk's ops as they
-        // would be sealed now (a project hash named since under its name):
+        // would be sealed now (a repo hash named since under its name):
         // what an op sealed ahead must still be to go out as sealed.
         // One context for the group's steps (review 1 of PR B: what counts
         // read once per group, not per step); the check before a POST of
         // ops sealed ahead stays live (`confirm_sealed`).
         let context = match client.context().await {
             Ok(context) => context,
-            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+            Err(e) => {
+                out.failed(e, &chunk);
+                return Ok(());
+            }
         };
         let (state, named) = match client.seal_state_in(&context, chunk.iter().map(|(_, op)| op.clone()).collect()) {
             Ok((state, named)) => (state, chunk.iter().map(|&(n, _)| n).zip(named).collect::<Vec<_>>()),
-            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+            Err(e) => {
+                out.failed(e, &chunk);
+                return Ok(());
+            }
         };
         // The first group, or the read-ahead fell behind: seal from here.
         // Only a group that asked the agent (deletes and invalidations alone
@@ -1264,12 +1275,18 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
             ahead.through = group.last().map_or(last, |&(n, _)| n);
             match seal_ahead(client, &mut ahead, group).await {
                 Ok(group_asked) => asked |= group_asked,
-                Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+                Err(e) => {
+                    out.failed(e, &chunk);
+                    return Ok(());
+                }
             }
         }
         let (wire, unchecked) = match chunk_wire(client, &mut ahead, &named, &state, asked).await {
             Ok(wire) => wire,
-            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+            Err(e) => {
+                out.failed(e, &chunk);
+                return Ok(());
+            }
         };
         // Ops the agent sealed in an earlier request: still unlocked, and
         // still under the kid that counts (K rotation v2)? A moved kid seals
@@ -1285,9 +1302,15 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
                 .await
             {
                 Ok((now, sealed)) => (sealed.into_iter().map(|(_, wire)| wire).collect(), now),
-                Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+                Err(e) => {
+                    out.failed(e, &chunk);
+                    return Ok(());
+                }
             },
-            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+            Err(e) => {
+                out.failed(e, &chunk);
+                return Ok(());
+            }
         };
         // Seal the next group while this chunk is in flight, once the
         // read-ahead no longer covers the next chunk.
@@ -1312,10 +1335,10 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
         } else {
             client.post_ops(&wire, is_mem).await
         };
-        let posted = judge_mode_refusals(&wire, &state, check_conflicts(client, &chunk, &wire, posted).await);
+        let posted = judge_mode_refusals(&wire, check_conflicts(client, &chunk, &wire, posted).await);
         let unsettled = has_unchecked_conflict(&chunk, &posted);
         held.skills.extend(rebased_skills(&chunk, &posted));
-        match finish_chunk(store, &chunk, posted, &state, &mut held, out)? {
+        match finish_chunk(store, ctx, &chunk, posted, &state, &mut held, out)? {
             Ok(true) if unsettled => return conflict_unchecked(out),
             Ok(true) => {}
             Ok(false) => return Ok(()),
@@ -1332,7 +1355,7 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
                         // sealed waits for the unlocked check, so a lock
                         // while the chunk was in flight stops it.
                         Ok((now, renamed)) if reusable(sent, &state, &renamed[0], &now) => {
-                            let current = if sealed_by_agent(sent, &state) {
+                            let current = if sealed_by_agent(sent) {
                                 client.confirm_sealed(&state).await
                             } else {
                                 Ok(true)
@@ -1354,26 +1377,36 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
                     };
                     let (single_state, single) = match single {
                         Ok(single) => single,
-                        Err(e) => return group_failed(store, e, &one, is_mem, out),
+                        Err(e) => {
+                            out.failed(e, &one);
+                            return Ok(());
+                        }
                     };
                     let posted = check_conflicts(client, &one, &single, client.post_ops(&single, is_mem).await).await;
-                    let posted = judge_mode_refusals(&single, &single_state, posted);
+                    let posted = judge_mode_refusals(&single, posted);
                     let unsettled = has_unchecked_conflict(&one, &posted);
                     held.skills.extend(rebased_skills(&one, &posted));
-                    match finish_chunk(store, &one, posted, &single_state, &mut held, out)? {
+                    match finish_chunk(store, ctx, &one, posted, &single_state, &mut held, out)? {
                         Ok(true) if unsettled => return conflict_unchecked(out),
                         Ok(true) => {}
                         Ok(false) => return Ok(()),
-                        Err(e) => return group_failed(store, e, &one, is_mem, out),
+                        Err(e) => {
+                            out.failed(e, &one);
+                            return Ok(());
+                        }
                     }
                 }
             }
-            Err(e) => return group_failed(store, e, &chunk, is_mem, out),
+            Err(e) => {
+                out.failed(e, &chunk);
+                return Ok(());
+            }
         }
         // The next group failed to seal while this chunk was in flight: the
         // push stops here, as it did when that chunk's seal failed.
         if let Some(e) = ahead_failed {
-            return group_failed(store, e, &[], is_mem, out);
+            out.failed(e, &[]);
+            return Ok(());
         }
         after = last;
     }
@@ -1409,10 +1442,7 @@ async fn check_conflicts(
         if !result.is_version_conflict() || !matches!(op, PendingOp::PushSkill { .. }) {
             continue;
         }
-        let skill = &sent["skill"];
-        let scope = skill["scope"].as_str().and_then(|scope| Scope::parse(scope).ok());
-        let (Some(scope), Some(project), Some(name), Some(version)) =
-            (scope, skill["project"].as_str(), skill["name"].as_str(), skill["version"].as_i64()) else { continue };
+        let Ok(skill) = serde_json::from_value::<WireSkill>(sent["skill"].clone()) else { continue };
         let Some(current) = result.current_version else {
             result.check = ConflictCheck::NoCurrentVersion;
             continue;
@@ -1428,18 +1458,18 @@ async fn check_conflicts(
         }
         // Above the Station's latest version (its base is too): it was never
         // stored, and the local copy is ahead of the Station.
-        if version > current {
+        if skill.version > current {
             result.check = ConflictCheck::Ahead;
             continue;
         }
-        result.check = match client.stored_skill(scope, project, name, version).await {
-            Ok(StoredVersion::Row(stored)) if same_write(skill, &stored) => {
+        result.check = match client.stored_skill(&skill.scope, &skill.name, skill.version).await {
+            Ok(Some(stored)) if same_write(&skill, &stored) => {
                 *result = OpResult { ok: true, version: Some(stored.version), seq: Some(stored.seq), ..Default::default() };
                 continue;
             }
             // Another write, or one purged (its content gone) or never
             // stored: not this push.
-            Ok(StoredVersion::Row(_) | StoredVersion::Purged | StoredVersion::Missing) => ConflictCheck::Concurrent,
+            Ok(_) => ConflictCheck::Concurrent,
             Err(_) => ConflictCheck::ReadFailed,
         };
     }
@@ -1449,16 +1479,12 @@ async fn check_conflicts(
 /// Whether `stored` is the write `sent` (a push's skill as it went out):
 /// the same content hash and metadata. The files aren't compared: every
 /// seal has fresh nonces.
-fn same_write(sent: &Value, stored: &Skill) -> bool {
-    sent["scope"] == stored.scope.as_str()
-        && sent["project"] == stored.project.as_str()
-        && sent["name"] == stored.name.as_str()
-        && sent["version"] == stored.version
-        && sent["content_hash"] == stored.content_hash.as_str()
-        && sent["deleted"] == stored.deleted
-        && sent["source_agent"] == stored.source_agent.as_str()
-        && sent["source_machine"] == stored.source_machine.as_str()
-        && sent["created_at"] == stored.created_at
+fn same_write(sent: &WireSkill, stored: &WireSkill) -> bool {
+    let write = |skill: &WireSkill| {
+        let WireSkill { scope, name, version, content_hash, deleted, source_agent, source_machine, created_at, .. } = skill.clone();
+        (scope, name, version, content_hash, deleted, source_agent, source_machine, created_at)
+    };
+    write(sent) == write(stored)
 }
 
 /// Whether the batch has a conflict that stays unsettled (`Settled::Unchecked`).
@@ -1476,48 +1502,67 @@ fn conflict_unchecked(out: &mut SyncOutcome) -> Result<()> {
     Ok(())
 }
 
-async fn push_all(store: &Store, client: &KnowledgeClient, out: &mut SyncOutcome) -> Result<()> {
-    push_group(store, client, true, MEMORY_PUSH_CHUNK, out).await?;
-    push_group(store, client, false, SKILL_PUSH_CHUNK, out).await?;
+async fn push_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut SyncOutcome) -> Result<()> {
+    push_group(store, client, ctx, true, MEMORY_PUSH_CHUNK, out).await?;
+    push_group(store, client, ctx, false, SKILL_PUSH_CHUNK, out).await?;
     Ok(())
 }
 
 /// Pull cursors are per account (the paired Astation id); see
-/// `memory_cursor_key`. A kid the committed list names for the first time
-/// starts them over (`Store::cursors_for_kids`); a context that can't be
-/// read leaves them, and the pull's own reads report why.
-async fn pull_all(store: &Store, client: &KnowledgeClient, out: &mut SyncOutcome) -> Result<()> {
+/// `memory_cursor_key`. A kid, or a project of this host, the committed list
+/// names for the first time starts them over (`Store::cursors_for_listed`);
+/// a context that can't be read leaves them, and the pull's own reads report
+/// why.
+///
+/// `began`: this host at the device list the sync compared its store with
+/// before it pushed (`may_hold::compare`), in a file of the bytes `list`. A
+/// page compares again once the file holds others. A `project` row of a
+/// project this host wasn't in then, or another host's `host` row, is dropped
+/// unopened (`Ctx::sent`).
+async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, list: Option<Vec<u8>>, began: Option<CommittedHost>, out: &mut SyncOutcome) -> Result<()> {
+    let pairing = client.pairing();
+    let standing = |host: &CommittedHost| (host.removal(), host.joined());
+    let stood = began.as_ref().map(standing);
     if let Ok(context) = client.context().await {
-        store.cursors_for_kids(client.account(), context.listed_kids())?;
+        let joined = stood.iter().flat_map(|(_, joined)| joined);
+        store.in_transaction(|| store.cursors_for_listed(client.account(), context.listed_kids(), joined))?;
     }
+    let still = |store: &Store| -> Result<bool> {
+        Ok(std::fs::read(&pairing.membership).ok() == list
+            || may_hold::compare(store, &pairing)?.as_ref().map(standing) == stood)
+    };
+    let mut ctx = ctx.clone();
+    if let Some(host) = &began {
+        ctx.projects = host.projects();
+    }
+    let ctx = Arc::new(ctx);
     let memories = {
-        let (fetching, opening) = (client.clone(), client.clone());
-        pull_pages(store, out, &memory_cursor_key(client.account()),
+        let (fetching, opening, ctx) = (client.clone(), client.clone(), ctx.clone());
+        pull_pages(store, out, &memory_cursor_key(client.account()), &still,
             move |since| {
                 let client = fetching.clone();
                 async move { client.fetch_memories(since).await }
             },
-            move |rows| {
+            move |mut rows: Vec<WireMemory>| {
                 let client = opening.clone();
+                rows.retain(|row| ctx.sent(&row.scope));
                 async move { client.open_memories(rows).await }
             },
-            |store: &Store, rows: &[Memory]| Ok((apply_pulled_memories(store, rows)?, Vec::new())), |m: &Memory| m.seq).await?
+            |store: &Store, rows: &[Memory]| Ok((apply_pulled_memories(store, rows)?, Vec::new()))).await?
     };
     if memories {
-        let (fetching, opening) = (client.clone(), client.clone());
-        // project_names.json, read once for the whole pull (only the agent's
-        // pushes and the resolve step after the pull write it).
-        let names = std::sync::Arc::new(std::sync::OnceLock::new());
-        pull_pages(store, out, &skill_cursor_key(client.account()),
+        let (fetching, opening, pulling) = (client.clone(), client.clone(), ctx.clone());
+        pull_pages(store, out, &skill_cursor_key(client.account()), &still,
             move |since| {
                 let client = fetching.clone();
                 async move { client.fetch_skills(since).await }
             },
-            move |rows: Vec<Skill>| {
-                let (client, names) = (opening.clone(), names.clone());
-                async move { client.open_skills(rows, names).await }
+            move |mut rows: Vec<WireSkill>| {
+                let client = opening.clone();
+                rows.retain(|row| pulling.sent(&row.scope));
+                async move { client.open_skills(rows).await }
             },
-            apply_pulled_skill_rows, |s: &Skill| s.seq).await?;
+            |store: &Store, rows: &[PulledSkill]| apply_pulled_skill_rows(store, &ctx, rows)).await?;
         let held = store.take_new_held_skills()?;
         if !held.is_empty() {
             out.note(held_note(&held));
@@ -1530,7 +1575,7 @@ async fn pull_all(store: &Store, client: &KnowledgeClient, out: &mut SyncOutcome
 pub fn held_note(held: &[HeldSkill]) -> String {
     let which: Vec<String> = held.iter().map(|h| format!("{} v{} ({})", h.name, h.version, h.reason)).collect();
     format!(
-        "{} skill version(s) can't open on this machine and are held: {}. They are never installed; a later version replaces them. See `atem memory status`.",
+        "{} skill version(s) can't open on this machine and are held: {}. They are never installed; a later version replaces them. See `atem status`.",
         held.len(), which.join(", ")
     )
 }
@@ -1582,9 +1627,9 @@ struct PagesInFlight<R> {
 impl<R: Send + 'static> PagesInFlight<R> {
     /// `fetch` gives a page's rows as the relay sent them (`Raw`, whose
     /// `seq` moves the cursor); `open` turns them into the rows applied.
-    fn start<Raw, F, FF, O, OF>(since: i64, fetch: F, open: O, seq: fn(&Raw) -> i64) -> Self
+    fn start<Raw, F, FF, O, OF>(since: i64, fetch: F, open: O) -> Self
     where
-        Raw: Send + 'static,
+        Raw: WireRow,
         F: Fn(i64) -> FF + Send + 'static,
         FF: Future<Output = std::result::Result<Vec<Raw>, ApiError>> + Send + 'static,
         O: Fn(Vec<Raw>) -> OF + Send + 'static,
@@ -1600,7 +1645,7 @@ impl<R: Send + 'static> PagesInFlight<R> {
                 permit.forget();
                 let (page, next) = match fetch(since).await {
                     Ok(rows) => {
-                        let (len, max) = (rows.len(), rows.iter().map(seq).fold(0, i64::max));
+                        let (len, max) = (rows.len(), rows.iter().map(Raw::seq).fold(0, i64::max));
                         // The next page starts where this one ends; none after
                         // a short page or one that doesn't move the cursor.
                         let next = (len >= PULL_LIMIT as usize && max > since).then_some(max);
@@ -1624,8 +1669,8 @@ impl<R: Send + 'static> PagesInFlight<R> {
 
 /// Pulls one kind's pages from its committed cursor `key`. Each page's rows
 /// and its cursor commit in one transaction, before the page is counted: the
-/// cursor never passes a row that isn't stored, but for one the relay served
-/// in plain text, which a verified host drops unread, and a page cut short
+/// cursor never passes a row that isn't stored, but for one the host drops
+/// unread (plain text, a scope that isn't this host's), and a page cut short
 /// (an error, a crash) is pulled again whole (upserts are idempotent).
 ///
 /// The next page is fetched and opened while this one is applied
@@ -1634,20 +1679,22 @@ impl<R: Send + 'static> PagesInFlight<R> {
 /// one before it committed, from the committed cursor, and a page that
 /// fails to open or apply discards the page after it unapplied (the next
 /// sync starts from the committed cursor). `Ok(false)`: a request failed
-/// (noted); stop pulling.
+/// (noted); stop pulling. So does a page once `still` says that this host may
+/// not hold what it could when the pull began, or its cursor went back (it
+/// was started over): nothing of it is stored.
 /// `apply` applies a page's rows in its transaction and returns the highest
 /// seq (the next cursor) and the notes to give once it committed.
 async fn pull_pages<Raw, R, F, FF, O, OF, A>(
     store: &Store,
     out: &mut SyncOutcome,
     key: &str,
+    still: &impl Fn(&Store) -> Result<bool>,
     fetch: F,
     open: O,
     apply: A,
-    seq: fn(&Raw) -> i64,
 ) -> Result<bool>
 where
-    Raw: Send + 'static,
+    Raw: WireRow,
     R: Send + 'static,
     A: Fn(&Store, &[R]) -> Result<(i64, Vec<String>)>,
     F: Fn(i64) -> FF + Clone + Send + 'static,
@@ -1656,17 +1703,17 @@ where
     OF: Future<Output = std::result::Result<Vec<R>, ApiError>> + Send + 'static,
 {
     let mut since = store.get_state(key)?;
-    let mut in_flight = PagesInFlight::start(since, fetch.clone(), open.clone(), seq);
+    let mut in_flight = PagesInFlight::start(since, fetch.clone(), open.clone());
     loop {
         let page = match in_flight.pages.recv().await {
             Some(Ok(page)) => page,
             Some(Err(e)) => {
-                out.failed(e, None);
+                out.failed(e, &[]);
                 return Ok(false);
             }
             // The fetching always ends with a last page or a failure.
             None => {
-                out.failed(ApiError::Decode("the page requests stopped".into()), None);
+                out.failed(ApiError::Decode("the page requests stopped".into()), &[]);
                 return Ok(false);
             }
         };
@@ -1675,26 +1722,34 @@ where
         }
         if page.since != since {
             // Another writer moved the cursor: start again from it.
-            in_flight = PagesInFlight::start(since, fetch.clone(), open.clone(), seq);
+            in_flight = PagesInFlight::start(since, fetch.clone(), open.clone());
             continue;
         }
         let (len, raw_max) = (page.len, page.max);
         let opened = match page.opened().await {
             Ok(opened) => opened,
             Err(e) => {
-                out.failed(e, None);
+                out.failed(e, &[]);
                 return Ok(false);
             }
         };
         // The cursor passes a row the opening dropped (one the relay served
         // in plain text: a verified host never reads it), so it never stops
         // the pull.
-        let (max, notes) = store.in_transaction(|| {
+        let applied = store.in_transaction(|| {
+            if !still(store)? || store.get_state(key)? < since {
+                return Ok(None);
+            }
             let (max, notes) = apply(store, &opened)?;
             let max = max.max(raw_max);
             store.set_state(key, max.max(since))?;
-            Ok((max, notes))
+            Ok(Some((max, notes)))
         })?;
+        let Some((max, notes)) = applied else {
+            out.relay_error = true;
+            out.note(LIST_CHANGED_NOTE.into());
+            return Ok(false);
+        };
         // Only once the page committed.
         for note in notes {
             out.note(note);
@@ -1712,31 +1767,31 @@ where
     }
 }
 
-/// Names the projects of rows pulled as hashes this Atem had no name for
-/// (`model::is_unresolved_project`), once it has one: recorded since in
-/// project_names.json, or learned now (the checkout this sync runs in, and
-/// after a rotation the projects it already knows). Skills under a hash it
+/// Names the repos of rows pulled as hashes this Atem had no name for
+/// (`Scope::is_unnamed`), once it has one: recorded since in
+/// repo_names.json, or learned now (the checkout this sync runs in, and
+/// after a rotation the repos it already knows). Skills under a hash it
 /// can never name are dropped, and so are the pulled memories under one of
-/// a kid it drops (see `Store::resolve_projects`). Rows it still can't name
-/// stay unresolved: kept, listed, never applied.
+/// a kid it drops (see `Store::resolve_repos`). Rows it still can't name
+/// stay as they are: kept, listed, never applied.
 ///
 /// Runs once the pull is over (`pull_all` returns after its last page
 /// committed, the pages fetched or opened beyond it discarded), never inside
 /// a page's transaction: the agent's work comes first, then one transaction
-/// of its own. `known`: the project-name directory's names, hashed under
-/// the unnamed hashes' kids too.
-async fn resolve_projects(store: &Store, client: &KnowledgeClient, ctx: &Ctx, known: Vec<String>) -> Result<()> {
-    let hashes = store.unresolved_projects()?;
+/// of its own. `known`: the names of the directory of repo names, hashed
+/// under the unnamed hashes' kids too.
+async fn resolve_repos(store: &Store, client: &KnowledgeClient, ctx: &Ctx, known: Vec<String>) -> Result<()> {
+    let hashes = store.unnamed_repos()?;
     if hashes.is_empty() {
         return Ok(());
     }
-    let current = ctx.repo.as_ref().map(|repo| repo.key.clone());
-    let naming = client.learn_project_names(hashes, current, known).await?;
-    store.resolve_projects(&naming.named, &naming.stale, &naming.dropped)
+    let current = ctx.repo.as_ref().and_then(|repo| repo.repo_key()).map(str::to_string);
+    let naming = client.learn_repos(hashes, current, known).await?;
+    store.resolve_repos(&naming.named, &naming.stale, &naming.dropped)
 }
 
-/// A store's mark that this host's recorded project names were all in the
-/// project-name directory: `directory_mark:<account>:<kid>` their digest
+/// A store's mark that this host's recorded repo names were all in the
+/// directory of repo names: `directory_mark:<account>:<kid>` their digest
 /// (`migration::names_digest`, its first 8 bytes), and `…_at:…` when (unix
 /// seconds). A sync whose names match a mark less than a day old, and whose
 /// pull met no hash it can't name, reads no directory.
@@ -1746,23 +1801,23 @@ const DIRECTORY_MARK: &str = "directory_mark";
 /// removed or rolled back is found again.
 const DIRECTORY_MARK_SECS: i64 = 24 * 60 * 60;
 
-/// How long an unchanged set of unresolved project hashes is spared the
-/// directory read after one: an hour. A hash no host can name stays unresolved
+/// How long an unchanged set of unnamed repo hashes is spared the
+/// directory read after one: an hour. A hash no host can name stays unnamed
 /// for good, and would otherwise cost every sync the read.
-const DIRECTORY_UNRESOLVED_SECS: i64 = 60 * 60;
+const DIRECTORY_UNNAMED_SECS: i64 = 60 * 60;
 
-/// The store's keys for the last directory read made for an unresolved set:
-/// its digest and when (`directory_unresolved:<account>:<kid>`, `…_at:…`).
-fn directory_unresolved_keys(account: &str, kid: &str) -> (String, String) {
+/// The store's keys for the last directory read made for an unnamed set:
+/// its digest and when (`directory_unnamed:<account>:<kid>`, `…_at:…`).
+fn directory_unnamed_keys(account: &str, kid: &str) -> (String, String) {
     (
-        format!("directory_unresolved:{account}:{kid}"),
-        format!("directory_unresolved_at:{account}:{kid}"),
+        format!("directory_unnamed:{account}:{kid}"),
+        format!("directory_unnamed_at:{account}:{kid}"),
     )
 }
 
-/// An unresolved set as the store keeps it: the first 8 bytes of the digest
+/// An unnamed set as the store keeps it: the first 8 bytes of the digest
 /// of its sorted hashes, never 0.
-fn unresolved_value(hashes: &[String]) -> i64 {
+fn unnamed_value(hashes: &[String]) -> i64 {
     use sha2::{Digest, Sha256};
     let mut sorted: Vec<&str> = hashes.iter().map(String::as_str).collect();
     sorted.sort_unstable();
@@ -1814,7 +1869,7 @@ fn within(store: &Store, key: &str, secs: i64) -> bool {
         .is_some_and(|age| (0..secs).contains(&age))
 }
 
-/// The project-name directory in one sync (`SyncOptions::directory`).
+/// The directory of repo names in one sync (`SyncOptions::directory`).
 struct DirectorySync {
     vault: crate::vault_client::VaultClient,
     directory: Directory,
@@ -1824,23 +1879,23 @@ struct DirectorySync {
 
 impl DirectorySync {
     /// The directory, read only when it can serve this sync: the pull met a
-    /// project hash this host can't name (`unresolved`: its names may name
-    /// it), or this host can seal and records names its store's mark
-    /// doesn't show published (`directory_mark`). Otherwise none, at no
-    /// request (the tests' plain baseline, a state that seals nothing, a
-    /// read that failed: logged, and the sync goes on, as always too).
-    async fn start(store: &Store, client: &KnowledgeClient, unresolved: Vec<String>) -> Option<DirectorySync> {
-        let vault = client.vault()?;
+    /// repo hash this host can't name (`unnamed`: its names may name it), or
+    /// this host can seal and records names its store's mark doesn't show
+    /// published (`directory_mark`). Otherwise none, at no request (a state
+    /// that seals nothing, a read that failed: logged, and the sync goes on,
+    /// as always too).
+    async fn start(store: &Store, client: &KnowledgeClient, unnamed: Vec<String>) -> Option<DirectorySync> {
+        let vault = client.vault();
         let context = vault.context().await.ok()?;
-        let kid = context.kid.clone().filter(|_| context.should_encrypt())?;
-        // An unresolved set the directory was read for less than an hour ago
+        let kid = context.kid.clone()?;
+        // An unnamed set the directory was read for less than an hour ago
         // and that hasn't changed since doesn't read it again (a changed set
         // reads at once); the publish rule below still applies.
-        let (set, set_at) = directory_unresolved_keys(&context.data_account, &kid);
-        let set_value = unresolved_value(&unresolved);
-        let spared = store.get_state(&set).unwrap_or(0) == set_value && within(store, &set_at, DIRECTORY_UNRESOLVED_SECS);
-        let unresolved = !unresolved.is_empty() && !spared;
-        if !unresolved {
+        let (set, set_at) = directory_unnamed_keys(&context.data_account, &kid);
+        let set_value = unnamed_value(&unnamed);
+        let spared = store.get_state(&set).unwrap_or(0) == set_value && within(store, &set_at, DIRECTORY_UNNAMED_SECS);
+        let unnamed = !unnamed.is_empty() && !spared;
+        if !unnamed {
             if !context.can_seal() {
                 return None;
             }
@@ -1853,7 +1908,7 @@ impl DirectorySync {
         }
         match Directory::load(&vault).await {
             Ok(directory) => {
-                if unresolved {
+                if unnamed {
                     let _ = store.set_state(&set, set_value);
                     let _ = store.set_state(&set_at, now_secs());
                 }
@@ -1863,14 +1918,14 @@ impl DirectorySync {
                 Some(DirectorySync { vault, directory, account: context.data_account.clone(), kid })
             }
             Err(error) => {
-                log_hourly(store, "read", &format!("atem: the project-name directory wasn't read ({error:#}); the sync goes on without it"));
+                log_hourly(store, "read", &format!("atem: the directory of repo names wasn't read ({error:#}); the sync goes on without it"));
                 None
             }
         }
     }
 
-    /// Adds the project names this host records (project_names.json's
-    /// project keys, never the labels) that the directory lacks, and marks
+    /// Adds the repo names this host records (repo_names.json's repo
+    /// keys, never the labels) that the directory lacks, and marks
     /// them published once it holds them all (or is full). Best effort: a
     /// failure is logged and the sync goes on.
     async fn publish(&mut self, store: &Store) {
@@ -1880,7 +1935,7 @@ impl DirectorySync {
                 return Ok(());
             }
             let (names, digest) = context
-                .blocking(|context| Ok((context.recorded_projects()?, context.recorded_digest()?)))
+                .blocking(|context| Ok((context.recorded_repos()?, context.recorded_digest()?)))
                 .await?;
             self.directory.add(&self.vault, names.clone()).await?;
             if self.directory.full() || self.directory.holds_all(&names) {
@@ -1892,7 +1947,7 @@ impl DirectorySync {
         }
         .await;
         if let Err(error) = added {
-            log_hourly(store, "publish", &format!("atem: the project-name directory wasn't updated ({error:#}); the sync goes on"));
+            log_hourly(store, "publish", &format!("atem: the directory of repo names wasn't updated ({error:#}); the sync goes on"));
         }
     }
 }
@@ -1910,29 +1965,32 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
     // Every run counts, offline too: a refusal for now is "in a row" only
     // across consecutive runs (`apply_batch`).
     store.set_state(SYNC_RUNS, store.get_state(SYNC_RUNS)? + 1)?;
-    if opts.harvest
+    if let Some(scopes) = &opts.harvest
         && let Some(repo) = &ctx.repo {
         let dir = claude_memory_dir(&ctx.home, &repo.root);
-        let items = harvest_dir(&dir, &ctx.atem_id)?;
-        out.harvest = Some(harvest_into_store(store, &items, &origin_prefix(&ctx.atem_id, &dir), &repo.key, &ctx.atem_id)?);
+        let items = harvest_dir(&dir, &ctx.atem_id, scopes)?;
+        out.harvest = Some(harvest_into_store(store, &items, &origin_prefix(&ctx.atem_id, &dir), &ctx.atem_id)?);
     }
     match client {
         Some(c) => {
-            // Never from sealed to plain text within this sync.
             let c = &c.for_sync().await;
-            push_all(store, c, &mut out).await?;
+            // What this host may not hold any more isn't pushed either.
+            let pairing = c.pairing();
+            let list = std::fs::read(&pairing.membership).ok();
+            let began = store.in_transaction(|| may_hold::compare(store, &pairing))?;
+            push_all(store, c, ctx, &mut out).await?;
             if !out.offline {
-                pull_all(store, c, &mut out).await?;
+                pull_all(store, c, ctx, list, began, &mut out).await?;
             }
             let mut directory = if opts.directory && !out.offline {
-                DirectorySync::start(store, c, store.unresolved_projects()?).await
+                DirectorySync::start(store, c, store.unnamed_repos()?).await
             } else {
                 None
             };
             let known = directory.as_ref().map(|d| d.directory.known()).unwrap_or_default();
-            // A failure only leaves those rows unresolved.
-            if let Err(e) = resolve_projects(store, c, ctx, known).await {
-                out.note(format!("rows of projects this machine doesn't know yet stay unapplied: {:#}", e));
+            // A failure only leaves those rows unnamed.
+            if let Err(e) = resolve_repos(store, c, ctx, known).await {
+                out.note(format!("rows of repos this host doesn't know yet stay unapplied: {:#}", e));
             }
             if let Some(directory) = &mut directory {
                 directory.publish(store).await;
@@ -1957,20 +2015,20 @@ pub const SKILL_HISTORY_UNAVAILABLE: &str = "The relay is temporarily unavailabl
 /// is the Station's own "no such skill version" means the version is
 /// missing; any other 404 (a route the relay doesn't have) is reported as
 /// the error it is.
-pub fn skill_history_error(e: ApiError, name: &str, version: Option<i64>) -> anyhow::Error {
+pub fn skill_history_error(e: ApiError, ctx: &Ctx, scope: &Scope, name: &str, version: Option<i64>) -> anyhow::Error {
     match (e, version) {
         (ApiError::Offline(_), _) => anyhow!(SKILL_HISTORY_OFFLINE),
         (ApiError::Http(401, _), _) => anyhow!(SKILL_HISTORY_UNAUTHORIZED),
         (ApiError::Http(503, _), _) => anyhow!(SKILL_HISTORY_UNAVAILABLE),
         (ApiError::Http(404, body), Some(v)) if crate::memory::api::is_missing_version(&body) => {
-            anyhow!("Skill {} has no version {}. See `atem skill history {}`.", name, v, name)
+            anyhow!("Skill {name} has no version {v}.{}", see_history("See", ctx, scope, name))
         }
         (ApiError::Http(410, _), Some(v)) => anyhow!("v{} of skill {} was purged: its files were erased, so it can't be restored.", v, name),
         (e, _) => anyhow!("{}", e),
     }
 }
 
-/// Whether `atem skill purge` of `versions` (`None`: every version) may go
+/// Whether `atem skill rm --purge` of `versions` (`None`: every version) may go
 /// now. A purge that names versions waits while the skill has a queued push:
 /// until it syncs, its version numbers can still move (a concurrent edit
 /// coalesces this machine's pushes past another machine's version, and an
@@ -1978,13 +2036,13 @@ pub fn skill_history_error(e: ApiError, name: &str, version: Option<i64>) -> any
 /// another machine's version and leave the one meant, maybe a leaked
 /// credential, in place. Purging every version needs no number and always
 /// goes.
-pub fn check_purge(store: &Store, scope: Scope, project: &str, name: &str, versions: Option<&[i64]>) -> Result<()> {
-    if versions.is_none() || !store.has_queued_push(scope, project, name)? {
+pub fn check_purge(store: &Store, ctx: &Ctx, scope: &Scope, name: &str, versions: Option<&[i64]>) -> Result<()> {
+    if versions.is_none() || !store.has_queued_push(scope, name)? {
         return Ok(());
     }
-    let scope_flag = if scope == Scope::Project { " --scope project" } else { "" };
     bail!(
-        "Skill {name} has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check `atem skill history {name}{scope_flag}` before purging a version. Nothing was purged; `--all-versions` purges every version now."
+        "Skill {name} has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check them before purging one.{} Nothing was purged; `--all-versions` purges every version now.",
+        see_history("See", ctx, scope, name)
     )
 }
 
@@ -1993,11 +2051,11 @@ pub fn check_purge(store: &Store, scope: Scope, project: &str, name: &str, versi
 /// unpushed newer one). History is never rewritten. Refuses purged versions
 /// and delete markers, and re-runs the secret check like `skill add`. Queues
 /// the push; the caller syncs.
-pub async fn restore_skill(store: &Store, client: &KnowledgeClient, atem_id: &str, scope: Scope, project: &str, name: &str, version: i64) -> Result<Skill> {
-    let old = client.skill_version(scope, project, name, version).await
-        .map_err(|e| skill_history_error(e, name, Some(version)))?;
+pub async fn restore_skill(store: &Store, client: &KnowledgeClient, ctx: &Ctx, scope: &Scope, name: &str, version: i64) -> Result<Skill> {
+    let old = client.skill_version(scope, name, version).await
+        .map_err(|e| skill_history_error(e, ctx, scope, name, Some(version)))?;
     if old.deleted {
-        bail!("v{} of skill {} is a delete marker; it has no files to restore. See `atem skill history {}`.", version, name, name);
+        bail!("v{} of skill {} is a delete marker; it has no files to restore.{}", version, name, see_history("See", ctx, scope, name));
     }
     let problems = skill_file_problems(&old.files);
     if !problems.is_empty() {
@@ -2006,16 +2064,16 @@ pub async fn restore_skill(store: &Store, client: &KnowledgeClient, atem_id: &st
             version, name, problems.join("\n  ")
         );
     }
-    let relay_latest = client.skill_versions(scope, project, name).await
-        .map_err(|e| skill_history_error(e, name, None))?
+    let relay_latest = client.skill_versions(scope, name).await
+        .map_err(|e| skill_history_error(e, ctx, scope, name, None))?
         .iter().map(|v| v.version).max().unwrap_or(0);
-    let local_latest = store.get_skill(scope, project, name)?.map(|s| s.version).unwrap_or(0);
+    let local_latest = store.get_skill(scope, name)?.map(|s| s.version).unwrap_or(0);
     let base_version = relay_latest.max(local_latest);
     let files = old.files;
     let skill = Skill {
-        scope, project: project.to_string(), name: name.to_string(), version: base_version + 1,
+        scope: scope.clone(), name: name.to_string(), version: base_version + 1,
         content_hash: skill_hash(&files), files,
-        source_agent: "cli".into(), source_machine: atem_id.to_string(), created_at: now_secs(), deleted: false, seq: 0,
+        source_agent: "cli".into(), source_machine: ctx.atem_id.clone(), created_at: now_secs(), deleted: false, seq: 0,
     };
     store.put_skill(&skill)?;
     store.enqueue(&PendingOp::PushSkill { skill: skill.clone(), base_version })?;
@@ -2025,7 +2083,10 @@ pub async fn restore_skill(store: &Store, client: &KnowledgeClient, atem_id: &st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::model::{content_hash, skill_hash};
+    use crate::memory::model::{content_hash, skill_hash, WireMemory};
+    use crate::memory::test_rows::{client, open_memory, open_skill, seal_memory, seal_skill};
+    use atem_client::rows::scope::RowScope;
+    use atem_client::rows::skill::SealedFiles;
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -2119,20 +2180,24 @@ mod tests {
     const P: &str = "m1:/home/u/.claude/projects/x/memory/";
 
     fn h(file: &str, scope: Scope, content: &str) -> Harvested {
-        Harvested { origin: format!("{}{}", P, file), scope, content: content.into(), hash: content_hash(content) }
+        Harvested { origin: format!("{}{}", P, file), scope: Ok(scope), content: content.into(), hash: content_hash(content) }
+    }
+
+    fn dialf() -> Scope {
+        Scope::Repo("github.com/acme/dialf".into())
     }
 
     fn harvest(s: &Store, items: &[Harvested]) -> HarvestSummary {
-        harvest_into_store(s, items, P, "github.com/acme/dialf", "m1").unwrap()
+        harvest_into_store(s, items, P, "m1").unwrap()
     }
 
     #[test]
     fn new_harvest_adds_and_queues() {
         let s = Store::open_in_memory().unwrap();
-        let sum = harvest(&s, &[h("a.md", Scope::Project, "DialF uses TCP 8765")]);
+        let sum = harvest(&s, &[h("a.md", dialf(), "DialF uses TCP 8765")]);
         assert_eq!(sum.added, 1);
         let live = s.live_memories().unwrap();
-        assert_eq!(live[0].project, "github.com/acme/dialf");
+        assert_eq!(live[0].scope, dialf());
         assert_eq!(live[0].source_agent, "claude");
         assert!(matches!(s.pending().unwrap()[0].1, PendingOp::AddMemory { .. }));
     }
@@ -2150,7 +2215,7 @@ mod tests {
     #[test]
     fn credential_is_held_back_once() {
         let s = Store::open_in_memory().unwrap();
-        let items = [h("k.md", Scope::Project, "OpenAI key sk-abcdefghijklmnopqrstuvwx")];
+        let items = [h("k.md", dialf(), "OpenAI key sk-abcdefghijklmnopqrstuvwx")];
         let sum = harvest(&s, &items);
         assert_eq!(sum.held_back.len(), 1);
         assert!(sum.held_back[0].contains("sk-…"));
@@ -2164,7 +2229,7 @@ mod tests {
     fn duplicate_content_reuses_existing_memory() {
         let s = Store::open_in_memory().unwrap();
         let existing = Memory {
-            id: "mem_old".into(), scope: Scope::Global, project: String::new(), machine: String::new(),
+            id: "mem_old".into(), scope: Scope::Global,
             content: "Prefers ripgrep".into(), content_hash: content_hash("Prefers ripgrep"), confidence: "high".into(),
             source_agent: "cli".into(), source_machine: "m2".into(), created_at: 1, seq: 3, ..Default::default()
         };
@@ -2172,6 +2237,20 @@ mod tests {
         let sum = harvest(&s, &[h("a.md", Scope::Global, "prefers  RIPGREP")]);
         assert_eq!(sum.added, 0);
         assert_eq!(s.harvest_get(&format!("{}a.md", P)).unwrap().unwrap().memory_id, "mem_old");
+    }
+
+    /// A note whose text `global` holds isn't saved in the repo's scope too;
+    /// one that only another repo holds is.
+    #[test]
+    fn a_note_global_holds_is_not_saved_again() {
+        let s = Store::open_in_memory().unwrap();
+        for (id, scope, content) in [("mem_all", Scope::Global, "Prefers ripgrep"), ("mem_other", Scope::Repo("github.com/a/other".into()), "Uses tabs")] {
+            s.upsert_memory(&Memory { id: id.into(), scope, content: content.into(), content_hash: content_hash(content), ..Default::default() }).unwrap();
+        }
+        let sum = harvest(&s, &[h("a.md", dialf(), "Prefers ripgrep"), h("b.md", dialf(), "Uses tabs")]);
+        assert_eq!(sum.added, 1);
+        assert_eq!(s.harvest_get(&format!("{}a.md", P)).unwrap().unwrap().memory_id, "mem_all");
+        assert_eq!(s.live_memories().unwrap().iter().filter(|m| m.scope == dialf()).count(), 1);
     }
 
     fn invalidations_queued_for(s: &Store, id: &str) -> usize {
@@ -2196,124 +2275,6 @@ mod tests {
         }).collect();
         assert_eq!(kinds, vec!["add", "add", "invalidate"]); // v1, v2, then v1's invalidation
         assert_eq!(s.harvest_get(&format!("{}a.md", P)).unwrap().unwrap().memory_id, live[0].id);
-    }
-
-    /// After the one-time reset of what earlier builds pulled (review of
-    /// the last round of PR B, M-1): a harvested fact kept because it holds
-    /// its file's text is replaced when the file is edited (invalidated,
-    /// never left live beside its successor), and a file whose fact was
-    /// dropped (its text no longer the file's) is harvested again as new.
-    #[test]
-    fn harvest_after_the_reset_replaces_a_kept_fact_and_takes_a_dropped_ones_file_again() {
-        let td = tempfile::tempdir().unwrap();
-        let db = td.path().join("knowledge.db");
-        let (kept, dropped) = {
-            let s = Store::open(&db).unwrap();
-            harvest(
-                &s,
-                &[
-                    h("a.md", Scope::Global, "v1 fact"),
-                    h("b.md", Scope::Global, "b fact"),
-                ],
-            );
-            for (n, _) in s.pending().unwrap() {
-                s.ack(n).unwrap();
-            }
-            let id = |file: &str| {
-                s.harvest_get(&format!("{}{}", P, file))
-                    .unwrap()
-                    .unwrap()
-                    .memory_id
-            };
-            let (kept, dropped) = (id("a.md"), id("b.md"));
-            s.set_memory_seq(&kept, 5).unwrap();
-            // A pull replaced b's text since.
-            s.upsert_memory(&Memory {
-                seq: 6,
-                ..valid(&dropped, "the relay's text")
-            })
-            .unwrap();
-            s.test_conn()
-                .execute(
-                    "DELETE FROM sync_state WHERE key = ?1",
-                    [crate::memory::store::RELAY_ROWS_RESET],
-                )
-                .unwrap();
-            (kept, dropped)
-        };
-        let s = Store::open(&db).unwrap();
-        assert!(s.get_memory(&kept).unwrap().is_some());
-        assert!(s.get_memory(&dropped).unwrap().is_none());
-        let sum = harvest(
-            &s,
-            &[
-                h("a.md", Scope::Global, "v2 fact"),
-                h("b.md", Scope::Global, "b fact"),
-            ],
-        );
-        assert_eq!((sum.added, sum.invalidated), (2, 1));
-        let old = s.get_memory(&kept).unwrap().unwrap();
-        assert!(
-            old.invalid_at.is_some(),
-            "the edited file's old fact is invalidated"
-        );
-        let mut live: Vec<String> = s
-            .live_memories()
-            .unwrap()
-            .into_iter()
-            .map(|m| m.content)
-            .collect();
-        live.sort();
-        assert_eq!(live, ["b fact", "v2 fact"]);
-    }
-
-    /// The one-time reset's dropped skill versions are tombstones (review of
-    /// the last round of PR B, M-2): the next apply removes the directory
-    /// Atem wrote for one, and keeps one the user edited (its `.atem-skill`
-    /// marker no longer matches), as for any deleted skill.
-    #[test]
-    fn the_reset_removes_the_skill_directories_atem_wrote_for_dropped_versions() {
-        let td = tempfile::tempdir().unwrap();
-        let (_home, ctx) = test_ctx();
-        std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
-        let db = td.path().join("knowledge.db");
-        let dir = |name: &str| ctx.home.join(".claude/skills").join(name);
-        {
-            let s = Store::open(&db).unwrap();
-            s.put_skill(&Skill {
-                seq: 3,
-                ..skill_v1("pulled", "# pulled", "m2")
-            })
-            .unwrap();
-            s.put_skill(&Skill {
-                seq: 4,
-                ..skill_v1("edited", "# edited", "m2")
-            })
-            .unwrap();
-            s.put_skill(&skill_v1("mine", "# written here", "m1"))
-                .unwrap();
-            apply_all(&s, &ctx).unwrap();
-            assert!(dir("pulled").join("SKILL.md").exists());
-            std::fs::write(dir("edited").join("SKILL.md"), "# my edit").unwrap();
-            s.test_conn()
-                .execute(
-                    "DELETE FROM sync_state WHERE key = ?1",
-                    [crate::memory::store::RELAY_ROWS_RESET],
-                )
-                .unwrap();
-        }
-        let s = Store::open(&db).unwrap();
-        apply_all(&s, &ctx).unwrap();
-        assert!(!dir("pulled").exists(), "removed");
-        assert_eq!(
-            std::fs::read_to_string(dir("edited").join("SKILL.md")).unwrap(),
-            "# my edit",
-            "kept"
-        );
-        assert!(
-            dir("mine").join("SKILL.md").exists(),
-            "this machine's own version kept"
-        );
     }
 
     #[test]
@@ -2344,7 +2305,7 @@ mod tests {
     fn changed_file_does_not_invalidate_shared_memory() {
         let s = Store::open_in_memory().unwrap();
         let existing = Memory {
-            id: "mem_cli".into(), scope: Scope::Global, project: String::new(), machine: String::new(),
+            id: "mem_cli".into(), scope: Scope::Global,
             content: "Prefers ripgrep".into(), content_hash: content_hash("Prefers ripgrep"), confidence: "high".into(),
             source_agent: "cli".into(), source_machine: "m1".into(), created_at: 1, seq: 3, ..Default::default()
         };
@@ -2462,6 +2423,7 @@ mod tests {
         for (error, kept) in [
             ("invalid memory", true),
             ("id conflict", true),
+            (crate::memory::api::OUT_OF_SCOPE, true),
             ("memory does not match the account encryption mode, maybe", true),
             ("possible credential: jwt", false),
             ("reserved token", false),
@@ -2550,6 +2512,7 @@ mod tests {
     fn a_permanent_skill_refusal_is_acked_with_its_reason() {
         let answers = [
             (refused("invalid skill"), "invalid skill"),
+            (refused(crate::memory::api::OUT_OF_SCOPE), "out of scope"),
             (refused("invalid base64"), "invalid base64"),
             (refused("possible credential: SKILL.md: jwt"), "possible credential: SKILL.md: jwt"),
             (refused("invalid skill version"), "invalid skill version"),
@@ -2586,7 +2549,7 @@ mod tests {
         let sent = s.pending().unwrap();
         apply_push_results(&s, &sent, &[refused(error), landed(), landed()]).unwrap();
         assert_eq!(s.pending().unwrap(), sent[..2].to_vec());
-        // An add, then its delete (`memory purge`): both acked.
+        // An add, then its delete (`memory rm --purge`): both acked.
         let s = Store::open_in_memory().unwrap();
         s.upsert_memory(&valid("mem_a", "a leaked value")).unwrap();
         s.enqueue(&PendingOp::AddMemory { memory: valid("mem_a", "a leaked value") }).unwrap();
@@ -2601,7 +2564,7 @@ mod tests {
             let skill = skill_v1("deploy", "# a leaked value", "m1");
             s.put_skill(&skill).unwrap();
             s.enqueue(&PendingOp::PushSkill { skill, base_version: 0 }).unwrap();
-            s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "deploy".into(), versions: versions.clone() }).unwrap();
+            s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, name: "deploy".into(), versions: versions.clone() }).unwrap();
             let sent = s.pending().unwrap();
             apply_push_results(&s, &sent, &[refused(FOR_NOW[1]), landed()]).unwrap();
             let want = if stays { sent[..1].to_vec() } else { Vec::new() };
@@ -2612,7 +2575,7 @@ mod tests {
         let skill = skill_v1("deploy", "# deploy steps", "m1");
         s.put_skill(&skill).unwrap();
         s.enqueue(&PendingOp::PushSkill { skill, base_version: 0 }).unwrap();
-        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "deploy".into() }).unwrap();
+        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: "deploy".into() }).unwrap();
         apply_push_results(&s, &s.pending().unwrap(), &[refused(FOR_NOW[2]), landed()]).unwrap();
         assert_eq!(s.pending_count().unwrap(), 0);
     }
@@ -2635,7 +2598,7 @@ mod tests {
             match (m, p.split('?').next().unwrap()) {
                 ("POST", "/api/memory/batch") => {
                     let results: Vec<_> = body["ops"].as_array().unwrap().iter()
-                        .map(|op| if refusing && op["memory"]["content"] == "port 8765" { refused(FOR_NOW[0]) } else { r.op(op) })
+                        .map(|op| if refusing && op["memory"]["id"] == "mem_port 8765" { refused(FOR_NOW[0]) } else { r.op(op) })
                         .collect();
                     (200, serde_json::json!({"results": results}))
                 }
@@ -2681,11 +2644,11 @@ mod tests {
         // Each op sent at most once: skill3's edit not at all.
         let posts = |log: &RelayLog| log.lock().unwrap().iter().filter(|(m, _, _)| m == "POST").map(|(_, p, body)| (
             p.split('?').next().unwrap().to_string(),
-            body["ops"].as_array().unwrap().iter().map(|op| op["memory"]["content"].as_str().or(op["skill"]["name"].as_str()).unwrap().to_string()).collect::<Vec<_>>(),
+            body["ops"].as_array().unwrap().iter().map(|op| op["memory"]["id"].as_str().or(op["skill"]["name"].as_str()).unwrap().to_string()).collect::<Vec<_>>(),
         )).collect::<Vec<_>>();
         let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         assert_eq!(posts(&log), vec![
-            ("/api/memory/batch".to_string(), names(&["port 8765", "other fact"])),
+            ("/api/memory/batch".to_string(), names(&["mem_port 8765", "mem_other fact"])),
             ("/api/skills/batch".to_string(), (0..8).map(|i| format!("skill{i}")).collect()),
             ("/api/skills/batch".to_string(), names(&["skill8", "skill9"])),
         ]);
@@ -2697,15 +2660,15 @@ mod tests {
         assert_eq!(out.pushed, 3);
         assert_eq!(s.pending_count().unwrap(), 0);
         let r = relay.lock().unwrap();
-        assert_eq!(r.rows.values().filter(|m| m.content == "port 8765").count(), 1);
+        assert_eq!(r.rows.keys().collect::<Vec<_>>(), ["mem_other fact", "mem_port 8765"]);
         for i in 0..10 {
-            let stored = r.latest_skill(&format!("skill{i}")).unwrap();
+            let stored = open_skill(r.latest_skill(&format!("skill{i}")).unwrap().clone());
             let want = if i == 3 { (2, edit.files["SKILL.md"].clone()) } else { (1, format!("# skill {i}").into_bytes()) };
             assert_eq!((stored.version, stored.files["SKILL.md"].clone()), want);
         }
     }
 
-    /// A fact purged here (`atem memory purge`: deleted, its delete queued)
+    /// A fact purged here (`atem memory rm --purge`: deleted, its delete queued)
     /// after its add was queued: when the relay refuses the add in any way
     /// (for good, for now past the retry limit, or for its own value) and
     /// the purge's delete lands in the same batch, the add is withdrawn: no
@@ -2735,7 +2698,7 @@ mod tests {
         for (label, answer) in cases {
             let s = if label == "past the retry limit" { given_up() } else { fresh() };
             let id = format!("mem_{secret}");
-            // `atem memory purge`, queued behind the add.
+            // `atem memory rm --purge`, queued behind the add.
             s.mark_memory_deleted(&id).unwrap();
             s.enqueue(&PendingOp::DeleteMemory { id: id.clone() }).unwrap();
             let sent = s.pending().unwrap();
@@ -2759,11 +2722,11 @@ mod tests {
     /// the batch applied as sealed under `state`.
     fn sync_round(s: &Store, sent: &[(i64, PendingOp)], results: &[OpResult], state: &SealState) -> Vec<String> {
         s.set_state(SYNC_RUNS, s.get_state(SYNC_RUNS).unwrap() + 1).unwrap();
-        apply_batch(s, sent, results, Some(state)).unwrap().notes
+        apply_batch(s, &test_ctx().1, sent, results, Some(state)).unwrap().notes
     }
 
     fn on(kid: &str) -> SealState {
-        SealState::for_test(crate::memory::crypto::EncryptionMode::On, Some(kid), true)
+        SealState::for_test(crate::memory::crypto::EncryptionMode::On, Some(kid))
     }
 
     /// Refused for now at every sync: kept while that lasts less than
@@ -2853,7 +2816,7 @@ mod tests {
                 if ops.len() > 1 {
                     return (413, serde_json::json!({"error": "request body too large"}));
                 }
-                if refusing.load(std::sync::atomic::Ordering::SeqCst) && ops[0]["memory"]["content"] == "port 9000" {
+                if refusing.load(std::sync::atomic::Ordering::SeqCst) && ops[0]["op"] == "add" && content_of(&ops[0]) == "port 9000" {
                     return (200, serde_json::json!({"results": [{"ok": false, "error": FOR_NOW[0]}]}));
                 }
             }
@@ -2872,7 +2835,7 @@ mod tests {
         assert_eq!(out.pushed, 2, "{:?}", out.notes);
         let singles: Vec<String> = log.lock().unwrap().iter()
             .filter(|(m, p, body)| m == "POST" && p.starts_with("/api/memory/batch?") && body["ops"].as_array().unwrap().len() == 1)
-            .map(|(_, _, body)| body["ops"][0]["memory"]["content"].as_str().or(body["ops"][0]["id"].as_str()).unwrap().to_string())
+            .map(|(_, _, body)| content_of(&body["ops"][0]))
             .collect();
         assert_eq!(singles, vec!["alpha", "port 9000", "omega"]);
         let left: Vec<String> = s.pending().unwrap().into_iter().map(|(_, op)| match op {
@@ -2924,7 +2887,7 @@ mod tests {
     fn pulled_memories_upsert_and_tombstone() {
         let s = Store::open_in_memory().unwrap();
         let mut a = Memory {
-            id: "mem_a".into(), scope: Scope::Global, project: String::new(), machine: String::new(),
+            id: "mem_a".into(), scope: Scope::Global,
             content: "A".into(), content_hash: content_hash("A"), confidence: "medium".into(),
             source_agent: "codex".into(), source_machine: "hal".into(), created_at: 1, seq: 5, ..Default::default()
         };
@@ -2947,17 +2910,17 @@ mod tests {
             let mut files = BTreeMap::new();
             files.insert("SKILL.md".to_string(), format!("v{}", v).into_bytes());
             Skill {
-                scope: Scope::Global, project: String::new(), name: "demo".into(), version: v,
+                scope: Scope::Global, name: "demo".into(), version: v,
                 content_hash: skill_hash(&files), files,
                 source_agent: "cli".into(), source_machine: "m".into(), created_at: 1, deleted, seq: v * 10,
             }
         };
         apply_pulled_skills(&s, &[mk(2, false)]).unwrap();
         apply_pulled_skills(&s, &[mk(1, true)]).unwrap(); // older version (e.g. purged) → ignored
-        assert_eq!(s.get_skill(Scope::Global, "", "demo").unwrap().unwrap().version, 2);
+        assert_eq!(s.get_skill(&Scope::Global, "demo").unwrap().unwrap().version, 2);
         assert_eq!(apply_pulled_skills(&s, &[mk(3, false)]).unwrap(), 30);
         apply_pulled_skills(&s, &[mk(3, true)]).unwrap(); // latest purged → deleted
-        assert!(s.get_skill(Scope::Global, "", "demo").unwrap().unwrap().deleted);
+        assert!(s.get_skill(&Scope::Global, "demo").unwrap().unwrap().deleted);
     }
 
     // ─────────────── relay round trips (local stub relay) ───────────────
@@ -3059,24 +3022,14 @@ mod tests {
 
     pub(super) fn test_ctx() -> (tempfile::TempDir, Ctx) {
         let td = tempfile::tempdir().unwrap();
-        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, atem_id: "m1".into(), allow_tracked: false };
+        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, atem_id: "m1".into(), allow_tracked: false, projects: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global] };
         (td, ctx)
-    }
-
-    /// The tests' plain baseline (`plain_for_test`: encryption off), in a
-    /// profile that doesn't exist, never the user's. The sync's logic is
-    /// tested on it; an unverified device syncs nothing.
-    fn client(base: &str, account: &str) -> KnowledgeClient {
-        let nowhere = std::env::temp_dir().join(format!("atem-sync-{}", uuid::Uuid::new_v4()));
-        let paths = crate::paths::CredPaths::in_dir(&nowhere);
-        KnowledgeClient::new(base.to_string(), "inst".into(), "sess".into(), account.into())
-            .plain_for_test(paths)
     }
 
     fn queue_memories(s: &Store, contents: &[&str]) {
         for c in contents {
             let m = Memory {
-                id: format!("mem_{}", c), scope: Scope::Global, project: String::new(), machine: String::new(),
+                id: format!("mem_{}", c), scope: Scope::Global,
                 content: c.to_string(), content_hash: content_hash(c), confidence: "high".into(),
                 source_agent: "cli".into(), source_machine: "m1".into(), created_at: 1, seq: 0, ..Default::default()
             };
@@ -3085,22 +3038,19 @@ mod tests {
         }
     }
 
-    pub(super) const NO_HARVEST: SyncOptions = SyncOptions { harvest: false, directory: false };
+    pub(super) const NO_HARVEST: SyncOptions = SyncOptions { harvest: None, directory: false };
 
     #[tokio::test]
     async fn pulled_replacement_leaves_the_block_but_stays_in_history() {
         let s = Store::open_in_memory().unwrap();
         let (base, _log) = stub_relay(Box::new(|m, p, _| {
             if m == "GET" && p.starts_with("/api/memory?") && p.contains("since=0&") {
-                let row = |id: &str, content: &str, invalid_at: serde_json::Value, superseded_by: serde_json::Value, seq: i64| serde_json::json!({
-                    "id": id, "scope": "global", "project": "", "machine": "", "content": content,
-                    "content_hash": content_hash(content), "confidence": "high", "source_agent": "cli",
-                    "source_machine": "m2", "created_at": 1, "deleted": false, "deleted_at": null,
-                    "valid_at": null, "invalid_at": invalid_at, "superseded_by": superseded_by, "seq": seq,
-                });
                 return (200, serde_json::json!({"memories": [
-                    row("mem_new", "DialF listens on TCP 9000", serde_json::Value::Null, serde_json::Value::Null, 2),
-                    row("mem_old", "DialF listens on TCP 8765", serde_json::json!(1_790_000_000), serde_json::json!("mem_new"), 3),
+                    seal_memory(Memory { seq: 2, ..valid("mem_new", "DialF listens on TCP 9000") }),
+                    seal_memory(Memory {
+                        invalid_at: Some(1_790_000_000), superseded_by: Some("mem_new".into()), seq: 3,
+                        ..valid("mem_old", "DialF listens on TCP 8765")
+                    }),
                 ]}));
             }
             empty_pulls(m, p).unwrap()
@@ -3132,7 +3082,7 @@ mod tests {
     async fn unauthorized_keeps_everything_queued_with_one_reconnect_note() {
         let s = Store::open_in_memory().unwrap();
         queue_memories(&s, &["a"]);
-        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "x".into() }).unwrap();
+        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: "x".into() }).unwrap();
         let (base, _log) = stub_relay(Box::new(|_, _, _| (401, serde_json::json!({"error": "invalid or unbound session"})))).await;
         let (_td, ctx) = test_ctx();
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
@@ -3182,13 +3132,13 @@ mod tests {
     async fn single_op_413_stays_queued_and_stops_its_group() {
         let s = Store::open_in_memory().unwrap();
         queue_memories(&s, &["a", "huge", "c"]);
-        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "x".into() }).unwrap();
+        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: "x".into() }).unwrap();
         let (base, log) = stub_relay(Box::new(|m, p, body| {
             if let Some(r) = empty_pulls(m, p) {
                 return r;
             }
             let ops = body["ops"].as_array().unwrap();
-            if ops.len() > 1 || ops[0]["memory"]["content"] == "huge" {
+            if ops.len() > 1 || ops[0]["memory"]["id"] == "mem_huge" {
                 return (413, serde_json::json!({"error": "request body too large"}));
             }
             ok_results(p, body)
@@ -3208,6 +3158,11 @@ mod tests {
         assert_eq!(s.get_state(LAST_SYNC_AT).unwrap(), 0);
     }
 
+    /// The text of an `add`'s fact.
+    fn content_of(add: &serde_json::Value) -> String {
+        open_memory(serde_json::from_value(add["memory"].clone()).unwrap()).content
+    }
+
     /// A relay that dedups the add of `dup_content` onto `mem_canon` and
     /// accepts everything else; 413s any batch bigger than `max_ops`.
     fn dedup_relay(dup_content: &'static str, max_ops: usize) -> Box<Handler> {
@@ -3220,7 +3175,7 @@ mod tests {
                 return (413, serde_json::json!({"error": "request body too large"}));
             }
             let results: Vec<_> = ops.iter().enumerate().map(|(i, o)| {
-                if o["op"] == "add" && o["memory"]["content"] == dup_content {
+                if o["op"] == "add" && content_of(o) == dup_content {
                     serde_json::json!({"ok": true, "seq": i + 1, "canonical_id": "mem_canon"})
                 } else {
                     serde_json::json!({"ok": true, "seq": i + 1})
@@ -3297,39 +3252,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn old_relay_rejecting_invalidate_says_update() {
-        let s = Store::open_in_memory().unwrap();
-        let old = valid("mem_old", "port 8765");
-        s.upsert_memory(&old).unwrap();
-        replace_memory(&s, &old, "port 9000", None, "cli", "m1").unwrap();
-        queue_memories(&s, &["later"]);
-        let (base, _log) = stub_relay(Box::new(|m, p, body| {
-            if let Some(r) = empty_pulls(m, p) {
-                return r;
-            }
-            if body["ops"].as_array().unwrap().iter().any(|o| o["op"] == "invalidate") {
-                return (400, serde_json::json!({"error": "unknown op"}));
-            }
-            ok_results(p, body)
-        })).await;
-        let (_td, ctx) = test_ctx();
-        let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
-        assert_eq!(out.notes, vec!["This relay doesn't support outdating facts yet — update the relay (Astation). 3 change(s) stay queued.".to_string()]);
-        assert!(out.relay_error);
-        assert_eq!(s.pending_count().unwrap(), 3);
-
-        // Any other 400 keeps today's note.
-        let s2 = Store::open_in_memory().unwrap();
-        queue_memories(&s2, &["a"]);
-        let (base2, _log2) = stub_relay(Box::new(|m, p, _| {
-            empty_pulls(m, p).unwrap_or((400, serde_json::json!({"error": "bad op"})))
-        })).await;
-        let out2 = run_sync(&s2, Some(&client(&base2, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
-        assert_eq!(out2.notes.len(), 1);
-        assert!(out2.notes[0].contains("400") && !out2.notes[0].contains("outdating"), "{:?}", out2.notes);
-    }
-
-    #[tokio::test]
     async fn clean_sync_records_last_sync_and_pull_error_does_not() {
         let s = Store::open_in_memory().unwrap();
         let (base, _log) = stub_relay(Box::new(|m, p, _| empty_pulls(m, p).unwrap())).await;
@@ -3353,15 +3275,9 @@ mod tests {
     #[tokio::test]
     async fn switching_account_pulls_from_zero() {
         let s = Store::open_in_memory().unwrap();
-        s.set_state(MEMORY_CURSOR, 99).unwrap(); // legacy, unkeyed: ignored
-        s.set_state(SKILL_CURSOR, 99).unwrap();
         let (base, log) = stub_relay(Box::new(|m, p, _| {
             if m == "GET" && p.starts_with("/api/memory?") && p.contains("since=0&") {
-                let row = serde_json::json!({
-                    "id": "mem_r", "scope": "global", "project": "", "machine": "", "content": "remote",
-                    "content_hash": content_hash("remote"), "confidence": "high", "source_agent": "codex",
-                    "source_machine": "m2", "created_at": 1, "deleted": false, "seq": 7,
-                });
+                let row = seal_memory(Memory { seq: 7, ..valid("mem_r", "remote") });
                 return (200, serde_json::json!({"memories": [row]}));
             }
             empty_pulls(m, p).unwrap()
@@ -3374,20 +3290,20 @@ mod tests {
         let mem_sinces: Vec<String> = log.lock().unwrap().iter()
             .filter(|(_, p, _)| p.starts_with("/api/memory?"))
             .map(|(_, p, _)| p.split('&').find(|kv| kv.starts_with("since=")).unwrap().to_string()).collect();
-        // a: from 0 (legacy 99 ignored); b: its own cursor, from 0; a again: resumes at 7.
+        // a: from 0; b: its own cursor, from 0; a again: resumes at 7.
         assert_eq!(mem_sinces, vec!["since=0", "since=0", "since=7"]);
         assert_eq!(s.get_state(&memory_cursor_key("ast-b")).unwrap(), 7);
         let skill_first = log.lock().unwrap().iter().find(|(_, p, _)| p.starts_with("/api/skills?")).unwrap().1.clone();
         assert!(skill_first.contains("since=0&"), "{}", skill_first);
     }
 
-    fn remote_skill(version: i64, body: &str, deleted: bool) -> serde_json::Value {
+    fn remote_skill(version: i64, body: &str, deleted: bool) -> crate::memory::skill_wire::WireSkill {
         let mut files = BTreeMap::new();
         if !deleted {
             files.insert("SKILL.md".to_string(), body.as_bytes().to_vec());
         }
-        crate::memory::fake_station_skills::row(&Skill {
-            scope: Scope::Global, project: String::new(), name: "demo".into(), version,
+        seal_skill(Skill {
+            scope: Scope::Global, name: "demo".into(), version,
             content_hash: skill_hash(&files), files, source_agent: "codex".into(), source_machine: "m2".into(),
             created_at: 1_790_000_000, deleted, seq: version * 10,
         })
@@ -3425,13 +3341,13 @@ mod tests {
     async fn restore_pushes_old_files_as_a_new_version() {
         let s = Store::open_in_memory().unwrap();
         let (base, _log) = stub_relay(history_relay()).await;
-        let sk = restore_skill(&s, &client(&base, "ast-a"), "m1", Scope::Global, "", "demo", 4).await.unwrap();
+        let sk = restore_skill(&s, &client(&base, "ast-a"), &test_ctx().1, &Scope::Global, "demo", 4).await.unwrap();
         assert_eq!(sk.version, 6);
         assert_eq!(sk.files.get("SKILL.md").unwrap(), b"# v4 body");
         assert_eq!((sk.source_agent.as_str(), sk.source_machine.as_str(), sk.deleted), ("cli", "m1", false));
         let p = s.pending().unwrap();
         assert!(matches!(&p[0].1, PendingOp::PushSkill { skill, base_version: 5 } if skill.version == 6 && skill.content_hash == skill_hash(&skill.files)));
-        assert_eq!(s.get_skill(Scope::Global, "", "demo").unwrap().unwrap().version, 6);
+        assert_eq!(s.get_skill(&Scope::Global, "demo").unwrap().unwrap().version, 6);
     }
 
     #[tokio::test]
@@ -3440,7 +3356,7 @@ mod tests {
         let (base, _log) = stub_relay(history_relay()).await;
         let c = client(&base, "ast-a");
         for (v, want) in [(1, "was purged"), (3, "delete marker"), (2, "possible credentials"), (9, "has no version 9")] {
-            let err = restore_skill(&s, &c, "m1", Scope::Global, "", "demo", v).await.unwrap_err().to_string();
+            let err = restore_skill(&s, &c, &test_ctx().1, &Scope::Global, "demo", v).await.unwrap_err().to_string();
             assert!(err.contains(want), "{v}: {err}");
         }
         assert_eq!(s.pending_count().unwrap(), 0);
@@ -3449,38 +3365,44 @@ mod tests {
     #[tokio::test]
     async fn restore_offline_says_so_plainly() {
         let s = Store::open_in_memory().unwrap();
-        let err = restore_skill(&s, &client("http://127.0.0.1:1", "ast-a"), "m1", Scope::Global, "", "demo", 4).await.unwrap_err();
+        let err = restore_skill(&s, &client("http://127.0.0.1:1", "ast-a"), &test_ctx().1, &Scope::Global, "demo", 4).await.unwrap_err();
         assert_eq!(err.to_string(), SKILL_HISTORY_OFFLINE);
     }
 
     #[test]
     fn concurrent_push_note_points_to_history() {
-        let s = Store::open_in_memory().unwrap();
-        let mut files = BTreeMap::new();
-        files.insert("SKILL.md".to_string(), b"# s".to_vec());
-        let mk = |scope: Scope, project: &str| Skill {
-            scope, project: project.into(), name: "demo".into(), version: 2, content_hash: skill_hash(&files),
-            files: files.clone(), source_agent: "cli".into(), source_machine: "m1".into(), created_at: 1, deleted: false, seq: 0,
+        let project = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
+        let mut ctx = test_ctx().1;
+        ctx.projects.insert(project.into(), "dialf".into());
+        let note = |scope: Scope| {
+            let files = BTreeMap::from([("SKILL.md".to_string(), b"# s".to_vec())]);
+            let skill = Skill {
+                scope, name: "demo".into(), version: 2, content_hash: skill_hash(&files), files,
+                source_agent: "cli".into(), source_machine: "m1".into(), created_at: 1, deleted: false, seq: 0,
+            };
+            concurrent_note(&ctx, &skill, 3)
         };
-        s.enqueue(&PendingOp::PushSkill { skill: mk(Scope::Global, ""), base_version: 1 }).unwrap();
-        s.enqueue(&PendingOp::PushSkill { skill: mk(Scope::Project, "github.com/a/b"), base_version: 1 }).unwrap();
-        let sent = s.pending().unwrap();
-        let r = OpResult { ok: true, version: Some(3), seq: Some(9), superseded_concurrent: true, ..Default::default() };
-        let notes = apply_push_results(&s, &sent, &[r.clone(), r]).unwrap();
-        assert_eq!(notes[0], "skill demo: another machine pushed an edit at the same time; both versions are kept and v3 is now the latest. See them with `atem skill history demo`.");
-        assert!(notes[1].ends_with("See them with `atem skill history demo --scope project`."), "{}", notes[1]);
+        assert_eq!(note(Scope::Global), "skill demo: another machine pushed an edit at the same time; both versions are kept and v3 is now the latest. See them with `atem skill history demo --scope global`.");
+        let repo = note(Scope::Repo("github.com/a/b".into()));
+        assert!(repo.ends_with("See them with `atem skill history demo --repo github.com/a/b`."), "{repo}");
+        // Run in another project's checkout, `--scope project` would name
+        // that one's skill.
+        let project = note(Scope::Project(project.into()));
+        assert!(project.ends_with("See them with `atem skill history demo --project dialf`."), "{project}");
+        let unnamed = note(Scope::Repo(format!("h1.0123abcd.{}", "a".repeat(64))));
+        assert!(unnamed.ends_with("v3 is now the latest."), "{unnamed}");
     }
 
     #[test]
     fn skill_history_errors_are_plain() {
-        let msg = |e: ApiError, v: Option<i64>| skill_history_error(e, "demo", v).to_string();
+        let msg = |e: ApiError, v: Option<i64>| skill_history_error(e, &test_ctx().1, &Scope::Global, "demo", v).to_string();
         assert_eq!(msg(ApiError::Http(401, "{\"error\":\"invalid or unbound session\"}".into()), Some(4)), SKILL_HISTORY_UNAUTHORIZED);
         assert_eq!(msg(ApiError::Http(401, "x".into()), None), SKILL_HISTORY_UNAUTHORIZED);
         assert!(SKILL_HISTORY_UNAUTHORIZED.contains("Astation (latest version)") && !SKILL_HISTORY_UNAUTHORIZED.contains("queued"));
         assert_eq!(msg(ApiError::Http(503, "x".into()), None), SKILL_HISTORY_UNAVAILABLE);
         assert!(!SKILL_HISTORY_UNAVAILABLE.contains("queued"));
         assert_eq!(msg(ApiError::Http(404, "{\"error\":\"no such skill version\"}".into()), Some(9)),
-            "Skill demo has no version 9. See `atem skill history demo`.");
+            "Skill demo has no version 9. See `atem skill history demo --scope global`.");
         // A 404 that isn't the Station's own "no such skill version" (a
         // route the relay doesn't have) is reported as the error it is.
         assert_eq!(msg(ApiError::Http(404, "404 page not found".into()), Some(9)), "relay returned 404: 404 page not found");
@@ -3495,7 +3417,7 @@ mod tests {
         for i in 0..120 {
             queue_memories(&s, &[format!("f{i:03}").as_str()]);
             if i % 10 == 9 {
-                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: format!("s{i:03}") }).unwrap();
+                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: format!("s{i:03}") }).unwrap();
             }
         }
         let (base, log) = stub_relay(Box::new(|m, p, body| empty_pulls(m, p).unwrap_or_else(|| ok_results(p, body)))).await;
@@ -3519,34 +3441,34 @@ mod tests {
 
     /// A relay that keeps its memory rows, so an op sent again meets what its
     /// first send did: an add of an id it has is a no-op, an add of a fact it
-    /// has under another id (same scope, project, machine and content hash,
-    /// still valid) is deduped onto that row (`canonical_id`), and
-    /// invalidation is final (a repeat changes nothing). Skills travel as
-    /// the Station's skill file transport carries them
-    /// (`fake_station_skills`) and are numbered as the Station numbers them
-    /// (`versioning`): by default its compare-and-set (Astation PR #76 at
-    /// 89a2d50), each push stored at exactly its version when its base is
-    /// the skill's latest version, tombstones and purged rows included, else
-    /// a `version_conflict` with `current_version`; or renumbered as
-    /// `max(version) + 1` like the Station before it. Every version stays a
-    /// row. Every write takes the next seq; pulls page by seq.
+    /// has under another id (same scope fields and content hash, still valid)
+    /// is deduped onto that row (`canonical_id`), and invalidation is final (a
+    /// repeat changes nothing). Skills are checked and numbered as the Station
+    /// does (`fake_station_skills`), and every version stays a row. Rows are
+    /// kept as they were sent, sealed. Every write takes the next seq; pulls
+    /// page by seq.
     #[derive(Default)]
     pub(super) struct KeepingRelay {
-        pub(super) rows: BTreeMap<String, Memory>,
-        pub(super) skills: BTreeMap<i64, Skill>,
+        pub(super) rows: BTreeMap<String, WireMemory>,
+        pub(super) skills: BTreeMap<i64, WireSkill>,
         next_seq: i64,
         pub(super) ops_received: usize,
-        pub(super) versioning: crate::memory::fake_station_skills::Versioning,
         /// The seqs of purged skill rows (`/api/skills/version` answers 410).
         purged: HashSet<i64>,
     }
 
-    impl KeepingRelay {
-        pub(super) fn with(versioning: crate::memory::fake_station_skills::Versioning) -> Self {
-            Self { versioning, ..Default::default() }
-        }
+    fn no_files() -> SealedFiles {
+        SealedFiles::read(BTreeMap::new()).unwrap()
+    }
 
-        pub(super) fn put(&mut self, mut m: Memory) -> i64 {
+    /// `scope` with its repo's hash replaced (a migration's rewrite; `""` for
+    /// any other scope).
+    fn rewritten(scope: &RowScope, repo: &str) -> RowScope {
+        RowScope::read(scope.scope(), scope.host(), scope.project(), repo).unwrap()
+    }
+
+    impl KeepingRelay {
+        pub(super) fn put(&mut self, mut m: WireMemory) -> i64 {
             self.next_seq += 1;
             m.seq = self.next_seq;
             self.rows.insert(m.id.clone(), m);
@@ -3557,11 +3479,11 @@ mod tests {
             self.ops_received += 1;
             match op["op"].as_str().unwrap() {
                 "add" => {
-                    let m: Memory = serde_json::from_value(op["memory"].clone()).unwrap();
+                    let m: WireMemory = serde_json::from_value(op["memory"].clone()).unwrap();
                     if let Some(r) = self.rows.get(&m.id) {
                         return serde_json::json!({"ok": true, "seq": r.seq});
                     }
-                    let key = |r: &Memory| (r.scope, r.project.clone(), r.machine.clone(), r.content_hash.clone());
+                    let key = |r: &WireMemory| (r.scope.clone(), r.content_hash.clone());
                     if let Some(r) = self.rows.values().find(|r| r.is_valid() && key(r) == key(&m)) {
                         return serde_json::json!({"ok": true, "seq": r.seq, "canonical_id": r.id});
                     }
@@ -3578,17 +3500,13 @@ mod tests {
                     }
                     serde_json::json!({"ok": true})
                 }
-                // An encryption migration's rewrite of a row's protected fields.
+                // An encryption migration's rewrite of a row's sealed fields.
                 "rewrite" => {
                     let mut r = self.rows[op["id"].as_str().unwrap()].clone();
-                    for field in ["project", "content", "content_hash"] {
-                        let value = op[field].as_str().unwrap().to_string();
-                        match field {
-                            "project" => r.project = value,
-                            "content" => r.content = value,
-                            _ => r.content_hash = value,
-                        }
-                    }
+                    let text = |field: &str| op[field].as_str().unwrap().to_string();
+                    r.scope = rewritten(&r.scope, &text("repo"));
+                    r.content = text("content");
+                    r.content_hash = text("content_hash");
                     serde_json::json!({"ok": true, "seq": self.put(r)})
                 }
                 "delete" => serde_json::json!({"ok": true}),
@@ -3597,22 +3515,27 @@ mod tests {
         }
 
         fn page(&self, since: i64, limit: usize) -> serde_json::Value {
-            let mut rows: Vec<&Memory> = self.rows.values().filter(|r| r.seq > since).collect();
+            let mut rows: Vec<&WireMemory> = self.rows.values().filter(|r| r.seq > since).collect();
             rows.sort_by_key(|r| r.seq);
             rows.truncate(limit);
             serde_json::json!({"memories": rows})
         }
 
-        fn latest_skill(&self, name: &str) -> Option<&Skill> {
+        pub(super) fn latest_skill(&self, name: &str) -> Option<&WireSkill> {
             self.skills.values().filter(|s| s.name == name).max_by_key(|s| s.version)
         }
 
-        /// The stored row of `scope`, `project` (as stored), `name` at `version`.
-        pub(super) fn skill_at(&self, scope: &str, project: &str, name: &str, version: i64) -> Option<&Skill> {
-            self.skills.values().find(|s| s.scope.as_str() == scope && s.project == project && s.name == name && s.version == version)
+        /// The stored row of `name` in `scope` at `version`.
+        pub(super) fn skill_at(&self, scope: &RowScope, name: &str, version: i64) -> Option<&WireSkill> {
+            self.skills.values().find(|s| s.scope == *scope && s.name == name && s.version == version)
         }
 
-        pub(super) fn put_skill(&mut self, mut skill: Skill) -> i64 {
+        /// `skill` put as another machine sealed it.
+        pub(super) fn put_skill(&mut self, skill: Skill) -> i64 {
+            self.put_row(seal_skill(skill))
+        }
+
+        pub(super) fn put_row(&mut self, mut skill: WireSkill) -> i64 {
             self.next_seq += 1;
             skill.seq = self.next_seq;
             self.skills.insert(skill.seq, skill);
@@ -3621,27 +3544,28 @@ mod tests {
 
         pub(super) fn skill_op(&mut self, op: &serde_json::Value) -> serde_json::Value {
             self.ops_received += 1;
-            let key = |s: &Skill| (s.scope.as_str().to_string(), s.project.clone(), s.name.clone());
-            let named = (
-                op["scope"].as_str().unwrap_or("").to_string(),
-                op["project"].as_str().unwrap_or("").to_string(),
-                op["name"].as_str().unwrap_or("").to_string(),
-            );
+            let key = |s: &WireSkill| (s.scope.clone(), s.name.clone());
+            let named = |repo: &str| {
+                let text = |field: &str| op[field].as_str().unwrap();
+                (RowScope::read(text("scope"), text("host"), text("project"), text(repo)).unwrap(), text("name").to_string())
+            };
             match op["op"].as_str().unwrap() {
                 "push" => {}
                 // As the Station: a tombstone appended at the next version
                 // (nothing for a skill it doesn't have).
                 "delete" => {
+                    let named = named("repo");
                     let Some(latest) = self.skills.values().filter(|s| key(s) == named).max_by_key(|s| s.version).cloned() else {
                         return serde_json::json!({"ok": true, "version": 0, "seq": 0});
                     };
                     let version = latest.version + 1;
-                    let tombstone = Skill { version, files: BTreeMap::new(), content_hash: String::new(), deleted: true, ..latest };
-                    return serde_json::json!({"ok": true, "version": version, "seq": self.put_skill(tombstone)});
+                    let tombstone = WireSkill { version, files: no_files(), content_hash: String::new(), deleted: true, ..latest };
+                    return serde_json::json!({"ok": true, "version": version, "seq": self.put_row(tombstone)});
                 }
                 // As the Station: the chosen versions (all without a list)
                 // blanked, each under a new seq.
                 "purge" => {
+                    let named = named("repo");
                     let chosen: Option<Vec<i64>> = serde_json::from_value(op["versions"].clone()).unwrap_or(None);
                     let seqs: Vec<i64> = self.skills.values()
                         .filter(|s| key(s) == named && chosen.as_ref().is_none_or(|v| v.contains(&s.version)))
@@ -3649,37 +3573,33 @@ mod tests {
                         .collect();
                     for seq in seqs {
                         let mut row = self.skills.remove(&seq).unwrap();
-                        row.files.clear();
+                        row.files = no_files();
                         row.content_hash.clear();
                         row.deleted = true;
-                        let seq = self.put_skill(row);
+                        let seq = self.put_row(row);
                         self.purged.insert(seq);
                     }
                     return serde_json::json!({"ok": true});
                 }
                 "rewrite" => {
-                    let (name, version) = (op["name"].as_str().unwrap(), op["version"].as_i64().unwrap());
-                    let seq = self.skills.values().find(|k| k.name == name && k.version == version).unwrap().seq;
+                    let (named, version) = (named("old_repo"), op["version"].as_i64().unwrap());
+                    let seq = self.skills.values().find(|k| key(k) == named && k.version == version).unwrap().seq;
                     let mut skill = self.skills.remove(&seq).unwrap();
-                    skill.project = op["project"].as_str().unwrap().into();
-                    skill.files = crate::memory::model::b64map::deserialize(&op["files"]).unwrap();
+                    skill.scope = rewritten(&skill.scope, op["repo"].as_str().unwrap());
+                    skill.files = SealedFiles::read(serde_json::from_value(op["files"].clone()).unwrap()).unwrap();
                     skill.content_hash = op["content_hash"].as_str().unwrap().into();
-                    return serde_json::json!({"ok": true, "version": version, "seq": self.put_skill(skill)});
+                    return serde_json::json!({"ok": true, "version": version, "seq": self.put_row(skill)});
                 }
                 other => panic!("unexpected skill op {other}"),
             }
-            let mut skill: Skill = serde_json::from_value(op["skill"].clone()).unwrap();
-            let existing: Vec<(i64, bool)> = self.skills.values()
-                .filter(|s| (s.scope, &s.project, &s.name) == (skill.scope, &skill.project, &skill.name))
-                .map(|s| (s.version, s.deleted))
-                .collect();
-            let (version, superseded) = match crate::memory::fake_station_skills::push_version(self.versioning, op, existing) {
-                Ok(placed) => placed,
-                Err(conflict) => return conflict,
+            let mut skill: WireSkill = serde_json::from_value(op["skill"].clone()).unwrap();
+            let existing: Vec<i64> = self.skills.values().filter(|s| key(s) == key(&skill)).map(|s| s.version).collect();
+            skill.version = match crate::memory::fake_station_skills::push_version(op, existing) {
+                Ok(version) => version,
+                Err(answer) => return answer,
             };
-            skill.version = version;
-            let seq = self.put_skill(skill);
-            serde_json::json!({"ok": true, "version": version, "seq": seq, "superseded_concurrent": superseded})
+            let version = skill.version;
+            serde_json::json!({"ok": true, "version": version, "seq": self.put_row(skill)})
         }
 
         fn skill_page(&self, since: i64, limit: usize) -> serde_json::Value {
@@ -3703,7 +3623,8 @@ mod tests {
                 ("GET", "/api/skills/version") => {
                     let text = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
                         .map(|v| urlencoding::decode(v).unwrap().into_owned()).unwrap_or_default();
-                    let stored = r.skill_at(&text("scope"), &text("project"), &text("name"), arg("version").unwrap_or(0));
+                    let scope = RowScope::read(&text("scope"), &text("host"), &text("project"), &text("repo")).unwrap();
+                    let stored = r.skill_at(&scope, &text("name"), arg("version").unwrap_or(0));
                     let purged = stored.is_some_and(|s| r.purged.contains(&s.seq));
                     crate::memory::fake_station_skills::version_answer(stored, purged)
                 }
@@ -3749,8 +3670,8 @@ mod tests {
         let mut old = valid("mem_old", "port 8765");
         {
             let mut r = relay.lock().unwrap();
-            r.put(valid("mem_canon", "beta")); // another machine added "beta" first
-            old.seq = r.put(old.clone()); // synced from here earlier
+            r.put(seal_memory(valid("mem_canon", "beta"))); // another machine added "beta" first
+            old.seq = r.put(seal_memory(old.clone())); // synced from here earlier
         }
         let s = Store::open(&db).unwrap();
         s.upsert_memory(&old).unwrap();
@@ -3797,7 +3718,7 @@ mod tests {
         // This store holds the relay's rows exactly, the canonical rewrite done.
         assert_eq!(s.history_memories().unwrap().len(), r.rows.len());
         for row in r.rows.values() {
-            assert_eq!(s.get_memory(&row.id).unwrap().as_ref(), Some(row), "{}", row.id);
+            assert_eq!(s.get_memory(&row.id).unwrap(), Some(open_memory(row.clone())), "{}", row.id);
         }
         assert_eq!(s.harvest_get("m1:/x/beta.md").unwrap().unwrap().memory_id, "mem_canon");
         assert_eq!(s.get_state(&memory_cursor_key("ast-a")).unwrap(), r.next_seq);
@@ -3815,7 +3736,7 @@ mod tests {
             for i in 1..=total {
                 let mut m = valid(&format!("mem_r{i:03}"), &format!("remote fact {i}"));
                 m.source_machine = "m2".into();
-                r.put(m);
+                r.put(seal_memory(m));
             }
         }
         let s = Store::open(&db).unwrap();
@@ -3849,200 +3770,18 @@ mod tests {
         let r = relay.lock().unwrap();
         assert_eq!(s.history_memories().unwrap().len(), total);
         for row in r.rows.values() {
-            assert_eq!(s.get_memory(&row.id).unwrap().as_ref(), Some(row), "{}", row.id);
+            assert_eq!(s.get_memory(&row.id).unwrap(), Some(open_memory(row.clone())), "{}", row.id);
         }
-    }
-
-    /// v0.8.3's `knowledge.db` schema, verbatim (`git show
-    /// v0.8.3:src/memory/store.rs`, `SCHEMA` then `FTS_SCHEMA`; v0.8.3
-    /// applied no other migration to a database it created).
-    const V0_8_3_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS memories (
-  id TEXT PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL, machine TEXT NOT NULL,
-  content TEXT NOT NULL, content_hash TEXT NOT NULL, confidence TEXT NOT NULL,
-  source_agent TEXT NOT NULL, source_machine TEXT NOT NULL, created_at INTEGER NOT NULL,
-  deleted_at INTEGER, valid_at INTEGER, invalid_at INTEGER, superseded_by TEXT,
-  seq INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS skills (
-  scope TEXT NOT NULL, project TEXT NOT NULL, name TEXT NOT NULL,
-  version INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL,
-  PRIMARY KEY (scope, project, name));
-CREATE TABLE IF NOT EXISTS pending_ops (n INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS harvest_map (
-  origin TEXT PRIMARY KEY, memory_id TEXT NOT NULL, content_hash TEXT NOT NULL, status TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS replacements (new_id TEXT NOT NULL, old_id TEXT NOT NULL, PRIMARY KEY (new_id, old_id));
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-  content, content='memories', content_rowid='rowid', tokenize='trigram');
-CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN
-  INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
-END;
-CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN
-  INSERT INTO memories_fts(memories_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
-END;
-CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE OF content ON memories BEGIN
-  INSERT INTO memories_fts(memories_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
-  INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
-END;
-";
-
-    /// Every v0.8.4 user upgrades a `knowledge.db` v0.8.3 wrote: its queue
-    /// (a memory add, a replace's add and invalidation, a skill push, a
-    /// delete), in v0.8.3's exact schema and payloads, opens with the new
-    /// columns, every op readable in its order, opens again unchanged, and
-    /// one sync sends and acks all of it.
-    #[tokio::test]
-    async fn a_v0_8_3_queue_upgrades_in_place_and_syncs() {
-        let td = tempfile::tempdir().unwrap();
-        let db = td.path().join("knowledge.db");
-        let (alpha, new, old) = (content_hash("alpha fact"), content_hash("port 9000"), content_hash("port 8765"));
-        let skill_md = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"# deploy steps");
-        let deploy_hash = skill_v1("deploy", "# deploy steps", "m1").content_hash;
-        // As v0.8.3 wrote them (`PendingOp`, `Memory` and `Skill` serde are
-        // unchanged since; literal here so a later change can't follow).
-        let payloads = [
-            format!(r#"{{"op":"add_memory","memory":{{"id":"mem_alpha","scope":"global","project":"","machine":"","content":"alpha fact","content_hash":"{alpha}","confidence":"high","source_agent":"cli","source_machine":"m1","created_at":1,"valid_at":null,"invalid_at":null,"superseded_by":null,"seq":0}}}}"#),
-            format!(r#"{{"op":"add_memory","memory":{{"id":"mem_new","scope":"global","project":"","machine":"","content":"port 9000","content_hash":"{new}","confidence":"high","source_agent":"cli","source_machine":"m1","created_at":2,"valid_at":null,"invalid_at":null,"superseded_by":null,"seq":0}}}}"#),
-            r#"{"op":"invalidate_memory","id":"mem_old","invalid_at":1790000000,"superseded_by":"mem_new"}"#.to_string(),
-            format!(r#"{{"op":"push_skill","skill":{{"scope":"global","project":"","name":"deploy","version":1,"files":{{"SKILL.md":"{skill_md}"}},"content_hash":"{deploy_hash}","source_agent":"cli","source_machine":"m1","created_at":1,"deleted":false,"seq":0}},"base_version":0}}"#),
-            r#"{"op":"delete_memory","id":"mem_gone"}"#.to_string(),
-        ];
-        {
-            let c = rusqlite::Connection::open(&db).unwrap();
-            c.execute_batch(V0_8_3_SCHEMA).unwrap();
-            let row = "INSERT INTO memories (id, scope, project, machine, content, content_hash, confidence, source_agent, source_machine, created_at, deleted_at, valid_at, invalid_at, superseded_by, seq)
-                       VALUES (?1, 'global', '', '', ?2, ?3, 'high', 'cli', 'm1', 1, ?4, NULL, ?5, ?6, ?7)";
-            for (id, content, hash, deleted_at, invalid_at, superseded_by, seq) in [
-                ("mem_old", "port 8765", old.as_str(), None, Some(1_790_000_000i64), Some("mem_new"), 1),
-                ("mem_gone", "", "", Some(5i64), None, None, 2),
-                ("mem_alpha", "alpha fact", alpha.as_str(), None, None, None, 0),
-                ("mem_new", "port 9000", new.as_str(), None, None, None, 0),
-            ] {
-                c.execute(row, rusqlite::params![id, content, hash, deleted_at, invalid_at, superseded_by, seq]).unwrap();
-            }
-            let skill = serde_json::to_string(&skill_v1("deploy", "# deploy steps", "m1")).unwrap();
-            c.execute("INSERT INTO skills (scope, project, name, version, deleted, data) VALUES ('global', '', 'deploy', 1, 0, ?1)", [skill]).unwrap();
-            for payload in &payloads {
-                c.execute("INSERT INTO pending_ops (payload) VALUES (?1)", [payload]).unwrap();
-            }
-        }
-        let want: Vec<PendingOp> = payloads.iter().map(|p| serde_json::from_str(p).unwrap()).collect();
-        assert!(matches!(&want[3], PendingOp::PushSkill { skill, base_version: 0 } if skill.files["SKILL.md"] == b"# deploy steps"));
-        let columns = |s: &Store| -> Vec<String> {
-            let mut stmt = s.test_conn().prepare("PRAGMA table_info(pending_ops)").unwrap();
-            stmt.query_map([], |r| r.get::<_, String>(1)).unwrap().map(Result::unwrap).collect()
-        };
-        let opened = |s: &Store| {
-            assert_eq!(columns(s), ["n", "payload", "refused_for_now", "refused_since", "refused_run", "refused_state"]);
-            let queued = s.pending().unwrap();
-            assert_eq!(queued.iter().map(|(_, op)| op.clone()).collect::<Vec<_>>(), want);
-            assert!(queued.windows(2).all(|w| w[0].0 < w[1].0));
-            assert!(queued.iter().all(|(n, _)| s.refused_for_now(*n).unwrap() == RefusedRun::default()));
-            assert!(s.held_skills().unwrap().is_empty());
-            queued
-        };
-        let s = Store::open(&db).unwrap();
-        let queued = opened(&s);
-        drop(s);
-        // Opened again: nothing changes.
-        let s = Store::open(&db).unwrap();
-        assert_eq!(opened(&s), queued);
-        assert_eq!(s.search_memories(&crate::memory::store::SearchQuery { text: "alpha".into(), scope: None, project: None, history: false, limit: 10 }).unwrap().len(), 1);
-
-        let relay = Arc::new(Mutex::new(KeepingRelay::default()));
-        {
-            let mut r = relay.lock().unwrap();
-            r.put(valid("mem_old", "port 8765"));
-            r.put(valid("mem_gone", "gone"));
-        }
-        let (base, log) = stub_relay(keeping_relay(relay.clone())).await;
-        let (_td, ctx) = test_ctx();
-        let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
-        assert!(out.notes.is_empty() && !out.relay_error && out.pushed == 5, "{:?}", out.notes);
-        assert_eq!(s.pending_count().unwrap(), 0);
-        let posted: Vec<usize> = posted_ops(&log).iter().map(Vec::len).collect();
-        assert_eq!(posted, vec![4, 1]);
-        let r = relay.lock().unwrap();
-        assert!(r.rows.contains_key("mem_alpha") && r.rows.contains_key("mem_new"));
-        assert_eq!((r.rows["mem_old"].invalid_at, r.rows["mem_old"].superseded_by.as_deref()), (Some(1_790_000_000), Some("mem_new")));
-        assert_eq!(r.latest_skill("deploy").unwrap().files["SKILL.md"], b"# deploy steps");
-        drop(r);
-        drop(s);
-        assert_eq!(opened_count(&db), 0);
-    }
-
-    fn opened_count(db: &Path) -> usize {
-        Store::open(db).unwrap().pending_count().unwrap()
     }
 
     pub(super) fn skill_v1(name: &str, body: &str, machine: &str) -> Skill {
         let mut files = BTreeMap::new();
         files.insert("SKILL.md".to_string(), body.as_bytes().to_vec());
         Skill {
-            scope: Scope::Global, project: String::new(), name: name.into(), version: 1,
+            scope: Scope::Global, name: name.into(), version: 1,
             content_hash: skill_hash(&files), files, source_agent: "cli".into(), source_machine: machine.into(),
             created_at: 1, deleted: false, seq: 0,
         }
-    }
-
-    /// The Station before Astation PR #76, which renumbers every push (plain skills, so
-    /// the renumbered rows stay readable here).
-    #[tokio::test]
-    async fn a_crash_while_skill_push_results_are_applied_leaves_every_skill_op_queued() {
-        let td = tempfile::tempdir().unwrap();
-        let (db, image) = (td.path().join("knowledge.db"), td.path().join("crash/knowledge.db"));
-        let relay = Arc::new(Mutex::new(KeepingRelay::with(crate::memory::fake_station_skills::Versioning::Renumbered)));
-        relay.lock().unwrap().put_skill(skill_v1("beta", "# beta from m2", "m2")); // another machine pushed beta first
-        let s = Store::open(&db).unwrap();
-        for name in ["alpha", "beta", "gamma"] {
-            let skill = skill_v1(name, &format!("# {name}"), "m1");
-            s.put_skill(&skill).unwrap();
-            s.enqueue(&PendingOp::PushSkill { skill, base_version: 0 }).unwrap();
-        }
-        let queued = s.pending().unwrap();
-        let skills_before = s.all_skills().unwrap();
-        // At op 2's ack: op 1 was acked, op 2's result applied (beta moved to the relay's v2).
-        arm_crash(&s, &db, &image, &format!(
-            "CREATE TEMP TRIGGER crash_mid_skill_batch BEFORE DELETE ON pending_ops WHEN old.n = {} BEGIN SELECT crash(); END;", queued[1].0));
-        let (base, _log) = stub_relay(keeping_relay(relay.clone())).await;
-        let (_home, ctx) = test_ctx();
-        let err = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap_err();
-        assert!(format!("{err:#}").contains("injected crash"), "{err:#}");
-        assert_eq!(relay.lock().unwrap().ops_received, 3); // the relay applied the batch
-        drop(s);
-
-        // As the crash left the disk, and after the error's rollback: no
-        // skill op acked, none of the batch's results applied.
-        let as_before = |s: &Store| {
-            assert_eq!(s.pending().unwrap(), queued);
-            assert_eq!(s.all_skills().unwrap(), skills_before);
-            assert_eq!(s.get_state(&skill_cursor_key("ast-a")).unwrap(), 0);
-            assert_eq!(s.get_state(LAST_SYNC_AT).unwrap(), 0);
-        };
-        as_before(&Store::open(&db).unwrap());
-        let s = Store::open(&image).unwrap();
-        as_before(&s);
-
-        // The next sync sends the batch again and completes. The relay
-        // appends every push as a new version (designs/atem-memory.md), so the
-        // re-sent pushes are new versions, each flagged concurrent.
-        let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
-        assert!(!out.relay_error && !out.offline, "{:?}", out.notes);
-        assert_eq!(out.pushed, 3);
-        assert_eq!(out.notes.len(), 3, "{:?}", out.notes);
-        assert!(out.notes.iter().all(|n| n.contains("another machine pushed an edit at the same time")), "{:?}", out.notes);
-        assert_eq!(s.pending_count().unwrap(), 0);
-        assert!(s.get_state(LAST_SYNC_AT).unwrap() > 0);
-        let r = relay.lock().unwrap();
-        assert_eq!(r.ops_received, 6);
-        let versions = |name: &str| r.skills.values().filter(|k| k.name == name).map(|k| k.version).collect::<Vec<_>>();
-        assert_eq!((versions("alpha"), versions("beta"), versions("gamma")), (vec![1, 2], vec![1, 2, 3], vec![1, 2]));
-        // This store holds each skill's latest relay version exactly.
-        assert_eq!(s.all_skills().unwrap().len(), 3);
-        for name in ["alpha", "beta", "gamma"] {
-            assert_eq!(s.get_skill(Scope::Global, "", name).unwrap().as_ref(), r.latest_skill(name), "{name}");
-        }
-        assert_eq!(s.get_state(&skill_cursor_key("ast-a")).unwrap(), r.next_seq);
     }
 
     #[tokio::test]
@@ -4089,7 +3828,7 @@ END;
         let r = relay.lock().unwrap();
         assert_eq!(s.all_skills().unwrap().len(), total);
         for row in r.skills.values() {
-            assert_eq!(s.get_skill(row.scope, &row.project, &row.name).unwrap().as_ref(), Some(row), "{}", row.name);
+            assert_eq!(s.get_skill(&Scope::Global, &row.name).unwrap(), Some(open_skill(row.clone())), "{}", row.name);
         }
     }
 
@@ -4100,9 +3839,9 @@ END;
         let s = Store::open_in_memory().unwrap();
         let (base, _log) = stub_relay(Box::new(|_, _, _| (404, serde_json::json!("404 page not found")))).await;
         let c = client(&base, "ast-a");
-        let err = restore_skill(&s, &c, "m1", Scope::Global, "", "demo", 4).await.unwrap_err();
+        let err = restore_skill(&s, &c, &test_ctx().1, &Scope::Global, "demo", 4).await.unwrap_err();
         assert_eq!(err.to_string(), "relay returned 404: \"404 page not found\"");
-        let err = c.skill_versions(Scope::Global, "", "demo").await.map_err(|e| skill_history_error(e, "demo", None)).unwrap_err();
+        let err = c.skill_versions(&Scope::Global, "demo").await.map_err(|e| skill_history_error(e, &test_ctx().1, &Scope::Global, "demo", None)).unwrap_err();
         assert_eq!(err.to_string(), "relay returned 404: \"404 page not found\"");
         assert_eq!(s.pending_count().unwrap(), 0);
     }
@@ -4148,7 +3887,7 @@ END;
         let r = relay.lock().unwrap();
         let versions = |name: &str| r.skills.values().filter(|k| k.name == name).map(|k| k.version).collect::<Vec<_>>();
         assert_eq!((versions("alpha"), versions("beta"), versions("gamma")), (vec![1], vec![1, 2], vec![1]));
-        assert_eq!(s.get_skill(Scope::Global, "", "beta").unwrap().unwrap().files[&"SKILL.md".to_string()], b"# beta");
+        assert_eq!(s.get_skill(&Scope::Global, "beta").unwrap().unwrap().files[&"SKILL.md".to_string()], b"# beta");
         // Each conflict cost one GET of the conflicting version: beta's
         // before the crash, then all three.
         let gets = log.lock().unwrap().iter().filter(|(m, p, _)| m == "GET" && p.starts_with("/api/skills/version?")).count();
@@ -4177,7 +3916,7 @@ END;
         assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
         assert_eq!(out.notes[0], "skill deploy: the Station reports a version conflict, but reading v1 to check it failed; it stays queued for the next sync.");
         assert_eq!(s.pending().unwrap(), queued);
-        assert_eq!(s.get_skill(Scope::Global, "", "deploy").unwrap().unwrap().version, 1);
+        assert_eq!(s.get_skill(&Scope::Global, "deploy").unwrap().unwrap().version, 1);
         assert_eq!(skill_requests(&log), [("POST", "/api/skills/batch"), ("GET", "/api/skills/version"), ("GET", "/api/skills")]
             .map(|(m, p)| (m.to_string(), p.to_string())));
     }
@@ -4252,7 +3991,7 @@ END;
         let r = relay.lock().unwrap();
         let versions = |name: &str| r.skills.values().filter(|k| k.name == name).map(|k| k.version).collect::<Vec<_>>();
         assert_eq!((versions("deploy"), versions("other")), (vec![1], vec![1]));
-        assert_eq!(r.latest_skill("deploy").unwrap().files, edit.files);
+        assert_eq!(open_skill(r.latest_skill("deploy").unwrap().clone()).files, edit.files);
         // Never stored, so nothing was read to check it.
         assert!(!skill_requests(&log).iter().any(|(_, p)| p == "/api/skills/version"));
     }
@@ -4277,33 +4016,33 @@ END;
             local.files.clear();
             local.content_hash.clear();
             if purge {
-                // As `atem skill purge deploy --all-versions`.
+                // As `atem skill rm deploy --purge --all-versions`.
                 s.put_skill(&local).unwrap();
-                s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "deploy".into(), versions: None }).unwrap();
+                s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, name: "deploy".into(), versions: None }).unwrap();
             } else {
                 // As `atem skill rm deploy`.
                 local.version += 1;
                 s.put_skill(&local).unwrap();
-                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "deploy".into() }).unwrap();
+                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: "deploy".into() }).unwrap();
             }
             let (_td, ctx) = test_ctx();
             let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
             assert!(out.notes.is_empty() && !out.relay_error, "purge {purge}: {:?}", out.notes);
             assert_eq!(s.pending_count().unwrap(), 0, "purge {purge}");
-            assert!(s.get_skill(Scope::Global, "", "deploy").unwrap().unwrap().deleted, "purge {purge}");
+            assert!(s.get_skill(&Scope::Global, "deploy").unwrap().unwrap().deleted, "purge {purge}");
             // Nothing goes later either.
             let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
             assert!(out.notes.is_empty(), "purge {purge}: {:?}", out.notes);
             {
                 let r = relay.lock().unwrap();
                 assert!(r.latest_skill("deploy").unwrap().deleted, "purge {purge}");
-                assert!(r.skills.values().all(|k| k.files.values().all(|bytes| bytes != b"# deploy with a leaked value")), "purge {purge}");
+                assert!(r.skills.values().all(|k| open_skill(k.clone()).files.values().all(|bytes| bytes != b"# deploy with a leaked value")), "purge {purge}");
             }
             // Another device has it deleted too.
             let other = Store::open_in_memory().unwrap();
             let (_td2, ctx2) = test_ctx();
             run_sync(&other, Some(&client(&base, "ast-a")), &ctx2, &NO_HARVEST).await.unwrap();
-            assert!(other.get_skill(Scope::Global, "", "deploy").unwrap().unwrap().deleted, "purge {purge}");
+            assert!(other.get_skill(&Scope::Global, "deploy").unwrap().unwrap().deleted, "purge {purge}");
         }
     }
 
@@ -4333,11 +4072,11 @@ END;
             tombstone.content_hash.clear();
             if purge {
                 s.put_skill(&tombstone).unwrap();
-                s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "deploy".into(), versions: None }).unwrap();
+                s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, name: "deploy".into(), versions: None }).unwrap();
             } else {
                 tombstone.version += 1;
                 s.put_skill(&tombstone).unwrap();
-                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "deploy".into() }).unwrap();
+                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: "deploy".into() }).unwrap();
             }
             // `atem skill add` again, on the local tombstone.
             let base_version = tombstone.version;
@@ -4358,8 +4097,8 @@ END;
             let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
             assert!(out.notes.is_empty() && !out.relay_error, "purge {purge}: {:?}", out.notes);
             let r = relay.lock().unwrap();
-            assert_eq!(r.latest_skill("deploy").unwrap().files, readd.files, "purge {purge}");
-            assert!(r.skills.values().all(|k| k.files.values().all(|bytes| bytes != b"# first edit, withdrawn")), "purge {purge}");
+            assert_eq!(open_skill(r.latest_skill("deploy").unwrap().clone()).files, readd.files, "purge {purge}");
+            assert!(r.skills.values().all(|k| open_skill(k.clone()).files.values().all(|bytes| bytes != b"# first edit, withdrawn")), "purge {purge}");
         }
     }
 
@@ -4395,11 +4134,11 @@ END;
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
         assert!(!out.relay_error, "{:?}", out.notes);
         assert!(out.notes.iter().any(|n| n.starts_with("skill target: another machine pushed an edit (v1) while this machine's edit waits to sync")), "{:?}", out.notes);
-        let local = s.get_skill(Scope::Global, "", "target").unwrap().unwrap();
+        let local = s.get_skill(&Scope::Global, "target").unwrap().unwrap();
         assert_eq!(local.files["SKILL.md"], b"# target from this machine");
         assert_eq!(s.get_state(&skill_cursor_key("ast-a")).unwrap(), 201);
-        assert!(s.has_queued_push(Scope::Global, "", "target").unwrap());
-        assert!(!s.has_queued_push(Scope::Global, "", "filler000").unwrap());
+        assert!(s.has_queued_push(&Scope::Global, "target").unwrap());
+        assert!(!s.has_queued_push(&Scope::Global, "filler000").unwrap());
     }
 
     /// The attempted version was purged (410): its content is gone, so it
@@ -4411,7 +4150,7 @@ END;
         {
             let mut r = relay.lock().unwrap();
             r.put_skill(skill_v1("beta", "# beta from m2", "m2"));
-            r.skill_op(&serde_json::json!({"op": "purge", "scope": "global", "project": "", "name": "beta", "versions": [1]}));
+            r.skill_op(&serde_json::json!({"op": "purge", "scope": "global", "host": "", "project": "", "repo": "", "name": "beta", "versions": [1]}));
         }
         let s = Store::open_in_memory().unwrap();
         queue_skill(&s, "beta");
@@ -4475,7 +4214,7 @@ END;
         let mut versions: Vec<i64> = r.skills.values().filter(|k| k.name == "beta").map(|k| k.version).collect();
         versions.sort();
         assert_eq!(versions, vec![1, 2, 3]);
-        assert_eq!(r.latest_skill("beta").unwrap().files, second.files);
+        assert_eq!(open_skill(r.latest_skill("beta").unwrap().clone()).files, second.files);
     }
 
     // ─────────────── skill files on the wire (F8) ───────────────
@@ -4498,7 +4237,7 @@ END;
             .collect()
     }
 
-    /// `atem skill purge <name> --version N` waits while the skill has an
+    /// `atem skill rm <name> --purge --version N` waits while the skill has an
     /// edit that hasn't synced: a queued push, which is also what a conflict
     /// leaves (coalesced past another machine's version, or unsettled).
     /// Version numbers may still move then, so N could name another
@@ -4506,22 +4245,22 @@ END;
     /// the purge go; `--all-versions` always goes.
     #[tokio::test]
     async fn a_version_purge_waits_until_the_skills_edits_have_synced() {
-        let refused = |s: &Store, scope: Scope, project: &str, name: &str| {
-            check_purge(s, scope, project, name, Some(&[1])).map(|()| String::new()).unwrap_or_else(|e| e.to_string())
+        let refused = |s: &Store, scope: &Scope, name: &str| {
+            check_purge(s, &test_ctx().1, scope, name, Some(&[1])).map(|()| String::new()).unwrap_or_else(|e| e.to_string())
         };
         let s = Store::open_in_memory().unwrap();
         queue_skill(&s, "deploy");
-        let project = Skill { scope: Scope::Project, project: "github.com/acme/dialf".into(), ..skill_v1("lint", "# lint", "m1") };
+        let project = Skill { scope: Scope::Repo("github.com/acme/dialf".into()), ..skill_v1("lint", "# lint", "m1") };
         s.put_skill(&project).unwrap();
         s.enqueue(&PendingOp::PushSkill { skill: project, base_version: 0 }).unwrap();
         assert_eq!(
-            refused(&s, Scope::Global, "", "deploy"),
-            "Skill deploy has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check `atem skill history deploy` before purging a version. Nothing was purged; `--all-versions` purges every version now."
+            refused(&s, &Scope::Global, "deploy"),
+            "Skill deploy has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check them before purging one. See `atem skill history deploy --scope global`. Nothing was purged; `--all-versions` purges every version now."
         );
-        assert!(refused(&s, Scope::Project, "github.com/acme/dialf", "lint").contains("`atem skill history lint --scope project`"));
+        assert!(refused(&s, &Scope::Repo("github.com/acme/dialf".into()), "lint").contains("`atem skill history lint --repo github.com/acme/dialf`"));
         // Another skill, and every version, are not held up.
-        assert_eq!(refused(&s, Scope::Global, "", "other"), "");
-        assert!(check_purge(&s, Scope::Global, "", "deploy", None).is_ok());
+        assert_eq!(refused(&s, &Scope::Global, "other"), "");
+        assert!(check_purge(&s, &test_ctx().1, &Scope::Global, "deploy", None).is_ok());
 
         // A conflict that stays unsettled keeps the push queued: still refused.
         let (base, _log) = stub_relay(Box::new(|m, p, _| {
@@ -4537,21 +4276,21 @@ END;
         let (_td, ctx) = test_ctx();
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
         assert!(out.relay_error, "{:?}", out.notes);
-        assert_ne!(refused(&s, Scope::Global, "", "deploy"), "");
+        assert_ne!(refused(&s, &Scope::Global, "deploy"), "");
 
         // Coalesced past another machine's v1: the edit goes as v2 next sync.
         let relay = Arc::new(Mutex::new(KeepingRelay::default()));
         relay.lock().unwrap().put_skill(skill_v1("deploy", "# deploy from m2", "m2"));
-        relay.lock().unwrap().put_skill(Skill { scope: Scope::Project, project: "github.com/acme/dialf".into(), ..skill_v1("lint", "# lint from m2", "m2") });
+        relay.lock().unwrap().put_skill(Skill { scope: Scope::Repo("github.com/acme/dialf".into()), ..skill_v1("lint", "# lint from m2", "m2") });
         let (base, _log) = stub_relay(keeping_relay(relay.clone())).await;
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
         assert!(out.rebased == 2, "{:?}", out.notes);
-        assert_ne!(refused(&s, Scope::Global, "", "deploy"), "");
+        assert_ne!(refused(&s, &Scope::Global, "deploy"), "");
         // Once it has synced, the history is final: the purge may go.
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
         assert!(!out.relay_error && s.pending_count().unwrap() == 0, "{:?}", out.notes);
-        assert_eq!(refused(&s, Scope::Global, "", "deploy"), "");
-        assert_eq!(refused(&s, Scope::Project, "github.com/acme/dialf", "lint"), "");
+        assert_eq!(refused(&s, &Scope::Global, "deploy"), "");
+        assert_eq!(refused(&s, &Scope::Repo("github.com/acme/dialf".into()), "lint"), "");
     }
 
     /// A failed skill request is an error as before and is never sent

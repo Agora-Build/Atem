@@ -35,10 +35,9 @@
 //!   the host id and trust generation of the identity its store is bound
 //!   to), and the host's own Station's feed and its cursor as committed now,
 //!   whatever feed a result's record was read from (wire rule 9): a
-//!   feedless result (a record carried over a channel), and a re-verified
-//!   one whose feed a reset has replaced since (**Atem's reading, for
-//!   Astation**: a result names its record, the ack's feed and cursor say
-//!   how far the host reads the feed it reads now). A result read from
+//!   re-verified one whose feed a reset has replaced since (**Atem's
+//!   reading, for Astation**: a result names its record, the ack's feed and
+//!   cursor say how far the host reads the feed it reads now). A result read from
 //!   another Station's feed (one the host has left) is dropped unsent: the
 //!   host has no link to that Station.
 //! - **Resends** (§11.4). In-force results (`applied` or `duplicate`) of
@@ -76,23 +75,6 @@
 //! - **The cursor** ("the ack of the cursor itself goes on"). An ack also
 //!   goes when the committed cursor moved since the last ack of this run,
 //!   with whatever results are due (none, for a page with no record).
-//! - **A host sender's revoke entry** (wire rules 3 to 6, 9 and 10: rule
-//!   4's entry form, [`Acked::entry`]; design II.3.1, "Reporting a revoke
-//!   as applied"): written in the transaction that
-//!   writes the entry's effects on host senders' tasks with host-work's
-//!   applied device-list `seq` (`host_senders_pass`), naming the entry
-//!   (`seq`, `entry_hash`) and that applied `seq`; its revocation, and its
-//!   interrupt when it asked for one, `applied`. Feedless (rule 9: the ack
-//!   names the host's own Station's feed and cursor), in force and bounded
-//!   by no deadline: once per connection, as §11.4 says, and kept; once
-//!   host-work applied a later `host_sender_readmit` of the same host, kept
-//!   but never sent again ([`AckBook::on_readmitted`], `superseded_by`).
-//!   Never `pending` (**Atem's readings, for
-//!   Astation's confirmation**: host-work writes an entry's effects in the
-//!   pass after the device list commits it, and while it can't write them
-//!   it can't write a result either). A store whose feeds aren't loaded for
-//!   its identity (its control state doesn't read) owes it in the table
-//!   ([`AckBook::owe`]), for the book that loads it.
 //! - **A new host identity's store** reads its feed from 0 and acknowledges
 //!   what it applied itself (**Atem's reading, for Astation and
 //!   Auth/Portal**): a stop applied under the previous identity is
@@ -104,11 +86,10 @@ use super::station::StationLink;
 use anyhow::{Context, Result, anyhow};
 use atem_client::control::relay::MAX_ACK_RESULTS;
 use atem_client::control::{
-    AckResult, ApplicationResult, Applied, ControlAck, ControlAction, ControlPrincipal,
-    ControlRecord, ControlSigner, EffectKind, EffectResult, EffectWhy, EntryRef, FeedPos, Why,
+    AckResult, ApplicationResult, Applied, ControlAck, ControlAction, ControlRecord, ControlSigner,
+    EffectKind, EffectResult, EffectWhy, FeedPos, Why,
 };
 use atem_client::encoding::Hash32;
-use atem_client::host_principal::host_principal;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -129,50 +110,18 @@ pub const RESENT_PER_PRINCIPAL: usize = 4;
 /// lasts (a refusal answers an ack at once); else when the connection ends.
 pub const ONCE_KEPT_MS: u64 = 600_000;
 
-/// The book's table, made with the book. `resend_until_ms`: 0, sent once;
+/// The book's table. `resend_until_ms`: 0, sent once;
 /// `NULL`, once per connection; else every connection and every 10 minutes
 /// until then, on `D`. `sent_gen` and `sent_ms`: the link generation and `D`
-/// of its last send (`NULL`: never sent). `key`: the record's `record_id`, or
-/// `entry:<seq>` for a host sender's revoke entry. `digest`: the hex SHA-256
-/// of the record's body's `jcs`, the body whose result the row holds (review
-/// m2), or the entry's `entry_hash`. `alone`: 1 when it replaced another
+/// of its last send (`NULL`: never sent). `key`: the record's `record_id`.
+/// `digest`: the hex SHA-256 of the record's body's `jcs`, the body whose
+/// result the row holds (review m2). `alone`: 1 when it replaced another
 /// body's result under its `record_id` (ruling T36b, N2): it goes in an ack of
-/// its own. `applied_seq`: an entry's, host-work's applied device-list `seq`
-/// its effects were written with; `NULL` for a record. `superseded_by`: an
-/// entry's, the `seq` of the later `host_sender_readmit` of the same host
-/// host-work applied: the row is kept and never sent again (`NULL`: in force,
-/// or a record).
-const TABLE: &str = "CREATE TABLE IF NOT EXISTS control_acks (
+/// its own.
+pub(crate) const TABLES: &str = "CREATE TABLE IF NOT EXISTS control_acks (
     origin TEXT NOT NULL, feed_id TEXT NOT NULL, key TEXT NOT NULL, principal TEXT NOT NULL,
     digest TEXT NOT NULL, effects TEXT NOT NULL, resend_until_ms INTEGER, sent_gen INTEGER,
-    sent_ms INTEGER, alone INTEGER NOT NULL DEFAULT 0, applied_seq INTEGER,
-    superseded_by INTEGER, PRIMARY KEY(principal, key))";
-
-/// The columns a table of an earlier build lacks, in the order they came.
-const NEW_COLUMNS: [&str; 2] = ["applied_seq", "superseded_by"];
-
-/// The table, made if missing; one of an earlier build gets its new
-/// columns first.
-fn prepare(db: &Connection) -> Result<()> {
-    for column in NEW_COLUMNS {
-        let (made, present): (bool, bool) = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_acks'),
-                EXISTS(SELECT 1 FROM pragma_table_info('control_acks') WHERE name=?1)",
-            [column],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if made && !present {
-            db.execute_batch(&format!(
-                "ALTER TABLE control_acks ADD COLUMN {column} INTEGER"
-            ))?;
-        }
-    }
-    db.execute_batch(TABLE)?;
-    Ok(())
-}
-
-/// The prefix of an entry's `key`.
-const ENTRY_KEY: &str = "entry:";
+    sent_ms INTEGER, alone INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(principal, key));";
 
 /// How often a result is sent again (the module docs). Ordered: what a
 /// result is kept for is the most of what its applications ask.
@@ -200,13 +149,12 @@ impl Resend {
         let action = record.action();
         let stop = matches!(
             action,
-            ControlAction::Revoke { .. } | ControlAction::InterruptRunning { .. }
+            ControlAction::Revoke { .. } | ControlAction::InterruptRunning
         );
         if !(in_force && stop) {
             return Resend::Once;
         }
-        let own_revoke = matches!(record.principal(), ControlPrincipal::Service(_))
-            && matches!(record.signer(), ControlSigner::Principal)
+        let own_revoke = matches!(record.signer(), ControlSigner::Principal)
             && matches!(action, ControlAction::Revoke { .. });
         if own_revoke {
             Resend::Until(record.issued_at().saturating_add(RESEND_FOR_MS))
@@ -232,165 +180,57 @@ impl Resend {
     }
 }
 
-/// What a result names (wire rule 4: exactly one of two forms).
+/// The control record a result names: its `record_id`, and `digest`, the
+/// SHA-256 of its body's `jcs`: which body under that id (review m2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Subject {
-    /// A control record, by its `record_id`; `digest`, the SHA-256 of its
-    /// body's `jcs`: which body under that id (review m2).
-    Record { record_id: String, digest: Hash32 },
-    /// A host sender's device-list revoke (`host_sender_revoke`, design
-    /// II.3.1), by `{seq, entry_hash}`, with host-work's applied device-list
-    /// `seq` its effects were written with (at least `entry.seq`: rule 5).
-    Entry { entry: EntryRef, applied_seq: u64 },
+pub struct Subject {
+    pub record_id: String,
+    pub digest: Hash32,
 }
 
 impl Subject {
-    /// Its `key` in the table (and in an ack, at most once: rule 6).
-    fn key(&self) -> String {
-        match self {
-            Subject::Record { record_id, .. } => record_id.clone(),
-            Subject::Entry { entry, .. } => format!("{ENTRY_KEY}{}", entry.seq),
-        }
-    }
-
-    /// Its `digest` in the table: the body's, or the entry's hash.
-    fn digest(&self) -> Hash32 {
-        match self {
-            Subject::Record { digest, .. } => *digest,
-            Subject::Entry { entry, .. } => entry.entry_hash,
-        }
-    }
-
-    fn applied_seq(&self) -> Option<i64> {
-        match self {
-            Subject::Record { .. } => None,
-            Subject::Entry { applied_seq, .. } => {
-                Some(i64::try_from(*applied_seq).unwrap_or(i64::MAX))
-            }
-        }
-    }
-
-    /// From a row's `key`, `digest` and `applied_seq`: an entry's key is
-    /// `entry:` and its `seq` (decimal, 1 or more, no leading zero); none
-    /// for one that doesn't read.
-    fn read(key: String, digest: Hash32, applied_seq: Option<i64>) -> Option<Subject> {
-        let Some(applied_seq) = applied_seq else {
-            return Some(Subject::Record {
-                record_id: key,
-                digest,
-            });
-        };
-        let seq: u64 = key
-            .strip_prefix(ENTRY_KEY)
-            .filter(|n| !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))?
-            .parse()
-            .ok()?;
-        Some(Subject::Entry {
-            entry: EntryRef {
-                seq,
-                entry_hash: digest,
-            },
-            applied_seq: u64::try_from(applied_seq).ok()?,
-        })
-    }
-
     /// Its result with `effects`.
     fn result(&self, effects: &[EffectResult]) -> AckResult {
-        match self {
-            Subject::Record { record_id, .. } => AckResult::Record {
-                record_id: record_id.clone(),
-                effects: effects.to_vec(),
-            },
-            Subject::Entry { entry, applied_seq } => AckResult::Entry {
-                entry: *entry,
-                applied_seq: *applied_seq,
-                effects: effects.to_vec(),
-            },
+        AckResult {
+            record_id: self.record_id.clone(),
+            effects: effects.to_vec(),
         }
     }
 }
 
 /// One result as the transaction that applies what it names gives it, for
-/// the book ([`AckBook::on_committed`]): a record's, or a host sender's
-/// revoke entry's.
+/// the book ([`AckBook::on_committed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Acked {
-    /// The feed it was read from: its Station's origin and `feed_id`;
-    /// empty for a record read at no position (carried over a channel) and
-    /// for an entry (the device list's).
+    /// The feed it was read from: its Station's origin and `feed_id`.
     pub origin: String,
     pub feed_id: String,
-    /// `service:<id>` or `host:<host_id>`.
+    /// `service:<id>`.
     pub principal: String,
     pub subject: Subject,
-    /// Every effect it carries with its result, in a record's order (or an
-    /// entry's: its revocation, then its interrupt), each not in force with
-    /// its reason (O5): the state's own for a record.
+    /// Every effect it carries with its result, in the record's order, each
+    /// not in force with the state's reason (O5).
     pub effects: Vec<EffectResult>,
     pub resend: Resend,
     /// The state took it as a collision (`Why::Collision`, ruling T36b,
     /// N2): never kept.
     pub collision: bool,
-    /// An entry's: the later `host_sender_readmit` of the same host the
-    /// same transaction applied (its `seq`): kept, never sent.
-    pub superseded: Option<u64>,
 }
 
 impl Acked {
     /// `record`'s result, as `applied` gives it, read at `pos`.
-    pub fn of(record: &ControlRecord, applied: &Applied, pos: Option<&FeedPos>) -> Acked {
+    pub fn of(record: &ControlRecord, applied: &Applied, pos: &FeedPos) -> Acked {
         Acked {
-            origin: pos.map_or_else(String::new, |p| p.origin.clone()),
-            feed_id: pos.map_or_else(String::new, |p| p.feed_id.clone()),
+            origin: pos.origin.clone(),
+            feed_id: pos.feed_id.clone(),
             principal: record.principal().name(),
-            subject: Subject::Record {
+            subject: Subject {
                 record_id: record.record_id().to_owned(),
                 digest: Hash32::of(record.object().jcs().as_bytes()),
             },
             effects: applied.effects.clone(),
             resend: Resend::of(record, applied),
             collision: applied.why == Some(Why::Collision),
-            superseded: None,
-        }
-    }
-
-    /// The result of `entry`, a `host_sender_revoke` of `host_id` (with
-    /// `interrupt_running`: its interrupt too), as host-work writes its
-    /// effects on host senders' tasks, in the transaction that moves its
-    /// applied device-list `seq` to `applied_seq` (design II.3.1, wire rule
-    /// 4's entry form). Each effect `applied`: the verifier takes a revoke
-    /// only of a host authorized as a sender (`already_revoked`), so the
-    /// entry starts a revocation of its own, and its interrupt is that
-    /// revocation's first (a native's `interrupt_running` for it waits,
-    /// `pending`, until host-work's applied `seq` reaches the entry, then
-    /// is a duplicate). In force and bounded by no deadline: once per
-    /// connection (§11.4), until host-work applies a later
-    /// `host_sender_readmit` of the same host ([`Acked::superseded`],
-    /// [`AckBook::on_readmitted`]).
-    pub fn entry(
-        host_id: &str,
-        entry: EntryRef,
-        interrupt_running: bool,
-        applied_seq: u64,
-    ) -> Acked {
-        let applied = |effect| EffectResult {
-            effect,
-            result: ApplicationResult::Applied,
-            why: None,
-        };
-        let mut effects = vec![applied(EffectKind::Revocation)];
-        if interrupt_running {
-            effects.push(applied(EffectKind::Interrupt));
-        }
-        Acked {
-            origin: String::new(),
-            feed_id: String::new(),
-            principal: host_principal(host_id),
-            subject: Subject::Entry { entry, applied_seq },
-            effects,
-            resend: Resend::PerConnection,
-            collision: false,
-            superseded: None,
         }
     }
 
@@ -460,17 +300,11 @@ struct Row {
     /// It replaced another body's result under its `record_id` (ruling
     /// T36b, N2): it goes in an ack of its own.
     alone: bool,
-    /// An entry's lifted by a later readmit (its `seq`): kept, never due.
-    superseded: Option<u64>,
 }
 
 impl Row {
     /// Due on `link` at `now_d`; `held`: the connection a refusal came on.
-    /// Never an entry's a readmit lifted.
     fn due(&self, link: Link, held: Option<Link>, now_d: Option<u64>) -> bool {
-        if self.superseded.is_some() {
-            return false;
-        }
         let on_this = matches!(self.sent, Sent::On { link: l, .. } if l == link);
         match self.resend {
             _ if self.sent == Sent::Never => true,
@@ -522,7 +356,7 @@ impl Row {
     /// `link`'s (one the host has left: never sent there).
     fn gone(&self, link: &StationLink, held: Option<Link>, now_d: Option<u64>) -> bool {
         self.spent((link.link_gen, link.socket), held, now_d)
-            || (!self.origin.is_empty() && link.origin.as_deref().is_some_and(|o| self.origin != o))
+            || link.origin.as_deref().is_some_and(|o| self.origin != o)
     }
 
     /// Kept for resending and entirely `duplicate` once per connection: what
@@ -540,31 +374,28 @@ impl Row {
 
     /// Its table row's key: `(principal, key)`.
     fn id(&self) -> (String, String) {
-        (self.principal.clone(), self.subject.key())
+        (self.principal.clone(), self.subject.record_id.clone())
     }
 
     /// The row in `tx`, its sent mark cleared (an upsert by its key: a
     /// new result).
     fn write(&self, tx: &Connection) -> Result<()> {
         tx.execute(
-            "INSERT INTO control_acks(origin,feed_id,key,principal,digest,effects,resend_until_ms,sent_gen,sent_ms,alone,applied_seq,superseded_by)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,NULL,?8,?9,?10)
+            "INSERT INTO control_acks(origin,feed_id,key,principal,digest,effects,resend_until_ms,sent_gen,sent_ms,alone)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,NULL,?8)
             ON CONFLICT(principal,key) DO UPDATE SET origin=excluded.origin,
                 feed_id=excluded.feed_id, digest=excluded.digest, effects=excluded.effects,
                 resend_until_ms=excluded.resend_until_ms, sent_gen=NULL, sent_ms=NULL,
-                alone=excluded.alone, applied_seq=excluded.applied_seq,
-                superseded_by=excluded.superseded_by",
+                alone=excluded.alone",
             params![
                 self.origin,
                 self.feed_id,
-                self.subject.key(),
+                self.subject.record_id,
                 self.principal,
-                self.subject.digest().to_hex(),
+                self.subject.digest.to_hex(),
                 effects_text(&self.effects),
                 self.resend.stored(),
                 i64::from(self.alone),
-                self.subject.applied_seq(),
-                self.superseded.map(|seq| i64::try_from(seq).unwrap_or(i64::MAX)),
             ],
         )?;
         Ok(())
@@ -572,8 +403,8 @@ impl Row {
 }
 
 /// The columns [`read_rows`] reads, in its order.
-const COLUMNS: &str = "origin, feed_id, key, principal, digest, effects, resend_until_ms, sent_gen,
-    alone, applied_seq, superseded_by";
+const COLUMNS: &str =
+    "origin, feed_id, key, principal, digest, effects, resend_until_ms, sent_gen, alone";
 
 /// The rows `sql` (selecting [`COLUMNS`]) gives with `params`, each as the
 /// book reads it: `None` for one that doesn't read, or that the shared
@@ -592,46 +423,33 @@ fn read_rows(
             r.get::<_, Option<i64>>(6).ok(),
             r.get::<_, Option<i64>>(7).ok(),
             r.get::<_, i64>(8).ok(),
-            r.get::<_, Option<i64>>(9).ok(),
-            r.get::<_, Option<i64>>(10).ok(),
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(
-            row.ok()
-                .and_then(|(texts, resend, sent, alone, applied_seq, superseded)| {
-                    let (Some(origin), Some(feed_id), Some(key), Some(principal)) =
-                        (texts.0, texts.1, texts.2, texts.3)
-                    else {
-                        return None;
-                    };
-                    let digest = Hash32::from_hex(&texts.4?).ok()?;
-                    let subject = Subject::read(key, digest, applied_seq?)?;
-                    // Only an entry is lifted by a readmit.
-                    let superseded = match (superseded?, &subject) {
-                        (None, _) => None,
-                        (Some(seq), Subject::Entry { .. }) => Some(u64::try_from(seq).ok()?),
-                        (Some(_), Subject::Record { .. }) => return None,
-                    };
-                    let row = Row {
-                        origin,
-                        feed_id,
-                        principal,
-                        subject,
-                        effects: read_effects(&texts.5?).ok()?,
-                        resend: Resend::read(resend?)?,
-                        sent: if sent?.is_some() {
-                            Sent::Earlier
-                        } else {
-                            Sent::Never
-                        },
-                        alone: alone? != 0,
-                        superseded,
-                    };
-                    writable(&row.result()).then_some(row)
-                }),
-        );
+        out.push(row.ok().and_then(|(texts, resend, sent, alone)| {
+            let (Some(origin), Some(feed_id), Some(record_id), Some(principal)) =
+                (texts.0, texts.1, texts.2, texts.3)
+            else {
+                return None;
+            };
+            let digest = Hash32::from_hex(&texts.4?).ok()?;
+            let row = Row {
+                origin,
+                feed_id,
+                principal,
+                subject: Subject { record_id, digest },
+                effects: read_effects(&texts.5?).ok()?,
+                resend: Resend::read(resend?)?,
+                sent: if sent?.is_some() {
+                    Sent::Earlier
+                } else {
+                    Sent::Never
+                },
+                alone: alone? != 0,
+            };
+            writable(&row.result()).then_some(row)
+        }));
     }
     Ok(out)
 }
@@ -664,9 +482,8 @@ pub struct AckBook {
 }
 
 impl AckBook {
-    /// The book in `db`, its table made if missing.
+    /// The book in `db`.
     pub fn load(db: &Connection) -> Result<AckBook> {
-        prepare(db)?;
         let mut book = AckBook::default();
         let sql = format!("SELECT {COLUMNS} FROM control_acks ORDER BY rowid");
         for read in read_rows(db, &sql, [])? {
@@ -703,7 +520,7 @@ impl AckBook {
     /// to go once, is capped.
     pub fn on_committed(&mut self, tx: &Connection, results: &[Acked]) -> Result<()> {
         for acked in results {
-            let key = acked.subject.key();
+            let key = acked.subject.record_id.clone();
             if acked.collision {
                 let key = (acked.principal.clone(), key);
                 if !self.collisions.contains(&key) {
@@ -718,7 +535,7 @@ impl AckBook {
             let held = self
                 .rows
                 .iter()
-                .position(|r| r.principal == acked.principal && r.subject.key() == key);
+                .position(|r| r.principal == acked.principal && r.subject.record_id == key);
             if !writable(&acked.result()) {
                 self.unwritable += 1;
                 if self.unwritable.is_power_of_two() {
@@ -732,7 +549,7 @@ impl AckBook {
             // Another body than the one held, which the state took as no
             // collision: the body held never counted.
             let replaced =
-                held.is_some_and(|i| self.rows[i].subject.digest() != acked.subject.digest());
+                held.is_some_and(|i| self.rows[i].subject.digest != acked.subject.digest);
             let mut resend = match held {
                 Some(i) if !replaced => acked.resend.max(self.rows[i].resend),
                 _ => acked.resend,
@@ -763,7 +580,6 @@ impl AckBook {
                 resend,
                 sent: Sent::Never,
                 alone,
-                superseded: acked.superseded,
             };
             row.write(tx)?;
             match held {
@@ -774,95 +590,12 @@ impl AckBook {
         Ok(())
     }
 
-    /// `readmits` (each `(host:<host_id>, seq)`: a `host_sender_readmit`
-    /// host-work applied in `tx`, in `seq` order) lift that host's entry
-    /// results written before them: each row of its revokes at a lower
-    /// `seq`, not lifted yet, gets the readmit's `seq` (`superseded_by`),
-    /// in `tx` and here. A lifted row is kept, never due again: its
-    /// revocation is no longer in force (host-work-v1 §11.4, "A host
-    /// sender's revoke entry", "Resends"). Call it before
-    /// [`AckBook::on_committed`] with the same transaction's results, which
-    /// carry their own ([`Acked::superseded`]).
-    pub fn on_readmitted(&mut self, tx: &Connection, readmits: &[(String, u64)]) -> Result<()> {
-        for (principal, readmit) in readmits {
-            for row in &mut self.rows {
-                let Subject::Entry { entry, .. } = &row.subject else {
-                    continue;
-                };
-                if row.principal != *principal || entry.seq >= *readmit || row.superseded.is_some()
-                {
-                    continue;
-                }
-                tx.execute(
-                    "UPDATE control_acks SET superseded_by=?3 WHERE principal=?1 AND key=?2",
-                    params![
-                        principal,
-                        row.subject.key(),
-                        i64::try_from(*readmit).unwrap_or(i64::MAX)
-                    ],
-                )?;
-                row.superseded = Some(*readmit);
-            }
-        }
-        Ok(())
-    }
-
-    /// `results`, host senders' revoke entries' ([`Acked::entry`]), and
-    /// `readmits` (as [`AckBook::on_readmitted`] takes them), written in
-    /// `tx` (the transaction of their effects) where no book is loaded for
-    /// the store's identity (its control state doesn't read): owed to the
-    /// book that loads the table, its table made if missing; the readmits
-    /// lift the rows already there first. Each entry's result is written
-    /// once (host-work applies an entry once: its applied `seq` moves past
-    /// it in the same transaction), so no bound or collision applies; one
-    /// the shared writer wouldn't take isn't written, and is logged.
-    pub fn owe(tx: &Connection, results: &[Acked], readmits: &[(String, u64)]) -> Result<()> {
-        if results.is_empty() && readmits.is_empty() {
-            return Ok(());
-        }
-        prepare(tx)?;
-        for (principal, readmit) in readmits {
-            tx.execute(
-                "UPDATE control_acks SET superseded_by=?2 WHERE principal=?1
-                AND applied_seq IS NOT NULL AND superseded_by IS NULL
-                AND CAST(substr(key, ?3) AS INTEGER) < ?2",
-                params![
-                    principal,
-                    i64::try_from(*readmit).unwrap_or(i64::MAX),
-                    ENTRY_KEY.len() + 1
-                ],
-            )?;
-        }
-        for acked in results {
-            if !writable(&acked.result()) {
-                eprintln!(
-                    "atem runtime: a host sender's revoke result the shared writer refused; not kept"
-                );
-                continue;
-            }
-            Row {
-                origin: acked.origin.clone(),
-                feed_id: acked.feed_id.clone(),
-                principal: acked.principal.clone(),
-                subject: acked.subject.clone(),
-                effects: acked.effects.clone(),
-                resend: acked.resend,
-                sent: Sent::Never,
-                alone: false,
-                superseded: acked.superseded,
-            }
-            .write(tx)?;
-        }
-        Ok(())
-    }
-
     /// The acks due on `link` at `now_d` (`D`; `None`: no reading, so no
-    /// resend by time), never one a readmit lifted, naming `feed` (the host's own Station's feed and its
+    /// resend by time), naming `feed` (the host's own Station's feed and its
     /// committed cursor; `None`: none read, nothing goes) under `claim`: the
-    /// results due, at most [`MAX_ACK_RESULTS`] an ack and a `record_id` or
-    /// an entry `seq` once each (wire rule 6), or one ack with none when only
-    /// the cursor moved. Nothing on a
-    /// connection a refusal came on, nor with no link or origin.
+    /// results due, at most [`MAX_ACK_RESULTS`] an ack and a `record_id` once
+    /// each (wire rule 6), or one ack with none when only the cursor moved.
+    /// Nothing on a connection a refusal came on, nor with no link or origin.
     pub fn due(
         &self,
         link: &StationLink,
@@ -880,7 +613,7 @@ impl AckBook {
         let due: Vec<&Row> = self
             .rows
             .iter()
-            .filter(|r| (r.origin.is_empty() || r.origin == origin) && r.due(id, self.held, now_d))
+            .filter(|r| r.origin == origin && r.due(id, self.held, now_d))
             .collect();
         let moved = self
             .acked
@@ -913,7 +646,7 @@ impl AckBook {
                 acks.push(ack(vec![row]));
                 continue;
             }
-            let key = row.subject.key();
+            let key = row.subject.record_id.clone();
             if batch.len() == MAX_ACK_RESULTS || ids.contains(&key) {
                 acks.push(ack(std::mem::take(&mut batch)));
                 ids.clear();
@@ -989,7 +722,7 @@ impl AckBook {
                 let Some(row) = self
                     .rows
                     .iter_mut()
-                    .find(|r| r.principal == *principal && r.subject.key() == *key)
+                    .find(|r| r.principal == *principal && r.subject.record_id == *key)
                 else {
                     continue;
                 };

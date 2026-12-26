@@ -9,7 +9,7 @@ use super::fake_runtime::{FakeRuntime, connect_welcomed};
 use super::host::*;
 use super::journal::{MemJournal, Record};
 use super::wire::{
-    self, AlwaysRule, ApprovalCloseReason, ApprovalDecision, ClientKind, ErrorCode, Op, Permission,
+    self, AlwaysRule, ApprovalCloseReason, ApprovalDecision, ErrorCode, Op, Permission,
     ReceiptKind, ReceiptState, Target,
 };
 use serde_json::{Value, json};
@@ -877,7 +877,6 @@ fn unstarted_answer_after_restart(clean: bool) {
             principal: "c1".into(),
             attachment_gen: C1.into(),
             permissions: vec![Permission::View, Permission::Control],
-            client_kind: ClientKind::Native,
             authorization_ms: 60_000,
         };
         let (welcomed, refused) = connect_welcomed(&mut host, attach, 0).unwrap();
@@ -1203,17 +1202,6 @@ fn a_handed_off_answer_the_agent_never_confirms_ends_at_the_deadline() {
     );
     // Forgotten: a late report changes nothing.
     assert!(rt.host.approval_applied(&id, true).is_empty());
-}
-
-#[test]
-fn welcome_permissions_have_no_approve() {
-    let m = msg(
-        "welcome",
-        json!({"account_id":"account-a","atem_device_id":"host-a","host_trust_gen":1,
-            "runtime_gen":P1,"controller_session":C1,"attachment_gen":C1,"client_kind":"native",
-            "permissions":["view","control","approve"],"authorization_ms_left":1,"server_time":1}),
-    );
-    assert!(!decodes(&m));
 }
 
 // ── Atem session rules (r7.2) ──

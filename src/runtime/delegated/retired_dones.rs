@@ -83,9 +83,8 @@ pub const RETIRED_DONES_FOR_MS: u64 = atem_client::host_mail::reference::MAX_LIF
 /// Both mailboxes' tables a retired store may hold.
 const KINDS: [MailboxKind; 2] = [MailboxKind::Host, MailboxKind::Native];
 
-/// The record's tables, in the current store. Additive, as every
-/// host-work table.
-const TABLES: &str = "
+/// The record's tables, in the current store.
+pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS retired_dones_answered (
         file TEXT NOT NULL, mailbox_id TEXT NOT NULL, position INTEGER NOT NULL,
         PRIMARY KEY(file, mailbox_id, position)) WITHOUT ROWID;
@@ -135,12 +134,6 @@ pub mod why {
     pub const EXPIRED: &str = "expired";
     /// It owed no done (or none of this host's mailboxes).
     pub const NONE_OWED: &str = "none owed";
-}
-
-/// The record's tables made in `store` (the current identity's).
-pub fn prepare(store: &Store) -> Result<()> {
-    store.db.execute_batch(TABLES)?;
-    Ok(())
 }
 
 /// The done `done` of `file` answered: recorded, never sent again.
@@ -344,7 +337,6 @@ pub fn scan(
     now_d: Option<u64>,
     logged: &mut BTreeSet<String>,
 ) -> Result<Vec<RetiredStore>> {
-    prepare(store)?;
     let mut stores = Vec::new();
     for (file, at_ms) in retired_files(&store.state)? {
         if finished(store, &file)? {

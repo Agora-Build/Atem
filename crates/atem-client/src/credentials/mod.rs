@@ -1,17 +1,27 @@
-//! Account Credentials' formats, the one definition (e2e-encryption.md
-//! "Credentials formats (build step 5)", agreed with Astation on Atem #236,
-//! comment 7671136081; the owner's decisions of 2026-12-13 and 2026-12-14).
-//! The host's read path, the managers' write path (Mac and phones, through
-//! the bindings) and the Station's structural checks all call it, so no two
-//! of them can drift. Sans-I/O: no Station, no cred agent, no clock.
+//! Account Credentials' formats, the one definition (designs/credentials.md
+//! for what a credential is: its scopes, references, sealed value, list of
+//! names and writes; e2e-encryption.md "Credentials formats (build step 5)"
+//! for the statements, the seal and the checks, agreed with Astation on Atem
+//! #236, comment 7671136081). The host's read path, the managers' write
+//! path (Mac and phones, through the bindings) and the Station's structural
+//! checks all call it, so no two of them can drift. Sans-I/O: no Station,
+//! no cred agent, no clock.
 //!
-//! - [`names`]: a credential name (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`,
-//!   matched case-insensitively through `ascii_lowercase`) and a value (1 to
-//!   65,536 bytes of UTF-8, no NUL);
+//! - [`names`]: a reference, what a credential is asked for by: a named
+//!   value (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`), a connection
+//!   (`<Service>:<name>`) or the list of names (`atem.names`), matched
+//!   through `ascii_lowercase`;
 //! - [`index`]: the index subkeys `I_name` and `I_scope` (HKDF-SHA256 of
-//!   the index key), a scope (`global`, or a project's lowercase canonical
-//!   key, never a `local:` one) and the `scope_hmac` and `name_hmac`;
-//! - [`value`]: the `c1.` seal of a value or a display name
+//!   the index key), the four scopes (`global`, a host, a project, a repo)
+//!   with the order a read looks them up in, and the `scope_hmac` and
+//!   `name_hmac`;
+//! - [`sealed`]: a row's sealed value, JSON of the kind its reference says
+//!   (a named value, a connection with its public and secret members, the
+//!   list of names; `sessions` in a host scope), sealed and opened strictly;
+//! - [`list`]: the list of names, global's `atem.names` row: every row of
+//!   the account that isn't for sessions, with its scopes, and the default
+//!   connection of a service per project;
+//! - [`value`]: the `c1.` seal of a sealed value or a display name
 //!   (XChaCha20-Poly1305 under the scope key, its associated data binding
 //!   the account, scope, kid, name and version) and `ct_hash`;
 //! - [`statements`]: `atem-cred-row-v1`, `atem-cred-manifest-v1`,
@@ -19,9 +29,8 @@
 //!   strictly (the parse refusals of "What a reader refuses", item 1);
 //! - [`verify`]: a statement against the reader's committed device list, in
 //!   the order the design fixes: the parse, the signer's class (any current
-//!   manager by the device list whose `auth_key` is P-256: owner decision
-//!   2026-12-13, #236 question 2), the signature, then the account or
-//!   device;
+//!   manager by the device list whose `auth_key` is P-256), the signature,
+//!   then the account or device;
 //! - [`grant`]: an index or scope grant's HPKE `info`, its seal to a host's
 //!   device key and its opening;
 //! - [`floor`]: a host's (or a manager's) floor, `(counter, hash or none)`;
@@ -32,9 +41,25 @@
 //!   (Anthropic's, or Codex's OpenAI key) and its scope's base URL
 //!   (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`: an `https` DNS name, exactly
 //!   WHATWG's host classification on the last label);
-//! - [`sign`]: a manager's builder and signer of a statement (purpose
-//!   credentials, a fresh confirmation every time), and the counter rules a
-//!   writer keeps.
+//! - [`sign`]: a manager's builder and signer of one statement, and the
+//!   counter rules a writer keeps;
+//! - [`commit`]: a manager's write, whole: from the verified directory and
+//!   manifests and a list of changes, the sealed rows and every statement
+//!   to sign, the keys to grant, and which confirmation the commit asks
+//!   (routine, or the owner's fresh one), decided from the changes;
+//! - [`holders`]: which host holds which scope's key by the device list,
+//!   and what a change of the list calls for (new keys, deleted scopes);
+//! - [`host_lock`]: the host lock statement `atem-host-lock-v1`
+//!   (designs/credentials.md "Unlock", "Lock by hand, and the off
+//!   switch"), signed as a credential statement is: its strict reader and
+//!   writer, a manager's builder and signer with the confirmation the
+//!   statement asks, and its three verifiers (a Station's, a custodian's
+//!   and the host's own). Vectors:
+//!   `designs/protocol/fixtures/credentials/host-lock-v1.json`;
+//! - [`request`]: a request for access to a credential
+//!   (designs/credentials.md "Requests"), its strict reader and builder,
+//!   and the rule of a `why`. Vectors:
+//!   `designs/protocol/fixtures/credentials/cred-requests-v1.json`.
 //!
 //! Every refusal is a [`Refusal`]: its [`RefusalClass`] (what decides the
 //! outcome: `atem cred get`'s exit code, or a grant ignored) and the reason
@@ -43,28 +68,48 @@
 //! Vectors: `designs/protocol/fixtures/credentials/credentials-v1.json`.
 
 pub mod base_url;
+pub mod commit;
 pub mod floor;
 pub mod grant;
+pub mod holders;
+pub mod host_lock;
 pub mod index;
+mod json;
+pub mod list;
 pub mod names;
 pub mod read;
+pub mod request;
+pub mod sealed;
 pub mod sign;
 pub mod statements;
 pub mod value;
 pub mod verify;
 
+pub use commit::{
+    Change, Commit, CommitInput, Confirmation, CredKey, KeyToGrant, ScopeState, StoredRow,
+    build_commit, grant_request,
+};
 pub use floor::Floor;
 pub use grant::{SealedGrant, grant_info};
+pub use holders::{HostKeys, KeyChanges, ListView, LiveProject, change_calls_for, keys_called_for};
+pub use host_lock::{
+    HostLock, HostLockRequest, host_lock_request, sign_host_lock, verify_host_lock,
+    verify_host_lock_for_custodian, verify_host_lock_for_host,
+};
 pub use index::{IndexKeys, Scope};
+pub use list::NamesList;
+pub use names::{RefKind, Reference};
 pub use read::{
     ManifestPin, PinnedManifest, ReadGrants, ReadInput, ReadOutcome, VerifiedDirectory, check_read,
 };
+pub use request::{CredRequest, REQUEST_LIFETIME_MS, why_ok};
+pub use sealed::{Content, Secret, open_value, seal_value};
 pub use sign::{CredStatementRequest, cred_statement_request, sign_cred_statement};
 pub use statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, Statement,
     StatementKind,
 };
-pub use value::{CredText, ct_hash};
+pub use value::{CredText, ct_hash, open_name, seal_name};
 pub use verify::{Device, VerifiedGrant, verify_statement};
 
 /// Every counter (a directory's, a manifest's, a pin's manifest counter, a
@@ -83,8 +128,9 @@ pub const MAX_ENTRIES: usize = 1024;
 pub enum RefusalClass {
     /// The reader's device list is frozen (a fork, §R9.4): it verifies and
     /// signs nothing, as the core's verifiers that admit or authorize refuse
-    /// on a frozen list (a custody copy's reader judges at the committed
-    /// head instead, `custody::reader`). Exit 5, `cred_unavailable`
+    /// on a frozen list (a custody copy's reader, `custody::reader`, and a
+    /// host's own check of a host lock statement, [`host_lock`], judge at
+    /// the committed head instead). Exit 5, `cred_unavailable`
     /// ("Commands": a pinned list that is held, frozen or faulted fails
     /// closed).
     ListFrozen,
@@ -119,7 +165,14 @@ pub enum RefusalClass {
     SignerMismatch,
     /// A manager's builder only: the counter rules a writer keeps (a
     /// counter not above the highest verified, or more than 2^33 above it).
+    /// For a host lock statement ([`host_lock`]), its verifiers' too: a
+    /// counter that isn't one above the one a Station holds, below the
+    /// highest a custodian has seen, or not above the last one the host
+    /// applied; and its builder's, for a previous statement at 2^62.
     CounterRefused,
+    /// A manager's builder only: a commit that puts more than 15 MiB into
+    /// the Station's request ([`commit::MAX_COMMIT_SIZE`]).
+    TooLarge,
     /// A manager's signer only: the provider declined (the owner
     /// cancelled) or failed.
     SigningFailed,
@@ -140,6 +193,7 @@ impl RefusalClass {
             RefusalClass::NotListed => "not_listed",
             RefusalClass::SignerMismatch => "signer_mismatch",
             RefusalClass::CounterRefused => "counter_refused",
+            RefusalClass::TooLarge => "too_large",
             RefusalClass::SigningFailed => "signing_failed",
         }
     }
@@ -162,12 +216,13 @@ impl RefusalClass {
             | RefusalClass::Mismatch => 6,
             RefusalClass::SignerMismatch
             | RefusalClass::CounterRefused
+            | RefusalClass::TooLarge
             | RefusalClass::SigningFailed => 1,
         }
     }
 
     /// Every class, in the order above.
-    pub const ALL: [RefusalClass; 12] = [
+    pub const ALL: [RefusalClass; 13] = [
         RefusalClass::ListFrozen,
         RefusalClass::Malformed,
         RefusalClass::SignerUnknown,
@@ -179,6 +234,7 @@ impl RefusalClass {
         RefusalClass::NotListed,
         RefusalClass::SignerMismatch,
         RefusalClass::CounterRefused,
+        RefusalClass::TooLarge,
         RefusalClass::SigningFailed,
     ];
 

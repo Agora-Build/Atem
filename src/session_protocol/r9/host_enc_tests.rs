@@ -200,8 +200,8 @@ fn a_ceremonys_key_is_vouched_for_and_recorded_before_the_reveal() {
     assert!(!p.host_enc_key.exists());
 }
 
-/// A ceremony's key pinned with the list (`atem pair` and `atem pair
-/// verify`; host-work-v1 §11.5): `pin_at_pairing_locked` for `log` at
+/// A ceremony's key pinned with the list (`atem pair`;
+/// host-work-v1 §11.5): `pin_at_pairing_locked` for `log` at
 /// `generation`, vouched for by `seed`.
 fn pin_with_key(
     p: &PairingPaths,
@@ -210,13 +210,23 @@ fn pin_with_key(
     seed: &str,
 ) -> host_enc::CeremonyKey {
     let key = ceremony_key(p, log, generation, seed).unwrap();
-    pin_at_pairing_locked(p, &log.log, None, HOST, generation, &secret(seed), &key).unwrap();
+    pin_at_pairing_locked(
+        p,
+        &log.log,
+        None,
+        HOST,
+        generation,
+        &secret(seed),
+        &key,
+        None,
+    )
+    .unwrap();
     key
 }
 
 /// Kept with the pin when a pairing is verified (host-work-v1 §11.5): the
 /// key the ceremony made, recorded and revealed, for its trust generation,
-/// its id still recorded; `atem pair verify` pins the next generation with
+/// its id still recorded; a new verification pins the next generation with
 /// a new `host_channel_key`, and with it its own new key, the record now of
 /// that generation only.
 #[test]
@@ -229,7 +239,7 @@ fn the_ceremonys_key_is_kept_with_the_pin_at_each_trust_generation() {
     assert_eq!(generation, 1);
     assert_eq!(kept, atem_client::encoding::b64u(first.enc_pub()));
     assert_eq!(record(p), Some(record_of(1, &[&first.enc_kid()])));
-    // `atem pair verify`: the next generation's add_host, a new channel key.
+    // A new verification: the next generation's add_host, a new channel key.
     log.add_host(HOST, 2, &secret("enc host 2"));
     let second = pin_with_key(p, &log, 2, "enc host 2");
     let (generation, kept) = key_of(p).expect("kept with the new pin");
@@ -244,9 +254,9 @@ fn the_ceremonys_key_is_kept_with_the_pin_at_each_trust_generation() {
 }
 
 /// host-work-v1 §11.5: a ceremony whose entries end at the `add_host` (the
-/// signing gate closed, or the key entry's append failed) keeps its key all
-/// the same; `host_enc_key_get` then hands out that same key, with the same
-/// `enc_sig` as the reveal, for a manager to sign its entry.
+/// key entry's append failed) keeps its key all the same; `host_enc_key_get`
+/// then hands out that same key, with the same `enc_sig` as the reveal, for
+/// a manager to sign its entry.
 #[test]
 fn the_kept_key_is_the_one_handed_out_later() {
     let (_dir, src) = profile();
@@ -332,8 +342,7 @@ fn each_unpair_removal_takes_the_key_on_its_own() {
     }
 }
 
-/// What an older build's `atem unpair` leaves (it doesn't know the two
-/// files): a stray encryption key and record without the list grant
+/// A stray encryption key and record without the list grant
 /// nothing, so they are no device-list leftover. The list opens as none
 /// (r8 not refused for them), nothing counts them, `atem unpair` removes
 /// them and the next pin replaces them with its ceremony's.
@@ -347,7 +356,7 @@ fn stray_key_files_without_the_list_are_no_leftover_and_go_at_the_next_pin_or_un
             Vec::new()
         }
     }
-    let older_unpair = |p: &PairingPaths| {
+    let stray = |p: &PairingPaths| {
         pinned(p, 1);
         host_enc::ensure(p, &journal_of(p), 1);
         std::fs::remove_file(&p.membership).unwrap();
@@ -359,7 +368,7 @@ fn stray_key_files_without_the_list_are_no_leftover_and_go_at_the_next_pin_or_un
     let captured = crate::pairing::tests::bound_profile(dir.path(), ASTATION);
     let src = captured.sources().clone();
     let p = &src.paths.pairing;
-    older_unpair(p);
+    stray(p);
     let opened = MembershipHost::open(
         p,
         &journal_of(p),
@@ -373,11 +382,11 @@ fn stray_key_files_without_the_list_are_no_leftover_and_go_at_the_next_pin_or_un
     ));
     // `atem unpair` (this build) on this paired profile removes them; on an
     // unpaired one too (`pairing::tests::
-    // unpair_removes_a_host_encryption_key_an_older_unpair_left`).
+    // unpair_removes_a_host_encryption_key_without_a_device_list`).
     crate::pairing::unpair(&src).unwrap();
     assert!(!p.host_enc_key.exists() && !p.host_enc_generated.exists());
     // The next pin replaces them with its ceremony's key and record.
-    older_unpair(p);
+    stray(p);
     let log = log_at(2, "enc host 2");
     let key = pin_with_key(p, &log, 2, "enc host 2");
     assert_eq!(
@@ -581,7 +590,7 @@ fn verified(dir: &std::path::Path, generation: u64) -> Sources {
     );
     let entry = json!({
         "device_id": HOST, "data_account": ACCOUNT, "sign_gen": 1,
-        "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+        "astation_sign_pub": "", "recovery_sign_pub": "",
         "device_pub": "", "device_sign_pub": "", "unlock_auth_pub": "",
         "safety_code": "", "epoch_floor": 0, "account_state": null, "account_epoch": 0,
     });
@@ -666,7 +675,7 @@ fn the_recipient_is_the_pairings_with_the_generations_key_and_record() {
             kid
         ]
     );
-    // The pairing moved to generation 5 (`atem pair verify` rebound it) and
+    // The pairing moved to generation 5 (a new verification rebound it) and
     // the list still pins 4: the generation is the pairing's, never the
     // list's, and the key and record of 4 are no keys of 5.
     crate::pairing::tests::write_bound(

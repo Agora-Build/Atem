@@ -323,8 +323,7 @@ pub struct TagStart<'a> {
 
 impl<'a> TagStart<'a> {
     /// `row`'s: one created from a tag whose record keeps the commit it
-    /// started from (none for a branch's, or a record from before it was
-    /// kept).
+    /// started from (none for a branch's).
     pub fn of(row: &'a super::workspaces::WorkspaceRow) -> Option<Self> {
         match (&row.git_ref, &row.start) {
             (Some(atem_client::session::workspace::RefName::Tag(tag)), Some(commit)) => {
@@ -866,16 +865,14 @@ impl ResolvedWorkspace {
 
     /// Whether it still resolves as it did, under `config` (as re-read at
     /// the spawn boundary), from the directory's content now (never the
-    /// facts' cache): its `{root, path}` under the roots configured now,
+    /// facts' cache): its `{root, path}` under the folders in use now,
     /// the same directory (by identity) at the same place, of the same
     /// project ([`ResolvedWorkspace::same_project`]), and the same decision
     /// on the repo's agent configuration (`config`'s repos as re-read,
     /// every clone on the way down: ruling R6). Blocking (the disk and
     /// Git).
     pub fn still(&self, config: &Config) -> bool {
-        let Ok(roots) = config.roots() else {
-            return false;
-        };
+        let roots = config.roots();
         roots.recorded(&self.root, &self.path).is_ok_and(|at| {
             at.dir() == self.dir
                 && at.id().same(&self.dir_id)
@@ -934,8 +931,8 @@ impl ResolvedWorkspace {
 }
 
 /// A launch's approval at the spawn boundary (its guard): `runtime.toml` in
-/// `config_dir` as re-read now loads with hosting on, still approves
-/// `profile` as it was, its
+/// `config_dir` as re-read now (`Config::load`: a file that stopped being
+/// TOML, as last loaded) still holds `profile` as it was, its
 /// `workspace` still resolves as it did ([`ResolvedWorkspace::still`]), and
 /// the profile isn't Codex's in a clone whose repo's configuration is off
 /// ([`codex_refused`]). Blocking (the disk and Git).
@@ -944,10 +941,11 @@ pub fn still_approved(
     profile: &super::host_work::Profile,
     workspace: &ResolvedWorkspace,
 ) -> bool {
-    !codex_refused(&profile.provider, workspace.no_repo_config)
-        && Config::load(config_dir).is_ok_and(|c| {
-            c.enabled && c.profile(&profile.id) == Some(profile) && workspace.still(&c)
-        })
+    if codex_refused(&profile.provider, workspace.no_repo_config) {
+        return false;
+    }
+    let config = Config::load(config_dir).config;
+    config.profile(&profile.id) == Some(profile) && workspace.still(&config)
 }
 
 /// The workspace a launch runs in, as its record keeps it: the workspace's
@@ -984,9 +982,9 @@ pub struct LocalLaunch {
 /// clone's own agent configuration stays out. That decision needs no
 /// record: every directory from `/` down to `cwd` is looked at for Atem's
 /// clones (`state`'s `repos`), against `runtime.toml`'s repos in
-/// `config_dir`; with a file that doesn't load, any clone found keeps it
-/// out (its repo can't be told allowed). Blocking (the disk and Git): off
-/// the pass.
+/// `config_dir`; a clone of a repo the file doesn't list (its entry
+/// skipped, too) keeps it out (its repo can't be told allowed). Blocking
+/// (the disk and Git): off the pass.
 pub fn local_launch(config_dir: &Path, state: &Path, cwd: &Path) -> LocalLaunch {
     let workspace = local_workspace(config_dir, state, cwd);
     let mut dirs: Vec<PathBuf> = cwd.ancestors().map(Path::to_path_buf).collect();
@@ -996,10 +994,7 @@ pub fn local_launch(config_dir: &Path, state: &Path, cwd: &Path) -> LocalLaunch 
             .into_iter()
             .map(|(_, clone)| clone.map(|clone| clone.bare_name))
             .collect();
-    let off = match Config::load(config_dir) {
-        Ok(config) => clones_off(&config, &clones),
-        Err(_) => !clones.is_empty(),
-    };
+    let off = clones_off(&Config::load(config_dir).config, &clones);
     LocalLaunch {
         no_repo_config: off || workspace.as_ref().is_some_and(|w| w.no_repo_config),
         workspace,
@@ -1018,40 +1013,24 @@ pub fn local_launch_checked(
 
 /// The workspace a local launch in `cwd` (`atem agent launch`, absolute)
 /// belongs to (designs/agent-workspaces.md §5, "Local launches"): the
-/// directory [`locate_local`] finds under the roots of `runtime.toml` in
+/// directory [`locate_local`] finds under the folders of `runtime.toml` in
 /// `config_dir`, recorded in `state`'s workspace records (the created
 /// workspace enclosing it, if any; launches go only into a `ready` one);
-/// none outside every root, under a hidden or symlinked component, or when
-/// the file, its roots or the records can't be read (the session runs as
-/// before, and no route reaches it: a `runtime.log` line, once per cause).
+/// none outside every folder, under a hidden or symlinked component, or
+/// when the records can't be read (the session runs as before: a
+/// `runtime.log` line, once per cause).
 /// Blocking (the disk and Git): off the pass.
 pub fn local_workspace(config_dir: &Path, state: &Path, cwd: &Path) -> Option<ResolvedWorkspace> {
-    // No file: no hosting, nothing to say.
-    let config = match Config::load(config_dir) {
-        Ok(config) => config,
-        Err(error) => {
-            log_once(&format!("runtime.toml doesn't load ({error:#})"));
-            return None;
-        }
-    };
-    workspace_in(&config, state, cwd)
+    workspace_in(&Config::load(config_dir).config, state, cwd)
 }
 
 /// [`local_workspace`] under `config` as loaded.
 pub fn workspace_in(config: &Config, state: &Path, cwd: &Path) -> Option<ResolvedWorkspace> {
     use atem_client::session::workspace::WorkspaceState;
-    if config.workspaces.roots.is_empty() {
+    if config.folders.is_empty() {
         return None;
     }
-    let roots = config
-        .roots()
-        .map_err(|error| {
-            // Disabled, its roots needn't hold yet (`Config::load`).
-            if config.enabled {
-                log_once(&format!("{error:#}"));
-            }
-        })
-        .ok()?;
+    let roots = config.roots();
     let at = locate_local(&roots, cwd)?;
     let repos_dir = super::workspaces::repos_dir(state);
     let facts = DirFacts::read(&at, &repos_dir);
@@ -1084,13 +1063,13 @@ fn log_once(cause: &str) {
         .unwrap_or(false);
     if first {
         eprintln!(
-            "atem runtime: a local launch's workspace can't be told: {cause}; its session belongs to no workspace, and no route reaches it"
+            "atem runtime: a local launch's workspace can't be told: {cause}; its session belongs to no workspace"
         );
     }
 }
 
 /// The directory under `roots` a local path names (a local launch's
-/// directory, `atem message send --path`): found by identity
+/// directory): found by identity
 /// ([`Roots::locate`](super::workspaces::Roots::locate)); else, when the
 /// path reaches a root through a symlink (macOS's `/tmp`), through its
 /// canonical form, taken only when the path ends with the same components
@@ -1126,7 +1105,7 @@ mod tests {
     /// only when every clone on the way down is of a listed repo that
     /// allows it, each told by its bare clone's name (`bare_name`: two
     /// repos sharing a last segment have clones of their own); a clone of
-    /// no listed repo, one named by the slug alone (an earlier build's) and
+    /// no listed repo, one named by the slug alone and
     /// another user's `.git` keep it out. A directory with no clone loads
     /// its own, as the owner's own directories do.
     #[test]

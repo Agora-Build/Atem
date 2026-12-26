@@ -5,7 +5,7 @@
 // host-work bridge's local tests (`include!`), beside the rig. The
 // custodians' ops end to end are `tests/custody_unlock_binary.rs`'s.
 
-use crate::runtime::custody::unlock::{Event, Unlocks};
+use crate::runtime::custody::unlock::{Event, Unlocks, ask};
 use crate::session_protocol::membership::r9log::MAC;
 use atem_client::push::{UnlockHint, UnlockHintState, Verifier};
 
@@ -45,16 +45,14 @@ fn unlock_hints(
         .collect()
 }
 
-/// Custody runs on a host with a pinned list (in every build since the
-/// cutover, the custody plan's row 13): before a list is pinned the
+/// Custody runs on a host with a pinned list: before a list is pinned the
 /// welcome doesn't list `host.unlock` and a run gets no hint (the
 /// operation is told why); once one is, it does.
 #[test]
 fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        // The rig's stand-in for a pinned list runs no custody.
-        assert!(rig.bridge.list_pinned());
+        rig.unpin();
         let mut sent = rig.app.astation_client.capture_sent_for_test();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
@@ -75,6 +73,7 @@ fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
             uuid::Uuid::new_v4().to_string(),
             b"a request".to_vec(),
             [7; 64],
+            ask(None),
             "0a1b2c3d".into(),
             300_000,
         );
@@ -96,6 +95,7 @@ fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
             uuid::Uuid::new_v4().to_string(),
             b"a request".to_vec(),
             [7; 64],
+            ask(None),
             "0a1b2c3d".into(),
             300_000,
         );
@@ -106,7 +106,7 @@ fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
         // The first run's resolution (cancelled by the new run, never
         // hinted: nothing) and the new run's hint.
         assert_eq!(hints.len(), 1, "{hints:?}");
-        assert_eq!(hints[0].key().unlock_id, unlock_id);
+        assert_eq!(hints[0].key().id, unlock_id);
         assert!(
             matches!(hints[0].state(), UnlockHintState::Open { device_id, .. } if device_id == MAC)
         );
@@ -116,7 +116,7 @@ fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
         ));
 
         // Its end: the resolved hint.
-        unlocks.cancel(run);
+        unlocks.leave(run);
         pass(&mut rig);
         let hints = unlock_hints(&mut sent, &log.log);
         assert_eq!(hints.len(), 1, "{hints:?}");

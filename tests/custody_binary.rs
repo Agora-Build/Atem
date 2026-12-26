@@ -1,8 +1,7 @@
-//! Unlock custody's rotation driver in the real runtime (#234, the custody
-//! plan's row 9; in every build since the cutover, row 13), with the real
-//! cred agent (row 8) unlocked on a verified host with a pinned device
-//! list, against the fake Station's custody slots (the shared core's
-//! reference store):
+//! Unlock custody's rotation driver in the real runtime (#234), with the
+//! real cred agent unlocked on a verified host with a pinned device list,
+//! against the fake Station's custody slots (the shared core's reference
+//! store):
 //! the first rotation through the relay link with Astation in the room
 //! and the route proof required (a paired host's only link since the
 //! owner's decision of 2026-12-20), and on a routed relay link; a lost answer, then
@@ -14,18 +13,17 @@
 //! clock (the Station's `not_a_custodian`, excused after a fresh fetch);
 //! the runtime killed at each crash point (the agent's live rotation taken
 //! up and finished); a frozen list (no copies). `atem status`'s `Custody:`
-//! line at each step. And `atem pair` itself (row 12) through the real
-//! binary on an unpaired profile, the fake Astation running the ceremony:
-//! fresh device keys (an earlier pairing's key files retired, its custody
-//! alarm cleared), no escrow, and the CLI's wait for the first rotation,
-//! complete or custody pending. The host's clocks are the debug host
-//! clock, moved by the tests.
+//! line at each step. And `atem pair` itself through the real binary on an
+//! unpaired profile, the fake Astation running the ceremony: fresh device
+//! keys (an earlier pairing's key files retired, its custody alarm
+//! cleared), and the CLI's wait for the first rotation, complete or custody
+//! pending. The host's clocks are the debug host clock, moved by the tests.
 #![cfg(target_os = "linux")]
 mod support;
 
 use serde_json::Value;
 use support::astation::{ASTATION, Ceremony, Event};
-use support::custody::{ACCOUNT, DAY, HOST, OLD_KID, PUT_DEADLINE, Rig, Setup, Via};
+use support::custody::{ACCOUNT, DAY, HOST, OLD_KID, PUT_DEADLINE, Rig, Setup, Via, pair};
 use support::r9log::MAC;
 
 const PAD: &str = "dev-pad";
@@ -78,7 +76,13 @@ fn the_first_rotation_waits_for_the_proof_and_completes() {
         "a D reading"
     );
     assert_eq!(rig.outcomes(), ["stored"]);
-    assert_eq!(rig.ops(), ["custody_put"]);
+    // One put (the host's control feed is read on the same link).
+    let ops = rig.ops();
+    assert_eq!(
+        ops.iter().filter(|op| *op == "custody_put").count(),
+        1,
+        "{ops:?}"
+    );
     // The current file is the rotation's, the old one `.prev`.
     assert_eq!(
         rig.kid_of("device_keys.sealed"),
@@ -550,7 +554,7 @@ fn a_repair_mid_rotation_completes_the_new_pairings_first_rotation() {
     rig.station().set_log(&rig.log);
     rig.write_plain_keys();
     let before = rig.link;
-    support::r9::write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed2);
+    support::r9::write_pin_live(&rig.sandbox.config(), &rig.log, HOST, 2, &seed2, || {});
     rig.link = rig.next_link(before);
     rig.heads();
     rig.serve_until("the new pairing's first rotation complete", |rig| {
@@ -707,87 +711,6 @@ fn a_rotation_that_cant_complete_is_superseded_after_a_day() {
     );
 }
 
-/// The next message of type `kind` the runtime sent the fake Astation, and
-/// its link; the types of the messages before it go to `seen`.
-#[track_caller]
-fn astation_saw(rig: &Rig, kind: &str, seen: &mut Vec<String>) -> (u64, Value) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        match rig.astation.events.recv_timeout(left) {
-            Ok(Event::Message(link, value)) if value["type"] == kind => return (link, value),
-            Ok(Event::Message(_, value)) => {
-                seen.push(value["type"].as_str().unwrap_or_default().to_owned())
-            }
-            Ok(_) => {}
-            Err(_) => panic!("Astation never got {kind} (got {seen:?})"),
-        }
-    }
-}
-
-/// `atem pair` through the real binary on the rig's unpaired profile (the
-/// custody plan's row 12): the
-/// pairing-code link Astation grants, the ceremony on it (the account's
-/// list grown with this host's `add_host` and `host_enc_key`), the codes
-/// confirmed, the certificate sent; then the Station serves the account's
-/// list and requires the relay proof, and the runtime's next link that
-/// proves its route becomes the rig's: the operation's local link is
-/// dropped once it ended (a paired host connects only through the relay:
-/// the owner's decision of 2026-12-20), and the relay link proves its route
-/// at connect. Another link Astation authenticates may come in between
-/// under load (a local one, which never proves), so the rig's link is the
-/// first relay link after the pairing's that Astation authenticated. The
-/// CLI, the reveal, and the types of what the runtime sent Astation
-/// meanwhile.
-fn pair(
-    rig: &mut Rig,
-    ceremony: &mut Ceremony,
-    env: &[(&str, &str)],
-) -> (support::Frontend, Value, Vec<String>) {
-    let mut cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, env);
-    let mut seen = Vec::new();
-    let (link, commit) = astation_saw(rig, "verifyCommit", &mut seen);
-    rig.astation
-        .send(link, ceremony.verify_keys(&commit["data"]).to_string());
-    let (_, reveal) = astation_saw(rig, "verifyReveal", &mut seen);
-    let (certificate, _) = ceremony
-        .device_verified(&reveal["data"], true)
-        .unwrap_or_else(|e| panic!("Astation refuses the reveal: {e}"));
-    cli.shows("Does the code on your Astation device match? Type y or n:");
-    cli.send(b"y\r");
-    rig.astation.send(link, certificate.to_string());
-    std::mem::swap(&mut rig.log, &mut ceremony.log);
-    rig.station().set_log(&rig.log);
-    rig.station().require_relay_proof(ASTATION, HOST);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let relay_links = rig.astation.relay_nonces();
-    rig.link = loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        match rig.astation.events.recv_timeout(left) {
-            // A relay identity room's link: the Station's challenge went
-            // there at connect, its nonce kept until the Station judged a
-            // proof answering it.
-            Ok(Event::Authenticated(n))
-                if n > link
-                    && (relay_links.lock().unwrap().contains_key(&n)
-                        || rig.station().proofs().iter().any(|p| p.link == n)) =>
-            {
-                break n;
-            }
-            Ok(Event::Message(_, value)) => {
-                seen.push(value["type"].as_str().unwrap_or_default().to_owned())
-            }
-            Ok(_) => {}
-            Err(_) => panic!(
-                "the runtime's relay link never came up after the pairing\n{}\n{}",
-                cli.written(),
-                rig.runtime_log()
-            ),
-        }
-    };
-    (cli, reveal, seen)
-}
-
 /// The CLI wrote `text` (within the CLI's wait and a margin).
 #[track_caller]
 fn cli_wrote(cli: &support::Frontend, text: &str) {
@@ -841,7 +764,7 @@ fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
         reveal["data"]["device_sign_pub"], old_sign_pub,
         "fresh keys, not the ones pinned before"
     );
-    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.serve_until_proved();
     rig.heads();
     rig.until_complete(1);
     cli_wrote(&cli, "Custody complete");
@@ -948,7 +871,7 @@ fn atem_pair_says_custody_pending_when_the_first_rotation_waits() {
         "the plain file stays until the first rotation"
     );
     assert_eq!(rig.custody_status()["pending"], true);
-    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.serve_until_proved();
     rig.heads();
     rig.until_complete(1);
     rig.custody_line("sealed for the Mac", |l| {
@@ -969,7 +892,7 @@ fn atem_pair_completes_its_first_rotation_in_every_build() {
     let mut rig = Rig::start(Setup::pairing(1));
     let mut ceremony = Ceremony::new(ACCOUNT);
     let (mut cli, _, seen) = pair(&mut rig, &mut ceremony, &[]);
-    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.serve_until_proved();
     rig.heads();
     rig.until_complete(1);
     cli_wrote(&cli, "Custody complete");
@@ -982,57 +905,17 @@ fn atem_pair_completes_its_first_rotation_in_every_build() {
     rig.custody_line("sealed for the Mac", |l| {
         l == "sealed for 1 custodian (epoch 1, generation 1)"
     });
-    // `ATEM_SERVICE=off` (every sandbox's): no service installed, nothing
-    // said about one.
-    assert!(!cli.written().contains("service"), "{}", cli.written());
-    assert!(!rig.sandbox.home.join(".config/systemd").exists());
-    assert!(!rig.sandbox.home.join("Library/LaunchAgents").exists());
     assert!(
         !seen.iter().any(|kind| kind == "storageKeyRotate"),
         "{seen:?}"
     );
 }
 
-/// Review M4, the custody plan's row 13, in every build: a host paired
-/// before custody (keys and pins, no custody state) running the real
-/// runtime and cred agent. runtime.log says to pair again once, at the
-/// start; no rotation begins, its link proved and the Station's heads
-/// read; `atem status`'s `Custody:` line says to pair again; and `atem cred
-/// unlock` refuses with that text, its agent unlocked.
-#[test]
-fn a_host_paired_before_custody_is_told_to_pair_again() {
-    const TEXT: &str = "custody: not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`";
-    let rig = Rig::start(Setup {
-        before_custody: true,
-        ..Setup::custody(Via::Astation)
-    });
-    rig.serve_until("the start line", |rig| rig.runtime_log().contains(TEXT));
-    rig.prove(&[]);
-    rig.heads();
-    rig.serve_for(3_000);
-    assert_eq!(
-        rig.runtime_log()
-            .matches(&format!("atem runtime: {TEXT}"))
-            .count(),
-        1,
-        "{}",
-        rig.runtime_log()
-    );
-    assert!(rig.begun().is_empty(), "{:?}", rig.custody_lines());
-    assert_eq!(
-        rig.status_custody().as_deref(),
-        Some(&TEXT["custody: ".len()..])
-    );
-    let (out, err, ok) = rig.sandbox.atem(&["cred", "unlock"]);
-    assert!(!ok, "{out}{err}");
-    assert!(format!("{out}{err}").contains(TEXT), "{out}{err}");
-}
-
-/// A previous release's cred agent, unlocked, on `run`'s agent socket: it
-/// answers `status` as released agents do (`escrowed`, another build) and
-/// a stopping lock with `done`, then goes (its socket removed); any other
-/// request as an unknown one. The ops it was asked, in order.
-fn previous_release_agent(run: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+/// Another build's cred agent, unlocked, on `run`'s agent socket: it answers
+/// `status` with a field this build doesn't know and a stopping lock with
+/// `done`, then goes (its socket removed); any other request as an unknown
+/// one. The ops it was asked, in order.
+fn another_builds_agent(run: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     use std::io::{BufRead, BufReader, Write};
     let socket = support::profile::agent_sock(run);
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
@@ -1060,7 +943,7 @@ fn previous_release_agent(run: &std::path::Path) -> std::sync::Arc<std::sync::Mu
                     });
                     let reply = match op.as_str() {
                         "status" => {
-                            r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"0.0.0+older"}}"#
+                            r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","a_field_of_that_build":true,"build":"0.0.0+other"}}"#
                         }
                         "lock" => r#"{"v":2,"ok":true,"reply":{"kind":"done"}}"#,
                         _ => {
@@ -1079,17 +962,14 @@ fn previous_release_agent(run: &std::path::Path) -> std::sync::Arc<std::sync::Mu
     asked
 }
 
-/// Review R1 of the custody plan's row 13, in every build: at the cutover
-/// a host still runs its previous release's cred agent, unlocked, which
-/// answers `status` with `escrowed` (this build's `custodian_held`).
-/// `atem status` shows it as another build's (the other-build note, never
-/// `unknown`), and `atem pair` stops it as `atem cred lock` does (at the
-/// pin's forget) and succeeds: this build's agent takes the new keys, and
-/// the first rotation completes.
+/// A host runs another build's cred agent, unlocked. `atem status` shows it
+/// as another build's (never `unknown`), and `atem pair` stops it as
+/// `atem cred lock` does (at the pin's forget) and succeeds: this build's
+/// agent takes the new keys, and the first rotation completes.
 #[test]
-fn atem_pair_stops_a_previous_releases_agent_and_completes() {
+fn atem_pair_stops_another_builds_agent_and_completes() {
     let mut rig = Rig::start(Setup::pairing(1));
-    let asked = previous_release_agent(&rig.sandbox.run);
+    let asked = another_builds_agent(&rig.sandbox.run);
     let (out, err, _) = rig.sandbox.atem(&["status"]);
     let credentials = out
         .lines()
@@ -1103,7 +983,7 @@ fn atem_pair_stops_a_previous_releases_agent_and_completes() {
     assert!(!credentials.contains("unknown"), "{credentials}");
     let mut ceremony = Ceremony::new(ACCOUNT);
     let (mut cli, _, _) = pair(&mut rig, &mut ceremony, &[]);
-    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.serve_until_proved();
     rig.heads();
     rig.until_complete(1);
     cli_wrote(&cli, "Custody complete");
@@ -1209,7 +1089,7 @@ fn atem_pair_during_the_accounts_recovery_waits_its_own_24_h_then_proves_and_rot
     // reconnects to prove its route, and the first rotation completes.
     rig.a_day_later();
     rig.link = rig.next_link(rig.link);
-    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.serve_until_proved();
     assert_eq!(rig.head(), 4, "its add_host and host_enc_key committed");
     rig.heads();
     rig.until_complete(1);

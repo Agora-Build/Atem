@@ -4,14 +4,15 @@
 //! shared core (their hints opened with their own `enc_key`, their ops sent
 //! by `connect::Attached`). The runtime's side (what answers the calls) is
 //! played by the test here; `runtime/custody/unlock_pass.rs` is the real one.
-use super::tests::{Rig, phone};
+use super::tests::{ACCOUNT, HOST, Rig, phone};
 use super::*;
 use crate::session_protocol::membership::r9log::{self, MAC, enc};
 use atem_client::SignedObject;
 use atem_client::connect::{Event as CEvent, Identity};
+use atem_client::custody::unlock::{Ask, AskedBy, UnlockRequest};
 use atem_client::encoding::Hash32;
 use atem_client::push::{
-    self as cpush, Identity as PushIdentity, UnlockHint, UnlockHintState, UnlockPlain,
+    self as cpush, EpisodeKind, Identity as PushIdentity, UnlockHint, UnlockHintState, UnlockPlain,
     UnlockReason, Verifier,
 };
 use atem_client::session::unlock::{
@@ -23,8 +24,22 @@ const U1: &str = "11111111-1111-4111-8111-111111111111";
 const U2: &str = "22222222-2222-4222-8222-222222222222";
 /// A second custodian (a P-256 manager besides the Mac).
 const KEEPER: &str = "dev-keeper";
-/// The request the rig's unlock asks for (its bytes are opaque here).
-const STATEMENT: &[u8] = b"an atem-unlock-request-v1 statement";
+
+/// The request the rig's unlock asks for: the rig's own host's, as the client
+/// core takes no other. Nothing here checks its signature.
+fn statement() -> Vec<u8> {
+    UnlockRequest {
+        account: ACCOUNT.into(),
+        device_id: HOST.into(),
+        boot_id: String::new(),
+        ticket: String::new(),
+        e_pub: [7; 32],
+        nonce: [8; 32],
+        time: 1_796_000_000,
+        storage_kid: "0a1b2c3d".into(),
+    }
+    .encode()
+}
 
 /// The rig with a second custodian, `host.unlock` served, the link up.
 fn rig() -> Rig {
@@ -46,7 +61,7 @@ fn keeper() -> Identity {
 
 fn plain() -> UnlockPlain {
     UnlockPlain {
-        request_hash: Hash32::of(STATEMENT),
+        request_hash: Hash32::of(&statement()),
     }
 }
 
@@ -58,12 +73,12 @@ fn open(rig: &mut Rig, unlock_id: &str) -> Result<Vec<String>, String> {
 
 fn open_at(rig: &mut Rig, unlock_id: &str, created_at: u64) -> Result<Vec<String>, String> {
     let unlock_id = unlock_id.to_owned();
-    rig.with_parts(|e, p| e.unlock_opened(&unlock_id, created_at, Hash32::of(STATEMENT), p))
+    rig.with_parts(|e, p| e.episode_opened(&unlock_id, created_at, plain(), &[], p))
 }
 
 fn close(rig: &mut Rig, unlock_ids: &[&str], reason: UnlockReason) {
     let ids: Vec<String> = unlock_ids.iter().map(|s| s.to_string()).collect();
-    rig.with_parts(|e, p| e.unlock_closed(&ids, reason, p));
+    rig.with_parts(|e, p| e.episodes_closed::<UnlockPlain, _>(&ids, reason, p));
 }
 
 /// The unlock hints of a `push_hint`, verified as a custodian's app does.
@@ -210,7 +225,12 @@ fn a_custodians_ops_reach_the_runtime_and_its_answers_reach_the_custodian() {
         (get.id.as_str(), get.unlock_id.as_str()),
         (get_id.as_str(), U1)
     );
-    let pending = UnlockPending::new(&get.id, U1, STATEMENT, &[9; 64]).unwrap();
+    let ask = Ask {
+        by: AskedBy::Person,
+        why: None,
+        machine: None,
+    };
+    let pending = UnlockPending::new(&get.id, U1, &statement(), &[9; 64], ask).unwrap();
     rig.engine.unlock_reply(
         &calls[0].attachment,
         pending.to_json().to_string().as_bytes(),
@@ -218,7 +238,7 @@ fn a_custodians_ops_reach_the_runtime_and_its_answers_reach_the_custodian() {
     );
     let got = replies(&mut rig, "ch-keeper");
     let read = UnlockPending::from_data(&got[0]).unwrap();
-    assert_eq!(read.request, STATEMENT);
+    assert_eq!(read.request, statement());
     assert!(read.matches(&plain()));
     // An answer, judged by the runtime.
     let (answer_id, frame) = rig
@@ -283,7 +303,7 @@ fn an_unlock_hints_each_custodian_once() {
     let devices: Vec<String> = hs.iter().map(recipient).collect();
     assert_eq!(devices, [KEEPER, MAC]);
     for h in &hs {
-        assert_eq!(h.key().unlock_id, U1);
+        assert_eq!(h.key().id, U1);
         assert_eq!(h.key().host_id, super::tests::HOST);
         assert_eq!(h.created_at(), wall);
         assert_eq!(h.expires_at(), wall + 300_000);
@@ -300,9 +320,13 @@ fn an_unlock_hints_each_custodian_once() {
     rig.advance(10_000);
     let again = rig.relay_out();
     assert_eq!(hints(&rig, &again[0]).len(), 2);
-    assert!(rig.engine.unlock_delivered().is_empty());
+    let delivered = |rig: &mut Rig| rig.engine.episodes_delivered::<UnlockPlain>();
+    assert_eq!(delivered(&mut rig), [(U1.to_string(), vec![])]);
     rig.relay_in(&cpush::push_ack(&[hs[0].identity()]));
-    assert_eq!(rig.engine.unlock_delivered(), [U1]);
+    assert_eq!(
+        delivered(&mut rig),
+        [(U1.to_string(), vec![KEEPER.to_string()])]
+    );
     rig.advance(10_000);
     let again = rig.relay_out();
     let left: Vec<String> = hints(&rig, &again[0]).iter().map(recipient).collect();
@@ -374,8 +398,8 @@ fn a_custodian_promoted_mid_unlock_is_hinted_and_a_demoted_one_no_more() {
     assert!(rig.engine.take_unlock_hinted().is_empty(), "each once");
 }
 
-/// The end: both of a run's unlocks resolved at once (`close_unlocks`),
-/// each resolved hint replacing its opens and resent until acknowledged;
+/// The end: both of a run's unlocks resolved at once (its
+/// whole run ended), each resolved hint replacing its opens and resent until acknowledged;
 /// an unlock that expired on its own is resolved once.
 #[test]
 fn an_unlocks_end_resolves_it_once() {
@@ -390,7 +414,7 @@ fn an_unlocks_end_resolves_it_once() {
         .iter()
         .flat_map(|m| hints(&rig, m))
         .map(|h| match h.state() {
-            UnlockHintState::Resolved { reason, .. } => (h.key().unlock_id.clone(), *reason),
+            UnlockHintState::Resolved { reason, .. } => (h.key().id.clone(), *reason),
             UnlockHintState::Open { .. } => panic!("an open after the end"),
         })
         .collect();
@@ -406,7 +430,10 @@ fn an_unlocks_end_resolves_it_once() {
     let again = rig.relay_out();
     assert_eq!(hints(&rig, &again[0]).len(), 2);
     let key = hints(&rig, &again[0])[0].key().clone();
-    rig.relay_in(&cpush::push_ack(&[PushIdentity::UnlockResolved { key }]));
+    rig.relay_in(&cpush::push_ack(&[PushIdentity::EpisodeResolved {
+        kind: EpisodeKind::Unlock,
+        key,
+    }]));
     rig.advance(10_000);
     let again = rig.relay_out();
     assert_eq!(hints(&rig, &again[0]).len(), 1);
@@ -435,7 +462,7 @@ fn hints_queued_while_the_link_is_down() {
     let out = rig.relay_out();
     let opens: Vec<String> = hints(&rig, &out[0])
         .iter()
-        .map(|h| h.key().unlock_id.clone())
+        .map(|h| h.key().id.clone())
         .collect();
     assert_eq!(opens, [U1, U1]);
 }

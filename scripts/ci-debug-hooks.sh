@@ -19,11 +19,10 @@
 # The shards are balanced by the binaries' run times on CI (minutes, December 2026; the rest
 # take about 0): shard 1 runtime_fixtures 3.8, service_suspended 1.2, r9_push 0.9,
 # r9_multi_device 0.7, host_features 0.5, host_mail 0.3, native_mail 0.3, r9_services 0.2,
-# custody_unlock 0.1, r9_two_hosts 0.1, keys 0.1; shard 2 control_feed 2.3, host_work 1.1, delegated
-# 0.8, custody 0.6, collab 0.5, r9_revoked 0.3, cred_read 0.3, host_senders 0.2, and the
-# debug-only unit tests' build and run 2.3 (cred_agent_binary has no debug-only test since
-# unlock custody's cutover: it runs in the release job). Put a new binary where it keeps
-# them even.
+# custody_unlock 0.1, r9_two_hosts 0.1, keys 0.1, cred_run 0.1; shard 2 control_feed 2.3,
+# host_work 1.1, delegated 0.8, custody 0.6, collab 0.5, r9_revoked 0.3, cred_read 0.3,
+# host_senders 0.2, and the debug-only unit tests' build and run 2.3 (cred_agent_binary has
+# no debug-only test: it runs in the release job). Put a new binary where it keeps them even.
 #
 #   <shard>     1 or 2
 #   --dry-run   run the guards, print the shard's binaries (and unit tests) and the cargo
@@ -36,7 +35,8 @@ set -euo pipefail
 SHARD_1=(runtime_fixtures_binary service_suspended_binary r9_push_binary
          r9_multi_device_binary host_features_binary host_mail_binary native_mail_binary
          r9_services_binary custody_unlock_binary r9_two_hosts_binary membership_binary
-         worker_binary runtime_build_binary keys_binary log_time_binary)
+         worker_binary runtime_build_binary keys_binary log_time_binary
+         cred_run_binary)
 SHARD_2=(control_feed_binary host_work_binary delegated_binary custody_binary collab_binary
          r9_revoked_binary cred_read_binary host_senders_binary custody_plumbing_binary)
 SHARDS=2

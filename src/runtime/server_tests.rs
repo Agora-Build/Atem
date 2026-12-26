@@ -56,6 +56,13 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+/// A shell line that waits until `marker` exists. A fake agent that must
+/// outlive the test's attach ends with it: a session that ends with no
+/// frontend attached tells runtime.log, never a client.
+fn until_exists(marker: &Path) -> String {
+    format!("while [ ! -e '{}' ]; do sleep 0.05; done", marker.display())
+}
+
 /// Prints its name and `HOME` (the runtime's own environment must not leak
 /// in), then echoes its input.
 fn echo_agent(dir: &Path) -> PathBuf {
@@ -95,6 +102,17 @@ impl Runtime {
         idle: Duration,
         uid: u32,
     ) -> Self {
+        Self::start_for(dir, socket, idle, uid, None)
+    }
+
+    /// [`Runtime::start_in`], serving `profile`.
+    fn start_for(
+        dir: std::rc::Rc<tempfile::TempDir>,
+        socket: &str,
+        idle: Duration,
+        uid: u32,
+        profile: Option<crate::profile::Sources>,
+    ) -> Self {
         let socket = dir.path().join(socket);
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -103,7 +121,7 @@ impl Runtime {
             idle,
             uid,
             launcher: launcher(dir.path()),
-            profile: None,
+            profile,
             clock: Default::default(),
             ops: crate::runtime::ops::OpEnv::unavailable(),
         };
@@ -156,6 +174,7 @@ impl Runtime {
             ]),
             rows: 24,
             cols: 80,
+            project: None,
         }
     }
 }
@@ -747,6 +766,83 @@ fn an_idle_runtime_exits_and_a_client_keeps_it_up() {
     });
 }
 
+/// A paired host's runtime never exits when idle, whatever its idle time
+/// says: the account's devices reach it at any time. Once the pairing
+/// record is gone (`atem unpair`), the idle exit applies again, counted
+/// from then.
+#[test]
+fn a_paired_hosts_runtime_never_exits_when_idle() {
+    local(async {
+        let dir = std::rc::Rc::new(short_dir());
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        crate::pairing::tests::write_bound(
+            &profile,
+            "astation-1",
+            1,
+            "binding-1",
+            ("session-1", "token-1"),
+        );
+        let src = crate::profile::Sources::in_dir(&profile);
+        let mut runtime = Runtime::start_for(
+            dir,
+            "rt.sock",
+            Duration::from_secs(1),
+            own_uid(),
+            Some(src.clone()),
+        );
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(
+            !runtime.server.is_finished(),
+            "a paired host's runtime exited when idle"
+        );
+        crate::pairing::unpair(&src).unwrap();
+        assert!(!crate::status::profile_paired(&src));
+        let unpaired = Instant::now();
+        tokio::time::timeout(WAIT, &mut runtime.server)
+            .await
+            .expect("the unpaired profile's idle runtime didn't exit")
+            .unwrap()
+            .unwrap();
+        assert!(unpaired.elapsed() >= Duration::from_millis(900));
+    });
+}
+
+/// With no profile (config.toml doesn't load) the default profile's
+/// pairing record counts the same way (`App::link_pairing`).
+#[test]
+fn a_pairing_record_keeps_a_runtime_with_no_profile_up_too() {
+    local(async {
+        let dir = short_dir();
+        let pairing = crate::paths::ProfilePaths::in_dir(&dir.path().join("profile")).pairing;
+        crate::paths::write_test_file(&pairing.record, b"a record");
+        let socket = dir.path().join("rt.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let mut app = app(dir.path());
+        app.link_pairing = Some(pairing.clone());
+        let options = Options {
+            idle: Duration::from_secs(1),
+            uid: own_uid(),
+            launcher: launcher(dir.path()),
+            profile: None,
+            clock: Default::default(),
+            ops: crate::runtime::ops::OpEnv::unavailable(),
+        };
+        let mut server = tokio::task::spawn_local(serve(app, listener, options, async {
+            let _ = stopped.await;
+        }));
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!server.is_finished(), "exited beside a pairing record");
+        std::fs::remove_file(&pairing.record).unwrap();
+        tokio::time::timeout(WAIT, &mut server)
+            .await
+            .expect("the idle runtime didn't exit once the record was gone")
+            .unwrap()
+            .unwrap();
+    });
+}
+
 #[test]
 fn connect_or_start_starts_a_runtime_when_none_answers() {
     local(async {
@@ -757,7 +853,6 @@ fn connect_or_start_starts_a_runtime_when_none_answers() {
             log: dir.path().join("runtime.log"),
             lock: dir.path().join("runtime.lock"),
             replaced: dir.path().join("runtime.replaced"),
-            config: dir.path().to_path_buf(),
         };
         let socket = locator.socket.clone();
         let root = dir.path().to_path_buf();
@@ -958,61 +1053,6 @@ fn a_start_after_a_lock_wait_keeps_one_budget() {
         assert!(result.is_err(), "nothing answers");
         assert!(took < Duration::from_millis(1500), "{took:?}");
     });
-}
-
-/// A client whose peer ended reads as hung up before its reader sees the
-/// close, unread bytes or not, on Linux's and macOS's semantics alike
-/// (cleanup review, minor 5; re-review N1).
-#[test]
-fn a_socket_whose_peer_ended_reads_hung_up() {
-    use std::io::Write;
-    use std::os::fd::AsFd;
-    for unread in [false, true] {
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        assert!(!super::server::hung_up(ours.as_fd()), "unread {unread}");
-        if unread {
-            (&theirs).write_all(b"unread").unwrap();
-            assert!(!super::server::hung_up(ours.as_fd()), "data is no hang-up");
-        }
-        drop(theirs);
-        assert!(super::server::hung_up(ours.as_fd()), "unread {unread}");
-        if unread {
-            // Peeked, never consumed: the reader still gets the bytes.
-            let mut got = Vec::new();
-            std::io::Read::read_to_end(&mut &ours, &mut got).unwrap();
-            assert_eq!(got, b"unread");
-        }
-    }
-    // Only its sending side shut: readable at the end of the stream, which
-    // the peek sees (no POLLHUP on Linux here).
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    theirs.shutdown(std::net::Shutdown::Write).unwrap();
-    assert!(super::server::hung_up(ours.as_fd()), "end of stream");
-}
-
-/// The gone-client check of a `done` whose snapshot came back (re-review
-/// N2): a client still in the map, its process alive (this test's own),
-/// is gone once its socket hung up, and only then.
-#[test]
-fn a_live_client_whose_socket_hung_up_is_gone() {
-    use std::os::fd::AsFd;
-    let pid = std::process::id();
-    let started = super::adopt::process_start_time(pid).expect("this process");
-    let alive = |p: u32| (p == pid).then_some(started);
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let gone = || super::server::client_gone(Some((pid, started)), Some(ours.as_fd()), alive);
-    assert!(!gone(), "connected, alive");
-    drop(theirs);
-    assert!(gone(), "hung up, its process still alive");
-    // Its process ended (another start time): gone, whatever the socket.
-    let (open, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    assert!(super::server::client_gone(
-        Some((pid, started)),
-        Some(open.as_fd()),
-        |_| None
-    ));
-    // No peer credentials and no socket copy: nothing says it went.
-    assert!(!super::server::client_gone(None, None, alive));
 }
 
 #[test]
@@ -1262,6 +1302,7 @@ fn a_record_without_its_worker_is_listed_interrupted_and_stop_removes_it() {
         let pid = child.id();
         child.wait().unwrap();
         let record = super::worker_protocol::WorkerRecord {
+            project_id: None,
             model: None,
             models: Vec::new(),
             sign_in: false,
@@ -1399,6 +1440,7 @@ impl FakeWorker {
         let pid = std::process::id();
         let start_time = super::adopt::process_start_time(pid).unwrap();
         let record = WorkerRecord {
+            project_id: None,
             model: None,
             models: Vec::new(),
             sign_in: false,
@@ -1434,7 +1476,7 @@ impl FakeWorker {
             dropped: 0,
             exited: None,
             chat: false,
-            build: None,
+            build: "b".into(),
             credentials: false,
         });
         let (lines, mut to_send) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -1733,7 +1775,6 @@ fn the_frontend_hears_the_astation_link_and_its_session_summary_changes() {
         // The worker's activity reaches the attached frontend as a summary.
         fake.send(&super::worker_protocol::WorkerMsg::Activity {
             state: super::worker_protocol::Activity::Working,
-            detail: None,
         });
         let session = expect(&mut client, |m| match m {
             RuntimeMsg::Session { session } => Some(session),
@@ -1797,10 +1838,14 @@ fn stop_answers_stopped_for_that_session() {
 fn a_session_with_output_leaves_its_log_and_summary_when_it_ends() {
     local(async {
         let runtime = Runtime::new();
+        let go = runtime.dir.path().join("go");
         let agent = script(
             runtime.dir.path(),
             "talker",
-            "printf 'HELLO-LOG line one\\r\\nline two\\r\\n'\nsleep 0.3",
+            &format!(
+                "printf 'HELLO-LOG line one\\r\\nline two\\r\\n'\n{}",
+                until_exists(&go)
+            ),
         );
         let mut client = runtime.client().await;
         client
@@ -1817,6 +1862,7 @@ fn a_session_with_output_leaves_its_log_and_summary_when_it_ends() {
             .await
             .unwrap();
         attached(&mut client).await;
+        std::fs::write(&go, "").unwrap();
         // The worker writes them at the exit; the frontend is told where.
         let notice = expect(&mut client, |m| match m {
             RuntimeMsg::Notice { text } if text.contains("log saved to") => Some(text),
@@ -1863,7 +1909,8 @@ fn a_session_with_output_leaves_its_log_and_summary_when_it_ends() {
 fn a_session_without_output_writes_no_log() {
     local(async {
         let runtime = Runtime::new();
-        let agent = script(runtime.dir.path(), "silent", "sleep 0.3");
+        let go = runtime.dir.path().join("go");
+        let agent = script(runtime.dir.path(), "silent", &until_exists(&go));
         let mut client = runtime.client().await;
         client
             .send(&runtime.launch("codex", "one", &agent))
@@ -1878,6 +1925,8 @@ fn a_session_without_output_writes_no_log() {
             })
             .await
             .unwrap();
+        attached(&mut client).await;
+        std::fs::write(&go, "").unwrap();
         let notice = expect(&mut client, |m| match m {
             RuntimeMsg::Notice { text } if text.contains("session ended") => Some(text),
             _ => None,
@@ -1927,45 +1976,7 @@ fn a_damaged_runtime_epoch_disables_remote_sessions_and_says_so() {
 /// broker on the same state dir), whose sessions it adopts; a second
 /// replacement within a minute is refused (two builds would flap); a
 /// runtime whose workers this build can't adopt is kept.
-/// Another build checks `runtime.toml` as it reads it before replacing the
-/// runtime; a file that fails keeps the running one, which goes on serving.
-#[test]
-fn a_runtime_toml_that_fails_this_builds_check_keeps_the_runtime() {
-    use super::client::{Locator, replace_other_build};
-    use std::os::unix::fs::PermissionsExt;
-    local(async {
-        let dir = std::rc::Rc::new(short_dir());
-        let first = runtime_on(dir.clone());
-        let client = first.client().await;
-        let config = dir.path().join("runtime.toml");
-        std::fs::write(&config, "version = 2\nenabled = true\nprofiles = 3\n").unwrap();
-        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let locator = Locator::in_dir(dir.path());
-        let start = || anyhow::bail!("not replaced");
-        let mut notes = Vec::new();
-        let pid = client.welcome.pid;
-        let mut client = replace_other_build(
-            client,
-            &locator,
-            "0.0.0+another-build",
-            &start,
-            Duration::from_secs(5),
-            |line| notes.push(line),
-        )
-        .await
-        .unwrap();
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("runtime.toml"), "{notes:?}");
-        assert!(notes[0].contains("atem runtime restart"), "{notes:?}");
-        assert_eq!(client.welcome.pid, pid);
-        assert!(
-            list(&mut client).await.is_empty(),
-            "the old runtime still serves"
-        );
-        assert!(!locator.replaced.exists());
-    });
-}
-
+/// Whatever `runtime.toml` says: one that isn't TOML keeps no runtime.
 #[test]
 fn a_runtime_of_another_build_is_replaced_and_its_sessions_kept() {
     use super::client::{Kept, Locator, kept_message, replace_other_build};
@@ -1981,6 +1992,9 @@ fn a_runtime_of_another_build_is_replaced_and_its_sessions_kept() {
         let session = launched(&mut client).await;
         let locator = Locator::in_dir(dir.path());
         assert_eq!(locator.socket, first.socket);
+        let config = dir.path().join("runtime.toml");
+        std::fs::write(&config, "not = [toml\n").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
         let second = std::cell::RefCell::new(None);
         let start = || {
             // The old broker left its socket file behind.
@@ -2097,7 +2111,7 @@ fn a_runtime_of_another_worker_protocol_is_kept() {
                         pid: 1,
                         astation: false,
                         host_error: None,
-                        worker_protocol: Some(9),
+                        worker_protocol: 9,
                         device_list: None,
                     },
                     ClientMsg::List => RuntimeMsg::Sessions {
@@ -2172,7 +2186,7 @@ fn fake_runtime(
                             pid: 1,
                             astation: false,
                             host_error: None,
-                            worker_protocol: Some(9),
+                            worker_protocol: 9,
                             device_list: None,
                         };
                         let text = super::protocol::encode_runtime(&welcome);
@@ -2216,6 +2230,69 @@ fn agent_commands_connect_only_to_the_running_runtime() {
             "another build"
         );
         assert_eq!(*seen.borrow(), vec!["hello"], "never asked to restart");
+    });
+}
+
+/// `atem cred` asks the runtime which session it is in: one that is
+/// restarting is waited for and one that isn't running is started; one that
+/// can't be asked leaves the place untold (exit 1), never "in no session".
+#[test]
+fn a_session_is_never_told_without_the_runtimes_answer() {
+    use super::client::{Locator, RESTARTING};
+    use crate::creds::place::{UNTOLD, of_session};
+    use crate::runtime::session_project::Caller;
+    local(async {
+        let dir = short_dir();
+        let locator = Locator::in_dir(dir.path());
+        let socket = locator.socket.clone();
+        let restarting = tokio::net::UnixListener::bind(&socket).unwrap();
+        let gone = tokio::task::spawn_local(async move {
+            let (stream, _) = restarting.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut hello = String::new();
+            BufReader::new(read).read_line(&mut hello).await.unwrap();
+            let refused = super::protocol::encode_runtime(&RuntimeMsg::Error {
+                text: format!("{RESTARTING} for a client"),
+                op: Some("hello".into()),
+            });
+            write.write_all(refused.as_bytes()).await.unwrap();
+        });
+        let root = dir.path().to_path_buf();
+        let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let start = || {
+            assert!(gone.is_finished(), "started once the other one is gone");
+            std::fs::remove_file(&socket)?;
+            let listener = tokio::net::UnixListener::bind(&socket)?;
+            tokio::task::spawn_local(serve(
+                app(&root),
+                listener,
+                Options {
+                    idle: Duration::from_secs(600),
+                    uid: own_uid(),
+                    launcher: launcher(&root),
+                    profile: None,
+                    clock: Default::default(),
+                    ops: crate::runtime::ops::OpEnv::unavailable(),
+                },
+                async {
+                    let _ = stopped.await;
+                },
+            ));
+            Ok(())
+        };
+        let runtime =
+            RuntimeClient::connect_or_start_with(&locator, start, Duration::from_secs(5)).await;
+        assert_eq!(of_session(runtime).await, Ok(Caller::default()));
+
+        // One that can't be started.
+        let dir = short_dir();
+        let locator = Locator::in_dir(dir.path());
+        let start = || anyhow::bail!("no runtime here");
+        let runtime =
+            RuntimeClient::connect_or_start_with(&locator, start, Duration::from_secs(5)).await;
+        let failure = of_session(runtime).await.unwrap_err();
+        assert_eq!((failure.exit, failure.code.as_str()), (1, UNTOLD));
+        assert_eq!(failure.detail, "no runtime here");
     });
 }
 
@@ -2276,7 +2353,7 @@ fn a_replacement_already_done_by_another_client_is_joined() {
                                     pid,
                                     astation: false,
                                     host_error: None,
-                                    worker_protocol: Some(1),
+                                    worker_protocol: 1,
                                     device_list: None,
                                 }
                             }
@@ -2404,9 +2481,9 @@ fn an_unverified_peer_is_refused_and_one_without_an_agent_is_the_owner() {
         caller_of(None, start, tree, &agents, &[]),
         Caller::Unverified
     );
-    // A live agent whose start time isn't known (a worker of an older build
-    // said none): a process under it is unverified, never the owner; a
-    // verified agent nearer the peer still names its session.
+    // A live agent whose start time isn't known: a process under it is
+    // unverified, never the owner; a verified agent nearer the peer still
+    // names its session.
     assert_eq!(
         caller_of(Some((100, 5)), start, tree, &[], &[200]),
         Caller::Unverified

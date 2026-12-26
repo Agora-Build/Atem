@@ -87,10 +87,11 @@ pairing and a pinned device list signed with deterministic test keys, a
 fake Claude Code session) and N simulated r9 clients (phones, bots,
 browsers) that are the shared core atem-client, carried in the channel
 envelope (atem-session-v1.md §R9.7a) on the runtime's link to a fake
-Astation that also plays the relay. It walks them through admission, the
-registry, a lease, a prompt to its turn's end, an approval with sealed push
-hints verified and opened per device, a seen and a lease-free answer, and
-prints a transcript.
+Astation that also plays the relay and the host's Station (an empty
+control feed: a paired host admits a bot only once it read it). It walks
+them through admission, the registry, a lease, a prompt to its turn's end,
+an approval with sealed push hints verified and opened per device, a seen
+and a lease-free answer, and prints a transcript.
 
 Run (Linux x86_64, python3 on /usr/bin):
   ./run-harness.sh

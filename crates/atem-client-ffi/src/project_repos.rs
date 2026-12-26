@@ -60,8 +60,9 @@ impl From<ReposDocument> for ProjectReposData {
     }
 }
 
-/// A new document of `project_id` with `repos` (canonical repo keys, any
-/// order, each once, 1 to 256) and a fresh random salt.
+/// A new document of `project_id` with `repos` (canonical repo keys, none
+/// holding `@`, `:`, `?` or `#`, any order, each once, 1 to 256) and a
+/// fresh random salt.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn project_repos_build(project_id: String, repos: Vec<String>) -> Result<ProjectReposData> {
     Ok(ReposDocument::build(&project_id, &repos)?.into())

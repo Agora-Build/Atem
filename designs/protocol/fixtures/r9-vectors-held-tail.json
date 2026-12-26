@@ -532,14 +532,14 @@
             },
             "host_trust_gen": 1
           },
-          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "prev_hash": "90c4d650ccb5c31b78f55d7eb5b77fdc3b40e06100b1f85e8529d6a649f4ddbe",
           "seq": 9,
           "signed_at": 1793264100000,
           "signer": "dev-newmac",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "_okTWvxYNlyOjLmqVC-huMTxNpG1Bh3dblHnMbf4oogpyXSJhEbg8KtAvTezNdLvj-llfOAn9DGuEi5J0bBV0A"
+        "sig": "WGlEvBp2utWKTz6foPddqgpDs77wwr8ZMFytmGwFkWdRcWSnYf6_MzptiydYQ2sD5PpjvIXSiqvUnH-YKSSHNw"
       },
       "label": "H9_add_host_b",
       "note": "add_host host-b (host_trust_gen 1, key \"host-b host_channel_key\") on N8, signed by dev-newmac, R7's subject: a new host's add_host deferred behind R7 while it is pending on that host"
@@ -557,14 +557,14 @@
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
           "host_id": "host-b",
           "host_trust_gen": 1,
-          "prev_hash": "2fa80363b120e17d1cdb8477cccd73c166ff056e97664faf0b90451761a3389e",
+          "prev_hash": "ead9c0afb30a46803ddcb508a06a89da9a75b051373550cda11f0e858edd7856",
           "seq": 10,
           "signed_at": 1793264100000,
           "signer": "dev-newmac",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "d3EP_PmIodOJWHrqJJ6NUB2rGndQfLRggedc1DmiG_oGHd8OZS-HZsNaoxLHhZzI2iqTW89IZSZTXDXxbU_Vmw"
+        "sig": "jmwhz40H6GJLaBCMTR-okGFcBVPuruoSqQOOKZ_YVkY9pZ4lMaa8edQr8eZQaqARzJg8lY3WRMKVDCQa85b1zQ"
       },
       "label": "H10_host_enc_key_b",
       "note": "host_enc_key host-b (host_enc_key \"host-b host_enc_key 1\", enc_sig by host-b's host_key) on H9_add_host_b, signed by dev-newmac: the revealed key's entry right after the add_host"
@@ -575,15 +575,15 @@
           "account_id": "acct-test-1",
           "action": "recovery_approve",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "2864f6f6832e33b1c2bc085f5777d284889c9c767c6d856d49a056a9fc0c58a8",
+          "prev_hash": "a38bf99def0b5865a3a0aa1385bf17ea450653031c88c7ea2b8d9a449d301876",
           "seq": 11,
           "signed_at": 1793264100000,
           "signer": "dev-phone",
-          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "target": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "-xl9q-UJEpt9dmdTLXmcjUlQZB2FJWkPNhKAbmHyGDcCVxykq7eoaKvOdeXJjxc20ZZenK2hw88_lTAkEr4wzg"
+        "sig": "zWI-2BMyX_C5C9n3xlFL6F6VBeVSa2lQnvC_wicVo8x8REL3E6mC9MsQ9kHX5fsGcs79_DPc3t1nzXLhdpVPWg"
       },
       "label": "A11_approve",
       "note": "recovery_approve of R7 by dev-phone, a manager in effect at seq 7, on H10_host_enc_key_b: behind the held entries, it decides R7 at once on a host holding them"
@@ -594,15 +594,15 @@
           "account_id": "acct-test-1",
           "action": "recovery_veto",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "2864f6f6832e33b1c2bc085f5777d284889c9c767c6d856d49a056a9fc0c58a8",
+          "prev_hash": "a38bf99def0b5865a3a0aa1385bf17ea450653031c88c7ea2b8d9a449d301876",
           "seq": 11,
           "signed_at": 1793264100000,
           "signer": "dev-phone",
-          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "target": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "5-moP-jhmo7fk8yGd7QkNJ4c6ErLi4AJ-qhW5TGCfKE_5lWCOsFtdFedc7qRJujkXZWMxhO_aqdw4ZVXgfUNng"
+        "sig": "Kim5cR2l6K4r9UXpoNqQ_q9Ss3mmTd9OfdM4bSO5YrtyT7Ie7aVyfW46kQ_ScU79_s42Pg4w7HMIzVsaYhGUNA"
       },
       "label": "V11_veto",
       "note": "recovery_veto of R7 by dev-phone on H10_host_enc_key_b: behind the held entries, it cancels R7 at once on a host holding them, whose held entries then never apply"
@@ -613,15 +613,15 @@
           "account_id": "acct-test-1",
           "action": "recovery_approve",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "2864f6f6832e33b1c2bc085f5777d284889c9c767c6d856d49a056a9fc0c58a8",
+          "prev_hash": "a38bf99def0b5865a3a0aa1385bf17ea450653031c88c7ea2b8d9a449d301876",
           "seq": 11,
           "signed_at": 1793264100000,
           "signer": "dev-newmac",
-          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "target": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "t04AFf01B95WVOriF-Efz4wVGV-1wc_AD3JcDWIyWURyjx1t9EwDgg6GvIbi5enPRZ-LPM0PTRInFVKK41KIOg"
+        "sig": "X5UW9ibkPpezV7Wf_YWWrdVdY5Dk6by3s0BbmKEajdNY2q5lhOjE4oTnrPThIR0N3tt1yFKaSIaH9LON8hO0FA"
       },
       "label": "A11_newmac",
       "note": "recovery_approve of R7 by dev-newmac, R7's own subject, on H10_host_enc_key_b: valid once R7 is in effect, but its signer holds nothing while R7 is pending, so it decides nothing"
@@ -640,14 +640,14 @@
             },
             "host_trust_gen": 1
           },
-          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "prev_hash": "90c4d650ccb5c31b78f55d7eb5b77fdc3b40e06100b1f85e8529d6a649f4ddbe",
           "seq": 9,
           "signed_at": 1793264100000,
           "signer": "dev-newmac",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "_okTWvxYNlyOjLmqVC-huMTxNpG1Bh3dblHnMbf4oogpyXSJhEbg8KtAvTezNdLvj-llfOAn9DGuEi5J0bBV0Q"
+        "sig": "WGlEvBp2utWKTz6foPddqgpDs77wwr8ZMFytmGwFkWdRcWSnYf6_MzptiydYQ2sD5PpjvIXSiqvUnH-YKSSHNg"
       },
       "label": "X9_badsig",
       "note": "H9_add_host_b with the last byte of its signature flipped: invalid, even once R7 is in effect"
@@ -675,14 +675,14 @@
               "view"
             ]
           },
-          "prev_hash": "79f7181d225d49d594a50b5dc8a5e0b729a7343be56ede263e493872ad8e6e98",
+          "prev_hash": "0a6eaede08c3e8a357f48a1c981cddf54b4b44dfbdf3f085fc64802b0c4e1845",
           "seq": 8,
           "signed_at": 1793264100000,
           "signer": "recovery",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "S5CWxPdsZmMWYg1yiotjQo2PUTDWalx70czZkNlrN-hpW2SvW134lZWgNFjBQRKEYSRWi2XUu43ydfnPSjYRAQ"
+        "sig": "WedIhfoyB1isilMFxtpeJocn2J9pjQzgLPa3rln7PD4nvdSEaBMzhp-ycpailHznW_4y0AnAYkBYWet12e-0DQ"
       },
       "label": "R8_kit2_on_lost",
       "note": "recovery_add of dev-newmac on K7_lost signed by kit 2's key, K7_lost's pending replacement: deferred on K7_lost, a kit replacement, not a recovery_add"
@@ -710,14 +710,14 @@
               "view"
             ]
           },
-          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "prev_hash": "90c4d650ccb5c31b78f55d7eb5b77fdc3b40e06100b1f85e8529d6a649f4ddbe",
           "seq": 9,
           "signed_at": 1793264100000,
           "signer": "recovery",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "vjFuBMtR9NPsS5c3Xl6SpmFuCcrPZOGUQNBIgZ0bvHCHKaT-hFmB4A-W2GwCZnRSQct84-SVBweWKLLiddOVCw"
+        "sig": "ZKKc--mTO0PGoJL4lIQWg7DPV8HIcTs1_iW1OyQJhvU36qHOyg3vWIuBBa4tQF2esFvIwkC2EiEzr-uiDNbSBg"
       },
       "label": "R9_tablet",
       "note": "recovery_add of dev-tablet (dev-evil's keys) on N8 signed by kit 1: valid once R7 is in effect, pending for its own 24 h"
@@ -736,14 +736,14 @@
             },
             "host_trust_gen": 1
           },
-          "prev_hash": "defd901bd68b715b1ebd6786c1f8535535794781c4c04de579f8f544f5101c09",
+          "prev_hash": "56e961adbb1ef9b6c0685433de2f31fe03e38a95875b198ef252ed2e577fa257",
           "seq": 10,
           "signed_at": 1793264100000,
           "signer": "dev-tablet",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "LX3T8VP6N1nRGsOe63NlL3c4j-MTAmbITrqWTpMMcu1V_q4Mkfv3ODAsQ77koxzdhP0EezOMc6sv-c0oG7j7Zw"
+        "sig": "TFYGqpU2pWybiMwdntXwwK27xdWX_DArGoUgm57WC4UgYrSAO-tSlVtSVbkNavC2t73dIH9qcsbIl6hwT30SKg"
       },
       "label": "T10_tablet",
       "note": "add_host host-b on R9_tablet signed by dev-tablet: deferred on R9_tablet even once R7 is in effect"
@@ -754,15 +754,15 @@
           "account_id": "acct-test-1",
           "action": "recovery_approve",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "2864f6f6832e33b1c2bc085f5777d284889c9c767c6d856d49a056a9fc0c58a8",
+          "prev_hash": "a38bf99def0b5865a3a0aa1385bf17ea450653031c88c7ea2b8d9a449d301876",
           "seq": 11,
           "signed_at": 1793264100000,
           "signer": "dev-phone",
-          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "target": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "-xl9q-UJEpt9dmdTLXmcjUlQZB2FJWkPNhKAbmHyGDcCVxykq7eoaKvOdeXJjxc20ZZenK2hw88_lTAkEr4wzw"
+        "sig": "zWI-2BMyX_C5C9n3xlFL6F6VBeVSa2lQnvC_wicVo8x8REL3E6mC9MsQ9kHX5fsGcs79_DPc3t1nzXLhdpVPWw"
       },
       "label": "X11_forged_approve",
       "note": "A11_approve with the last byte of its signature flipped: a forged decision, invalid even once R7 is in effect, so it decides nothing"
@@ -790,14 +790,14 @@
               "view"
             ]
           },
-          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "prev_hash": "90c4d650ccb5c31b78f55d7eb5b77fdc3b40e06100b1f85e8529d6a649f4ddbe",
           "seq": 9,
           "signed_at": 1793264100000,
           "signer": "dev-newmac",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "s2NwGKh3zcClSrUoJPszDjiFhMLCVVBuOa19gzfMxwY-EEkC0pCCqMCoW5UcFNg3KlRdlYZAVLj3r_VJVd76ZA"
+        "sig": "9cBT3B9z5dQkexySzBTl7wjcVJ9cdD8tMdtc0Z6Aw-pRy0jt3hJDl_zr3en5KKTIBAYiKxPInkaR781Mp43X2w"
       },
       "label": "S9_add_sock",
       "note": "add of dev-sock (dev-evil's keys), a native manager, on N8 signed by dev-newmac: a manager the held entries add"
@@ -808,15 +808,15 @@
           "account_id": "acct-test-1",
           "action": "recovery_approve",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "fe2c8df4d4a7bc555daa1a8eb1336096b17c4c5586a333a1a3cd7f5cfa1ca9ba",
+          "prev_hash": "126cc12d6e67efb7b2660e11dbba4d55112d8a83b509524556c3566c68c16c16",
           "seq": 10,
           "signed_at": 1793264100000,
           "signer": "dev-sock",
-          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "target": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "0bz8UlcwSZWOkX8JFNXVJq7HHOkwIm7dNuZFw15wEvJYpoq9s1WyjJ1K3mQ9709L0WotXOUAiGuuFtn0GKDD7A"
+        "sig": "Lk1-p7HYaLozzEbmVs-ozfWrnx6KYsZH4E7ttCtW180hAKtvuEQ-9AFDWdj4edCT7sB1rqhb9ztxkqnlfywvuw"
       },
       "label": "A10_sock_approve",
       "note": "recovery_approve of R7 by dev-sock on S9_add_sock: valid once R7 is in effect, but dev-sock holds nothing at a host's committed head where R7 is pending, so it decides nothing"
@@ -827,15 +827,15 @@
           "account_id": "acct-test-1",
           "action": "recovery_veto",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "fe2c8df4d4a7bc555daa1a8eb1336096b17c4c5586a333a1a3cd7f5cfa1ca9ba",
+          "prev_hash": "126cc12d6e67efb7b2660e11dbba4d55112d8a83b509524556c3566c68c16c16",
           "seq": 10,
           "signed_at": 1793264100000,
           "signer": "dev-sock",
-          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "target": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "HF3z2GAJgsLPuyyy0FSVAfssGkUdWAmc1S1vODX39AoE17ZgBT2ImPivawoa6z7iqBGrkNJi97HHeZymv6OAhw"
+        "sig": "9tyQ7mO_PktagWcGx5iwDORDe5vYWlGKk7D4iFqvnMsRH_ecD5eBh1TJY98yDLrcndBzXNiOYgGziEIp4g8W1g"
       },
       "label": "V10_sock_veto",
       "note": "recovery_veto of R7 by dev-sock on S9_add_sock: decides nothing, as A10_sock_approve"
@@ -847,14 +847,14 @@
           "action": "remove",
           "device_id": "dev-phone",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "prev_hash": "90c4d650ccb5c31b78f55d7eb5b77fdc3b40e06100b1f85e8529d6a649f4ddbe",
           "seq": 9,
           "signed_at": 1793264100000,
           "signer": "dev-newmac",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "l4uy286T6X6bDAFdhoO_IrxVPfo-L3sCX6_OzKzxPQkmRBV0p3BTljZWDqOFAM3kiULWX3xmqSwTiJQTEcxmJA"
+        "sig": "p2ave4Qcb24D-NU_9F7hpZqEMiqANtecRgIwnNucqfQcpizP7Ow0lt8NGls0scM2beB0OBuf_BAnBLVsgAivcg"
       },
       "label": "D9_remove_phone",
       "note": "remove of dev-phone on N8 signed by dev-newmac: a manager in effect at the base head removed by the held entries"
@@ -865,15 +865,15 @@
           "account_id": "acct-test-1",
           "action": "recovery_veto",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "d342ef911031feaded2234720e0249528ec5b7fd489757f84c0e719ff5c00b72",
+          "prev_hash": "7af7057eac243986773e9eed0dd8023960883d690674eff5cefd8138becf4b9c",
           "seq": 10,
           "signed_at": 1793264100000,
           "signer": "dev-phone",
-          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "target": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "6csdQMUDucPBEeTwkA-0AOxsbPr0lLfTPrQDnfZsqBwneJ2jf2TX3dYWc-Al6rdgBZ7tk_ZOApaTFFARxDBS8A"
+        "sig": "C0VxmnfOGSMJbm062zlAwqyFbQ4JzlX_xfkFA0LJbL0S77Cwvw6_Z83BNQ6jxn9_BZxNoce2i9wA5uqD7tgc0Q"
       },
       "label": "V10_removed_phone_veto",
       "note": "recovery_veto of R7 by dev-phone on D9_remove_phone: dev-phone is removed there, so it is invalid once R7 is in effect (signer_not_manager)"
@@ -885,7 +885,7 @@
           "action": "set_roles",
           "device_id": "dev-phone",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "d6665dd0a6285f405b92794be38fbcbdebb06f7049da0f09eef8de87ece66c43",
+          "prev_hash": "90c4d650ccb5c31b78f55d7eb5b77fdc3b40e06100b1f85e8529d6a649f4ddbe",
           "roles": [
             "control",
             "view"
@@ -896,7 +896,7 @@
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "7esSYM-aHNLUCixOl1Ca5JkBgOA2u8tj3UbaF22K_kV2k1plXTTfWp1L7CdZd72wvxiayHQPR9NXDBJJ8N3amw"
+        "sig": "JET5Q-0P16XihJ8QXpYycFO6drrt8vcY3VKilQDbiscz4hdS4-hYAqr2IQqX9FCqe_FiBmz8PJTAlMwNcvHBnw"
       },
       "label": "D9_demote_phone",
       "note": "set_roles of dev-phone to [control, view] on N8 signed by dev-newmac: a manager in effect at the base head demoted by the held entries"
@@ -907,15 +907,15 @@
           "account_id": "acct-test-1",
           "action": "recovery_approve",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "8fe9fe97ec77f17f6116e1f3eef8c87cffe37a64c5c5d23d3346b2f13227d258",
+          "prev_hash": "7b34de7b56dfac37add1b534980eeb2992082e45fdecab6727b667b4c4be4fca",
           "seq": 10,
           "signed_at": 1793264100000,
           "signer": "dev-phone",
-          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "target": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "09XfeiDKUKot09lu3MVBI7UFOEbw8mB5GUIiROY7G5kuk0_CdBzCh8fdD0awvuJhzPApNlcXdjt9TwGeQsQutA"
+        "sig": "MiSXOK8vC041Qk9zCYAnwpvhoK20DZ7EsA38ogZn2wRRP0wCqofuJHL-caKitLzrDvkaBi3Bd-6f1WcXTiNCEg"
       },
       "label": "A10_demoted_phone_approve",
       "note": "recovery_approve of R7 by dev-phone on D9_demote_phone: dev-phone holds no manage there, so it is invalid once R7 is in effect (signer_not_manager)"
@@ -926,15 +926,15 @@
           "account_id": "acct-test-1",
           "action": "recovery_approve",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "7b4df7dafc42ac11ac3da99dbd04c0cd5f24fdf6c61af5770dd8fe65fe70015b",
+          "prev_hash": "525a64bca73f035236d84355df9283b2625e1d5929b15bdc0193105f9bc465d7",
           "seq": 12,
           "signed_at": 1793264100000,
           "signer": "dev-mac",
-          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "target": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "-W1eUZLWNtl2xNJMkFYAXholF3gHZJ7h_gB5Zc4HOUV4GbOM7ztc-bFnLMYmKcDoE29wfxZikZ1Fob5FrvEkWA"
+        "sig": "hTK8u072-fJxGcFNNk7UrCOe0tdUV-yWvFj3o9jrU5EG9uBURp4dexIkUs8BqGEPPUyRI0HxLXZAfF2I-BUFRg"
       },
       "label": "A12_approve_after_veto",
       "note": "recovery_approve of R7 by dev-mac on V11_veto: behind the held entries after a veto, the veto (first) wins"
@@ -945,15 +945,15 @@
           "account_id": "acct-test-1",
           "action": "recovery_veto",
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "prev_hash": "936d3839252da9030e628da381f131cd9297a87888503de8f252938e7d9e4582",
+          "prev_hash": "eaea8a054b9959871eec181c8ff9b7b24da6c3cc0408834d645294795c5e9454",
           "seq": 12,
           "signed_at": 1793264100000,
           "signer": "dev-mac",
-          "target": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "target": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "type": "atem-membership-entry",
           "v": 1
         },
-        "sig": "K-qfeGHkEMnF7HvzFO05-ukT8WzzFLDQRLfUecZXkNAm9qQ9n0xhWObsc6SFEUlq-shblxAZH7Tjbi-Te3oylg"
+        "sig": "-ZLH6Q6q9Y5vlTjq3WX2cm2G8kOf3iA7uNv9N8fdihRVeoLZv7JG64ahf9CG59HG9yYvi8zfTg7Dn0SR8qVCxQ"
       },
       "label": "V12_veto_after_approve",
       "note": "recovery_veto of R7 by dev-mac on A11_approve: behind the held entries after an approval, the approval (first) wins; the veto is then a late decision with no effect"
@@ -967,7 +967,7 @@
           "code": "busy",
           "detail": "this host waits for the account's recovery",
           "effective_at": 1793350600000,
-          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "entry_hash": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "id": "22222222-2222-4222-8222-222222222222",
           "op": "error",
           "re": "11111111-1111-4111-8111-111111111111",
@@ -977,7 +977,7 @@
       },
       "next": {
         "effective_at": 1793350600000,
-        "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+        "entry_hash": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
         "type": "host_waits_for_recovery"
       }
     },
@@ -987,7 +987,7 @@
         "data": {
           "code": "busy",
           "effective_at": 1793350600000,
-          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "entry_hash": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "id": "22222222-2222-4222-8222-222222222222",
           "op": "error",
           "re": "11111111-1111-4111-8111-111111111111",
@@ -997,7 +997,7 @@
       },
       "next": {
         "effective_at": 1793350600000,
-        "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+        "entry_hash": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
         "type": "host_waits_for_recovery"
       }
     },
@@ -1024,7 +1024,7 @@
         "data": {
           "code": "busy",
           "detail": "this host waits for the account's recovery",
-          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "entry_hash": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "id": "22222222-2222-4222-8222-222222222222",
           "op": "error",
           "re": "11111111-1111-4111-8111-111111111111",
@@ -1055,12 +1055,102 @@
       }
     },
     {
+      "case": "a host held at an entry whose action its Atem doesn't know: busy with unknown_action, the host needs an update",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "this host needs an update",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "unknown_action": {
+            "action": "project_archive",
+            "seq": 9
+          },
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "action": "project_archive",
+        "seq": 9,
+        "type": "host_needs_update"
+      }
+    },
+    {
+      "case": "the same with no detail: the field decides",
+      "error": {
+        "data": {
+          "code": "busy",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "unknown_action": {
+            "action": "project_archive",
+            "seq": 9
+          },
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "action": "project_archive",
+        "seq": 9,
+        "type": "host_needs_update"
+      }
+    },
+    {
+      "case": "busy with unknown_action beside a recovery's entry_hash and effective_at: the host needs an update",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "this host needs an update",
+          "effective_at": 1793350600000,
+          "entry_hash": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "unknown_action": {
+            "action": "project_archive",
+            "seq": 9
+          },
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "action": "project_archive",
+        "seq": 9,
+        "type": "host_needs_update"
+      }
+    },
+    {
+      "case": "unknown_action under another code: only a busy carries it",
+      "error": {
+        "data": {
+          "code": "unauthorized",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "unknown_action": {
+            "action": "project_archive",
+            "seq": 9
+          },
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": {
+        "type": "stop"
+      }
+    },
+    {
       "case": "this device the subject of the pending recovery: recovery_pending, its own wait",
       "error": {
         "data": {
           "code": "recovery_pending",
           "effective_at": 1793350600000,
-          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "entry_hash": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "id": "22222222-2222-4222-8222-222222222222",
           "op": "error",
           "re": "11111111-1111-4111-8111-111111111111",
@@ -1070,7 +1160,7 @@
       },
       "next": {
         "effective_at": 1793350600000,
-        "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+        "entry_hash": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
         "type": "wait_for_recovery"
       }
     },
@@ -1079,7 +1169,7 @@
       "error": {
         "data": {
           "code": "recovery_pending",
-          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "entry_hash": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "id": "22222222-2222-4222-8222-222222222222",
           "op": "error",
           "re": "11111111-1111-4111-8111-111111111111",
@@ -1168,10 +1258,82 @@
           "code": "busy",
           "detail": "this host waits for the account's recovery",
           "effective_at": "tomorrow",
-          "entry_hash": "5766081f65a59528ab914a1d7f9a49bb3e23c2e86f3694b1e77a0325d0ccf1a9",
+          "entry_hash": "6a7219db2e4974db4448234db8165940a9dfed73e3e340be2d055973be631c9c",
           "id": "22222222-2222-4222-8222-222222222222",
           "op": "error",
           "re": "11111111-1111-4111-8111-111111111111",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": null
+    },
+    {
+      "case": "busy with an unknown_action that has no seq: the record isn't read",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "this host needs an update",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "unknown_action": {
+            "action": "project_archive"
+          },
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": null
+    },
+    {
+      "case": "busy with an unknown_action at seq 0: the record isn't read",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "this host needs an update",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "unknown_action": {
+            "action": "project_archive",
+            "seq": 0
+          },
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": null
+    },
+    {
+      "case": "busy with an unknown_action whose action isn't an action's name: the record isn't read",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "this host needs an update",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "unknown_action": {
+            "action": "Project Archive",
+            "seq": 9
+          },
+          "v": 1
+        },
+        "type": "session"
+      },
+      "next": null
+    },
+    {
+      "case": "busy with an unknown_action that isn't an object: the record isn't read",
+      "error": {
+        "data": {
+          "code": "busy",
+          "detail": "this host needs an update",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "op": "error",
+          "re": "11111111-1111-4111-8111-111111111111",
+          "unknown_action": "project_archive",
           "v": 1
         },
         "type": "session"
@@ -1181,7 +1343,7 @@
   ],
   "kind": "vectors",
   "name": "r9-vectors-held-tail",
-  "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac), A8 and K7_lost from there, N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, with its first decision of the recovery signed by a native manager in effect at the head (index within the tail, state; null when there is none) and the head of the preview, the list as it will stand once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). refusals: a held tail checked directly against a base list (not_pending, not_deferred). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: the first decision of R7 by a native manager in effect there, valid where it stands once R7 is in effect and carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); a decision by R7's subject, by a manager the held entries add, by one they remove or demote, or a forged one decides nothing; anything else stops at the deferred entry as any carriage does. How such a decision applies is Atem's reading, for Astation's agreement: it departs from R9.5's \"decisions apply in chain order\" on a newly paired host waiting for the recovery (an existing host that first saw the recovery late still follows chain order); nothing changes on the wire. hello_refusals: a host's refusal of a hello (its session error as sent) and the next step a client takes (connect::NextStep::for_refusal, the bindings' refused_next_step): a busy carrying both R7's entry_hash and effective_at is a host paired during the account's recovery waiting for it (host_waits_for_recovery, usable at effective_at on its clock or once a manager approves R7), a busy with either alone or neither retry_later, recovery_pending (this device R7's subject) wait_for_recovery or stop, membership_invalid with need_before and membership_incomplete reconnect, anything else stop; next null: a record the client doesn't read as a session error (malformed).",
+  "note": "A pairing's device list whose tail waits for a recovery_add pending on the host (session-v1 R9.5; designs/account-trust.md 3.6, owner decision 2026-12-20, #234 item 2, option B). Log L of r9-vectors-membership-log, R7 (the Recovery Kit's recovery_add of dev-newmac), A8 and K7_lost from there, N8 (dev-newmac's first entry), and this file's entries signed with r9-vectors-keys (signed_at fixed). chains: the whole chain verified from its genesis stops at entry stop.index, deferred on stop.on; the rest (from that index) is checked as a held tail: held, with its first decision of the recovery signed by a native manager in effect at the head (index within the tail, state; null when there is none) and the head of the preview, the list as it will stand once the recovery is in effect and every held entry applied; or refused with a code (not_a_recovery, deferred_again, invalid with its index and reason). refusals: a held tail checked directly against a base list (not_pending, not_deferred). carriages: a host pinned at R7 holding a tail behind R7 evaluates a carriage: the first decision of R7 by a native manager in effect there, valid where it stands once R7 is in effect and carried behind the held entries, applies at once (approved: the held entries apply and the approval itself is a valid entry with no effect; vetoed: R7 cancelled, its subject's entries invalid); a decision by R7's subject, by a manager the held entries add, by one they remove or demote, or a forged one decides nothing; anything else stops at the deferred entry as any carriage does. How such a decision applies is Atem's reading, for Astation's agreement: it departs from R9.5's \"decisions apply in chain order\" on a newly paired host waiting for the recovery (an existing host that first saw the recovery late still follows chain order); nothing changes on the wire. hello_refusals: a host's refusal of a hello (its session error as sent) and the next step a client takes (connect::NextStep::for_refusal, the bindings' refused_next_step): a busy carrying unknown_action {seq, action} is a host held at an entry whose action its Atem doesn't know (host_needs_update with that seq and action; designs/projects.md 8), whatever else it carries; a busy carrying both R7's entry_hash and effective_at is a host paired during the account's recovery waiting for it (host_waits_for_recovery, usable at effective_at on its clock or once a manager approves R7), a busy with either alone or neither retry_later, recovery_pending (this device R7's subject) wait_for_recovery or stop, membership_invalid with need_before and membership_incomplete reconnect, anything else stop; next null: a record the client doesn't read as a session error (malformed).",
   "refusals": [
     {
       "base": [

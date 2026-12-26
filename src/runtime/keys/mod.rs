@@ -36,7 +36,7 @@ pub const REFRESH_MS: u64 = 15_000;
 /// How long after a migration pass that failed the next one is tried, and
 /// how often, while a report left rows, the runtime looks whether a pass
 /// could name more (`Migrated::Unchanged` when it couldn't: only the
-/// project-name directory is read).
+/// directory of repo names is read).
 pub const MIGRATION_RETRY_MS: u64 = 10 * 60_000;
 
 /// While a report left rows and nothing a pass names them with changed,
@@ -170,11 +170,6 @@ impl Migration {
         self.left = None;
     }
 
-    /// Whether a pass runs now.
-    pub fn is_running(&self) -> bool {
-        self.running.is_some()
-    }
-
     /// Whether a pass is due under `report` at `now`: the counting state
     /// is `enabling` for the current kid, its `K` held, none running, and
     /// none under this kid ended in the last [`MIGRATION_RETRY_MS`]; and
@@ -185,7 +180,7 @@ impl Migration {
     /// newly held kid names rows under it), or [`MIGRATION_BACKSTOP_MS`]
     /// after it (or with no record of it, a new runtime's); else one asked
     /// to skip unless the names it names rows with changed (`unchanged`: the
-    /// names this host records, the project-name directory's). A report that
+    /// names this host records, the directory of repo names'). A report that
     /// left nothing is never run again for its kid while it is served.
     pub fn due(&self, report: &KeyReport, now: u64) -> Option<Due> {
         let status = &report.status;
@@ -345,6 +340,15 @@ impl Keys {
         self.next_refresh = 0;
     }
 
+    /// The listed kids whose `K` the cred agent held at the last read (none
+    /// while it is locked or can't be read).
+    pub fn held(&self) -> &[String] {
+        match &self.report {
+            Some(report) if self.unreadable.is_none() => &report.status.held,
+            _ => &[],
+        }
+    }
+
     pub fn new(source: Arc<dyn AgentSource>, migrator: Arc<dyn Migrator>) -> Keys {
         Keys {
             carrier: carrier::Carrier::new(source),
@@ -372,7 +376,7 @@ pub struct PassFailure<'a> {
 /// running): only the runtime migrates and asks the managers (re-review of
 /// PR B, M-2).
 pub const NO_RUNTIME: &str =
-    "the runtime migrates and asks the managers; start it with `atem runtime start`";
+    "the runtime migrates and asks the managers; `atem agent list` starts it";
 
 /// [`NO_RUNTIME`]'s place when a runtime runs but its status carries no
 /// key line (its device list doesn't open, a build before K rotation v2,
@@ -387,12 +391,12 @@ pub fn runtime_silent(line: String) -> String {
     line.replace(NO_RUNTIME, RUNTIME_SILENT)
 }
 
-/// The rows a migration left, and why, in words: "N rows under projects
-/// this host has never used; a host that used them, or the project-name
-/// directory, finishes them".
+/// The rows a migration left, and why, in words: "N rows under repos this
+/// host has never used; a host that used them, or the directory of repo
+/// names, finishes them".
 pub fn left_rows(remaining: u64) -> String {
     format!(
-        "{remaining} row{} under projects this host has never used; a host that used them, or the project-name directory, finishes them",
+        "{remaining} row{} under repos this host has never used; a host that used them, or the directory of repo names, finishes them",
         if remaining == 1 { "" } else { "s" }
     )
 }

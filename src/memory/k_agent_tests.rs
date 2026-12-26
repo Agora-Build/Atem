@@ -10,7 +10,7 @@ use atem_client::account_key::{
 };
 use atem_client::session::keys::ItemOutcome;
 
-use crate::memory::account_keys::{CryptOp, MISSING_KEY, NO_KEY_YET, WAITING_FOR_STATE};
+use crate::memory::account_keys::{MISSING_KEY, NO_KEY_YET, WAITING_FOR_STATE};
 use crate::memory::cred_agent::{
     CredAgentApi, KEYS_UNREADABLE, KeyPutDone, error_of, holds_k, test_agent,
 };
@@ -20,94 +20,11 @@ use crate::memory::fake_astation::{
     ACCOUNT, ASTATION_ID, CUSTODIAN, DEVICE_ID, UnlockedDevice, commit_list, make_current,
     make_listed, manager_log, sealed_device, signed_grant, signed_state, unlock_with,
 };
-use crate::memory::trust::TrustStore;
+use crate::memory::test_rows::{open_op, repo_op, seal_op, text_of};
 use crate::session_protocol::membership::r9log::auth;
-
-use crate::memory::project_names::ProjectNames;
 
 const A: &str = "0123abcd";
 const B: &str = "89abcdef";
-
-#[test]
-fn credential_projects_are_account_scoped_encrypted_and_require_current_unlocked_pins() {
-    let dir = tempfile::tempdir().unwrap();
-    let device = UnlockedDevice::new(dir.path());
-    crate::memory::project_names::remember(
-        &device.paths.project_names,
-        ACCOUNT,
-        [("hash-a".into(), "github.com/org/known".into())],
-    )
-    .unwrap();
-    crate::memory::project_names::remember(
-        &device.paths.project_names,
-        "other-account",
-        [("hash-b".into(), "github.com/private/other".into())],
-    )
-    .unwrap();
-    let report = device
-        .agent
-        .credential_projects(ASTATION_ID, Some("github.com/Org/Current".into()))
-        .unwrap();
-    let statement = STANDARD.decode(&report.signed.statement).unwrap();
-    let fields = crate::memory::encoding::dec(&statement).unwrap();
-    let info = crate::memory::encoding::enc(&[
-        b"atem-credential-projects-info-v1",
-        &fields[1],
-        &fields[2],
-        &fields[3],
-        &fields[4],
-    ]);
-    let plain = crate::memory::grant::hpke_open(
-        &device.server.astation.enc_secret_bytes(),
-        &STANDARD.decode(&report.encapped_key).unwrap(),
-        &STANDARD.decode(&report.ciphertext).unwrap(),
-        &info,
-    )
-    .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Vec<String>>(&plain).unwrap(),
-        ["github.com/org/current", "github.com/org/known"]
-    );
-    let labels = report.labels.unwrap();
-    let label_fields =
-        crate::memory::encoding::dec(&STANDARD.decode(&labels.signed.statement).unwrap()).unwrap();
-    let label_info = crate::memory::encoding::enc(&[
-        b"atem-credential-project-labels-info-v1",
-        &label_fields[1],
-        &label_fields[2],
-        &label_fields[3],
-        &label_fields[4],
-    ]);
-    let label_plain = crate::memory::grant::hpke_open(
-        &device.server.astation.enc_secret_bytes(),
-        &STANDARD.decode(&labels.encapped_key).unwrap(),
-        &STANDARD.decode(&labels.ciphertext).unwrap(),
-        &label_info,
-    )
-    .unwrap();
-    let entries: Vec<crate::memory::credential_projects::ProjectLabel> =
-        serde_json::from_slice(&label_plain).unwrap();
-    assert_eq!(entries[0].label, "github.com/Org/Current");
-    assert_eq!(entries.len(), 2);
-    assert_eq!(
-        ProjectNames::load_from(&device.paths.project_names)
-            .unwrap()
-            .project_labels(ACCOUNT),
-        ["github.com/Org/Current", "github.com/org/known"]
-    );
-    assert!(
-        device
-            .agent
-            .credential_projects("unverified", None)
-            .is_err()
-    );
-    let mut trust = TrustStore::load_from(&device.paths.trust).unwrap();
-    trust.record_revoked(ASTATION_ID, 1);
-    trust.save_to(&device.paths.trust).unwrap();
-    assert!(device.agent.credential_projects(ASTATION_ID, None).is_err());
-    device.agent.lock_keys().unwrap();
-    assert!(device.agent.credential_projects(ASTATION_ID, None).is_err());
-}
 
 /// Locks the agent and unlocks it again through the fake Astation: what the
 /// agent then holds came from the sealed file.
@@ -116,22 +33,19 @@ fn relock(device: &UnlockedDevice) {
     unlock_with(device.agent.as_ref(), &device.server, &device.paths).unwrap();
 }
 
-fn seal(device: &UnlockedDevice, plain: &[u8]) -> String {
-    device
-        .agent
-        .crypt(ASTATION_ID, vec![CryptOp::seal("mem", "content", plain)])
-        .unwrap()
-        .remove(0)
-        .into_text()
-        .unwrap()
+fn seal(device: &UnlockedDevice, plain: &str) -> String {
+    text_of(
+        device
+            .agent
+            .crypt(ASTATION_ID, vec![seal_op("v", plain)])
+            .unwrap(),
+    )
 }
 
-fn open(device: &UnlockedDevice, value: &str) -> anyhow::Result<Vec<u8>> {
-    let out = device
-        .agent
-        .crypt(ASTATION_ID, vec![CryptOp::open("mem", "content", value)])?
-        .remove(0);
-    Ok(out.into_plain()?.to_vec())
+fn open(device: &UnlockedDevice, value: &str) -> anyhow::Result<String> {
+    Ok(text_of(
+        device.agent.crypt(ASTATION_ID, vec![open_op("v", value)])?,
+    ))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -213,9 +127,9 @@ fn a_granted_k_is_kept_sealed_and_never_handed_out() {
     assert_eq!(done.report.status.need, None);
     assert_eq!(done.report.device_id, DEVICE_ID);
     assert_eq!(done.report.device_pub, device.keys.device_pub());
-    let sealed = seal(&device, b"fact");
+    let sealed = seal(&device, "fact");
     assert!(sealed.starts_with(&format!("e1.{A}.")), "{sealed}");
-    assert_eq!(open(&device, &sealed).unwrap(), b"fact");
+    assert_eq!(open(&device, &sealed).unwrap(), "fact");
     // On disk K is only inside the sealed payload.
     let raw = String::from_utf8(std::fs::read(&device.paths.device_keys_sealed).unwrap()).unwrap();
     assert!(!raw.contains(&STANDARD.encode([42u8; 32])));
@@ -228,14 +142,14 @@ fn a_granted_k_is_kept_sealed_and_never_handed_out() {
         error_of(
             device
                 .agent
-                .crypt(ASTATION_ID, vec![CryptOp::keyed_hash(b"x")])
+                .crypt(ASTATION_ID, vec![repo_op("github.com/a/b", None)])
         )
         .contains("atem cred unlock")
     );
     assert_eq!(device.sealed_accounts().kids(ACCOUNT), [A]);
     // Unlocked again, it comes from the file.
     unlock_with(device.agent.as_ref(), &device.server, &device.paths).unwrap();
-    assert_eq!(open(&device, &sealed).unwrap(), b"fact");
+    assert_eq!(open(&device, &sealed).unwrap(), "fact");
 }
 
 /// Every outcome of the judgement, through the agent (e2e-encryption.md
@@ -261,8 +175,8 @@ fn every_outcome_through_the_agent() {
         put_grant(&device, &device.grant(A, [2; 32])),
         refused(KeyCode::KeyConflict)
     );
-    let sealed = seal(&device, b"fact");
-    assert_eq!(open(&device, &sealed).unwrap(), b"fact");
+    let sealed = seal(&device, "fact");
+    assert_eq!(open(&device, &sealed).unwrap(), "fact");
     // A signer the list doesn't name (yet): pending.
     assert_eq!(
         put_state(&device, &forged_state(&device, "dev-later", KeyMode::On, A)),
@@ -383,12 +297,7 @@ fn pending_items_apply_when_the_list_moves() {
     assert_eq!(done.report.status.current_kid, None, "no key yet");
     assert_eq!(done.report.status.pending, 2);
     assert!(
-        error_of(
-            device
-                .agent
-                .crypt(ASTATION_ID, vec![CryptOp::seal("m", "c", b"x")])
-        )
-        .contains(NO_KEY_YET)
+        error_of(device.agent.crypt(ASTATION_ID, vec![seal_op("m", "x")])).contains(NO_KEY_YET)
     );
     // The host's list catches up: both apply at the next request.
     commit_list(&paths, &ahead.log, DEVICE_ID);
@@ -410,7 +319,7 @@ fn crypt_needs_an_unlocked_agent_a_current_key_and_a_counting_state() {
     let dir = tempfile::tempdir().unwrap();
     let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
     let agent = test_agent(&paths);
-    let hash = || vec![CryptOp::keyed_hash(b"x")];
+    let hash = || vec![repo_op("github.com/a/b", None)];
     assert!(error_of(agent.crypt(ASTATION_ID, hash())).contains("atem cred unlock"));
     unlock_with(&agent, &server, &paths).unwrap();
     assert!(error_of(agent.crypt(ASTATION_ID, hash())).contains(NO_KEY_YET));
@@ -507,7 +416,7 @@ fn an_older_kid_is_wiped_when_the_k_backup_drops_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     // Migrating to B: A still listed, held and not retired.
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B, A]);
@@ -535,14 +444,14 @@ fn opens_under_an_older_kid_are_refused_after_on() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     assert_eq!(
         open(&device, &old).unwrap(),
-        b"old",
+        "old",
         "the migration still reads A"
     );
-    assert!(seal(&device, b"new").starts_with(&format!("e1.{B}.")));
+    assert!(seal(&device, "new").starts_with(&format!("e1.{B}.")));
     device.state(EncryptionMode::On, Some(B));
     assert!(format!("{:#}", open(&device, &old).err().unwrap()).contains("unavailable key id"));
 }
@@ -558,16 +467,10 @@ fn floor(device: &UnlockedDevice) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A keyed hash under `kid` (as a project scope asks it).
+/// A repo's hash under `kid`.
 fn hash_under(device: &UnlockedDevice, kid: &str) -> anyhow::Result<String> {
-    device
-        .agent
-        .crypt(
-            ASTATION_ID,
-            vec![CryptOp::keyed_hash_under(b"github.com/a/b", kid)],
-        )?
-        .remove(0)
-        .into_text()
+    let op = repo_op("github.com/a/b", Some(kid));
+    Ok(text_of(device.agent.crypt(ASTATION_ID, vec![op])?))
 }
 
 /// An `on` that retires A, applied while the agent is unlocked: A's `K` is
@@ -575,14 +478,14 @@ fn hash_under(device: &UnlockedDevice, kid: &str) -> anyhow::Result<String> {
 /// book. A key book rolled back to before the `on` (cred/state.json restored
 /// from an older copy: B only `enabling`, nothing retired) never opens A
 /// again: there is no `K` to open with, and the floor still retires it; a
-/// project scope's hash under A is refused (`no retained key`: its cached
+/// repo's hash under A is refused (`no retained key`: its cached
 /// hashes go).
 #[test]
 fn a_book_rolled_back_to_before_an_on_never_reopens_the_retired_kid() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     let before_on = std::fs::read(&device.paths.trust).unwrap();
     hash_under(&device, A).unwrap();
@@ -619,7 +522,7 @@ fn a_book_rolled_back_while_locked_never_reopens_the_retired_kid() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     let before_on = std::fs::read(&device.paths.trust).unwrap();
     device.agent.lock_keys().unwrap();
@@ -654,9 +557,9 @@ fn a_fresh_book_opens_only_the_current_kid_until_a_state_counts() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
-    let new = seal(&device, b"new");
+    let new = seal(&device, "new");
     let mut store: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&device.paths.trust).unwrap()).unwrap();
     store.as_object_mut().unwrap().remove("keys");
@@ -666,7 +569,7 @@ fn a_fresh_book_opens_only_the_current_kid_until_a_state_counts() {
     assert_eq!(report.status.retired, [A]);
     assert_eq!(report.status.need, Some(KeyNeed::State));
     assert!(open(&device, &old).is_err());
-    assert_eq!(open(&device, &new).unwrap(), b"new");
+    assert_eq!(open(&device, &new).unwrap(), "new");
     assert_eq!(
         device.sealed_accounts().kids(ACCOUNT),
         [B, A],
@@ -680,7 +583,7 @@ fn a_fresh_book_opens_only_the_current_kid_until_a_state_counts() {
     device.state(EncryptionMode::Enabling, Some(B));
     assert_eq!(
         open(&device, &old).unwrap(),
-        b"old",
+        "old",
         "the migration reads A again"
     );
 }
@@ -693,7 +596,7 @@ fn a_damaged_floor_is_rebuilt_failing_closed() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     std::fs::write(&device.paths.retired_kids, b"{ damaged").unwrap();
     assert!(open(&device, &old).is_err());
@@ -710,7 +613,7 @@ fn an_unread_floor_fails_closed_without_rebuilding_or_wiping() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     std::fs::create_dir(&device.paths.retired_kids).unwrap();
     assert!(
@@ -725,7 +628,7 @@ fn an_unread_floor_fails_closed_without_rebuilding_or_wiping() {
     );
     assert!(device.paths.retired_kids.is_dir(), "never rebuilt");
     std::fs::remove_dir(&device.paths.retired_kids).unwrap();
-    assert_eq!(open(&device, &old).unwrap(), b"old");
+    assert_eq!(open(&device, &old).unwrap(), "old");
 }
 
 /// A damaged key book stops `K` (every key request and `Crypt`), nothing
@@ -745,12 +648,7 @@ fn a_damaged_key_book_stops_k_only() {
         Some(KEYS_UNREADABLE)
     );
     assert!(
-        error_of(
-            device
-                .agent
-                .crypt(ASTATION_ID, vec![CryptOp::seal("m", "c", b"x")])
-        )
-        .contains("key book")
+        error_of(device.agent.crypt(ASTATION_ID, vec![seal_op("m", "x")])).contains("key book")
     );
     assert_eq!(
         device.agent.public_keys().unwrap(),
@@ -792,8 +690,8 @@ fn a_failed_reconcile_is_logged_once_until_it_succeeds() {
     {
         let _failing = fail_writes_to(&device.paths.device_keys_sealed);
         for _ in 0..3 {
-            let sealed = seal(&device, b"fact");
-            assert_eq!(open(&device, &sealed).unwrap(), b"fact");
+            let sealed = seal(&device, "fact");
+            assert_eq!(open(&device, &sealed).unwrap(), "fact");
         }
         assert_eq!(logged(&device), 1);
     }
@@ -802,167 +700,9 @@ fn a_failed_reconcile_is_logged_once_until_it_succeeds() {
         [B, A],
         "not written yet"
     );
-    seal(&device, b"fact");
+    seal(&device, "fact");
     assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B]);
     assert_eq!(logged(&device), 1);
-}
-
-/// §R9.6 end to end on the real cred agent (review N5): an unlocked agent
-/// holding `K` under a current kid (B) and a previous one (A); the runtime's
-/// `ProjectScopes` asks it through `Crypt` and a scope entry under each kid
-/// matches. The hash under the current kid equals memory sync's own keyed
-/// project hash (`CryptOp::keyed_hash`, as `wire_projects` makes it), and
-/// the one under A is HMAC-SHA256(K_A, project key).
-#[test]
-fn project_scopes_hash_under_each_retained_kid_on_the_real_agent() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
-    use crate::session_protocol::r9::ProjectScope;
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    use std::collections::BTreeSet;
-    use std::time::{Duration, Instant};
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
-    let key = "github.com/agora-build/atem";
-    let agent: std::sync::Arc<dyn CredAgentApi> = device.agent.clone();
-    let mut scopes = ProjectScopes::new(std::sync::Arc::new(CredAgentHasher {
-        agent: agent.clone(),
-        astation_id: ASTATION_ID.into(),
-    }));
-    scopes.session("ses-aaaaaaaaaaaa", Some(key.into()));
-    let kids: BTreeSet<String> = [A.to_string(), B.to_string()].into();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !scopes.idle(&kids) {
-        assert!(Instant::now() < deadline, "never hashed");
-        scopes.pass(&kids, Instant::now());
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // Under B (current): memory sync's own hash.
-    let memory_hash = agent
-        .crypt(ASTATION_ID, vec![CryptOp::keyed_hash(key.as_bytes())])
-        .unwrap()
-        .remove(0)
-        .into_text()
-        .unwrap();
-    assert!(
-        memory_hash.starts_with(&format!("h1.{B}.")),
-        "{memory_hash}"
-    );
-    assert_eq!(scopes.matches("ses-aaaaaaaaaaaa", &memory_hash), Some(true));
-    // Under A (previous): HMAC-SHA256(K_A, key).
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&[1; 32]).unwrap();
-    mac.update(key.as_bytes());
-    let digest: String = mac
-        .finalize()
-        .into_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let under_a = format!("h1.{A}.{digest}");
-    assert_eq!(scopes.matches("ses-aaaaaaaaaaaa", &under_a), Some(true));
-    // Another project's hash under either kid doesn't match.
-    let other = format!("h1.{A}.{}", "0".repeat(64));
-    assert_eq!(scopes.matches("ses-aaaaaaaaaaaa", &other), Some(false));
-}
-
-/// §R9.6 on the real cred agent (Astation's case, PR #80 comment
-/// 6296544817): three kids, the current one (B), a retained previous one
-/// (A) and one the agent doesn't hold (C). A's and B's hashes are learned
-/// and match; C stays pending (out of scope) without holding them back.
-/// Once C is installed, the next try after `RETRY` learns it too. A later
-/// lock revokes none of the learned matches ("until the first unlock").
-#[test]
-fn project_scopes_learn_a_kid_installed_later_and_keep_matches_after_a_lock() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, RETRY};
-    use crate::session_protocol::r9::ProjectScope;
-    use std::collections::BTreeSet;
-    use std::time::{Duration, Instant};
-    const C: &str = "fedcba98";
-    let dir = tempfile::tempdir().unwrap();
-    let mut device = UnlockedDevice::new(dir.path());
-    device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    device.set_key(EncryptionMode::Enabling, B, [2; 32]);
-    let key = "github.com/agora-build/atem";
-    let agent: std::sync::Arc<dyn CredAgentApi> = device.agent.clone();
-    let hash_under = |kid: &str| -> String {
-        // What the agent makes under `kid` right now (the scope entry a
-        // manager would sign).
-        agent
-            .crypt(
-                ASTATION_ID,
-                vec![CryptOp::keyed_hash_under(key.as_bytes(), kid)],
-            )
-            .unwrap()
-            .remove(0)
-            .into_text()
-            .unwrap()
-    };
-    let (under_a, under_b) = (hash_under(A), hash_under(B));
-    let mut scopes = ProjectScopes::new(std::sync::Arc::new(CredAgentHasher {
-        agent: agent.clone(),
-        astation_id: ASTATION_ID.into(),
-    }));
-    let sid = "ses-aaaaaaaaaaaa";
-    scopes.session(sid, Some(key.into()));
-    let kids: BTreeSet<String> = [A, B, C].iter().map(|k| k.to_string()).collect();
-    let mut now = Instant::now();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while scopes.matches(sid, &under_a).is_none()
-        || scopes.matches(sid, &under_b).is_none()
-        || scopes.failure_of(C).is_none()
-    {
-        assert!(Instant::now() < deadline, "A, B or C's failure never came");
-        scopes.pass(&kids, now);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(scopes.matches(sid, &under_a), Some(true));
-    assert_eq!(scopes.matches(sid, &under_b), Some(true));
-    let c_entry = format!("h1.{C}.{}", "0".repeat(64));
-    assert_eq!(
-        scopes.matches(sid, &c_entry),
-        None,
-        "C: pending, out of scope"
-    );
-    assert!(
-        scopes
-            .failure_of(C)
-            .unwrap()
-            .contains(crate::memory::account_keys::NOT_RETAINED),
-        "{:?}",
-        scopes.failure_of(C)
-    );
-
-    // C is installed (a new grant: C current, A and B retained).
-    device.set_key(EncryptionMode::Enabling, C, [3; 32]);
-    let under_c = hash_under(C);
-    // Not asked again before RETRY; then learned.
-    scopes.pass(&kids, now);
-    assert_eq!(scopes.matches(sid, &under_c), None);
-    now += RETRY;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while scopes.matches(sid, &under_c).is_none() {
-        assert!(Instant::now() < deadline, "C was never learned");
-        scopes.pass(&kids, now);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(scopes.matches(sid, &under_c), Some(true));
-    assert!(scopes.failure_of(C).is_none());
-
-    // A later lock revokes none of them.
-    device.agent.lock_keys().unwrap();
-    assert!(
-        agent
-            .crypt(ASTATION_ID, vec![CryptOp::keyed_hash(key.as_bytes())])
-            .is_err(),
-        "the agent is locked"
-    );
-    now += RETRY * 2;
-    scopes.pass(&kids, now);
-    for entry in [&under_a, &under_b, &under_c] {
-        assert_eq!(scopes.matches(sid, entry), Some(true), "{entry}");
-    }
 }
 
 // ───── the agent's cached cred/state.json and committed list (F3) ─────
@@ -984,7 +724,7 @@ fn list_loads(device: &UnlockedDevice) -> usize {
 fn try_seal(device: &UnlockedDevice) -> anyhow::Result<()> {
     device
         .agent
-        .crypt(ASTATION_ID, vec![CryptOp::seal("mem", "content", b"fact")])
+        .crypt(ASTATION_ID, vec![seal_op("mem", "fact")])
         .map(drop)
 }
 
@@ -1182,4 +922,35 @@ fn a_damaged_floor_is_rebuilt_retiring_the_older_kids() {
     assert!(!report.status.may_open(A));
     let floor = crate::memory::retired_kids::load(&device.paths.retired_kids).unwrap();
     assert_eq!(floor[ACCOUNT].iter().collect::<Vec<_>>(), [A]);
+}
+
+/// A repos document (designs/projects.md §3) opens in the agent with the
+/// key of its kid while that may open: its plaintext comes back, never `K`;
+/// a locked agent and the core's refusals have their codes.
+#[test]
+fn a_repos_document_opens_in_the_agent() {
+    use atem_client::project_repos::ReposDocument;
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::On, A, [1; 32]);
+    let id = crate::session_protocol::membership::r9log::project_id("web");
+    let document = ReposDocument::build(&id, &["github.com/agora-build/atem"]).unwrap();
+    let sealed = document.seal(A, &[1; 32]).unwrap();
+    assert_eq!(
+        device.agent.project_repos(&id, &sealed).unwrap(),
+        document.bytes()
+    );
+    let code = |device: &UnlockedDevice, text: &str| {
+        let error = device.agent.project_repos(&id, text).unwrap_err();
+        error.downcast_ref::<Coded>().expect("a code").code.clone()
+    };
+    let wrong_key = document.seal(A, &[2; 32]).unwrap();
+    assert_eq!(code(&device, &wrong_key), "auth_failed");
+    let unlisted = document.seal(B, &[1; 32]).unwrap();
+    assert_eq!(code(&device, &unlisted), "unavailable_kid");
+    device.agent.lock_keys().unwrap();
+    assert_eq!(
+        code(&device, &sealed),
+        crate::memory::cred_keys::CRED_LOCKED
+    );
 }

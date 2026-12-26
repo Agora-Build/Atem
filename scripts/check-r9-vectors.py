@@ -10,18 +10,40 @@ hashes, key derivations, every Ed25519 and P-256 signature (P-256 as
 64-byte r||s, low S required), a host's `enc_sig` included, and the sealed
 parts of the push hints and of the envelopes and results between hosts
 (RFC 9180 base mode, written here: opened, and sealed again from the
-ephemeral to the same bytes). It derives no verifier's verdict, but for
+ephemeral to the same bytes).
+
+It derives the device list's verdicts with a verifier of version 3 written
+here (`DeviceList`, from R9.2 to R9.5 and designs/projects.md), which the
+checkers of the control records, of the host and native envelopes and of
+the re-signed copies read their lists with too. On
+`r9-vectors-membership-log`: every entry's verdict (valid with the state
+the list derives after it, deferred on a pending record, held with its
+unknown action, or refused with its reason) over the fourteen actions; a
+project's rules among them (designs/projects.md §2: `project_set` and
+`project_remove`, the project's id, name, address and hosts, its
+`messaging` and `repos_hash`, an id removed never set again), a host's
+machine proof on its `add_host` (§1: `secure_enclave`, `tpm2` or
+`fingerprint`), a service scope's project ids (§7), and the hold (§8: an
+entry of an action the verifier doesn't know, by a manager in effect at
+the head, holds the list there); and the address an app gives each named
+project (`addresses`). On `r9-vectors-required-verifier`: the device
+check's requirement for each unsigned entry body, or its refusal
+(designs/projects.md §9). On
 `r9-vectors-held-tail` (a pairing's list held behind a pending
-`recovery_add`, #234 item 2), whose every chain's stop, held tail's
-verdict, decision and preview head, refusal and carriage outcome it derives
-with a model of R9.5's standing written here (`HeldModel`), and each hello
-refusal's next step (a waiting host's `busy` naming the recovery), and
-`r9-vectors-host-envelope`, whose every check's verdict and reason it
-derives from the bytes, and `r9-vectors-host-route`'s relay replies and
-`service_suspended` notices, read with
-readers written here from R9.7b and the delegated host-work design III.5,
-the device list and the receiver (II.4.2's checks 1
-to 6 and II.4.4's, written here from host-work-v1 §11.5), and
+`recovery_add`, #234 item 2), every chain's stop, held tail's
+verdict, decision and preview head, refusal and carriage outcome, with a
+model of R9.5's standing written here (`HeldModel`), and each hello
+refusal's next step (a waiting host's `busy` naming the recovery, a held
+host's naming the unknown action). On `r9-vectors-host-route`, the relay
+replies and `service_suspended` notices, read with readers written here
+from R9.7b and the delegated host-work design III.5, and its `removed`
+section, a removed host's proof (designs/projects.md section 10), every
+verdict derived by a model written here. On
+`r9-vectors-host-envelope`, every check's verdict and reason from the
+bytes, the device list and the receiver (II.4.2's checks 1 to 6 and
+II.4.4's, written here from host-work-v1 §11.5; two hosts exchange mail
+only while a live project with `messaging` on lists both,
+designs/projects.md §6). And
 `r9-vectors-native-envelope`, a native member's sealed object for a host's
 native mailbox (designs/offline-tasks.md §1, host-work-v1 §11.5 "Native
 envelopes"), whose every check's verdict, reason and device, every claim,
@@ -47,10 +69,18 @@ binding proof (delegated host-work III.5 (b); its orders Atem's proposal,
 7209922243), Astation's three posted examples included (their digests and
 both signatures), and `r9-vectors-resigned-copy`, whose every copy check's
 code and detail, or copy, it derives from the bytes (host-work-v1 §11.1
-condition (c), Astation #114), each copy's verify_control verdict derived
-from the replayed chain (its `checks` only a cross-check). The other files' `expect` and each `reason` are checked
-by the Rust runner (`crates/atem-client/tests/vectors.rs`) and the binding
-suites.
+condition (c), Astation #114), each record's parse and verify_control
+verdict derived on each of the file's chains. And
+`r9-vectors-host-work-control` (delegated host-work I.5.3 to I.5.5; a
+control record names a service, never a host): each record's parse, read
+or refused with its code, and its verify_control verdict on each of its
+chains (valid with its signer, pending or refused with its reason); each
+sequence step's verification on the step's list, the bound and O1's
+signed-time rule; and, from host-work-v1 §11.1 ("Resets"), the snapshot
+checker's answers and the stops in force of its `snapshots`, from those
+derived verdicts. The other per-effect results of its sequences, and the
+other files' `expect` and each `reason`, are checked by the Rust runner
+(`crates/atem-client/tests/vectors.rs`) and the binding suites.
 It also recomputes every Station report id of the acknowledgment fixtures
 (`r9-control-ack-*`, host-work-v1 §11.4): the known answers of the
 reference ledger's `report_id`, and derives their `expect_counts` (the
@@ -58,25 +88,13 @@ ledger's counts) and their reports (every report each step makes, in
 order, a final's `not_before` included, what the Station sends at each
 `expect_report`, and each `expect_start`: a revocation's start from the
 own revoke's `revoked_at_ms` or `issued_at`, lowered by every learned
-date) from the steps; from host-work-v1 §11.1 ("Resets"), the
-snapshot checker's answers and the stops in force of
-`r9-vectors-host-work-control`'s `snapshots` (each record's verdict taken
-from its `checks`, as the bound and O1 take each step's result); and, from host-work-v1 §4 and §11.2, the
-verdicts of `host-work/requests-v1`'s requests that name a task (the
-owner's ops naming a host sender's selector task among them), of its `work`
-results (a completed status whose result names its task's own reply among
-them: designs/task-results.md §1.2) and `reply` results and of its
-`answers` correlation; its `turn_end_details`, the contract texts of a
-task's status as its turn ends (designs/task-results.md §1.4, §1.12),
-each read as a status; its `wait_details`, the contract texts of a
-delegated task's wait at the start check (designs/offline-tasks.md §3.7,
-§7.3: `waiting for the Station's mailbox`), each read as a status; its
+date) from the steps; and, from host-work-v1 §4 and §11.2 and
+designs/messages-and-tasks.md §4.2, the verdicts of
+`host-work/requests-v1`'s requests that name a task, of its `item` and
+`reply` results and of its `answers` correlation; its
 `rollback_refusals`, the contract texts of a `work_interrupt` refused for
 its `rollback` part (host-work-v1 §11.2; #120 7808168877), each with the
-prefix reader's verdict; and of its
-`host_routes` requests, `routes` results and their correlation (agreed
-with Astation, #120 comment 7370905131), the workspace form's too
-(`include_workspace`, `workspace_routes`; #120 comment 7476817767); and of agent workspaces'
+prefix reader's verdict; and of agent workspaces'
 (`host.workspaces`, designs/agent-workspaces.md §4): `host_launch` with its
 required `workspace`, `workspace_list`, `workspace_browse` and
 `workspace_delete`, their `workspaces`, `browse` and `workspace_deleted`
@@ -87,7 +105,13 @@ designs/agent-auth.md §3, §4): `host_launch`'s optional `auth` and `model`,
 `agent_options` and `launch_report` results, and their correlation; and
 whether a host listing a welcome's features takes each of its `gates`
 (each op's feature and each gated form's own, `work_interrupt`'s
-`rollback` among them). And
+`rollback` among them). And host-work/items-v1 (designs/messages-and-tasks.md,
+v0.20.0's items): the statuses' table, every reason beside its status, and
+every item, receipt, address, target, request, activity entry, result,
+correlation and `activity_changed`, each verdict and each refused case's
+`why` derived here from the document's rules; and r9-vectors-push-hint's
+`astation_message` entries (§4.3), every verdict derived here as for the
+task hints. And
 session/descriptors-v1 (session-v1 §4): each descriptor refused, or its
 optional fields as a client reads them (`model`, `models`, `sign_in`, and
 `last_message`, feature `session.last_message`), a value the reader doesn't
@@ -102,7 +126,8 @@ or Co), each case's verdict derived
 here, and the r9 welcome's optional `display_name` read by that rule
 (`r9-vectors-delegated-wire`). And K rotation v2 (e2e-encryption.md "K
 rotation v2 (#234)"): r9-vectors-push-hint's `key_needed` entries, every
-verdict derived here as for the unlock hints, and keys/keys-v1.json's
+verdict derived here as for the unlock hints (as for its `cred_requested`
+entries, designs/credentials.md "Requests"), and keys/keys-v1.json's
 `host.keys` messages read by readers written here (not the generator's),
 and each statement and grant checked against what its own fields and the
 file's keys say (its signature, by its named signer or why not; a grant's
@@ -115,11 +140,11 @@ Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 Prints one line per case and exits non-zero on any mismatch. Each vectors
 file has its own checker in CHECKERS; a file without one isn't checked here
 yet (`crates/atem-client/tests/vectors.rs` runs every file or names its
-runner: `r9-vectors-required-verifier`, which holds no cryptographic value,
-runs in `crates/atem-client/tests/required_verifier.rs`).
+runner).
 """
 
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -127,6 +152,7 @@ import re
 import sys
 import unicodedata
 from pathlib import Path
+from typing import NamedTuple
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -145,6 +171,14 @@ MAX_BODY_BYTES = 4096
 
 class NotStrict(ValueError):
     pass
+
+
+class Refused(Exception):
+    """A reader's refusal, with the code it gives."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 
 def _no_duplicates(pairs):
@@ -408,7 +442,7 @@ KEY_LABELS = {
     "dev-desk/enc": "dev-desk enc",
     "recovery/R": "recovery kit R",
     "recovery-2/R": "recovery-kit-2",
-    # The delegated host-work actions (II.2.2, II.3.1, II.4.1).
+    # Hosts' later generations, a second host and the host encryption keys.
     "host-a-enc-1/enc": "host-a host_enc_key 1",
     "host-a-enc-2/enc": "host-a host_enc_key 2",
     "host-a-enc-3/enc": "host-a host_enc_key 3",
@@ -520,41 +554,913 @@ SET_PATHS = {
     ("scope", "sessions"),
     ("scope", "ops"),
     ("project", "hosts"),
-    ("project", "ops"),
 }
 SEQUENCE_PATHS = {("k_backup", "kids")}
+MAX_BACKUP_KIDS = 8
 
-# Signatures that must NOT verify with the key the chain names for their
-# signer: a corrupted signature, a body signed by another Ed25519 key, and a
-# recovery_add signed by the replaced recovery key (kit 1 after K7_current).
-BAD_SIGNATURES = {
-    "X8_badsig": "the signature is corrupted",
-    "R7_wrong_key": "signed by another Ed25519 key",
-    "R8_oldkit": "signed by the replaced recovery key",
+# A verifier of version 3 (R9.2 "How a verifier reports itself",
+# designs/projects.md §8): the fields every entry has, and each action it
+# knows with the fields of its own.
+VERIFIER_VERSION = 3
+ENTRY_FIELDS = ("type", "v", "account_id", "genesis_hash", "seq", "prev_hash", "action", "signer", "signed_at")
+ACTION_FIELDS = {
+    "genesis": ("member", "recovery_key"),
+    "add": ("member",),
+    "recovery_add": ("member",),
+    "remove": ("device_id",),
+    "set_roles": ("device_id", "roles", "scope", "expires_at"),
+    "add_host": ("host",),
+    "remove_host": ("host_id",),
+    "host_enc_key": ("host_id", "host_trust_gen", "enc_key", "enc_sig", "retire_previous"),
+    "set_recovery_key": ("recovery_key", "kit"),
+    "recovery_approve": ("target",),
+    "recovery_veto": ("target",),
+    "k_backup": ("k_backup",),
+    "project_set": ("project",),
+    "project_remove": ("project_id",),
 }
+KNOWN_ACTIONS = sorted(ACTION_FIELDS, key=str.encode)
+VERIFIER_ACTION = r"[a-z][a-z0-9_]{0,31}"
+
+ENTRY_ID = r"[A-Za-z0-9._:-]{1,128}"
+ENTRY_KID = r"[A-Za-z0-9._:-]{1,64}"
+ENTRY_HASH = r"[0-9a-f]{64}"
+ENTRY_UUID_V4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+ENTRY_SESSION = r"ses-[a-z2-7]{12}"
+NATIVE_ROLES = {"control", "manage", "view"}
+SCOPE_OPS = ("approval", "interrupt", "launch", "message", "notify", "prompt", "rule_revoke", "stop", "terminal", "view")
+SERVICE_MAX_LIFETIME_MS = 90 * 24 * 60 * 60 * 1000
+MAX_ENTRIES, MAX_MEMBERS, MAX_HOSTS, MAX_PROJECTS = 1024, 256, 64, 64
+PROJECT_FIELDS = ("id", "name", "address", "hosts", "messaging", "repos_hash")
+MAX_PROJECT_ADDRESS = 32
+RESERVED_ADDRESS = "astation"
+ED25519_D = -121665 * pow(121666, -1, ED25519_P) % ED25519_P
+ED25519_SQRT_M1 = pow(2, (ED25519_P - 1) // 4, ED25519_P)
 
 
-def check_arrays(case, value, path=(), out_of_order=None):
-    """Every array is at a set or sequence path and canonical for it. With
-    `out_of_order` (a vector refused `array_not_canonical`), a set out of
-    order is collected there instead of failing."""
+def ascii_lower(text):
+    return "".join(ch.lower() if ch.isascii() else ch for ch in text)
+
+
+def entry_nat(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**53 - 1
+
+
+def entry_field(obj, name):
+    if name not in obj:
+        raise Refused("malformed")
+    return obj[name]
+
+
+def entry_str(obj, name):
+    value = entry_field(obj, name)
+    if not isinstance(value, str):
+        raise Refused("malformed")
+    return value
+
+
+def entry_u64(obj, name):
+    value = entry_field(obj, name)
+    if not entry_nat(value):
+        raise Refused("malformed")
+    return value
+
+
+def entry_hex(value):
+    if not isinstance(value, str) or re.fullmatch(ENTRY_HASH, value) is None:
+        raise Refused("malformed")
+    return value
+
+
+def entry_b64u(value):
+    if not isinstance(value, str):
+        raise Refused("malformed")
+    try:
+        return b64u_decode(value)
+    except ValueError:
+        raise Refused("malformed")
+
+
+def entry_only(obj, allowed):
+    """R9.1: no field a signed body doesn't have."""
+    if any(key not in allowed for key in obj):
+        raise Refused("unknown_field")
+
+
+def ed25519_key_ok(public):
+    """A point of the curve (RFC 8032 5.1.3, the sign of x aside) that isn't
+    of small order."""
+    p = ED25519_P
+    y = (int.from_bytes(public, "little") & ((1 << 255) - 1)) % p
+    x2 = (y * y - 1) * pow(ED25519_D * y * y + 1, -1, p) % p
+    x = pow(x2, (p + 3) // 8, p)
+    if x * x % p != x2:
+        x = x * ED25519_SQRT_M1 % p
+    if x * x % p != x2:
+        return False
+    for _ in range(3):  # 8 P, by three doublings
+        shared = ED25519_D * x * x * y * y % p
+        x, y = 2 * x * y * pow(1 + shared, -1, p) % p, (y * y + x * x) * pow(1 - shared, -1, p) % p
+    return (x, y) != (0, 1)
+
+
+def entry_key(value, algs):
+    """A key object, exactly {alg, pub}, a valid key of its algorithm, and
+    the algorithm one its field is pinned to (R9.1)."""
+    if not isinstance(value, dict) or len(value) != 2:
+        raise Refused("malformed")
+    alg, public = value.get("alg"), value.get("pub")
+    if not isinstance(alg, str) or not isinstance(public, str) or alg not in ("p256", "ed25519", "x25519"):
+        raise Refused("malformed")
+    raw = entry_b64u(public)
+    if alg == "p256":
+        ok = len(raw) == 65 and raw[0] == 4
+        if ok:
+            try:
+                ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw)
+            except ValueError:
+                ok = False
+    elif alg == "ed25519":
+        ok = len(raw) == 32 and ed25519_key_ok(raw)
+    else:
+        ok = len(raw) == 32
+    if not ok:
+        raise Refused("bad_key")
+    if alg not in algs:
+        raise Refused("wrong_alg")
+    return {"alg": alg, "pub": public}
+
+
+def entry_check_value(value, path=()):
+    """R9.1 and R9.2 "Arrays" over a body: no `null` anywhere, an array only
+    at a set path (strings strictly ascending by bytes) or the sequence path
+    (1 to 8 strings, each once)."""
+    if value is None:
+        raise Refused("malformed")
     if isinstance(value, dict):
-        for key, inner in value.items():
-            check_arrays(case, inner, path + (key,), out_of_order)
+        for key in sorted(value):
+            entry_check_value(value[key], path + (key,))
     elif isinstance(value, list):
-        if path in SET_PATHS:
-            raw = [v.encode() for v in value]
-            canonical = raw == sorted(set(raw))
-            if out_of_order is None:
-                case.check(canonical, f"{'.'.join(path)} a canonical set")
-            elif not canonical:
-                out_of_order.append(".".join(path))
-        elif path in SEQUENCE_PATHS:
-            case.check(len(value) == len(set(value)), f"{'.'.join(path)} without duplicates")
+        ok = all(isinstance(item, str) for item in value)
+        if ok and path in SET_PATHS:
+            raw = [item.encode() for item in value]
+            ok = all(a < b for a, b in zip(raw, raw[1:]))
+        elif ok and path in SEQUENCE_PATHS:
+            ok = 1 <= len(value) <= MAX_BACKUP_KIDS and len(set(value)) == len(value)
         else:
-            case.fail(f"{'.'.join(path)}: no array is allowed there")
-        for inner in value:
-            check_arrays(case, inner, path + ("[]",), out_of_order)
+            ok = False
+        if not ok:
+            raise Refused("array_not_canonical")
+
+
+def entry_signed(wire):
+    """The wire object before its action is read (R9.1, R9.2): {body, sig[,
+    kit_sig]}, the signatures base64url, the body an atem-membership-entry
+    at v 1 with no null and canonical arrays, its jcs at most 4096 bytes,
+    and a kit_sig exactly on a set_recovery_key with kit current. Returns
+    (jcs, sig, kit_sig)."""
+    if not isinstance(wire, dict) or "body" not in wire:
+        raise Refused("malformed")
+    sig = entry_b64u(wire.get("sig"))
+    body = wire["body"]
+    if not isinstance(body, dict) or body.get("type") != "atem-membership-entry":
+        raise Refused("malformed")
+    if not entry_nat(body.get("v")) or body["v"] != 1:
+        raise Refused("malformed")
+    entry_check_value(body)
+    try:
+        text = jcs(body)
+    except NotStrict:
+        raise Refused("malformed")
+    if len(text.encode()) > MAX_BODY_BYTES:
+        raise Refused("too_large")
+    kit_sig = entry_b64u(wire["kit_sig"]) if "kit_sig" in wire else None
+    takes_kit_sig = body.get("action") == "set_recovery_key" and body.get("kit") == "current"
+    if takes_kit_sig and kit_sig is None:
+        raise Refused("kit_sig_missing")
+    if kit_sig is not None and not takes_kit_sig:
+        raise Refused("kit_sig_unexpected")
+    if any(key not in ("body", "sig", "kit_sig") for key in wire):
+        raise Refused("malformed")
+    return text, sig, kit_sig
+
+
+def entry_device_id(value):
+    if not isinstance(value, str) or re.fullmatch(ENTRY_ID, value) is None or value == "recovery":
+        raise Refused("malformed")
+    return value
+
+
+def entry_native_roles(roles):
+    if any(role not in NATIVE_ROLES for role in roles) or "view" not in roles:
+        raise Refused("bad_roles")
+    return set(roles)
+
+
+def entry_strings(value):
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise Refused("malformed")
+    return value
+
+
+def entry_scope(value):
+    """A service's scope (R9.6, designs/projects.md §7): exactly hosts (1
+    to 16 ids), projects? (1 to 64 project ids, each a lowercase UUID v4),
+    sessions? (1 to 64 session ids) and ops (of R9.6's ten, with view)."""
+    if not isinstance(value, dict):
+        raise Refused("bad_scope")
+    entry_only(value, ("hosts", "projects", "sessions", "ops"))
+
+    def items(name, most, ok):
+        if name not in value:
+            return None
+        found = value[name]
+        if not isinstance(found, list) or not 1 <= len(found) <= most:
+            raise Refused("bad_scope")
+        if not all(isinstance(item, str) and ok(item) for item in found):
+            raise Refused("bad_scope")
+        return list(found)
+
+    scope = {
+        "hosts": items("hosts", 16, lambda item: re.fullmatch(ENTRY_ID, item) is not None),
+        "projects": items("projects", 64, lambda item: re.fullmatch(ENTRY_UUID_V4, item) is not None),
+        "sessions": items("sessions", 64, lambda item: re.fullmatch(ENTRY_SESSION, item) is not None),
+        "ops": items("ops", len(SCOPE_OPS), lambda item: item in SCOPE_OPS),
+    }
+    if scope["hosts"] is None or scope["ops"] is None or "view" not in scope["ops"]:
+        raise Refused("bad_scope")
+    return scope
+
+
+def entry_service_expiry(signed_at, expires_at):
+    if expires_at > signed_at + SERVICE_MAX_LIFETIME_MS:
+        raise Refused("service_expiry")
+
+
+def entry_member(value, signed_at):
+    if not isinstance(value, dict):
+        raise Refused("malformed")
+    member = {
+        "device_id": entry_device_id(entry_field(value, "device_id")),
+        "key": entry_key(entry_field(value, "auth_key"), ("p256", "ed25519")),
+    }
+    roles = entry_strings(entry_field(value, "roles"))
+    kind = entry_str(value, "kind")
+    if kind == "native":
+        entry_only(value, ("device_id", "kind", "auth_key", "enc_key", "roles"))
+        member["enc_key"] = entry_key(entry_field(value, "enc_key"), ("x25519",))
+        member.update(native=True, roles=entry_native_roles(roles))
+    elif kind == "service":
+        entry_only(value, ("device_id", "kind", "auth_key", "roles", "scope", "expires_at"))
+        if roles != ["service"]:
+            raise Refused("bad_roles")
+        expires_at = entry_u64(value, "expires_at")
+        entry_service_expiry(signed_at, expires_at)
+        member.update(native=False, roles=set(), scope=entry_scope(entry_field(value, "scope")), expires_at=expires_at)
+    else:
+        raise Refused("malformed")
+    return member
+
+
+def entry_machine(value):
+    """A host's machine proof (designs/projects.md §1): {kind: secure_enclave
+    | tpm2, key} with a P-256 key, or {kind: fingerprint, value} with 64
+    lowercase hex characters; exactly the members of its kind."""
+    if not isinstance(value, dict) or not isinstance(value.get("kind"), str):
+        raise Refused("malformed")
+    if value["kind"] in ("secure_enclave", "tpm2"):
+        entry_only(value, ("kind", "key"))
+        return {"kind": value["kind"], "key": entry_key(entry_field(value, "key"), ("p256",))}
+    if value["kind"] == "fingerprint":
+        entry_only(value, ("kind", "value"))
+        return {"kind": "fingerprint", "value": entry_hex(entry_field(value, "value"))}
+    raise Refused("malformed")
+
+
+def project_name_ok(name):
+    """1 to 256 bytes of UTF-8 with no control character (U+0000 to U+001F,
+    U+007F to U+009F)."""
+    return 1 <= len(name.encode()) <= 256 and not any(ord(ch) <= 0x1F or 0x7F <= ord(ch) <= 0x9F for ch in name)
+
+
+def project_address_ok(address):
+    """1 to 32 of [A-Za-z0-9-], and not `astation` in any ASCII case."""
+    return re.fullmatch(r"[A-Za-z0-9-]{1,32}", address) is not None and ascii_lower(address) != RESERVED_ADDRESS
+
+
+def project_address(name, taken):
+    """The address an app gives a project named `name` beside the live
+    projects' addresses `taken` (designs/projects.md §2; Atem's proposal for
+    how): the name's ASCII letters and digits as written, every other run of
+    characters one `-`, none at either end, cut to 32 characters; `project`
+    when nothing is left; when that is taken, ignoring ASCII case, or is
+    `astation`, the first free of `<address>-2`, `<address>-3`, ..., the
+    address cut so that each stays within 32."""
+    cut = lambda text, most: text[:most].rstrip("-")
+    taken = {ascii_lower(address) for address in taken} | {RESERVED_ADDRESS}
+    base = ""
+    for ch in name:
+        if ch.isascii() and ch.isalnum():
+            base += ch
+        elif base and not base.endswith("-"):
+            base += "-"
+    base = cut(base, MAX_PROJECT_ADDRESS) or "project"
+    if ascii_lower(base) not in taken:
+        return base
+    n = 2
+    while ascii_lower(cut(base, MAX_PROJECT_ADDRESS - len(f"-{n}")) + f"-{n}") in taken:
+        n += 1
+    return cut(base, MAX_PROJECT_ADDRESS - len(f"-{n}")) + f"-{n}"
+
+
+def entry_project(value):
+    """A project_set's project by designs/projects.md §2's table: exactly its
+    six fields (another is unknown_field), anything else bad_project."""
+    if not isinstance(value, dict):
+        raise Refused("bad_project")
+    entry_only(value, PROJECT_FIELDS)
+
+    def text(name, ok):
+        found = value.get(name)
+        if not isinstance(found, str) or not ok(found):
+            raise Refused("bad_project")
+        return found
+
+    project = {
+        "id": text("id", lambda t: re.fullmatch(ENTRY_UUID_V4, t) is not None),
+        "name": text("name", project_name_ok),
+        "address": text("address", project_address_ok),
+    }
+    hosts = value.get("hosts")
+    if not isinstance(hosts, list) or len(hosts) > 64:
+        raise Refused("bad_project")
+    if not all(isinstance(host, str) and re.fullmatch(ENTRY_ID, host) is not None for host in hosts):
+        raise Refused("bad_project")
+    if not isinstance(value.get("messaging"), bool):
+        raise Refused("bad_project")
+    project.update(hosts=list(hosts), messaging=value["messaging"])
+    if "repos_hash" in value:
+        if not isinstance(value["repos_hash"], str) or re.fullmatch(ENTRY_HASH, value["repos_hash"]) is None:
+            raise Refused("bad_project")
+        project["repos_hash"] = value["repos_hash"]
+    return project
+
+
+def read_entry(wire):
+    """An entry as a verifier of version 3 reads it, before its chain: the
+    wire object, R9.2's common fields, and its action's own fields by its
+    rules (a project's, a host's machine and a scope's project ids by
+    designs/projects.md §1, §2 and §7). Raises Refused with the code a
+    verifier gives (`membership_invalid`'s detail)."""
+    text, sig, kit_sig = entry_signed(wire)
+    body = wire["body"]
+    action = entry_str(body, "action")
+    if action not in ACTION_FIELDS:
+        raise Refused("malformed")
+    entry_only(body, ENTRY_FIELDS + ACTION_FIELDS[action])
+    account_id = entry_str(body, "account_id")
+    if not 1 <= len(account_id.encode()) <= 128:
+        raise Refused("malformed")
+    genesis_hash = entry_hex(body["genesis_hash"]) if "genesis_hash" in body else None
+    seq = entry_u64(body, "seq")
+    if seq == 0:
+        raise Refused("malformed")
+    prev_hash = entry_hex(entry_field(body, "prev_hash"))
+    signer = entry_str(body, "signer")
+    if signer != "recovery" and re.fullmatch(ENTRY_ID, signer) is None:
+        raise Refused("malformed")
+    signed_at = entry_u64(body, "signed_at")
+    entry = {
+        "action": action,
+        "account_id": account_id,
+        "genesis_hash": genesis_hash,
+        "seq": seq,
+        "prev_hash": prev_hash,
+        "signer": signer,
+        "jcs": text,
+        "sig": sig,
+        "kit_sig": kit_sig,
+        "hash": sha256(enc(["atem-membership-hash-v1", text])).hex(),
+    }
+
+    if action in ("genesis", "add", "recovery_add"):
+        member = entry["member"] = entry_member(entry_field(body, "member"), signed_at)
+        if action != "add" and not (member["native"] and member["roles"] == NATIVE_ROLES):
+            raise Refused("bad_roles")
+        if action == "genesis":
+            if seq != 1 or prev_hash != "0" * 64 or genesis_hash is not None or signer != member["device_id"]:
+                raise Refused("bad_genesis")
+            entry["recovery_key"] = entry_key(entry_field(body, "recovery_key"), ("ed25519",))
+    elif action == "remove":
+        entry["device_id"] = entry_device_id(entry_field(body, "device_id"))
+    elif action == "set_roles":
+        roles = entry_strings(entry_field(body, "roles"))
+        if roles == ["service"]:
+            if "scope" not in body:
+                raise Refused("bad_scope")
+            scope = entry_scope(body["scope"])
+            expires_at = entry_u64(body, "expires_at")
+            entry_service_expiry(signed_at, expires_at)
+            entry["change"] = {"native": False, "scope": scope, "expires_at": expires_at}
+        else:
+            if "scope" in body or "expires_at" in body:
+                raise Refused("bad_roles")
+            entry["change"] = {"native": True, "roles": entry_native_roles(roles)}
+        entry["device_id"] = entry_device_id(entry_field(body, "device_id"))
+    elif action == "add_host":
+        host = entry_field(body, "host")
+        if not isinstance(host, dict):
+            raise Refused("malformed")
+        entry_only(host, ("host_id", "host_trust_gen", "host_key", "machine"))
+        host_id = entry_str(host, "host_id")
+        if re.fullmatch(ENTRY_ID, host_id) is None or entry_u64(host, "host_trust_gen") == 0:
+            raise Refused("malformed")
+        entry["host"] = {
+            "host_id": host_id,
+            "gen": host["host_trust_gen"],
+            "key": entry_key(entry_field(host, "host_key"), ("ed25519",)),
+            "machine": entry_machine(host["machine"]) if "machine" in host else None,
+        }
+    elif action in ("remove_host", "host_enc_key"):
+        entry["host_id"] = entry_str(body, "host_id")
+        if re.fullmatch(ENTRY_ID, entry["host_id"]) is None:
+            raise Refused("malformed")
+        if action == "host_enc_key":
+            entry["gen"] = entry_u64(body, "host_trust_gen")
+            if entry["gen"] == 0:
+                raise Refused("malformed")
+            entry["enc_key"] = entry_key(entry_field(body, "enc_key"), ("x25519",))
+            entry["enc_sig"] = entry_b64u(entry_str(body, "enc_sig"))
+            # Absent means false, so `false` has one form: omitted (R9.1).
+            if len(entry["enc_sig"]) != 64 or body.get("retire_previous", True) is not True:
+                raise Refused("malformed")
+            entry["retire_previous"] = "retire_previous" in body
+    elif action == "set_recovery_key":
+        entry["recovery_key"] = entry_key(entry_field(body, "recovery_key"), ("ed25519",))
+        entry["kit"] = entry_str(body, "kit")
+        if entry["kit"] not in ("current", "lost"):
+            raise Refused("malformed")
+    elif action in ("recovery_approve", "recovery_veto"):
+        entry["target"] = entry_hex(entry_field(body, "target"))
+    elif action == "k_backup":
+        record = entry_field(body, "k_backup")
+        if not isinstance(record, dict):
+            raise Refused("malformed")
+        entry_only(record, ("blob_version", "kids", "recovery_key", "backup_hash"))
+        if entry_u64(record, "blob_version") == 0:
+            raise Refused("malformed")
+        if any(re.fullmatch(ENTRY_KID, kid) is None for kid in entry_strings(entry_field(record, "kids"))):
+            raise Refused("malformed")
+        entry["k_backup"] = {
+            "blob_version": record["blob_version"],
+            "recovery_key": entry_key(entry_field(record, "recovery_key"), ("ed25519",)),
+        }
+        entry_hex(entry_field(record, "backup_hash"))
+    elif action == "project_set":
+        entry["project"] = entry_project(entry_field(body, "project"))
+    elif action == "project_remove":
+        entry["project_id"] = entry_field(body, "project_id")
+        if not isinstance(entry["project_id"], str) or re.fullmatch(ENTRY_UUID_V4, entry["project_id"]) is None:
+            raise Refused("bad_project")
+
+    # The recovery key signs a recovery_add and nothing else (R9.5).
+    if (signer == "recovery") != (action == "recovery_add"):
+        raise Refused("recovery_signer_action")
+    if genesis_hash is None and action != "genesis":
+        raise Refused("malformed")
+    return entry
+
+
+def read_unknown_entry(wire):
+    """An entry of an action this verifier doesn't know (designs/projects.md
+    §8), or None: R9.2's common fields in their forms, a well-formed action
+    name that isn't a known one, no null, a jcs of at most 4096 bytes.
+    Nothing else of it is read, so no array rule applies to it."""
+    if not isinstance(wire, dict) or not isinstance(wire.get("body"), dict):
+        return None
+    body = wire["body"]
+    try:
+        sig = entry_b64u(wire.get("sig"))
+        if body.get("type") != "atem-membership-entry" or not entry_nat(body.get("v")) or body["v"] != 1:
+            return None
+        action = entry_str(body, "action")
+        if re.fullmatch(VERIFIER_ACTION, action) is None or action in ACTION_FIELDS:
+            return None
+        account_id = entry_str(body, "account_id")
+        signer = entry_str(body, "signer")
+        if not 1 <= len(account_id.encode()) <= 128 or (signer != "recovery" and re.fullmatch(ENTRY_ID, signer) is None):
+            return None
+        unknown = {
+            "action": action,
+            "account_id": account_id,
+            "signer": signer,
+            "sig": sig,
+            "genesis_hash": entry_hex(entry_field(body, "genesis_hash")),
+            "seq": entry_u64(body, "seq"),
+            "prev_hash": entry_hex(entry_field(body, "prev_hash")),
+        }
+        entry_u64(body, "signed_at")
+        unknown["jcs"] = jcs(body)
+    except (Refused, NotStrict):  # a field out of its form; jcs refuses a null
+        return None
+    if unknown["seq"] == 0 or len(unknown["jcs"].encode()) > MAX_BODY_BYTES:
+        return None
+    return unknown
+
+
+class DeviceList:
+    """One verifier's device list (R9.2 to R9.5, designs/projects.md §1, §2,
+    §8, §10, the delegated host-work design II.4.1), written here from
+    those rules: what its entries derive (members and their standing, the
+    recovery key and the pending records, hosts, their machine proofs and
+    encryption keys, the live and the removed projects), the next entry's
+    verdict (`check`: valid, deferred on a pending record, or invalid with
+    the verifier's code), and what holds it (`hold_failures`)."""
+
+    def __init__(self, genesis):
+        member = genesis["member"]
+        self.account_id, self.genesis_hash = genesis["account_id"], genesis["hash"]
+        self.head = (1, genesis["hash"])
+        self.hashes = {1: genesis["hash"]}  # seq -> entry hash
+        self.add_hosts = {}  # (host_id, host_trust_gen) -> its add_host's seq
+        self.members = {member["device_id"]: dict(member, status="active")}
+        self.recovery_key = genesis["recovery_key"]
+        self.retired_keys, self.used_keys = [], [genesis["recovery_key"]]
+        self.pending_keys = {}  # a kit: "lost" replacement's entry hash -> its key
+        self.records = {}  # pending-type entry hash -> {state, reason, signer, subject}
+        self.hosts = {}  # host_id -> {host_id, gen, key, machine, removed, epoch}
+        self.enc_keys, self.enc_keys_set = {}, {}  # host_id -> {current, previous?}; every key set since its add_host
+        self.k_backup = None
+        self.projects, self.removed_projects = {}, set()
+        self.entries = [genesis]
+
+    def copy(self):
+        return copy.deepcopy(self)
+
+    def manager(self, device_id):
+        member = self.members.get(device_id)
+        return member is not None and member["native"] and "manage" in member["roles"] and member["status"] == "active"
+
+    def _enrolled(self, device_id):
+        """The entries that made `device_id` a member: its genesis or add,
+        or a recovery_add once it took effect."""
+        return [
+            entry
+            for entry in self.entries
+            if entry["action"] in ("genesis", "add", "recovery_add")
+            and entry["member"]["device_id"] == device_id
+            and (entry["action"] != "recovery_add" or self.records[entry["hash"]]["state"] == "active")
+        ]
+
+    def keys_ever(self, device_id):
+        """Every auth_key the list ever held for a device id, each with the
+        seq of the entry that enrolled it."""
+        return [(entry["seq"], entry["member"]["key"]) for entry in self._enrolled(device_id)]
+
+    def was_manager(self, device_id):
+        """Whether a device id held manage at some point of the list: it
+        entered as a native manager, or a set_roles gave it manage."""
+        entered = any(entry["member"]["native"] and "manage" in entry["member"]["roles"] for entry in self._enrolled(device_id))
+        return entered or any(
+            entry["action"] == "set_roles" and entry["device_id"] == device_id and entry["change"]["native"] and "manage" in entry["change"]["roles"]
+            for entry in self.entries
+        )
+
+    def current_host(self, host_id):
+        host = self.hosts.get(host_id)
+        return host if host is not None and not host["removed"] else None
+
+    def _recovery_signature(self, sig, message):
+        """A signature of the recovery key: the current key's, a pending
+        replacement's (deferred on it), a replaced key's (retired) or none."""
+        ok = lambda key: verify(key["alg"], b64u_decode(key["pub"]), sig, message)
+        if ok(self.recovery_key):
+            return None
+        for record, key in self.pending_keys.items():
+            if ok(key):
+                return record
+        raise Refused("recovery_key_retired" if any(ok(key) for key in self.retired_keys) else "bad_signature")
+
+    def _target(self, device_id):
+        """The target of a remove or set_roles: a current member, or a
+        pending recovery_add's subject (the entry then waits for it)."""
+        target = self.members.get(device_id)
+        if target is None or target["status"] in ("cancelled", "removed"):
+            raise Refused("not_a_member")
+        return target, target["record"] if target["status"] == "pending" else None
+
+    def _last_manager(self, device_id):
+        return not any(self.manager(other) for other in self.members if other != device_id)
+
+    def check(self, entry):
+        """The next entry's verdict: ("valid",), ("deferred", record) or
+        ("invalid", code), R9.2's checks in their order and then the
+        action's."""
+        try:
+            deferred = self._check(entry)
+        except Refused as refusal:
+            return ("invalid", refusal.code)
+        return ("deferred", deferred) if deferred else ("valid",)
+
+    def _check(self, entry):
+        if entry["account_id"] != self.account_id:
+            raise Refused("wrong_account")
+        if entry["genesis_hash"] != self.genesis_hash:
+            raise Refused("genesis_mismatch")
+        if entry["seq"] != self.head[0] + 1:
+            raise Refused("wrong_seq")
+        if entry["seq"] > MAX_ENTRIES:
+            raise Refused("log_full")
+        if entry["prev_hash"] != self.head[1]:
+            raise Refused("wrong_prev_hash")
+        action = entry["action"]
+        deferred = None
+        signing_input = enc(["atem-membership-entry-v1", entry["jcs"]])
+        if entry["signer"] == "recovery":
+            deferred = self._recovery_signature(entry["sig"], signing_input)
+        else:
+            signer = self.members.get(entry["signer"])
+            if signer is None or not signer["native"] or "manage" not in signer["roles"]:
+                raise Refused("signer_not_manager")
+            if signer["status"] == "pending":
+                deferred = signer["record"]
+            elif signer["status"] != "active":
+                raise Refused("signer_not_manager")
+            if not verify(signer["key"]["alg"], b64u_decode(signer["key"]["pub"]), entry["sig"], signing_input):
+                raise Refused("bad_signature")
+        if action == "set_recovery_key" and entry["kit"] == "current":
+            on = self._recovery_signature(entry["kit_sig"], enc(["atem-recovery-cosign-v1", entry["jcs"]]))
+            deferred = deferred or on
+
+        if action == "genesis":
+            raise Refused("bad_genesis")
+        if action in ("add", "recovery_add"):
+            if entry["member"]["device_id"] in self.members:
+                raise Refused("device_id_reused")
+            if sum(m["status"] in ("active", "pending") for m in self.members.values()) >= MAX_MEMBERS:
+                raise Refused("log_full")
+        elif action == "remove":
+            target, on = self._target(entry["device_id"])
+            deferred = deferred or on
+            if target["native"] and "manage" in target["roles"] and self._last_manager(entry["device_id"]):
+                raise Refused("last_manager")
+        elif action == "set_roles":
+            target, on = self._target(entry["device_id"])
+            deferred = deferred or on
+            change = entry["change"]
+            if target["native"] != change["native"]:
+                raise Refused("bad_roles")
+            still_manager = change["native"] and "manage" in change["roles"]
+            if target["native"] and "manage" in target["roles"] and not still_manager and self._last_manager(entry["device_id"]):
+                raise Refused("last_manager")
+        elif action == "add_host":
+            earlier = self.hosts.get(entry["host"]["host_id"])
+            if earlier is not None and earlier["gen"] >= entry["host"]["gen"]:
+                raise Refused("host_trust_gen_not_increasing")
+            if (earlier is None or earlier["removed"]) and sum(not h["removed"] for h in self.hosts.values()) >= MAX_HOSTS:
+                raise Refused("log_full")
+        elif action == "remove_host":
+            if self.current_host(entry["host_id"]) is None:
+                raise Refused("not_a_host")
+        elif action == "set_recovery_key":
+            if entry["recovery_key"] in self.used_keys:
+                raise Refused("recovery_key_reused")
+        elif action in ("recovery_approve", "recovery_veto"):
+            record = self.records.get(entry["target"])
+            if record is None:
+                raise Refused("not_a_recovery_entry")
+            if action == "recovery_approve" and record["signer"] == entry["signer"]:
+                raise Refused("self_approval")
+        elif action == "k_backup":
+            if self.k_backup is not None and entry["k_backup"]["blob_version"] <= self.k_backup["blob_version"]:
+                raise Refused("blob_version_not_increasing")
+            if entry["k_backup"]["recovery_key"] not in [self.recovery_key, *self.pending_keys.values()]:
+                raise Refused("k_backup_kit_not_current")
+        elif action == "project_set":
+            # designs/projects.md §2, in its order.
+            project = entry["project"]
+            address = ascii_lower(project["address"])
+            if project["id"] in self.removed_projects:
+                raise Refused("project_removed")
+            if any(self.current_host(host) is None for host in project["hosts"]):
+                raise Refused("not_a_host")
+            if any(pid != project["id"] and ascii_lower(live["address"]) == address for pid, live in self.projects.items()):
+                raise Refused("address_taken")
+            if project["id"] not in self.projects and len(self.projects) >= MAX_PROJECTS:
+                raise Refused("too_many_projects")
+        elif action == "project_remove":
+            if entry["project_id"] not in self.projects:
+                raise Refused("not_a_project")
+        elif action == "host_enc_key":
+            # II.4.1: a current host, its newest add_host's generation, the
+            # host's enc_sig with that add_host's key, a key never set since.
+            host = self.current_host(entry["host_id"])
+            if host is None:
+                raise Refused("not_a_host")
+            if entry["gen"] != host["gen"]:
+                raise Refused("host_trust_gen_not_current")
+            enc_pub = b64u_decode(entry["enc_key"]["pub"])
+            binding = enc(["atem-host-enc-key-v1", self.account_id, unhex(self.genesis_hash), entry["host_id"], u64(entry["gen"]), enc_pub])
+            if not verify("ed25519", b64u_decode(host["key"]["pub"]), entry["enc_sig"], binding):
+                raise Refused("bad_enc_sig")
+            if enc_pub in self.enc_keys_set.get(entry["host_id"], ()):
+                raise Refused("enc_key_reused")
+        return deferred
+
+    def decide(self, on, state, reason):
+        """A pending record's decision: its subject in effect or cancelled, or
+        its key the recovery key (which cancels every pending recovery_add,
+        signed by the key it replaces)."""
+        record = self.records[on]
+        record["state"], record["reason"] = state, reason
+        if record["subject"] is not None:
+            self.members[record["subject"]]["status"] = state
+            return
+        key = self.pending_keys.pop(on)
+        if state == "active":
+            self._replace_recovery_key(key)
+
+    def _replace_recovery_key(self, key):
+        self.retired_keys.append(self.recovery_key)
+        self.recovery_key = key
+        for on, record in self.records.items():
+            if record["state"] == "pending" and record["subject"] is not None:
+                self.decide(on, "cancelled", "kit_replaced")
+
+    def wait_ended(self):
+        """Every pending record's 24 h over, in the entries' order (R9.5)."""
+        for on, record in self.records.items():
+            if record["state"] == "pending":
+                self.decide(on, "active", "wait_ended")
+
+    def apply(self, entry):
+        """Appends a checked entry: its own effect, a pending record, and
+        the decision it makes of one still pending."""
+        action, h = entry["action"], entry["hash"]
+        if action == "add":
+            self.members[entry["member"]["device_id"]] = dict(entry["member"], status="active")
+        elif action == "recovery_add":
+            subject = entry["member"]["device_id"]
+            self.members[subject] = dict(entry["member"], status="pending", record=h)
+            self.records[h] = {"state": "pending", "reason": None, "signer": entry["signer"], "subject": subject}
+        elif action == "remove":
+            self.members[entry["device_id"]]["status"] = "removed"
+        elif action == "set_roles":
+            self.members[entry["device_id"]].update({k: v for k, v in entry["change"].items() if k != "native"})
+        elif action == "add_host":
+            host = entry["host"]
+            earlier = self.current_host(host["host_id"])
+            # A current host paired again keeps its epoch and its projects.
+            self.hosts[host["host_id"]] = dict(host, removed=False, epoch=earlier["epoch"] if earlier else entry["seq"])
+            self.add_hosts[(host["host_id"], host["gen"])] = entry["seq"]
+            self._void_enc_keys(host["host_id"])
+        elif action == "remove_host":
+            self.hosts[entry["host_id"]]["removed"] = True
+            # Out of every live project at once (designs/projects.md §10).
+            for project in self.projects.values():
+                project["hosts"] = [host for host in project["hosts"] if host != entry["host_id"]]
+            self._void_enc_keys(entry["host_id"])
+        elif action == "set_recovery_key":
+            self.used_keys.append(entry["recovery_key"])
+            if entry["kit"] == "current":
+                self._replace_recovery_key(entry["recovery_key"])
+            else:
+                self.pending_keys[h] = entry["recovery_key"]
+                self.records[h] = {"state": "pending", "reason": None, "signer": entry["signer"], "subject": None}
+        elif action in ("recovery_approve", "recovery_veto"):
+            # A decision acts only while its target is pending here (R9.5).
+            if self.records[entry["target"]]["state"] == "pending":
+                state, reason = ("active", "approved") if action == "recovery_approve" else ("cancelled", "vetoed")
+                self.decide(entry["target"], state, reason)
+        elif action == "k_backup":
+            self.k_backup = entry["k_backup"]
+        elif action == "project_set":
+            self.projects[entry["project"]["id"]] = dict(entry["project"])
+        elif action == "project_remove":
+            del self.projects[entry["project_id"]]
+            self.removed_projects.add(entry["project_id"])
+        elif action == "host_enc_key":
+            public = b64u_decode(entry["enc_key"]["pub"])
+            key = {"enc_kid": enc_kid(public), "pub": entry["enc_key"]["pub"], "seq": entry["seq"], "host_trust_gen": entry["gen"]}
+            keys = {"current": key}
+            if entry["host_id"] in self.enc_keys:  # one previous key only
+                replaced = self.enc_keys[entry["host_id"]]["current"]
+                keys["previous"] = dict(replaced, retired=entry["retire_previous"], replaced_at_seq=entry["seq"])
+            self.enc_keys[entry["host_id"]] = keys
+            self.enc_keys_set.setdefault(entry["host_id"], set()).add(public)
+        self.head = (entry["seq"], h)
+        self.hashes[entry["seq"]] = h
+        self.entries.append(entry)
+
+    def _void_enc_keys(self, host_id):
+        """A newer add_host of the host, or its remove_host: no key until an
+        entry for the new generation (II.4.1)."""
+        self.enc_keys.pop(host_id, None)
+        self.enc_keys_set.pop(host_id, None)
+
+    def hold_failures(self, unknown):
+        """Why an entry of an unknown action doesn't hold this list
+        (designs/projects.md §8); empty when it does: this list's account
+        and genesis, the next seq chained to the head, signed by a native
+        manager in effect here, the signature verifying."""
+        failures = [
+            what
+            for what, ok in (
+                ("account", unknown["account_id"] == self.account_id),
+                ("genesis", unknown["genesis_hash"] == self.genesis_hash),
+                ("seq", unknown["seq"] == self.head[0] + 1),
+                ("prev_hash", unknown["prev_hash"] == self.head[1]),
+                ("signer", self.manager(unknown["signer"])),
+            )
+            if not ok
+        ]
+        if "signer" not in failures:
+            key = self.members[unknown["signer"]]["key"]
+            message = enc(["atem-membership-entry-v1", unknown["jcs"]])
+            if not verify(key["alg"], b64u_decode(key["pub"]), unknown["sig"], message):
+                failures.append("signature")
+        return failures
+
+    def messaging_projects(self, a, b):
+        """The live projects with messaging that hold both hosts, by id
+        (designs/projects.md §6); none for a host and itself."""
+        if a == b:
+            return []
+        return sorted(
+            (pid for pid, p in self.projects.items() if p["messaging"] and a in p["hosts"] and b in p["hosts"]),
+            key=str.encode,
+        )
+
+    def project_refusal(self, pid, sender, receiver):
+        """Why an envelope under the project `pid` is refused, or None
+        (designs/messages-and-tasks.md §4.1): no such live project or its
+        messaging off, else one that doesn't hold both hosts."""
+        project = self.projects.get(pid)
+        if project is None or not project["messaging"]:
+            return "messaging_off"
+        return None if {sender, receiver} <= set(project["hosts"]) else "sender_left_the_project"
+
+    def state(self):
+        """What the vectors' `expect` states of a list: the current hosts
+        and their generation, their machine proofs (only when one has one),
+        the live projects by id, each as it stands, the removed ids, the
+        pairs of hosts that may message each other with the projects that
+        grant it, and the hosts' encryption keys."""
+        current = sorted((host_id for host_id, host in self.hosts.items() if not host["removed"]), key=str.encode)
+        state = {
+            "hosts": {host_id: self.hosts[host_id]["gen"] for host_id in current},
+            "projects": {pid: {k: v for k, v in p.items() if k != "id"} for pid, p in self.projects.items()},
+            "removed_projects": sorted(self.removed_projects, key=str.encode),
+            "messaging": [
+                {"hosts": [a, b], "projects": self.messaging_projects(a, b)}
+                for i, a in enumerate(current)
+                for b in current[i + 1 :]
+                if self.messaging_projects(a, b)
+            ],
+            "host_enc_keys": copy.deepcopy(self.enc_keys),
+        }
+        machines = {host_id: self.hosts[host_id]["machine"] for host_id in current if self.hosts[host_id]["machine"]}
+        if machines:
+            state["machines"] = machines
+        return state
+
+
+def entry_verdict(devices, wire):
+    """What a verifier whose list is `devices` (None: it has none, and takes
+    a genesis) makes of a wire entry: ("valid",), ("deferred", record),
+    ("invalid", code), or ("hold", {seq, action}) for an entry it can't read
+    that holds its list. With the entry as read (None when it doesn't read)
+    and, for an entry of an unknown action that doesn't hold, why not."""
+    try:
+        entry = read_entry(wire)
+    except Refused as refusal:
+        unknown = read_unknown_entry(wire) if devices is not None else None
+        failures = devices.hold_failures(unknown) if unknown is not None else None
+        if failures == []:
+            return ("hold", {"seq": unknown["seq"], "action": unknown["action"]}), None, None
+        return ("invalid", refusal.code), None, failures
+    if devices is not None:
+        return devices.check(entry), entry, None
+    if entry["action"] != "genesis":
+        return ("invalid", "bad_genesis"), entry, None
+    key = entry["member"]["key"]
+    self_signed = verify(key["alg"], b64u_decode(key["pub"]), entry["sig"], enc(["atem-membership-entry-v1", entry["jcs"]]))
+    return (("valid",) if self_signed else ("invalid", "bad_signature")), entry, None
+
+
+def device_list(wires):
+    """The verifier's list after a chain from its genesis, each entry valid
+    on those before it."""
+    devices = None
+    for index, wire in enumerate(wires):
+        verdict, entry, _ = entry_verdict(devices, wire)
+        if verdict != ("valid",):
+            raise ValueError(f"entry {index + 1} of the chain isn't valid on those before it: {verdict}")
+        if devices is None:
+            devices = DeviceList(entry)
+        else:
+            devices.apply(entry)
+    return devices
 
 
 def host_key_name(host_id, host_trust_gen):
@@ -562,31 +1468,26 @@ def host_key_name(host_id, host_trust_gen):
 
 
 class Replay:
-    """The keys a chain names, replayed from its genesis: members' keys, the
-    current recovery key (a `kit: "current"` replacement takes effect at
-    once, a `kit: "lost"` one is still pending), and hosts' keys by
-    generation. Authority (roles, removals, waits) is the verifier's."""
+    """The hosts' keys a chain names, by host id and generation. Authority
+    (removals, waits) is the verifier's."""
 
     def __init__(self, bodies):
-        self.members, self.hosts, self.recovery = {}, {}, None
+        self.hosts = {}
         for body in bodies:
-            action = body["action"]
-            if action in ("genesis", "add", "recovery_add"):
-                member = body["member"]
-                self.members[member["device_id"]] = member["auth_key"]
-            if action == "genesis":
-                self.recovery = body["recovery_key"]
-            if action == "set_recovery_key" and body["kit"] == "current":
-                self.recovery = body["recovery_key"]
-            if action == "add_host":
+            if body["action"] == "add_host":
                 host = body["host"]
                 self.hosts[(host["host_id"], host["host_trust_gen"])] = host["host_key"]
 
-    def signer_key(self, signer):
-        return self.recovery if signer == "recovery" else self.members.get(signer)
-
 
 def check_membership_log(file, data, report, context):
+    """The device list's vectors: every entry's jcs, signing input and
+    entry_hash, and its verdict derived with the verifier written above. A
+    chained vector is judged on log L and its `chain`: held with its
+    unknown_action, refused with its reason, or valid with the state the
+    list derives after it (`expect`). Any other is judged on its own
+    ancestry (through prev_hash), as it stands and with every wait before it
+    over: accepted (valid, or deferred on a pending record), or refused.
+    And `addresses`: the address an app gives each named project."""
     keys = context["keys"]
     context["membership_log"] = data
     vectors = data["log"] + data["others"]
@@ -601,67 +1502,94 @@ def check_membership_log(file, data, report, context):
         by_hash.setdefault(vector["entry_hash"], vector)
     genesis_hash = data["genesis_hash"]
     context["genesis_hash"] = unhex(genesis_hash)
-    geneses = {v["entry_hash"] for v in vectors if v["entry"]["body"]["action"] == "genesis"}
     log_labels = [v["label"] for v in data["log"]]
 
     def ancestry(body):
-        """The bodies before `body`, genesis first (through prev_hash)."""
-        chain = []
+        """The labels of the entries before `body`, genesis first (through
+        prev_hash)."""
+        labels = []
         while body["seq"] > 1:
             prev = by_hash.get(body["prev_hash"])
             if prev is None or prev["entry"]["body"]["seq"] != body["seq"] - 1:
                 raise ValueError(f"prev_hash {body['prev_hash'][:12]}… names no entry at seq {body['seq'] - 1}")
             body = prev["entry"]["body"]
-            chain.append(body)
-        return list(reversed(chain))
+            labels.append(prev["label"])
+        return labels[::-1]
 
+    lists = {}
+
+    def devices_after(labels):
+        """The verifier's list after the entries `labels`, each valid on
+        those before it."""
+        labels = tuple(labels)
+        if labels not in lists:
+            before = devices_after(labels[:-1]) if len(labels) > 1 else None
+            verdict, entry, _ = entry_verdict(before, by_label[labels[-1]]["entry"])
+            if verdict != ("valid",):
+                raise ValueError(f"{labels[-1]} isn't valid after {', '.join(labels[:-1]) or 'nothing'}: {verdict}")
+            lists[labels] = DeviceList(entry) if before is None else before.copy()
+            if before is not None:
+                lists[labels].apply(entry)
+        return lists[labels]
+
+    derived = context["membership_verdicts"] = {}
     for vector in vectors:
         label = vector["label"]
         with report.case(file, label) as case:
             wire = vector["entry"]
-            case.check(set(wire) <= {"body", "sig", "kit_sig"} and {"body", "sig"} <= set(wire), "wire {body, sig[, kit_sig]}")
             body = wire["body"]
-            case.equal((body.get("type"), body.get("v")), ("atem-membership-entry", 1), "type and v")
-            case.equal(body["account_id"], data["account_id"], "account_id")
             text = jcs(body)
             if "jcs" in vector:
                 case.equal(text, vector["jcs"], "jcs")
             else:
                 case.check(True, "jcs computed")
-            case.check(len(text.encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
-            if vector.get("reason") == "array_not_canonical":
-                out_of_order = []
-                check_arrays(case, body, out_of_order=out_of_order)
-                case.check(bool(out_of_order), f"{', '.join(out_of_order) or 'no set'} out of order (array_not_canonical)")
-            else:
-                check_arrays(case, body)
             signing_input = enc(["atem-membership-entry-v1", text])
             if "signing_input_hex" in vector:
                 case.equal(signing_input.hex(), vector["signing_input_hex"], "signing input")
             case.equal(sha256(enc(["atem-membership-hash-v1", text])).hex(), vector["entry_hash"], "entry_hash")
 
-            # Where it sits: genesis, or after an entry of the file.
-            if body["action"] == "genesis":
-                case.check("genesis_hash" not in body and body["seq"] == 1 and body["prev_hash"] == "0" * 64, "genesis position")
+            # Where it is judged, and the verdict derived there.
+            chained = "chain" in vector
+            before = log_labels + vector["chain"] if chained else ancestry(body)
+            where = f"L + [{', '.join(vector['chain'])}]" if chained else "its ancestry"
+            devices = devices_after(before) if before else None
+            verdict, entry, unheld = entry_verdict(devices, wire)
+            derived[label] = verdict
+            refused = verdict[1] if verdict[0] == "invalid" else None
+            if chained and "hold" in vector:
+                case.equal(verdict, ("hold", vector["hold"]), f"held on {where}: unknown_action")
+                case.check("valid" not in vector and "expect" not in vector, "neither valid nor expect")
+            elif chained and vector.get("valid") is False:
+                case.equal(verdict, ("invalid", vector["reason"]), f"refused on {where}")
+                case.check(vector["note"].endswith(vector["reason"]), "its note names the reason")
+                case.check("expect" not in vector, "no expect")
+                if unheld:
+                    case.check(True, f"no hold ({', '.join(unheld)})")
+            elif chained:
+                case.equal(verdict, ("valid",), f"valid on {where}")
+                if verdict == ("valid",) and "expect" in vector:
+                    after = devices.copy()
+                    after.apply(entry)
+                    case.equal(after.state(), vector["expect"], "the state the list derives after it")
+                    case.check("valid" not in vector, "expect in place of valid")
+                else:
+                    case.equal(vector.get("valid"), True, "valid: true")
             else:
-                case.check(body.get("genesis_hash") in geneses, "genesis_hash names a genesis of the file")
-            before = ancestry(body)
-            if before:
-                case.equal(before[0].get("genesis_hash"), None, "chains back to a genesis")
-                genesis_body = before[0]
-                case.equal(
-                    sha256(enc(["atem-membership-hash-v1", jcs(genesis_body)])).hex(),
-                    body.get("genesis_hash"),
-                    "chains back to its genesis_hash",
-                )
-            if "chain" in vector:
-                labels = log_labels + vector["chain"]
-                for index, (a, b) in enumerate(zip(labels, labels[1:])):
-                    if by_label[b]["entry"]["body"]["prev_hash"] != by_label[a]["entry_hash"]:
-                        case.fail(f"chain: {b} doesn't follow {a}")
-                case.equal(body["prev_hash"], by_label[labels[-1]]["entry_hash"], "follows L + chain")
-                case.equal(body["seq"], len(labels) + 1, "seq after L + chain")
-            replay = Replay(before)
+                later = verdict
+                if devices is not None and any(record["state"] == "pending" for record in devices.records.values()):
+                    waited = devices.copy()
+                    waited.wait_ended()
+                    later = entry_verdict(waited, wire)[0]
+                if vector.get("valid") is False:
+                    while_waiting = f"; {verdict[0]} while its waits run" if later != verdict else ""
+                    case.check(later[0] == "invalid", f"refused on {where} ({later[-1]}{while_waiting})", f"got {later}")
+                    if "reason" in vector:
+                        case.equal(later[-1], vector["reason"], "its reason")
+                else:
+                    case.check("reason" not in vector, "no reason")
+                    case.check(verdict[0] in ("valid", "deferred"), f"{verdict[0]} on {where}", f"got {verdict}")
+                    if later != verdict:
+                        case.check(later[0] in ("valid", "deferred"), f"{later[0]} with its waits over", f"got {later}")
 
             # The keys it carries are test keys.
             carried = []
@@ -687,40 +1615,32 @@ def check_membership_log(file, data, report, context):
                 if own and body.get("genesis_hash", vector["entry_hash"]) == genesis_hash:
                     case.equal(name, expected, "the key of its device or host")
 
-            # The signature, with the key the chain names for the signer.
-            signer_key = replay.signer_key(body["signer"]) if body["action"] != "genesis" else body["member"]["auth_key"]
-            if signer_key is None:
-                case.fail(f"no key for signer {body['signer']}")
-            else:
-                ok = verify(signer_key["alg"], b64u_decode(signer_key["pub"]), b64u_decode(wire["sig"]), signing_input)
-                if label in BAD_SIGNATURES:
-                    case.check(not ok, f"{signer_key['alg']} signature refused ({BAD_SIGNATURES[label]})")
-                    case.equal(vector.get("valid"), False, "valid: false")
-                else:
-                    case.check(ok, f"{signer_key['alg']} signature by {body['signer']}")
-            if label == "R8_oldkit":
-                case.check(
-                    verify("ed25519", keys.public("recovery", "sign"), b64u_decode(wire["sig"]), signing_input),
-                    "it verifies with kit 1's key",
-                )
+            # A refused entry is refused for its reason alone: its signature
+            # still verifies with the key its list holds for its signer,
+            # unless the signature is what the verdict refuses.
+            signer = body.get("signer")
+            if refused is not None and devices is not None:
+                key = devices.recovery_key if signer == "recovery" else (devices.members.get(signer) or {}).get("key")
+                if key is not None:
+                    ok = verify(key["alg"], b64u_decode(key["pub"]), b64u_decode(wire["sig"]), signing_input)
+                    for_its_signature = refused in ("bad_signature", "recovery_key_retired") or unheld == ["signature"]
+                    case.check(
+                        ok != for_its_signature,
+                        f"{key['alg']} signature by {signer}" if ok else f"the signature isn't {signer}'s",
+                        "it verifies" if ok else "it doesn't verify",
+                    )
             if label == "E7_retry":
                 case.check(wire["sig"] != by_label["E7"]["entry"]["sig"], "another signature than E7's")
                 case.equal(vector["entry_hash"], by_label["E7"]["entry_hash"], "the same entry as E7")
 
-            # The recovery key's co-signature (R9.5).
+            # The recovery key's co-signature (R9.5): its input.
             if "kit_sig" in wire:
                 cosign_input = enc(["atem-recovery-cosign-v1", text])
                 case.equal(cosign_input.hex(), vector.get("kit_signing_input_hex"), "kit signing input")
-                case.check(
-                    body["action"] == "set_recovery_key" and body["kit"] == "current", "kit_sig only on kit current"
-                )
-                case.check(
-                    verify("ed25519", b64u_decode(replay.recovery["pub"]), b64u_decode(wire["kit_sig"]), cosign_input),
-                    "kit_sig by the current recovery key",
-                )
 
-            # The host's enc_sig over its encryption key (II.4.1), wherever
-            # the binding's own fields parse (`enc_sig_input_hex` given).
+            # The input of a host's enc_sig over its encryption key (II.4.1),
+            # wherever the binding's own fields parse (`enc_sig_input_hex`
+            # given).
             if body["action"] == "host_enc_key" and "enc_sig_input_hex" not in vector:
                 gen = body["host_trust_gen"]
                 broken = (
@@ -731,9 +1651,8 @@ def check_membership_log(file, data, report, context):
                     or len(b64u_decode(body["enc_sig"])) != 64
                 )
                 case.check(broken, "no enc_sig input: its binding's fields don't parse")
-                case.check(vector.get("reason") in ("malformed", "wrong_alg"), "refused for the binding's shape")
+                case.check(refused in ("malformed", "wrong_alg"), "refused for the binding's shape")
             elif body["action"] == "host_enc_key":
-                enc_pub = b64u_decode(body["enc_key"]["pub"])
                 enc_input = enc(
                     [
                         "atem-host-enc-key-v1",
@@ -741,61 +1660,113 @@ def check_membership_log(file, data, report, context):
                         unhex(body["genesis_hash"]),
                         body["host_id"],
                         u64(body["host_trust_gen"]),
-                        enc_pub,
+                        b64u_decode(body["enc_key"]["pub"]),
                     ]
                 )
                 case.equal(enc_input.hex(), vector.get("enc_sig_input_hex"), "enc_sig input")
-                host_key = replay.hosts.get((body["host_id"], body["host_trust_gen"]))
-                if host_key is not None:
-                    host_pub = b64u_decode(host_key["pub"])
-                else:  # the host isn't in the chain: its test key
-                    host_pub = keys.public(host_key_name(body["host_id"], body["host_trust_gen"]), "host_key")
-                ok = verify("ed25519", host_pub, b64u_decode(body["enc_sig"]), enc_input)
-                if vector.get("reason") == "bad_enc_sig":
-                    case.check(not ok, "enc_sig refused (bad_enc_sig)")
-                else:
-                    case.check(ok, "enc_sig by the host_key of its generation")
-                # A reused key replays the very binding an earlier entry of
-                # its chain carried (bodies are public).
-                if vector.get("reason") == "enc_key_reused":
-                    earlier = [
-                        b["seq"]
-                        for b in before
-                        if b["action"] == "host_enc_key"
-                        and b["host_id"] == body["host_id"]
-                        and b["host_trust_gen"] == body["host_trust_gen"]
-                        and b["enc_key"] == body["enc_key"]
-                        and b["enc_sig"] == body["enc_sig"]
-                    ]
-                    case.check(bool(earlier), f"replays the enc_sig of seq {earlier[0] if earlier else '?'}")
-
-            # What a verifier derives: key ids, and keys as their entries set them.
-            for host_id, state in vector.get("expect", {}).get("host_enc_keys", {}).items():
-                after = before + [body]
-                for which in ("current", "previous"):
-                    if which not in state:
-                        continue
-                    info = state[which]
-                    public = b64u_decode(info["pub"])
-                    case.equal(enc_kid(public), info["enc_kid"], f"{host_id} {which} enc_kid")
-                    setter = after[info["seq"] - 1]
-                    case.check(
-                        setter["action"] == "host_enc_key"
-                        and setter["host_id"] == host_id
-                        and setter["enc_key"]["pub"] == info["pub"]
-                        and setter["host_trust_gen"] == info["host_trust_gen"],
-                        f"{host_id} {which} key set at seq {info['seq']}",
-                    )
-
-            if vector.get("valid") is False:
-                # Not derived here: the verdict and its reason are checked
-                # by the Rust runner and the binding suites (R9.12).
-                case.check(True, f"refused ({vector.get('reason', 'see note')}; verdict not derived here)")
 
     with report.case(file, "log L") as case:
         case.equal(by_label["E1"]["entry_hash"], genesis_hash, "genesis_hash = E1's entry_hash")
         case.equal(data["head"], {"seq": 6, "hash": by_label["E6"]["entry_hash"]}, "head = (6, E6)")
         case.equal(log_labels, ["E1", "E2", "E3", "E4", "E5", "E6"], "E1..E6 in order")
+
+    with report.case(file, "coverage") as case:
+        codes = {verdict[1] for verdict in derived.values() if verdict[0] == "invalid"}
+        for code in ("bad_project", "project_removed", "not_a_host", "address_taken", "too_many_projects", "not_a_project"):
+            case.check(code in codes, f"{code} derived")
+        held = [label for label, verdict in derived.items() if verdict[0] == "hold"]
+        case.check(bool(held), f"an unknown action holds the list ({', '.join(held)})")
+        unread = [v["label"] for v in vectors if v["entry"]["body"]["action"] not in ACTION_FIELDS]
+        case.check(any(derived.get(label) == ("invalid", "malformed") for label in unread), "one that doesn't hold is malformed")
+        accepted = [v["entry"]["body"] for v in vectors if derived.get(v["label"]) == ("valid",)]
+        machines = {body["host"]["machine"]["kind"] for body in accepted if "machine" in body.get("host", {})}
+        case.equal(sorted(machines), ["fingerprint", "secure_enclave", "tpm2"], "each kind of machine proof accepted")
+        case.check(any("projects" in body.get("scope", {}) for body in accepted), "a service scope with project ids accepted")
+
+    for index, c in enumerate(data["addresses"]):
+        with report.case(file, f"address {index}") as case:
+            address = project_address(c["name"], c["taken"])
+            case.equal(address, c["address"], f"{c['name'][:40]!r} beside {len(c['taken'])} taken: {address}")
+            case.check(project_address_ok(address), "an address by the rule")
+            case.check(ascii_lower(address) not in {ascii_lower(t) for t in c["taken"]}, "not a taken one")
+
+
+# ------------------------------------------ r9-vectors-required-verifier
+
+# The scope ops a service's entry waits for the device check with, and the
+# first verifier version that accepts an entry the check covers
+# (designs/projects.md §9).
+CHECKED_OPS = {"launch", "message", "notify"}
+CHECKED_SINCE = 3
+
+
+def required_version(body_json):
+    """The device check's requirement for one unsigned entry body
+    (designs/projects.md §9), or Refused with the code a verifier gives a
+    body of that shape: the text strict I-JSON within 16 KiB (malformed),
+    then the body read as a received entry's (read_entry) beside a
+    placeholder signature, and a placeholder kit_sig on a set_recovery_key
+    with kit current. {action, minimum_version} for a project_set, a
+    project_remove, and a service's add or set_roles whose scope holds
+    launch, message or notify; None for every other entry."""
+    body = vr_strict(body_json, VR_MAX_OBJECT_BYTES)
+    wire = {"body": body, "sig": b64u_encode(bytes(64))}
+    if isinstance(body, dict) and body.get("action") == "set_recovery_key" and body.get("kit") == "current":
+        wire["kit_sig"] = wire["sig"]
+    entry = read_entry(wire)
+    action = entry["action"]
+    if action == "add":
+        scope = None if entry["member"]["native"] else entry["member"]["scope"]
+    elif action == "set_roles":
+        scope = None if entry["change"]["native"] else entry["change"]["scope"]
+    else:
+        scope = None
+    checked = action in ("project_set", "project_remove") or (scope is not None and bool(CHECKED_OPS & set(scope["ops"])))
+    return {"action": action, "minimum_version": CHECKED_SINCE} if checked else None
+
+
+def check_required_verifier(file, data, report, context):
+    """Every case's answer derived here from designs/projects.md §9 and the
+    entry reader (required_version): the requirement, null for an entry that
+    doesn't wait for the device check, or the refusal's code. A label
+    starting with a capital letter is that entry of
+    r9-vectors-membership-log: its body's jcs, and a refusal there is the
+    verdict that file's checker derived for the signed entry."""
+    mlog = context["membership_log"]
+    entries = {v["label"]: v["entry"] for v in mlog["log"] + mlog["others"]}
+    verdicts = context["membership_verdicts"]
+    seen, required, refused, ops = set(), set(), set(), set()
+    for c in data["cases"]:
+        label = c["label"]
+        with report.case(file, f"case {label}") as case:
+            case.check(label not in seen, "a label of its own")
+            seen.add(label)
+            try:
+                got = {"requirement": required_version(c["body_json"])}
+            except Refused as e:
+                got = {"reject": True, "reason": e.code}
+                refused.add(e.code)
+            case.equal(got, {k: v for k, v in c.items() if k not in ("label", "body_json", "note")}, f"derived: {got}")
+            if got.get("requirement") is not None:
+                required.add(got["requirement"]["action"])
+                body = json.loads(c["body_json"])
+                if body["action"] in ("add", "set_roles"):
+                    scope = body["member"]["scope"] if body["action"] == "add" else body["scope"]
+                    ops |= CHECKED_OPS & set(scope["ops"])
+            if label[0].isupper():
+                case.check(label in entries, "an entry of r9-vectors-membership-log")
+                if label in entries:
+                    case.equal(c["body_json"], jcs(entries[label]["body"]), "its body's jcs")
+                    if "reason" in got:
+                        case.equal(verdicts.get(label), ("invalid", got["reason"]), "the signed entry's verdict there")
+    with report.case(file, "coverage") as case:
+        case.equal(sorted(required), ["add", "project_remove", "project_set", "set_roles"], "each action the check covers required")
+        case.check(
+            {"malformed", "too_large", "unknown_field", "array_not_canonical", "wrong_alg", "bad_scope", "bad_project"} <= refused,
+            "the shapes a verifier refuses",
+            f"got {sorted(refused)}",
+        )
+        case.equal(ops, CHECKED_OPS, "each op that waits for the check in a required scope")
 
 
 # ------------------------------------------- r9-vectors-host-work-control
@@ -805,23 +1776,217 @@ LOG_L = ["E1", "E2", "E3", "E4", "E5", "E6"]
 MAX_RECORD_IDS = 256
 # The control vectors' records by label, for the sequence checks.
 CONTROL_BY_LABEL = {}
+CONTROL_TYPE = "atem-host-work-control"
+CONTROL_LABEL = "atem-host-work-control-v1"
+# A control record's body fields (delegated host-work I.5.3).
+CONTROL_FIELDS = {
+    "type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key", "signer",
+    "action", "interrupt_running", "record_id", "issued_at", "about",
+}
+CONTROL_ACTIONS = ("cover", "revoke", "hold", "release", "interrupt_running")
+# The body types R9.1's signed objects have.
+SIGNED_TYPES = {
+    "atem-membership-entry", "atem-browser-grant", "atem-push-hint", "atem-seen", "atem-host-route",
+    "atem-host-work-control", "atem-envelope", "atem-result", "atem-native-envelope", "atem-verifier-report",
+    "atem-signer-report", "atem-station-binding", "atem-custody",
+}
 
 
 def by_label_of(label):
     return CONTROL_BY_LABEL[label]
 
 
-def signer_key_in(replay, signer):
-    """The key a chain names for a record's `signer` (`member:<id>`,
-    `service:<id>`, `host:<id>`: the newest generation's host key), or None
-    when the chain doesn't hold it."""
-    kind, _, name = signer.partition(":")
-    if kind in ("member", "service"):
-        return replay.members.get(name)
-    if kind == "host":
-        gens = [gen for (host_id, gen) in replay.hosts if host_id == name]
-        return replay.hosts[(name, max(gens))] if gens else None
-    return None
+def control_no_null_or_array(value):
+    """R9.1 over a control record's body, which has no array: null_value or
+    array_not_canonical for the first one met, keys in byte order."""
+    if value is None:
+        raise Refused("null_value")
+    if isinstance(value, list):
+        raise Refused("array_not_canonical")
+    if isinstance(value, dict):
+        for key in sorted(value, key=str.encode):
+            control_no_null_or_array(value[key])
+
+
+def control_object(body):
+    """R9.1's object rules over a control record's body, or Refused with
+    the reader's code: an object whose `type` is a string (malformed), one
+    R9.1 knows (unknown_type) and this one (wrong_type: another type's own
+    rules aren't read here), `v` 1 (malformed), no null (null_value) and no
+    array (array_not_canonical), its jcs canonical (not_canonical) and at
+    most 4096 bytes (too_large)."""
+    if not isinstance(body, dict) or not isinstance(body.get("type"), str):
+        raise Refused("malformed")
+    if body["type"] != CONTROL_TYPE:
+        raise Refused("wrong_type" if body["type"] in SIGNED_TYPES else "unknown_type")
+    if type(body.get("v")) is not int or body["v"] != 1:
+        raise Refused("malformed")
+    control_no_null_or_array(body)
+    try:
+        text = jcs(body)
+    except NotStrict:
+        raise Refused("not_canonical")
+    if len(text.encode()) > MAX_BODY_BYTES:
+        raise Refused("too_large")
+
+
+def control_fields(body):
+    """A control record's fields (delegated host-work I.5.3) over a body
+    that passed control_object, or Refused with the first failure in the
+    reader's order: a field outside the fourteen (unknown_field); `about`
+    an object (malformed) of `integration_id` and `by` only (unknown_field);
+    then, each `malformed`: `account_id` 1 to 128 bytes, `genesis_hash` 64
+    lowercase hex, `principal` `service:<device id>`, `signer` the
+    principal or `member:<device id>`, `action` one of the five, `origin`
+    in its exact form, `feed_id` a UUID v4, `principal_key` 64 lowercase
+    hex, `interrupt_running` a boolean on a revoke (on any other action it
+    is field_not_allowed), `record_id` a UUID v4, `issued_at` an integer
+    within 2^53 - 1, `about.by` 1 to 32 of [a-z_], `about.integration_id`
+    an id. Returns the body."""
+    if not set(body) <= CONTROL_FIELDS:
+        raise Refused("unknown_field")
+    about = body.get("about")
+    if not isinstance(about, dict):
+        raise Refused("malformed")
+    if not set(about) <= {"integration_id", "by"}:
+        raise Refused("unknown_field")
+
+    def text_of(value, pattern):
+        return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+    def need(ok):
+        if not ok:
+            raise Refused("malformed")
+
+    account = body.get("account_id")
+    need(isinstance(account, str) and 1 <= len(account.encode()) <= 128)
+    need(text_of(body.get("genesis_hash"), HEX64))
+    need(sr_device_id(body.get("principal"), "service:"))
+    need(body.get("signer") == body["principal"] or sr_device_id(body.get("signer"), "member:"))
+    need(body.get("action") in CONTROL_ACTIONS)
+    need(relay_origin_ok(body.get("origin")))
+    need(text_of(body.get("feed_id"), UUID_V4))
+    need(text_of(body.get("principal_key"), HEX64))
+    if body["action"] == "revoke":
+        need(isinstance(body.get("interrupt_running"), bool))
+    elif "interrupt_running" in body:
+        raise Refused("field_not_allowed")
+    need(text_of(body.get("record_id"), UUID_V4))
+    need(vr_int(body.get("issued_at")))
+    need(text_of(about.get("by"), r"[a-z_]{1,32}"))
+    need(text_of(about.get("integration_id"), OPAQUE_ID))
+    return body
+
+
+def read_control_body(body):
+    """A control record's body as its reader takes it: R9.1's object rules
+    (control_object), then its fields (control_fields)."""
+    control_object(body)
+    return control_fields(body)
+
+
+def read_control_record(wire):
+    """A wire control record as its reader takes it, or Refused with the
+    reader's code: {body, sig} with the sig base64url (malformed), the
+    body's object rules, nothing beside the two (kit_sig_unexpected for a
+    kit_sig, malformed for anything else), then the body's fields. Returns
+    (body, sig)."""
+    if not isinstance(wire, dict) or "body" not in wire or not isinstance(wire.get("sig"), str):
+        raise Refused("malformed")
+    try:
+        sig = b64u_decode(wire["sig"])
+    except ValueError:
+        raise Refused("malformed")
+    control_object(wire["body"])
+    if "kit_sig" in wire:
+        try:
+            b64u_decode(wire["kit_sig"])
+        except ValueError:
+            raise Refused("malformed")
+        raise Refused("kit_sig_unexpected")
+    if set(wire) != {"body", "sig"}:
+        raise Refused("malformed")
+    return control_fields(wire["body"]), sig
+
+
+def control_verdict(body, sig, devices):
+    """verify_control (delegated host-work I.5.4) of a record as read, on
+    the list `devices`: {verdict: valid, signer} (with key_seq, the seq of
+    the entry that enrolled the key, for the principal's own key), or
+    {verdict: pending | refused, reason}. In its order: the account
+    (wrong_account). The principal's own key signs every action: the
+    principal a member (principal_unknown, pending) that is a service
+    (not_a_service), the key it ever had whose SHA-256 is `principal_key`
+    (key_mismatch), the signature (bad_signature). A `member:` signer signs
+    only a revoke or an interrupt_running (signer_not_allowed) and must be
+    a native manager in effect at the head; one that no later entry can
+    make one (removed, cancelled, or a service) is refused before the
+    principal is looked at, one the list doesn't hold yet (none, or a
+    recovery_add still waiting: signer_unknown, pending) and an active
+    native without manage after it; then the signature. A signer that
+    isn't a manager is removed_manager when it held manage at some point
+    and a key it ever had verifies the record, bad_signature when none
+    does, signer_not_allowed when it never held manage."""
+    message = enc([CONTROL_LABEL, jcs(body)])
+
+    def refused(reason):
+        return {"verdict": "refused", "reason": reason}
+
+    def pending(reason):
+        return {"verdict": "pending", "reason": reason}
+
+    def signed_by(key):
+        return verify(key["alg"], b64u_decode(key["pub"]), sig, message)
+
+    def service_key():
+        """(seq, key) of the principal's key the body names, or a verdict."""
+        name = body["principal"][len("service:"):]
+        member = devices.members.get(name)
+        if member is None:
+            return pending("principal_unknown")
+        if member["native"]:
+            return refused("not_a_service")
+        named = [(seq, key) for seq, key in devices.keys_ever(name) if sha256(b64u_decode(key["pub"])).hex() == body["principal_key"]]
+        return named[0] if named else refused("key_mismatch")
+
+    if (body["account_id"], body["genesis_hash"]) != (devices.account_id, devices.genesis_hash):
+        return refused("wrong_account")
+    if body["signer"] == body["principal"]:
+        found = service_key()
+        if isinstance(found, dict):
+            return found
+        if not signed_by(found[1]):
+            return refused("bad_signature")
+        return {"verdict": "valid", "signer": body["signer"], "key_seq": found[0]}
+
+    if body["action"] not in ("revoke", "interrupt_running"):
+        return refused("signer_not_allowed")
+    name = body["signer"][len("member:"):]
+    member = devices.members.get(name)
+
+    def not_a_manager():
+        if not devices.was_manager(name):
+            return refused("signer_not_allowed")
+        return refused("removed_manager" if any(signed_by(key) for _, key in devices.keys_ever(name)) else "bad_signature")
+
+    if devices.manager(name):
+        standing = "manager"
+    elif member is None or member["status"] == "pending":
+        standing = "unknown"
+    elif member["native"] and member["status"] == "active":
+        standing = "not a manager"
+    else:
+        return not_a_manager()
+    found = service_key()
+    if isinstance(found, dict):
+        return found
+    if standing == "unknown":
+        return pending("signer_unknown")
+    if standing == "not a manager":
+        return not_a_manager()
+    if not signed_by(member["key"]):
+        return refused("bad_signature")
+    return {"verdict": "valid", "signer": body["signer"]}
 
 
 def test_key_of(keys, name):
@@ -832,24 +1997,34 @@ def test_key_of(keys, name):
 
 
 def check_host_work_control(file, data, report, context):
-    """Control records (delegated host-work I.5.3): every body's jcs, its
-    signing input and signature (by the test key named, and that key is the
-    one the chain names for the body's signer wherever the chain holds
-    it), each service record's principal_key against the r9_svc of the
-    principal's auth_key on the record's own chains, each step's position against the stations, and
-    the record digests a sequence's state keeps (by principal, then
-    record_id: the SHA-256 of a body of that principal with that id), each
-    `why` (of its kind, and on each effect exactly when it isn't in force),
-    and, from the steps alone, the bound (derive_bound) and O1's signed-time
-    rule (derive_hold_time). Verdicts and other per-effect results are the
-    Rust runner's and the binding suites' (R9.12)."""
+    """Control records (delegated host-work I.5.3 to I.5.5): every body's
+    jcs, its signing input and signature (by the test key named, the key
+    each chain names for the body's signer wherever the chain holds it),
+    each record's parse (read_control_record: read, or refused with its
+    code) and its verdict on each of its chains (control_verdict: valid
+    with its signer, pending or refused with its reason), each service
+    record's principal_key against the r9_svc of the principal's auth_key
+    on the record's own chains; then the sequences: each step's position
+    against the stations, its record's verification on the step's list
+    (derive_verification), the record digests a sequence's state keeps (by
+    principal, then record_id: the SHA-256 of a body of that principal with
+    that id), each `why` (of its kind, and on each effect exactly when it
+    isn't in force), and, from the steps alone, the bound (derive_bound)
+    and O1's signed-time rule (derive_hold_time); and the snapshot cases
+    (derive_snapshot). The other per-effect results of a sequence's steps
+    are the Rust runner's and the binding suites' (R9.12)."""
     keys = context["keys"]
     mlog = context["membership_log"]
     # The chains name membership-log labels, or this file's own entries.
-    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"] + data.get("entries", [])}
+    wires = {v["label"]: v["entry"] for v in mlog["log"] + mlog["others"] + data["entries"]}
+    lists = {}
 
-    def replay(chain):
-        return Replay([entries[label] for label in LOG_L + list(chain)])
+    def devices(chain):
+        """The verifier's list after log L and a chain."""
+        chain = tuple(chain)
+        if chain not in lists:
+            lists[chain] = device_list([wires[label] for label in LOG_L + list(chain)])
+        return lists[chain]
 
     with report.case(file, "entries") as case:
         check_report_entries(case, data, mlog)
@@ -858,17 +2033,27 @@ def check_host_work_control(file, data, report, context):
         case.equal(data["account_id"], mlog["account_id"], "log L's account_id")
         case.equal(data["genesis_hash"], mlog["genesis_hash"], "log L's genesis_hash")
     with report.case(file, "services") as case:
-        replay_l = replay([])
         for name, service in data["services"].items():
             public = b64u_decode(service["auth_key"]["pub"])
             case.equal(sha256(public).hex(), service["r9_svc"], f"{name} r9_svc = SHA-256 of its auth_key")
-            case.equal(service["auth_key"], replay_l.members.get(name), f"{name}'s auth_key in log L")
-            case.equal(entries[LOG_L[service["seq"] - 1]]["member"]["device_id"], name, f"enrolled at seq {service['seq']}")
+            case.equal(devices([]).keys_ever(name), [(service["seq"], service["auth_key"])], f"{name}'s auth_key in log L, enrolled at seq {service['seq']}")
 
     context["host_work_control"] = data
     by_label = {}
     jcs_by_record_id = {}
+    verdicts = {}  # (label, chain) -> the verdict derived
+    parse_codes, verdict_kinds = set(), set()
     stations = {(station["origin"], station["feed_id"]) for station in data["stations"].values()}
+
+    def verdict_on(label, chain):
+        """A record's verdict on L + chain, derived (control_verdict); a
+        record its parse refuses has none."""
+        key = (label, tuple(chain))
+        if key not in verdicts:
+            body, sig = read_control_record(by_label[label]["record"])
+            verdicts[key] = control_verdict(body, sig, devices(chain))
+        return verdicts[key]
+
     for vector in data["records"]:
         label = vector["label"]
         by_label[label] = vector
@@ -876,17 +2061,34 @@ def check_host_work_control(file, data, report, context):
             wire = vector["record"]
             case.equal(sorted(wire), ["body", "sig"], "wire {body, sig}")
             body = wire["body"]
-            case.equal((body.get("type"), body.get("v")), ("atem-host-work-control", 1), "type and v")
+            case.equal((body.get("type"), body.get("v")), (CONTROL_TYPE, 1), "type and v")
             text = jcs(body)
             case.equal(text, vector["jcs"], "jcs")
             case.check(len(text.encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
             jcs_by_record_id.setdefault((body["principal"], body["record_id"]), set()).add(text)
-            signing_input = enc(["atem-host-work-control-v1", text])
+            signing_input = enc([CONTROL_LABEL, text])
             case.equal(signing_input.hex(), vector["signing_input_hex"], "signing input")
 
-            # The signature, by the test key named.
+            # The parse: read, or refused with its code.
+            try:
+                read_control_record(wire)
+                parse_error = None
+            except Refused as refusal:
+                parse_error = refusal.code
+                parse_codes.add(parse_error)
+            case.equal(parse_error, vector.get("parse_error"), "the record's parse" + (f": refused {parse_error}" if parse_error else ": read"))
+            case.check((parse_error is None) == ("checks" in vector), "checks exactly for a record its parse reads")
+
+            # Its verdict on each of its chains.
             checks = vector.get("checks", [])
-            reasons = {c.get("reason") for c in checks}
+            derived = [dict(verdict_on(label, c["chain"]), chain=c["chain"]) for c in checks]
+            if checks:
+                case.equal(derived, checks, "verify_control on each chain: " + ", ".join(v.get("reason", v["verdict"]) for v in derived))
+            reasons = {v.get("reason") for v in derived}
+            verdict_kinds.update(v.get("reason") or ("valid by " + v["signer"].partition(":")[0]) for v in derived)
+            chains = [c["chain"] for c in checks] or [[]]
+
+            # The signature, by the test key named.
             alg, public = test_key_of(keys, vector["signed_with"])
             ok = verify(alg, public, b64u_decode(wire["sig"]), signing_input)
             if "bad_signature" in reasons:
@@ -894,13 +2096,13 @@ def check_host_work_control(file, data, report, context):
             else:
                 case.check(ok, f"{alg} signature by {vector['signed_with']}")
             # That key is the one each chain names for the signer, where it holds one.
-            for chain in [c["chain"] for c in checks] or [[]]:
-                named = signer_key_in(replay(chain), body["signer"])
+            for chain in chains:
+                named = devices(chain).members.get(body["signer"].partition(":")[2])
                 if named is None:
                     case.check(True, f"{body['signer']} not in L + {chain}")
                 else:
                     case.equal(
-                        (named["alg"], b64u_decode(named["pub"])),
+                        (named["key"]["alg"], b64u_decode(named["key"]["pub"])),
                         (alg, public),
                         f"{body['signer']}'s key in L + {chain}",
                     )
@@ -911,11 +2113,9 @@ def check_host_work_control(file, data, report, context):
             # record the parse refuses, which has none).
             if "r9_svc" in vector:
                 kind, _, name = body["principal"].partition(":")
-                chains = [c["chain"] for c in checks] or [[]]
-                held = [k for k in (replay(chain).members.get(name) for chain in chains) if k is not None]
+                held = [m["key"] for m in (devices(chain).members.get(name) for chain in chains) if m is not None and not m["native"]]
                 case.check(kind == "service" and bool(held), "a service one of its chains holds")
-                key = held[0]
-                r9_svc = sha256(b64u_decode(key["pub"])).hex()
+                r9_svc = sha256(b64u_decode(held[0]["pub"])).hex()
                 case.equal(r9_svc, vector["r9_svc"], "r9_svc = SHA-256 of the principal's auth_key")
                 if "key_mismatch" in reasons:
                     case.check(body["principal_key"] != r9_svc, "principal_key names another key (key_mismatch)")
@@ -926,8 +2126,13 @@ def check_host_work_control(file, data, report, context):
                     (body["account_id"], body["genesis_hash"]) != (data["account_id"], data["genesis_hash"]),
                     "another account or genesis (wrong_account)",
                 )
-            if "parse_error" in vector:
-                case.check(True, f"refused at parse ({vector['parse_error']}; not derived here)")
+    with report.case(file, "verdicts") as case:
+        case.equal(parse_codes, {"malformed", "unknown_field", "field_not_allowed"}, "the parse's refusals")
+        case.equal(
+            verdict_kinds,
+            {"valid by service", "valid by member", "principal_unknown", "signer_unknown"} | WHY_VERIFIER_REFUSED,
+            "every verdict of verify_control: valid by each kind of signer, each pending and each refusal reason",
+        )
 
     CONTROL_BY_LABEL.clear()
     CONTROL_BY_LABEL.update(by_label)
@@ -955,14 +2160,13 @@ def check_host_work_control(file, data, report, context):
                 case.check(pin is None or pin in ids, f"{what} {principal}: its revocation's and cover's records kept")
             if "evicted_floor" in part:
                 case.equal(len(records), MAX_RECORD_IDS, f"{what} {principal}: an evicted floor, its records full")
-            if principal.startswith("host:"):
-                case.check("hold_issued_at" not in part, f"{what} {principal}: a host principal's part keeps no hold's time")
-            else:
-                at = part.get("hold_issued_at")
-                case.check(
-                    (at is None or (isinstance(at, int) and 0 <= at <= SAFE_MAX)) and (at is not None or not part["held"]),
-                    f"{what} {principal}: hold_issued_at a safe integer, present whenever held",
-                )
+            case.check(sr_device_id(principal, "service:"), f"{what} {principal}: a service principal")
+            at = part.get("hold_issued_at")
+            case.check(
+                (at is None or (isinstance(at, int) and 0 <= at <= SAFE_MAX)) and (at is not None or not part["held"]),
+                f"{what} {principal}: hold_issued_at a safe integer, present whenever held",
+            )
+            case.check(part.get("interrupted", False) is False or "revoked_by" in part, f"{what} {principal}: interrupted only once revoked")
             case.check(all(len(feeds) == 1 for feeds in part.get("order", {}).values()), f"{what} {principal}: one feed per origin in order")
             copies, wrong = 0, []
             for record_id, digest, issued_at in records:
@@ -990,11 +2194,7 @@ def check_host_work_control(file, data, report, context):
         """What the state's part of `principal` has in force, as a step's
         `standing` writes it."""
         part = state["principals"].get(principal, {})
-        if principal.startswith("host:"):
-            interrupted = sorted(str(seq) for seq in part.get("interrupted", []))
-        else:
-            interrupted = [part["revoked_by"]] if part.get("interrupted") else []
-        out = {"held": part.get("held", False), "interrupted": interrupted}
+        out = {"held": part.get("held", False), "interrupted": part.get("interrupted", False)}
         if "revoked_by" in part:
             out["revoked"] = part["revoked_by"]
         if "coverage" in part:
@@ -1012,7 +2212,8 @@ def check_host_work_control(file, data, report, context):
                     case.check((pos["origin"], pos["feed_id"]) in stations, "a position in a station's feed")
                 standing = step["standing"]
                 case.check(
-                    {"held", "interrupted"} <= set(standing) <= {"held", "interrupted", "revoked", "coverage"},
+                    {"held", "interrupted"} <= set(standing) <= {"held", "interrupted", "revoked", "coverage"}
+                    and isinstance(standing["held"], bool) and isinstance(standing["interrupted"], bool),
                     "a standing {held, interrupted, revoked?, coverage?}",
                 )
             fill = sequence.get("fill")
@@ -1029,6 +2230,7 @@ def check_host_work_control(file, data, report, context):
             case.equal(last["standing"], standing_of(sequence["state"], principal), "the last step's standing is the state's")
             check_why(case, sequence)
             counted_before = derive_bound(case, sequence)
+            derive_verification(case, sequence, verdict_on, counted_before)
             o1_seen.update(derive_hold_time(case, sequence, counted_before))
     with report.case(file, "O1 coverage") as case:
         # The sequences must exercise the signed-time rule (O1), derived above.
@@ -1043,9 +2245,10 @@ def check_host_work_control(file, data, report, context):
             case.check(kind in o1_seen, what)
 
     answers = set()
-    for snap in data.get("snapshots", []):
+    for snap in data["snapshots"]:
         with report.case(file, snap["label"]) as case:
-            answers.add(derive_snapshot(case, snap, by_label, entries))
+            chain = snap["chain"]
+            answers.add(derive_snapshot(case, snap, by_label, lambda label: verdict_on(label, chain), devices(chain)))
     with report.case(file, "snapshot codes") as case:
         case.check(
             answers == set(SNAPSHOT_CODES) | {"consistent"},
@@ -1062,53 +2265,41 @@ SNAPSHOT_CODES = [
 ]
 
 
-def snapshot_stops(labels, verdict, by_label, entry_at):
+def snapshot_stops(labels, verdict, by_label):
     """The stops in force after the records `labels`, applied in order at
     the list's head with each record left pending applied again after the
     rest (no state machine): a service is revoked by its first valid
     `revoke`, and interrupted once revoked when any valid record of it
     carries an interrupt (a `revoke` with `interrupt_running`, or an
-    `interrupt_running`); a host principal's valid interrupt is in force at
-    its `revoke_seq` (a valid one names a revoke at or below the head)
-    unless that device-list revoke carried `interrupt_running: true`
-    itself, which interrupted with the entry. As each standing writes it:
-    `{revoked?, interrupted}`, only principals with one."""
-    revoked, interrupting, hosts = {}, set(), {}
+    `interrupt_running`). As each standing writes it: `{revoked,
+    interrupted}`, only principals with one."""
+    revoked, interrupting = {}, set()
     for label in labels:
         if verdict(label)["verdict"] != "valid":
             continue
         body = by_label[label]["record"]["body"]
         p, action = body["principal"], body["action"]
-        if p.startswith("host:"):
-            entry = entry_at(body["revoke_seq"])
-            if not entry.get("interrupt_running"):
-                hosts.setdefault(p, set()).add(str(body["revoke_seq"]))
-            continue
         if action == "revoke":
             revoked.setdefault(p, body["record_id"])
         if (action == "revoke" and body["interrupt_running"]) or action == "interrupt_running":
             interrupting.add(p)
-    out = {}
-    for p, by in revoked.items():
-        out[p] = {"interrupted": [by] if p in interrupting else [], "revoked": by}
-    for p, seqs in hosts.items():
-        out[p] = {"interrupted": sorted(seqs)}
-    return out
+    return {p: {"interrupted": p in interrupting, "revoked": by} for p, by in revoked.items()}
 
 
-def derive_snapshot(case, snap, by_label, entries):
-    """A snapshot case (Astation #114, items 2 and 6), derived from the file
-    alone: each record's verdict is its `checks` on the case's chain (the
-    Rust runner and the suites pin those). First the retained records:
+def derive_snapshot(case, snap, by_label, verdict, devices):
+    """A snapshot case (Astation #114, items 2 and 6), derived: each
+    record's verdict is control_verdict's on the case's list (`verdict`, by
+    label; `devices`, that list). First the retained records:
     invalid_retained for the first that isn't valid (reason: the
     verdict's; index: its position in retained), a removed manager's stop
-    excepted. Then record by record in publication order: invalid_record (not valid; reason: the verdict's), wrong_origin
-    (a service's record naming another origin), not_signed_anew (a cover,
-    hold or release whose wire record, body and sig, is a retained one's),
-    not_candidate_feed (a record signed anew with the service's own key,
-    signer = principal, naming another feed than the candidate; a current
-    manager's stop may name any feed of the origin, and so may a retained
-    revoke or interrupt_running carried unchanged, whoever signed it),
+    excepted. Then record by record in publication order: invalid_record
+    (not valid; reason: the verdict's), wrong_origin (a record naming
+    another origin), not_signed_anew (a cover, hold or release whose wire
+    record, body and sig, is a retained one's), not_candidate_feed (a
+    record signed anew with the service's own key, signer = principal,
+    naming another feed than the candidate; a current manager's stop may
+    name any feed of the origin, and so may a retained revoke or
+    interrupt_running carried unchanged, whoever signed it),
     cover_not_first (a covered principal's first record isn't its cover, or
     a hold or release before its principal's cover), uncovered_cover,
     not_above_mark (signed anew with the service's own key, issued at or
@@ -1116,27 +2307,25 @@ def derive_snapshot(case, snap, by_label, entries):
     snapshot's length, cover_not_first for a covered principal with no
     cover; then coverage_dropped for a provisioned service (in sorted
     order) neither covered, nor revoked by a revoke of it the snapshot
-    carries, nor removed from the device list at the head (a `remove` of it
-    in L + chain); then each effect of each retained revoke or interrupt_running
-    (valid, or a removed manager's), in the retained order (the revocation, then
-    the interrupt), not in force after the snapshot alone (snapshot_stops;
-    a service's interrupt is due once its principal is revoked by a
-    retained revoke or after the snapshot; one not yet due needs an
-    interrupt_running of its principal in the snapshot, which a new host
-    holds pending; a host principal's is in force too when its device-list
-    revoke carried interrupt_running): stop_lost
+    carries, nor removed from the device list at the head; then each
+    effect of each retained revoke or interrupt_running (valid, or a
+    removed manager's), in the retained order (the revocation, then the
+    interrupt), not in force after the snapshot alone (snapshot_stops; an
+    interrupt is due once its principal is revoked by a retained revoke or
+    after the snapshot; one not yet due needs an interrupt_running of its
+    principal in the snapshot, which a new host holds pending): stop_lost
     when that stop is valid at the head, stop_not_resigned (reason
     removed_manager) when a removed manager signed it, record_id that
-    stop. The answer must be
-    `expect`, and `in_force` the stops derived after the retained records,
-    the snapshot alone and both in order; a host that read the old feed
-    keeps every stop. Returns the answer's code, or `consistent`."""
-    got, verdict, entry_at = snapshot_answer(case, snap, by_label, entries)
+    stop. The answer must be `expect`, and `in_force` the stops derived
+    after the retained records, the snapshot alone and both in order; a
+    host that read the old feed keeps every stop. Returns the answer's
+    code, or `consistent`."""
+    got = snapshot_answer(case, snap, by_label, verdict, devices)
     case.equal(got, snap["expect"], "the answer, derived from the verdicts, the feeds, the marks and the effects")
     in_force = {
-        "retained": snapshot_stops(snap["retained"], verdict, by_label, entry_at),
-        "snapshot": snapshot_stops(snap["snapshot"], verdict, by_label, entry_at),
-        "snapshot_over_retained": snapshot_stops(snap["retained"] + snap["snapshot"], verdict, by_label, entry_at),
+        "retained": snapshot_stops(snap["retained"], verdict, by_label),
+        "snapshot": snapshot_stops(snap["snapshot"], verdict, by_label),
+        "snapshot_over_retained": snapshot_stops(snap["retained"] + snap["snapshot"], verdict, by_label),
     }
     case.equal(in_force, snap["in_force"], "in_force: the stops after the retained records, the snapshot alone and both")
     kept = all(in_force["snapshot_over_retained"].get(p) == s for p, s in in_force["retained"].items())
@@ -1144,149 +2333,118 @@ def derive_snapshot(case, snap, by_label, entries):
     return got.get("code", "consistent")
 
 
-def snapshot_answer(case, snap, by_label, entries):
-    """check_snapshot_consistency's answer for a snapshot case (derive_snapshot's
-    rules), with the verdict and entry readers it used: (answer, verdict,
-    entry_at). `by_label` holds the records (each with its `checks`),
-    `entries` the device-list bodies by label (L's and the chain's)."""
-    chain = snap["chain"]
-    replay_bodies = [entries[label] for label in LOG_L + list(chain)]
-
-    def entry_at(seq):
-        return replay_bodies[seq - 1] if 1 <= seq <= len(replay_bodies) else {}
-
-    def verdict(label):
-        found = [c for c in by_label[label].get("checks", []) if c["chain"] == chain]
-        if len(found) != 1:
-            case.fail(f"{label} has no verdict on L + {chain}")
-            return {"verdict": "unknown"}
-        return found[0]
-
+def snapshot_answer(case, snap, by_label, verdict, devices):
+    """check_snapshot_consistency's answer for a snapshot case
+    (derive_snapshot's rules). `by_label` holds the records, `verdict` gives
+    each one's verdict on the case's list by its label, `devices` is that
+    list."""
     covered, marks = set(snap["covered"]), snap["marks"]
     case.equal(sorted(covered), snap["covered"], "covered: sorted, each once")
     provisioned = snap["provisioned"]
     case.equal(sorted(set(provisioned)), provisioned, "provisioned: sorted, each once")
     case.check(all(sr_device_id(p, "service:") for p in provisioned), "provisioned: service principals")
-    removed = {b["device_id"] for b in replay_bodies if b["action"] == "remove"}
 
-    def answer():
-        def at(index, code, body=None, principal=None, reason=None, effect=None, revoke_seq=None):
-            out = {"consistent": False, "index": index, "code": code}
-            if body is not None:
-                out["record_id"] = body["record_id"]
-            if principal is not None:
-                out["principal"] = principal
-            if reason is not None:
-                out["reason"] = reason
-            if effect is not None:
-                out["effect"] = effect
-            if revoke_seq is not None:
-                out["revoke_seq"] = revoke_seq
-            return out
+    def removed(principal):
+        member = devices.members.get(principal[len("service:"):])
+        return member is not None and member["status"] == "removed"
 
-        for i, label in enumerate(snap["retained"]):
-            v = verdict(label)
-            if v["verdict"] != "valid" and v.get("reason") != "removed_manager":
-                body = by_label[label]["record"]["body"]
-                return at(i, "invalid_retained", body, body["principal"], v.get("reason"))
-        seen, covers = set(), set()
-        for i, label in enumerate(snap["snapshot"]):
+    def at(index, code, body=None, principal=None, reason=None, effect=None):
+        out = {"consistent": False, "index": index, "code": code}
+        if body is not None:
+            out["record_id"] = body["record_id"]
+        if principal is not None:
+            out["principal"] = principal
+        if reason is not None:
+            out["reason"] = reason
+        if effect is not None:
+            out["effect"] = effect
+        return out
+
+    for i, label in enumerate(snap["retained"]):
+        v = verdict(label)
+        if v["verdict"] != "valid" and v.get("reason") != "removed_manager":
             body = by_label[label]["record"]["body"]
-            p, action = body["principal"], body["action"]
-            v = verdict(label)
-            if v["verdict"] != "valid":
-                return at(i, "invalid_record", body, p, v.get("reason"))
-            # A retained record carried as it is: the same wire record, body
-            # and sig. A retained stop so carried is no record signed anew,
-            # whoever signed it; a cover, hold or release must be signed anew.
-            stop = action in ("revoke", "interrupt_running")
-            retained = any(by_label[r]["record"] == by_label[label]["record"] for r in snap["retained"])
-            anew = body["signer"] == p and not (stop and retained)
-            if "origin" in body:
-                if body["origin"] != snap["origin"]:
-                    return at(i, "wrong_origin", body, p)
-                if retained and not stop:
-                    return at(i, "not_signed_anew", body, p)
-                if anew and body["feed_id"] != snap["candidate_feed_id"]:
-                    return at(i, "not_candidate_feed", body, p)
-            first = p not in seen
-            seen.add(p)
-            if (first and action != "cover" and p in covered) or (action in ("hold", "release") and p not in covers):
-                return at(i, "cover_not_first", body, p)
-            if action == "cover" and p not in covered:
-                return at(i, "uncovered_cover", body, p)
-            if anew and (p not in marks or body["issued_at"] <= marks[p]):
-                return at(i, "not_above_mark", body, p)
-            if action == "cover":
-                covers.add(p)
-        end = len(snap["snapshot"])
-        for p in sorted(covered - covers):
-            return at(end, "cover_not_first", principal=p)
-        # A provisioned service stops needing a cover only at a revoke of it
-        # the snapshot carries (each verified at the head by now) or its
-        # removal at the head.
-        for p in provisioned:
-            revoked_here = any(
-                by_label[l]["record"]["body"]["principal"] == p and by_label[l]["record"]["body"]["action"] == "revoke"
-                for l in snap["snapshot"]
+            return at(i, "invalid_retained", body, body["principal"], v.get("reason"))
+    seen, covers = set(), set()
+    for i, label in enumerate(snap["snapshot"]):
+        body = by_label[label]["record"]["body"]
+        p, action = body["principal"], body["action"]
+        v = verdict(label)
+        if v["verdict"] != "valid":
+            return at(i, "invalid_record", body, p, v.get("reason"))
+        # A retained record carried as it is: the same wire record, body
+        # and sig. A retained stop so carried is no record signed anew,
+        # whoever signed it; a cover, hold or release must be signed anew.
+        stop = action in ("revoke", "interrupt_running")
+        retained = any(by_label[r]["record"] == by_label[label]["record"] for r in snap["retained"])
+        anew = body["signer"] == p and not (stop and retained)
+        if body["origin"] != snap["origin"]:
+            return at(i, "wrong_origin", body, p)
+        if retained and not stop:
+            return at(i, "not_signed_anew", body, p)
+        if anew and body["feed_id"] != snap["candidate_feed_id"]:
+            return at(i, "not_candidate_feed", body, p)
+        first = p not in seen
+        seen.add(p)
+        if (first and action != "cover" and p in covered) or (action in ("hold", "release") and p not in covers):
+            return at(i, "cover_not_first", body, p)
+        if action == "cover" and p not in covered:
+            return at(i, "uncovered_cover", body, p)
+        if anew and (p not in marks or body["issued_at"] <= marks[p]):
+            return at(i, "not_above_mark", body, p)
+        if action == "cover":
+            covers.add(p)
+    end = len(snap["snapshot"])
+    for p in sorted(covered - covers):
+        return at(end, "cover_not_first", principal=p)
+    # A provisioned service stops needing a cover only at a revoke of it
+    # the snapshot carries (each verified at the head by now) or its
+    # removal at the head.
+    for p in provisioned:
+        revoked_here = any(
+            by_label[l]["record"]["body"]["principal"] == p and by_label[l]["record"]["body"]["action"] == "revoke"
+            for l in snap["snapshot"]
+        )
+        if p not in covered and not revoked_here and not removed(p):
+            return at(end, "coverage_dropped", principal=p)
+    fresh = snapshot_stops(snap["snapshot"], verdict, by_label)
+    revoked = {
+        by_label[r]["record"]["body"]["principal"]
+        for r in snap["retained"]
+        if by_label[r]["record"]["body"]["action"] == "revoke"
+    }
+    for label in snap["retained"]:
+        body = by_label[label]["record"]["body"]
+        p, action = body["principal"], body["action"]
+        if action not in ("revoke", "interrupt_running"):
+            continue
+        valid = verdict(label)["verdict"] == "valid"
+        code, reason = ("stop_lost", None) if valid else ("stop_not_resigned", "removed_manager")
+        has = fresh.get(p)
+        revokes = action == "revoke"
+        interrupts = action == "interrupt_running" or (revokes and body["interrupt_running"])
+        if revokes and has is None:
+            return at(end, code, body, p, reason, "revocation")
+        # Due once its principal is revoked: then in force. Not yet due,
+        # it waits pending on a host that read the old feed, so the
+        # snapshot must hold an interrupt_running of that principal.
+        due = revokes or p in revoked or has is not None
+        if due:
+            kept = has is not None and has["interrupted"]
+        else:
+            kept = any(
+                by_label[s]["record"]["body"]["principal"] == p
+                and by_label[s]["record"]["body"]["action"] == "interrupt_running"
+                for s in snap["snapshot"]
             )
-            if p not in covered and not revoked_here and p[len("service:"):] not in removed:
-                return at(end, "coverage_dropped", principal=p)
-        fresh = snapshot_stops(snap["snapshot"], verdict, by_label, entry_at)
-        revoked = {
-            by_label[r]["record"]["body"]["principal"]
-            for r in snap["retained"]
-            if by_label[r]["record"]["body"]["action"] == "revoke"
-        }
-        for label in snap["retained"]:
-            body = by_label[label]["record"]["body"]
-            p, action = body["principal"], body["action"]
-            if action not in ("revoke", "interrupt_running"):
-                continue
-            v = verdict(label)
-            valid = v["verdict"] == "valid"
-            code, reason = ("stop_lost", None) if valid else ("stop_not_resigned", "removed_manager")
-            has = fresh.get(p, {"interrupted": []})
-            if p.startswith("host:"):
-                seq = body["revoke_seq"]
-                entry = entry_at(seq)
-                by_entry = (
-                    entry.get("action") == "host_sender_revoke"
-                    and entry.get("host_id") == p[len("host:"):]
-                    and entry.get("interrupt_running") is True
-                )
-                if not by_entry and str(seq) not in has["interrupted"]:
-                    return at(end, code, body, p, reason, "interrupt", seq)
-                continue
-            revokes = action == "revoke"
-            interrupts = action == "interrupt_running" or (revokes and body["interrupt_running"])
-            if revokes and "revoked" not in has:
-                return at(end, code, body, p, reason, "revocation")
-            # Due once its principal is revoked: then in force. Not yet due,
-            # it waits pending on a host that read the old feed, so the
-            # snapshot must hold an interrupt_running of that principal.
-            due = revokes or p in revoked or "revoked" in has
-            if due:
-                kept = bool(has["interrupted"])
-            else:
-                kept = any(
-                    by_label[s]["record"]["body"]["principal"] == p
-                    and by_label[s]["record"]["body"]["action"] == "interrupt_running"
-                    for s in snap["snapshot"]
-                )
-            if interrupts and not kept:
-                return at(end, code, body, p, reason, "interrupt")
-        return {"consistent": True}
-
-    return answer(), verdict, entry_at
+        if interrupts and not kept:
+            return at(end, code, body, p, reason, "interrupt")
+    return {"consistent": True}
 
 
 # Applied::why's codes (host-work-v1 §11.1), by what they explain.
-WHY_PENDING = {"principal_unknown", "signer_unknown", "revoke_not_in_list", "list_frozen", "not_revoked", "revoke_not_applied"}
-WHY_VERIFIER_REFUSED = {
-    "wrong_account", "bad_signature", "key_mismatch", "signer_not_allowed",
-    "removed_manager", "host_key_signed", "not_a_service", "not_a_revoke",
-}
+WHY_PENDING = {"principal_unknown", "signer_unknown", "list_frozen", "not_revoked"}
+WHY_VERIFIER_REFUSED = {"wrong_account", "bad_signature", "key_mismatch", "signer_not_allowed", "removed_manager", "not_a_service"}
 WHY_STATE_REFUSED = {"order", "after_revoke", "not_newer", "not_after_hold"}
 WHY_EVIDENCE = WHY_VERIFIER_REFUSED | {"collision", "possible_replay"}
 WHY_CODES = WHY_PENDING | WHY_VERIFIER_REFUSED | WHY_STATE_REFUSED | {"collision", "possible_replay"}
@@ -1350,9 +2508,9 @@ def derive_bound(case, sequence):
     revocation and cover records, not the ones in force at each step,
     which only matters were a pin to change during an eviction), and it
     takes each step's result as written: which records verification
-    refuses or keeps pending, and that a frozen list or a failed
-    verification comes before the floor, are outside it (the Rust runner
-    and the suites check those)."""
+    refuses or keeps pending is derive_verification's, and that a frozen
+    list comes before the floor is outside it (the Rust runner and the
+    suites check that)."""
     initial = sequence.get("initial", {}).get("principals", {})
     final = sequence["state"]["principals"]
     ids, issued, floor, revoked, pins, evicted = {}, {}, {}, {}, {}, {}
@@ -1447,8 +2605,8 @@ def derive_hold_time(case, sequence, counted_before):
     that came from `initial`, or from a hold read from `another_feed` than
     the release's, at `no_position`, or under a `colliding_id`.
 
-    Its limits, as derive_bound's: each step's verification and feed order
-    are taken as written (the Rust runner and the suites check those)."""
+    Its limits, as derive_bound's: each step's feed order is taken as
+    written (the Rust runner and the suites check it)."""
     initial = sequence.get("initial", {}).get("principals", {})
     final = sequence["state"]["principals"]
     time, held, revoked, source = {}, {}, {}, {}
@@ -1519,14 +2677,53 @@ def derive_hold_time(case, sequence, counted_before):
         "else is refused with why not_after_hold (no other step has it)" + (f" (not: steps {wrong})" if wrong else ""),
     )
     for principal in sorted(time):
-        if principal.startswith("host:"):
-            continue
         case.equal(
             final.get(principal, {}).get("hold_issued_at"),
             time[principal],
             f"{principal}: hold_issued_at, the newest issued_at of every hold verified while not revoked",
         )
     return seen
+
+
+def derive_verification(case, sequence, verdict_on, counted_before):
+    """Each step's record verified on the step's list (control_verdict on
+    log L and the step's chain), as a state takes it: a record it counted
+    already under that id with that very body is a `duplicate`, nothing
+    verified (`counted_before`, from derive_bound, and the digest the id
+    counted with); else one the verifier holds pending is `pending` with
+    its reason and no evidence, one it refuses is `refused` as evidence
+    with its reason, and a valid one carries no reason of the verifier's.
+    No list of the vectors' steps is frozen, and each is the state's own
+    account's."""
+    counted = {}
+    for principal, part in sequence.get("initial", {}).get("principals", {}).items():
+        for record_id, digest, _ in part["records"]:
+            counted[(principal, record_id)] = digest
+    verifier_reasons = WHY_VERIFIER_REFUSED | {"principal_unknown", "signer_unknown"}
+    wrong = []
+    for i, step in enumerate(sequence["steps"], 1):
+        body = by_label_of(step["record"])["record"]["body"]
+        key, digest = (body["principal"], body["record_id"]), sha256(jcs(body).encode()).hex()
+        expect = step["expect"]
+        got = (expect["result"], expect["evidence"], expect.get("why"))
+        verdict = verdict_on(step["record"], step["chain"])
+        if counted_before[i - 1] and counted.get(key) == digest:
+            ok = got == ("duplicate", False, None)
+        elif verdict["verdict"] == "pending":
+            ok = got == ("pending", False, verdict["reason"])
+        elif verdict["verdict"] == "refused":
+            ok = got == ("refused", True, verdict["reason"])
+        else:
+            ok = got[2] not in verifier_reasons
+        if not ok:
+            wrong.append(i)
+        if got[0] in ("applied", "duplicate") and not got[1] and not counted_before[i - 1]:
+            counted[key] = digest
+    case.check(
+        not wrong,
+        "each step's record verified on its list: pending with the verifier's reason, refused as evidence with it, "
+        "or valid and carrying none (a counted record replayed: a duplicate)" + (f" (not: steps {wrong})" if wrong else ""),
+    )
 
 
 # ------------------------------------------------ r9-control-ack-* fixtures
@@ -1687,13 +2884,12 @@ def derive_counts(case, data, records):
     `interrupt_running` it records (once per record_id), and each ack it
     takes (not refused, committed) counts, for the link's host, every
     effect of a tracked record whose result is `applied` or `duplicate`,
-    once per principal, effect (an interrupt at a host principal's
-    revoke_seq) and host, through the first record that said so; a cover,
-    hold or release, a pending or refused result, the cursor and the feed
-    the ack names count nothing. A `replica` step counts once, a step with
-    `commit: false` not at all, a restart keeps what was committed. Each
-    `expect_counts` must be those counts, sorted by principal, effect
-    (revocation first), revoke_seq and host."""
+    once per principal, effect and host, through the first record that said
+    so; a cover, hold or release, a pending or refused result, the cursor
+    and the feed the ack names count nothing. A `replica` step counts once,
+    a step with `commit: false` not at all, a restart keeps what was
+    committed. Each `expect_counts` must be those counts, sorted by
+    principal, effect (revocation first) and host."""
     hosts = {name: link["host_id"] for name, link in data["setup"]["links"].items()}
     tracked, counts, wrong = {}, {}, []
 
@@ -1702,20 +2898,17 @@ def derive_counts(case, data, records):
             return
         if "control_record" in step:
             body = records[step["control_record"]]
-            effects = {"revoke": ["revocation", "interrupt"] if body.get("interrupt_running") else ["revocation"],
-                       "interrupt_running": ["interrupt"]}.get(body["action"])
-            if effects is not None:
-                tracked.setdefault(body["record_id"], (body["principal"], effects, body.get("revoke_seq")))
+            if body["action"] in ("revoke", "interrupt_running"):
+                tracked.setdefault(body["record_id"], body["principal"])
         if "control_ack" in step and "refused" not in step:
             host = hosts[step["link"]]
             for result in step["control_ack"]["results"]:
                 if result.get("record_id") not in tracked:
                     continue
-                principal, effects, revoke_seq = tracked[result["record_id"]]
+                principal = tracked[result["record_id"]]
                 for e in result["effects"]:
                     if e["result"] in ("applied", "duplicate"):
-                        seq = revoke_seq if e["effect"] == "interrupt" else None
-                        counts.setdefault((principal, e["effect"], seq, host), result["record_id"])
+                        counts.setdefault((principal, e["effect"], host), result["record_id"])
         if "replica" in step:
             apply(step["replica"])
         for inner in step.get("either_order", []):
@@ -1734,13 +2927,11 @@ def derive_counts(case, data, records):
                 tracked, counts = saved
             if "expect_counts" in step:
                 checked += 1
-                keys = sorted(counts, key=lambda k: (k[0], COUNT_EFFECTS[k[1]], -1 if k[2] is None else k[2], k[3]))
-                want = []
-                for principal, effect, seq, host in keys:
-                    count = {"effect": effect, "host": host, "principal": principal, "record_id": counts[(principal, effect, seq, host)]}
-                    if seq is not None:
-                        count["revoke_seq"] = seq
-                    want.append(count)
+                keys = sorted(counts, key=lambda k: (k[0], COUNT_EFFECTS[k[1]], k[2]))
+                want = [
+                    {"effect": effect, "host": host, "principal": principal, "record_id": counts[(principal, effect, host)]}
+                    for principal, effect, host in keys
+                ]
                 if step["expect_counts"] != want:
                     wrong.append(f"{where}{i}")
 
@@ -2074,37 +3265,24 @@ PUSH_KEY_FIELDS = ("account_id", "genesis_hash", "host_id", "host_trust_gen")
 
 
 def push_seal_info(body):
-    """The seal `info` (R9.9) of an approval hint, or of an `outcome_unknown`
-    hint (11 fields: the kind in the place of the approval's three)."""
-    head = [
+    """The seal `info` (R9.9) of an approval hint."""
+    return enc([
         "atem-push-seal-v1",
         body["account_id"],
         unhex(body["genesis_hash"]),
         body["host_id"],
         u64(body["host_trust_gen"]),
-    ]
-    if body.get("kind") == "outcome_unknown":
-        middle = ["outcome_unknown", body["alert_id"]]
-    else:
-        middle = [body["approval_id"], body["session_id"], body["process_gen"]]
-    tail = [u64(body["created_at"]), u64(body["expires_at"]), body["recipient"]["device_id"], body["recipient"]["enc_kid"]]
-    return enc(head + middle + tail)
+        body["approval_id"],
+        body["session_id"],
+        body["process_gen"],
+        u64(body["created_at"]),
+        u64(body["expires_at"]),
+        body["recipient"]["device_id"],
+        body["recipient"]["enc_kid"],
+    ])
 
 
 UUID_V4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
-
-
-def delegated_task(facts):
-    """Only a delegated sender's task raises an alert (host-work-v1 §11.3):
-    a UUID v4 task of a `member:`, `service:` or `host:` sender (an id of
-    1-128 bytes of [A-Za-z0-9._:-]), or a host sender's selector task (its
-    UUID v5, host-work-v1 §11.5)."""
-    sender_ok = re.fullmatch(r"(member|service|host):[A-Za-z0-9._:-]{1,128}", facts["sender"]) is not None
-    task = facts["task_id"]
-    return sender_ok and (
-        re.fullmatch(UUID_V4, task) is not None
-        or facts["sender"].startswith("host:") and re.fullmatch(UUID_V5, task) is not None
-    )
 
 
 # Unicode's White_Space property (PropList.txt, Unicode 18.0.0), as
@@ -2113,9 +3291,9 @@ def delegated_task(facts):
 # made by `scripts/gen-framing-unicode.py`) so this checker doesn't depend on
 # Python's own Unicode data: `str.isspace()` is another set (it adds U+001C
 # to U+001F). `cargo test -p atem-client --test vectors
-# checker_white_space_is_the_framing_modules` holds them equal. An alert's
-# reason (host-work-v1 §11.3), a failed resolution's detail (§11.2) and a
-# Station's text (session-v1 R9.7b) must each carry something else.
+# checker_white_space_is_the_framing_modules` holds them equal. A
+# task's text (host-work-v1 §4) and a Station's (session-v1 R9.7b) must
+# each carry something else.
 WHITE_SPACE_RANGES = [
     (0x0009, 0x000D), (0x0020, 0x0020), (0x0085, 0x0085), (0x00A0, 0x00A0),
     (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029), (0x202F, 0x202F),
@@ -2149,32 +3327,19 @@ def is_format(c):
     return any(a <= ord(c) <= b for a, b in CF_RANGES)
 
 
-def reason_ok(reason):
-    """An outcome_unknown alert's reason (host-work-v1 §11.3): 1-256 bytes,
-    not blank (something besides White_Space), no control (Cc) or format
-    (Cf) character."""
-    return (
-        1 <= len(reason.encode()) <= 256
-        and any(c not in WHITE_SPACE for c in reason)
-        and not any(is_control(c) or is_format(c) for c in reason)
-    )
-
-
 def check_push_hint(file, data, report, context):
-    """Push hints (R9.9; delegated host-work I.4.6): every hint's body jcs and
-    signing input, the host's signature (by the key the chain names for it),
-    `sealed_hash`, `enc_kid`, the seal `info` from the body's fields, the
-    sealed part opened with RFC 9180 written here and sealed again from the
-    ephemeral to the same `enc` and `ct`; the resolved hint's and the seens'
-    signatures; the ack entries of the `outcome_unknown` hints and their
-    sealed facts. Verdicts and refusals are the Rust runner's and the binding
-    suites' (R9.12)."""
+    """Push hints (R9.9): every hint's body jcs and signing input, the host's
+    signature (by the key the chain names for it), `sealed_hash`, `enc_kid`,
+    the seal `info` from the body's fields, the sealed part opened with RFC
+    9180 written here and sealed again from the ephemeral to the same `enc`
+    and `ct`; the resolved hint's and the seens' signatures. Verdicts and
+    refusals are the Rust runner's and the binding suites' (R9.12)."""
     keys = context["keys"]
     mlog = context["membership_log"]
     entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
     replay = Replay([entries[label] for label in LOG_L])
     host_alg, host_public = test_key_of(keys, "host-a")
-    named = signer_key_in(replay, "host:host-a")
+    named = replay.hosts[("host-a", max(g for (h, g) in replay.hosts if h == "host-a"))]
     with report.case(file, "host key") as case:
         case.equal((named["alg"], b64u_decode(named["pub"])), (host_alg, host_public), "host-a's host_key in log L")
         case.equal(data["verifier_now"] > 0, True, "verifier_now")
@@ -2242,78 +3407,11 @@ def check_push_hint(file, data, report, context):
             case.equal(signing_input.hex(), input_hex, "signing input")
             case.check(verify(host_alg, host_public, b64u_decode(wire["sig"]), signing_input), "host signature")
 
-    # The outcome_unknown hints.
-    hints = data["outcome_unknown"]
-    for i, (wire, details, ack) in enumerate(zip(hints, data["outcome_unknown_details"], data["outcome_unknown_acks"])):
-        check_hint(f"outcome_unknown[{i}]", wire, details)
-        with report.case(file, f"outcome_unknown[{i}] facts") as case:
-            body = wire["body"]
-            case.equal(body["kind"], "outcome_unknown", "kind")
-            case.check("state" not in body and "approval_id" not in body, "no approval state or id in the body")
-            case.check(
-                not any(k in body for k in ("task_id", "session_id", "sender", "reason")),
-                "no sealed fact in the clear",
-            )
-            case.equal(jcs(details["facts"]), details["plain_jcs"], "plain_jcs = jcs of the four facts")
-            case.equal(sorted(details["facts"]), ["reason", "sender", "session_id", "task_id"], "exactly the four facts")
-            facts = details["facts"]
-            case.check(reason_ok(facts["reason"]), "reason within 1-256 bytes, not blank, no control or format character")
-            case.check(delegated_task(facts), "a delegated sender's (member:, service: or host:) UUID v4 task")
-            case.check(re.fullmatch(r"ses-[a-z2-7]{12}", facts["session_id"]) is not None, "session_id")
-            case.check(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", body["alert_id"]) is not None, "alert_id is a UUID v4")
-            case.check(0 < body["expires_at"] - body["created_at"] <= 900000, "a window of at most 15 minutes")
-            want = {"kind": "outcome_unknown", "device_id": body["recipient"]["device_id"]}
-            want.update({k: body[k] for k in PUSH_KEY_FIELDS + ("alert_id",)})
-            case.equal(ack, want, "ack entry")
-    with report.case(file, "outcome_unknown alerts") as case:
-        by_alert = {}
-        for wire in hints:
-            by_alert.setdefault(wire["body"]["alert_id"], []).append(wire["body"]["recipient"]["device_id"])
-        case.equal(sorted(map(len, by_alert.values())), [1, 2], "one alert with two recipients, one with one")
-        case.equal(len(data["outcome_unknown_invalid"]) > 0, True, "refused cases")
-    for i, case_ in enumerate(data["outcome_unknown_invalid"]):
-        wire = case_["hint"]
-        # Well-formed and host-signed (their own refusals are the Rust runner's);
-        # every one but bad_sealed carries a sealed part its sealed_hash names or
-        # the first hint's envelope.
-        check_hint(f"outcome_unknown_invalid[{i}]", wire, sealed_expected=(case_["code"] != "bad_sealed"))
-    # Well signed and well sealed, but the sealed facts aren't a delegated
-    # task's: opened here, they are exactly the stated facts, and they break
-    # the rule (the recipient's refusal is the Rust runner's and the suites').
-    for i, case_ in enumerate(data["outcome_unknown_invalid_facts"]):
-        name = f"outcome_unknown_invalid_facts[{i}]"
-        wire = case_["hint"]
-        check_hint(name, wire)
-        with report.case(file, f"{name} facts") as case:
-            body = wire["body"]
-            case.equal(case_["code"], "malformed", "refused at open as malformed")
-            case.equal(body["kind"], "outcome_unknown", "kind")
-            info = push_seal_info(body)
-            case.equal(info.hex(), case_["info_hex"], "seal info from the body's fields")
-            device = case_["device_id"]
-            case.equal(body["recipient"]["device_id"], device, "the recipient")
-            plain = hpke_open(unhex(secrets[device]), b64u_decode(wire["enc"]), b64u_decode(wire["ct"]), info)
-            case.equal(plain.decode(), jcs(case_["facts"]), "opens to exactly the stated facts")
-            case.equal(sorted(case_["facts"]), ["reason", "sender", "session_id", "task_id"], "the four facts")
-            delegated, ok = delegated_task(case_["facts"]), reason_ok(case_["facts"]["reason"])
-            case.check(not delegated or not ok, "not a delegated sender's UUID v4 task, or a reason that isn't one")
-            if delegated:
-                # Refused by the blank rule alone: no control or format
-                # character a reader might refuse it for instead.
-                reason = case_["facts"]["reason"]
-                case.check(
-                    reason != ""
-                    and all(c in WHITE_SPACE for c in reason)
-                    and not any(is_control(c) or is_format(c) for c in reason),
-                    "a delegated task's blank reason (White_Space only, no control or format character)",
-                )
-    with report.case(file, "outcome_unknown_invalid_facts: coverage") as case:
-        kinds = [delegated_task(c["facts"]) for c in data["outcome_unknown_invalid_facts"]]
-        case.check(False in kinds, "a task that isn't a delegated sender's")
-        case.check(kinds.count(True) == 1, "the deferred blank-reason case: a delegated task's blank reason (Astation's review of PR 2)")
     check_unlock_requested(file, data, report, context)
     check_task_status(file, data, report, context)
-    check_key_needed(file, data, report, context)
+    check_episodes(file, data, report, context, KEY_NEEDED, "key", key_need_ok)
+    check_episodes(file, data, report, context, CRED_REQUESTED, "cred", cred_request_ok)
+    check_astation_message(file, data, report, context)
 
 
 # The unlock_requested hints and the host.unlock ops (unlock custody,
@@ -2496,14 +3594,37 @@ def unlock_denied_ok(d):
     return True
 
 
+def unlock_ask_ok(ask):
+    """An unlock's ask {by, session_id?, why?, machine?}
+    (designs/credentials.md "Unlock"): session_id exactly with `session`,
+    why a service text, machine {kind, sig} of 64 bytes in standard base64 or
+    {kind: "fingerprint", value} of 64 lowercase hex."""
+    if not isinstance(ask, dict) or not set(ask) <= {"by", "session_id", "why", "machine"}:
+        return False
+    if ask.get("by") not in ("auto", "person", "session") or ("session_id" in ask) != (ask["by"] == "session"):
+        return False
+    if "session_id" in ask and not (isinstance(ask["session_id"], str) and re.fullmatch(ENTRY_SESSION, ask["session_id"])):
+        return False
+    if "why" in ask and not service_text_ok(ask["why"]):
+        return False
+    if "machine" in ask:
+        m = ask["machine"]
+        if not isinstance(m, dict):
+            return False
+        if m.get("kind") in ("secure_enclave", "tpm2"):
+            return set(m) == {"kind", "sig"} and len(std_b64(m["sig"], 64) or b"") == 64
+        return m.get("kind") == "fingerprint" and set(m) == {"kind", "value"} and isinstance(m["value"], str) and re.fullmatch(r"[0-9a-f]{64}", m["value"]) is not None
+    return True
+
+
 def unlock_op_ok(op, message):
     """Whether the reader of `op` takes `message`."""
     if op == "unlock_get":
         d = unlock_data(message, op, ["id", "unlock_id"])
         return d is not None and _uuid4(d["id"]) and _uuid4(d["unlock_id"])
     if op == "unlock_pending":
-        d = unlock_data(message, op, ["id", "re", "unlock_id", "request", "signature"])
-        if d is None or not all(_uuid4(d[k]) for k in ("id", "re", "unlock_id")):
+        d = unlock_data(message, op, ["id", "re", "unlock_id", "request", "signature", "ask"])
+        if d is None or not all(_uuid4(d[k]) for k in ("id", "re", "unlock_id")) or not unlock_ask_ok(d["ask"]):
             return False
         request, signature = std_b64(d["request"], 1024), std_b64(d["signature"], 64)
         return request is not None and len(request) >= 1 and signature is not None and len(signature) == 64
@@ -2531,21 +3652,12 @@ APPROVAL_HINT_KEYS = {
     "type", "v", "state", "account_id", "genesis_hash", "host_id", "host_trust_gen",
     "session_id", "process_gen", "approval_id", "created_at", "expires_at",
 }
-ALERT_HINT_KEYS = {
-    "type", "v", "kind", "account_id", "genesis_hash", "host_id", "host_trust_gen",
-    "alert_id", "created_at", "expires_at", "recipient", "sealed_hash",
-}
 
 
 def approval_hint_shaped(body):
     """An approval hint's exact fields (R9.9): no `kind`, its state's own."""
     own = {"open": {"recipient", "sealed_hash"}, "resolved": {"reason", "resolved_at"}}.get(body.get("state"))
     return own is not None and set(body) == APPROVAL_HINT_KEYS | own
-
-
-def alert_hint_shaped(body):
-    """An outcome_unknown hint's exact fields (R9.9)."""
-    return body.get("kind") == "outcome_unknown" and set(body) == ALERT_HINT_KEYS
 
 
 def unlock_ack_ok(a):
@@ -2585,10 +3697,6 @@ TASK_HINT_KEYS = {
     "type", "v", "kind", "account_id", "genesis_hash", "host_id", "host_trust_gen",
     "hint_id", "created_at", "expires_at", "recipient", "sealed_hash",
 }
-TASK_STATES = (
-    "queued", "blocked", "submitting", "submitted", "awaiting_result",
-    "completed", "failed", "cancelled", "expired",
-)
 TASK_REFUSALS = ("malformed", "binding", "bad_signature", "invalid_times", "skew", "stale", "bad_sealed", "duplicate")
 
 
@@ -2679,16 +3787,20 @@ def relay_receive_task(wire, now, log, book):
 
 def task_facts_ok(facts):
     """A task hint's sealed facts: exactly {detail, state, task_id}, a UUID
-    v4 task, a state of TASK_STATES (never outcome_unknown, which keeps its
-    alert hint), a detail of at most 256 bytes with no control (Cc) or
-    format (Cf) character (empty allowed)."""
+    v4 task, `state` a status a task can have and a receipt may carry, and
+    `detail` its reason, empty for none: Paused and Cancelled have one
+    (designs/messages-and-tasks.md §6, §7)."""
     return (
         isinstance(facts, dict) and sorted(facts) == ["detail", "state", "task_id"]
         and all(isinstance(facts[k], str) for k in facts)
         and re.fullmatch(UUID_V4, facts["task_id"]) is not None
-        and facts["state"] in TASK_STATES
-        and len(facts["detail"].encode()) <= 256
-        and not any(is_control(c) or is_format(c) for c in facts["detail"])
+        and facts["state"] in ITEM_STATUS
+        and ITEM_STATUS[facts["state"]]["task"] and ITEM_STATUS[facts["state"]]["receipt"]
+        and (
+            facts["state"] not in ("paused", "cancelled")
+            if facts["detail"] == ""
+            else item_reason(facts["state"], facts["detail"]) is not None
+        )
     )
 
 
@@ -2734,11 +3846,12 @@ def check_task_status(file, data, report, context):
         case.equal((len(hints), len(details), len(acks)), (3, 3, 3), "three hints, each with its details and ack")
         b = [h["body"] for h in hints]
         case.equal((b[0]["hint_id"], b[0]["recipient"]["device_id"]), (b[1]["hint_id"], b[1]["recipient"]["device_id"]), "hints 0 and 1: one task, one sender")
-        case.check(b[1]["created_at"] > b[0]["created_at"], "its settling after its admission")
+        case.check(b[1]["created_at"] > b[0]["created_at"], "its end after its start")
         case.check(b[2]["hint_id"] != b[0]["hint_id"], "hint 2: another task")
         case.check(all(x["expires_at"] - x["created_at"] == 900_000 for x in b), "a window of exactly 900000 ms")
-        case.equal([d["facts"]["state"] for d in details], ["queued", "completed", "failed"], "admitted, then settled; a closed record")
-        case.equal(len(details[2]["facts"]["detail"].encode()), 256, "a detail at the bound")
+        case.equal([d["facts"]["state"] for d in details], ["delivered", "completed", "cancelled"], "Delivered, then Completed; a task Cancelled")
+        longest = [f"ses-aaaaaaaaaaa{c}" for c in "abcdefghijklmnopqrst"]
+        case.equal(details[2]["facts"]["detail"], several_agents_match_text(longest), "the longest reason a host writes")
     for i, (wire, d, ack) in enumerate(zip(hints, details, acks)):
         name = f"task_status[{i}]"
         with report.case(file, name) as case:
@@ -2748,7 +3861,7 @@ def check_task_status(file, data, report, context):
             case.check(len(jcs(body).encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
             for verifier in ("client", "relay"):
                 case.equal(task_hint_verdict(wire, now, verifier, log, TaskBook()), "accepted", f"taken by a {verifier} at verifier_now")
-            case.check(not any(k in body for k in ("task_id", "state", "detail", "alert_id", "approval_id", "unlock_id")), "no sealed fact or other kind's id in the clear")
+            case.check(not any(k in body for k in ("task_id", "state", "detail", "approval_id", "unlock_id")), "no sealed fact or other kind's id in the clear")
             want = {"kind": TASK_KIND, "created_at": body["created_at"], "device_id": body["recipient"]["device_id"]}
             want.update({k: body[k] for k in PUSH_KEY_FIELDS + ("hint_id",)})
             case.equal(ack, want, "ack entry")
@@ -2817,8 +3930,9 @@ def check_task_status(file, data, report, context):
             case.equal(plain.decode(), jcs(c["facts"]), "opens to exactly the stated facts")
             case.check(not task_facts_ok(c["facts"]), "facts a sender refuses")
     with report.case(file, "task_status_invalid_facts: coverage") as case:
-        states = {c["facts"].get("state") for c in data["task_status_invalid_facts"]}
-        case.check("outcome_unknown" in states, "outcome_unknown: it keeps its own alert hint")
+        facts = [c["facts"] for c in data["task_status_invalid_facts"]]
+        case.check(any(f.get("state") == "sent" for f in facts), "a status the task's host never has")
+        case.check(any(f.get("state") == "paused" and f.get("detail") == "" for f in facts), "Paused without its reason")
         case.check(any(len(c["facts"].get("detail", "").encode()) == 257 for c in data["task_status_invalid_facts"]), "a detail one byte over")
 
     for s in data["task_status_sequences"]:
@@ -2832,7 +3946,7 @@ def check_task_status(file, data, report, context):
             source = data[c["from"]]
             wire = source[c["index"]] if "index" in c else source
             body = wire["body"]
-            own = {"task_status": "task", "open": "approval", "resolved": "approval", "outcome_unknown": "alert", "unlock_requested": "unlock"}[c["from"]]
+            own = {"task_status": "task", "open": "approval", "resolved": "approval", "unlock_requested": "unlock"}[c["from"]]
             case.check(own != c["verifier"], "another kind's verifier")
             for verifier in ("client", "relay"):
                 if c["verifier"] == "task":
@@ -2840,17 +3954,16 @@ def check_task_status(file, data, report, context):
                 elif c["verifier"] == "unlock":
                     got = unlock_hint_verdict(wire, now, verifier, log, UnlockBook())
                 else:
-                    shaped = {"approval": approval_hint_shaped, "alert": alert_hint_shaped}[c["verifier"]]
-                    got = "accepted" if shaped(body) else "malformed"
+                    got = "accepted" if approval_hint_shaped(body) else "malformed"
                 case.equal(got, c["code"], f"{c['verifier']} verifier ({verifier})")
     with report.case(file, "task_status_cross_kind: coverage") as case:
         pairs = {(c["from"] if c["from"] != "resolved" else "open", c["verifier"]) for c in data["task_status_cross_kind"]}
-        case.check({("task_status", "approval"), ("task_status", "alert"), ("task_status", "unlock"), ("open", "task"), ("outcome_unknown", "task"), ("unlock_requested", "task")} <= pairs, "every kind to every other kind's verifier")
+        case.check({("task_status", "approval"), ("task_status", "unlock"), ("open", "task"), ("unlock_requested", "task")} <= pairs, "every kind to every other kind's verifier")
 
     with report.case(file, "task_status_invalid_acks") as case:
         for c in data["task_status_invalid_acks"]:
             case.check(not task_ack_ok(c["ack"]), f"{c['name']}: refused")
-        case.check(len(data["task_status_invalid_acks"]) >= 12, "twelve refused forms")
+        case.check(len(data["task_status_invalid_acks"]) >= 11, "eleven refused forms")
 
 
 def check_unlock_requested(file, data, report, context):
@@ -3012,22 +4125,21 @@ def check_unlock_requested(file, data, report, context):
             source = data[c["from"]]
             wire = source[c["index"]] if "index" in c else source
             body = wire["body"]
-            own = {"unlock_requested": "unlock", "open": "approval", "resolved": "approval", "outcome_unknown": "alert"}[c["from"]]
+            own = {"unlock_requested": "unlock", "open": "approval", "resolved": "approval"}[c["from"]]
             case.check(own != c["verifier"], "another kind's verifier")
-            shaped = {"approval": approval_hint_shaped, "alert": alert_hint_shaped}
             if own == "unlock":
                 case.equal(unlock_hint_verdict(wire, now, "client", log, UnlockBook()), "accepted", "its own kind's verifier takes it")
             else:
-                case.check(shaped[own](body), "shaped as its own kind")
+                case.check(approval_hint_shaped(body), "shaped as its own kind")
             for verifier in ("client", "relay"):
                 if c["verifier"] == "unlock":
                     got = unlock_hint_verdict(wire, now, verifier, log, UnlockBook())
                 else:
-                    got = "accepted" if shaped[c["verifier"]](body) else "malformed"
+                    got = "accepted" if approval_hint_shaped(body) else "malformed"
                 case.equal(got, c["code"], f"{c['verifier']} verifier ({verifier})")
     with report.case(file, "unlock_cross_kind: coverage") as case:
         pairs = {(c["from"] if c["from"] != "resolved" else "open", c["verifier"]) for c in data["unlock_cross_kind"]}
-        case.check({("unlock_requested", "approval"), ("unlock_requested", "alert"), ("open", "unlock"), ("outcome_unknown", "unlock")} <= pairs, "every kind to every other kind's verifier")
+        case.check({("unlock_requested", "approval"), ("open", "unlock")} <= pairs, "every kind to every other kind's verifier")
 
     with report.case(file, "unlock_requested_invalid_acks") as case:
         for c in data["unlock_requested_invalid_acks"]:
@@ -3059,41 +4171,54 @@ def check_unlock_requested(file, data, report, context):
 # by at most 900 s), each verifier's skew rule, staleness, the book (a
 # resolved dominates its need's opens; the same identity with other bytes a
 # duplicate), its sealed part and the sealed {kid, need}.
-KEY_KIND = "key_needed"
-KEY_WINDOW_MS = 900_000
-KEY_BASE_KEYS = {
+#
+# The cred_requested hints (designs/credentials.md "Requests") differ in
+# their kind, their id field, a resolved hint's reasons and the sealed
+# plaintext (the whole access request): the same rules read both.
+class EpisodeKind(NamedTuple):
+    """A hint of one 15-minute episode: its kind, its id's field and the
+    reasons a resolved hint gives."""
+
+    kind: str
+    id: str
+    reasons: tuple
+
+
+KEY_NEEDED = EpisodeKind("key_needed", "need_id", ("applied", "ended"))
+CRED_REQUESTED = EpisodeKind("cred_requested", "request_id", ("approved", "denied", "ended"))
+EPISODE_WINDOW_MS = 900_000
+EPISODE_BASE_KEYS = {
     "type", "v", "kind", "account_id", "genesis_hash", "host_id", "host_trust_gen",
-    "need_id", "created_at", "expires_at", "state",
+    "created_at", "expires_at", "state",
 }
-KEY_REASONS = ("applied", "ended")
 KEY_NEEDS = ("grant", "state", "on")
-KEY_REFUSALS = ("malformed", "binding", "bad_signature", "invalid_times", "skew", "stale", "bad_sealed", "duplicate")
+EPISODE_REFUSALS = ("malformed", "binding", "bad_signature", "invalid_times", "skew", "stale", "bad_sealed", "duplicate")
 
 
-def key_identity(body):
-    """(account, genesis, host, generation, need_id, state, device or None)."""
+def episode_identity(of, body):
+    """(account, genesis, host, generation, id, state, device or None)."""
     device = body["recipient"]["device_id"] if body["state"] == "open" else None
-    return (body["account_id"], body["genesis_hash"], body["host_id"], body["host_trust_gen"], body["need_id"], body["state"], device)
+    return (body["account_id"], body["genesis_hash"], body["host_id"], body["host_trust_gen"], body[of.id], body["state"], device)
 
 
-def key_hint_verdict(wire, now, verifier, log, book):
-    """What `verifier` ("client" or "relay") makes of a key hint at `now`,
+def episode_hint_verdict(of, wire, now, verifier, log, book):
+    """What `verifier` ("client" or "relay") makes of a hint `of` a kind at `now`,
     after the hints in `book` (an UnlockBook: the same rules): a refusal's
     code, or accepted, idempotent, ignored_after_resolved."""
     account, genesis, hosts = log
     body = wire.get("body")
-    if not isinstance(body, dict) or body.get("type") != "atem-push-hint" or body.get("kind") != KEY_KIND:
+    if not isinstance(body, dict) or body.get("type") != "atem-push-hint" or body.get("kind") != of.kind:
         return "malformed"
     state = body.get("state")
     own = {"open": {"recipient", "sealed_hash"}, "resolved": {"reason", "resolved_at"}}.get(state)
-    if own is None or set(body) != KEY_BASE_KEYS | own:
+    if own is None or set(body) != EPISODE_BASE_KEYS | {of.id} | own:
         return "malformed"
     if not (
         isinstance(body["account_id"], str) and body["account_id"]
         and isinstance(body["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["genesis_hash"])
         and isinstance(body["host_id"], str) and body["host_id"]
         and _unlock_nat(body["host_trust_gen"]) and body["host_trust_gen"] >= 1
-        and isinstance(body["need_id"], str) and re.fullmatch(UUID_V4, body["need_id"])
+        and isinstance(body[of.id], str) and re.fullmatch(UUID_V4, body[of.id])
         and _unlock_nat(body["created_at"]) and _unlock_nat(body["expires_at"])
     ):
         return "malformed"
@@ -3105,7 +4230,7 @@ def key_hint_verdict(wire, now, verifier, log, book):
             and isinstance(body["sealed_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["sealed_hash"])
         ):
             return "malformed"
-    elif body["reason"] not in KEY_REASONS or not _unlock_nat(body["resolved_at"]):
+    elif body["reason"] not in of.reasons or not _unlock_nat(body["resolved_at"]):
         return "malformed"
     if body["host_id"] not in hosts:
         return "binding"
@@ -3115,7 +4240,7 @@ def key_hint_verdict(wire, now, verifier, log, book):
     if body["account_id"] != account or body["genesis_hash"] != genesis or body["host_trust_gen"] != gen:
         return "binding"
     created, expires = body["created_at"], body["expires_at"]
-    if not (expires > created and expires - created <= KEY_WINDOW_MS):
+    if not (expires > created and expires - created <= EPISODE_WINDOW_MS):
         return "invalid_times"
     if verifier == "client" and created > now + 300_000:
         return "skew"
@@ -3123,7 +4248,7 @@ def key_hint_verdict(wire, now, verifier, log, book):
         return "skew"
     if expires + 300_000 <= now:
         return "stale"
-    identity = key_identity(body)
+    identity = episode_identity(of, body)
     if state == "open" and identity[:5] in book.resolved:
         return "ignored_after_resolved"
     if identity in book.held:
@@ -3140,23 +4265,23 @@ def key_hint_verdict(wire, now, verifier, log, book):
     return "accepted"
 
 
-def relay_receive_key(wire, now, log, book):
-    """The relay's verdict on a received key hint: bytes it holds are
+def relay_receive_episode(of, wire, now, log, book):
+    """The relay's verdict on a received hint `of` a kind: bytes it holds are
     idempotent whenever they come (or ignored, an open of a resolved need),
     before any check; else the relay's verification and its book."""
     for identity, held in book.held.items():
         if held == wire:
             return "ignored_after_resolved" if identity[5] == "open" and identity[:5] in book.resolved else "idempotent"
-    return key_hint_verdict(wire, now, "relay", log, book)
+    return episode_hint_verdict(of, wire, now, "relay", log, book)
 
 
-def key_ack_ok(a):
-    """A key hint's push_ack entry, exactly: `kind`, the five identity
+def episode_ack_ok(of, a):
+    """The push_ack entry of a hint `of` a kind, exactly: `kind`, the five identity
     fields read as a hint's, `state`, and `device_id` (a string) on an open
     only (8 and 7 keys)."""
-    if not isinstance(a, dict) or a.get("kind") != KEY_KIND:
+    if not isinstance(a, dict) or a.get("kind") != of.kind:
         return False
-    keys = {"kind", "account_id", "genesis_hash", "host_id", "host_trust_gen", "need_id", "state"}
+    keys = {"kind", "account_id", "genesis_hash", "host_id", "host_trust_gen", of.id, "state"}
     if a.get("state") == "open":
         keys = keys | {"device_id"}
     elif a.get("state") != "resolved":
@@ -3168,16 +4293,43 @@ def key_ack_ok(a):
         and isinstance(a["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", a["genesis_hash"]) is not None
         and isinstance(a["host_id"], str) and a["host_id"] != ""
         and _unlock_nat(a["host_trust_gen"]) and a["host_trust_gen"] >= 1
-        and _uuid4(a["need_id"])
+        and _uuid4(a[of.id])
         and (a["state"] != "open" or isinstance(a["device_id"], str))
     )
 
 
-def check_key_needed(file, data, report, context):
-    """r9-vectors-push-hint's key entries: every hint's signing input and
-    host signature, enc_kid, seal info from its fields, its sealed part
-    opened here and sealed again from ikmE, the plaintext exactly {kid,
-    need}; each hint's ack entry; every verdict of the refused cases and
+def key_need_ok(plain, body):
+    """A key_needed hint's sealed plaintext: exactly {kid, need}."""
+    return (
+        sorted(plain) == ["kid", "need"]
+        and re.fullmatch(r"[0-9a-f]{8}", plain["kid"]) is not None
+        and plain["need"] in KEY_NEEDS
+    )
+
+
+def cred_request_ok(plain, body):
+    """A cred_requested hint's sealed plaintext: the access request whose id
+    the hint names, by designs/credentials.md's field table. (The two here
+    name a reference and a service, and no project: cred-requests-v1.json
+    holds every form.)"""
+    optional = {"session_id", "project_id", "repo"} & set(plain)
+    return (
+        set(plain) - optional == {"request_id", "ref", "why", "created_at", "expires_at"}
+        and plain["request_id"] == body["request_id"]
+        and re.fullmatch(r"[A-Z][A-Z0-9_]*|[a-z0-9][a-z0-9.-]*", plain["ref"]) is not None
+        and service_text_ok(plain["why"])
+        and re.fullmatch(SESSION_ID, plain.get("session_id", "ses-" + "a" * 12)) is not None
+        and "project_id" not in plain
+        and ("repo" not in plain or repo_key_ok(plain["repo"]))
+        and plain["expires_at"] - plain["created_at"] == 86_400_000
+    )
+
+
+def check_episodes(file, data, report, context, of, prefix, plain_ok):
+    """r9-vectors-push-hint's entries `of` a kind: every hint's signing input
+    and host signature, enc_kid, seal info from its fields, its sealed part
+    opened here and sealed again from ikmE, the plaintext by `plain_ok`;
+    each hint's ack entry; every verdict of the refused cases and
     sequences derived here; each kind's verifier refusing the others."""
     keys = context["keys"]
     mlog = context["membership_log"]
@@ -3189,27 +4341,27 @@ def check_key_needed(file, data, report, context):
     secrets = data["recipient_secrets"]
     now = data["verifier_now"]
 
-    hints = data["key_needed"]
-    details = data["key_needed_details"]
-    acks = data["key_needed_acks"]
-    with report.case(file, "key_needed: shape") as case:
+    hints = data[of.kind]
+    details = data[f"{of.kind}_details"]
+    acks = data[f"{of.kind}_acks"]
+    with report.case(file, f"{of.kind}: shape") as case:
         case.equal((len(hints), len(details), len(acks)), (5, 5, 5), "five hints, each with its details and ack")
         case.equal([h["body"]["state"] for h in hints], ["open"] * 3 + ["resolved"] * 2, "three opens, then two resolved hints")
-        case.equal(len({h["body"]["need_id"] for h in hints}), 2, "two episodes")
+        case.equal(len({h["body"][of.id] for h in hints}), 2, "two episodes")
     for i, (wire, d, ack) in enumerate(zip(hints, details, acks)):
-        with report.case(file, f"key_needed[{i}]") as case:
+        with report.case(file, f"{of.kind}[{i}]") as case:
             body = wire["body"]
             signing_input = enc(["atem-push-hint-v1", jcs(body)])
             case.equal(signing_input.hex(), d["signing_input_hex"], "signing input")
             for verifier in ("client", "relay"):
-                case.equal(key_hint_verdict(wire, now, verifier, log, UnlockBook()), "accepted", f"taken by a {verifier} at verifier_now")
-            case.equal(body["expires_at"] - body["created_at"], KEY_WINDOW_MS, "a 15-minute episode")
-            want = {"kind": KEY_KIND, "state": body["state"]}
-            want.update({k: body[k] for k in PUSH_KEY_FIELDS + ("need_id",)})
+                case.equal(episode_hint_verdict(of, wire, now, verifier, log, UnlockBook()), "accepted", f"taken by a {verifier} at verifier_now")
+            case.equal(body["expires_at"] - body["created_at"], EPISODE_WINDOW_MS, "a 15-minute episode")
+            want = {"kind": of.kind, "state": body["state"]}
+            want.update({k: body[k] for k in PUSH_KEY_FIELDS + (of.id,)})
             if body["state"] == "open":
                 want["device_id"] = body["recipient"]["device_id"]
             case.equal(ack, want, "ack entry (device_id on opens only)")
-            case.check(key_ack_ok(ack), "the ack reads")
+            case.check(episode_ack_ok(of, ack), "the ack reads")
             if body["state"] == "resolved":
                 case.check("enc" not in wire and "ct" not in wire, "no sealed part")
                 continue
@@ -3217,7 +4369,7 @@ def check_key_needed(file, data, report, context):
             case.equal(enc_kid(keys.public(device, "enc")), body["recipient"]["enc_kid"], f"{device}'s enc_kid")
             info = enc([
                 "atem-push-seal-v1", body["account_id"], unhex(body["genesis_hash"]), body["host_id"],
-                u64(body["host_trust_gen"]), KEY_KIND, body["need_id"], u64(body["created_at"]),
+                u64(body["host_trust_gen"]), of.kind, body[of.id], u64(body["created_at"]),
                 u64(body["expires_at"]), device, body["recipient"]["enc_kid"],
             ])
             case.equal(info.hex(), d["info_hex"], "seal info from the body's fields (11 fields)")
@@ -3227,50 +4379,353 @@ def check_key_needed(file, data, report, context):
             plain = hpke_open(unhex(secrets[device]), enc_bytes, ct, info)
             case.equal(plain.decode(), d["plain_jcs"], f"opens for {device}")
             parsed = json.loads(plain, object_pairs_hook=_no_duplicates)
-            case.check(sorted(parsed) == ["kid", "need"] and re.fullmatch(r"[0-9a-f]{8}", parsed["kid"]) is not None and parsed["need"] in KEY_NEEDS, "exactly {kid, need}")
+            case.check(plain_ok(parsed, body), "the plaintext of its kind")
             case.equal(jcs(parsed), plain.decode(), "the plaintext is canonical")
             case.equal(sha256(enc(["atem-r9-test-ikm", d["ikm_label"]])).hex(), d["ikmE_hex"], "ikmE from its label")
             case.equal(hpke_seal(keys.public(device, "enc"), info, plain, unhex(d["ikmE_hex"])), (enc_bytes, ct), "sealed again from ikmE")
 
-    invalid = data["key_needed_invalid"]
+    invalid = data[f"{of.kind}_invalid"]
     seen = set()
     for c in invalid:
-        with report.case(file, f"key_needed_invalid {c['name']}") as case:
+        with report.case(file, f"{of.kind}_invalid {c['name']}") as case:
             for verifier in ("client", "relay"):
                 book = UnlockBook()
                 for i in c["book"]:
-                    case.equal(key_hint_verdict(hints[i], c["now"], verifier, log, book), "accepted", f"book: key_needed[{i}]")
-                got = key_hint_verdict(c["hint"], c["now"], verifier, log, book)
+                    case.equal(episode_hint_verdict(of, hints[i], c["now"], verifier, log, book), "accepted", f"book: {of.kind}[{i}]")
+                got = episode_hint_verdict(of, c["hint"], c["now"], verifier, log, book)
                 case.equal(got, c[verifier], f"{verifier}: {c['reason']}")
                 seen.add(got)
-    with report.case(file, "key_needed_invalid: coverage") as case:
-        case.check(set(KEY_REFUSALS) <= seen, "every refusal", f"missing {sorted(set(KEY_REFUSALS) - seen)}")
+    with report.case(file, f"{of.kind}_invalid: coverage") as case:
+        case.check(set(EPISODE_REFUSALS) <= seen, "every refusal", f"missing {sorted(set(EPISODE_REFUSALS) - seen)}")
         case.check(any(c["client"] != c["relay"] for c in invalid), "a case the two verifiers judge apart")
 
-    for s in data["key_needed_sequences"]:
-        with report.case(file, f"key_needed_sequences {s['name']}") as case:
+    for s in data[f"{of.kind}_sequences"]:
+        with report.case(file, f"{of.kind}_sequences {s['name']}") as case:
             book = UnlockBook()
-            got = [relay_receive_key(hints[i], now, log, book) for i in s["hints"]]
+            got = [relay_receive_episode(of, hints[i], now, log, book) for i in s["hints"]]
             case.equal(got, s["verdicts"], "the relay's verdicts in order")
 
     verdicts = {
         "approval": lambda w, v: "accepted" if approval_hint_shaped(w["body"]) else "malformed",
-        "alert": lambda w, v: "accepted" if alert_hint_shaped(w["body"]) else "malformed",
         "unlock": lambda w, v: unlock_hint_verdict(w, now, v, log, UnlockBook()),
         "task": lambda w, v: task_hint_verdict(w, now, v, log, TaskBook()),
-        "key": lambda w, v: key_hint_verdict(w, now, v, log, UnlockBook()),
+        "key": lambda w, v: episode_hint_verdict(KEY_NEEDED, w, now, v, log, UnlockBook()),
+        "cred": lambda w, v: episode_hint_verdict(CRED_REQUESTED, w, now, v, log, UnlockBook()),
+        "astation_message": lambda w, v: astation_message_hint_verdict(w, now, v, log, {}),
     }
-    for c in data["key_cross_kind"]:
-        with report.case(file, f"key_cross_kind {c['name']}") as case:
+    for c in data[f"{prefix}_cross_kind"]:
+        with report.case(file, f"{prefix}_cross_kind {c['name']}") as case:
             source = data[c["from"]]
             wire = source[c["index"]] if "index" in c else source
             for verifier in ("client", "relay"):
                 case.equal(verdicts[c["verifier"]](wire, verifier), c["code"], f"{c['verifier']} verifier ({verifier})")
 
-    with report.case(file, "key_needed_invalid_acks") as case:
-        for c in data["key_needed_invalid_acks"]:
-            case.check(not key_ack_ok(c["ack"]), f"{c['name']}: refused")
-        case.check(len(data["key_needed_invalid_acks"]) >= 11, "eleven refused forms")
+    with report.case(file, f"{of.kind}_invalid_acks") as case:
+        for c in data[f"{of.kind}_invalid_acks"]:
+            case.check(not episode_ack_ok(of, c["ack"]), f"{c['name']}: refused")
+        case.check(len(data[f"{of.kind}_invalid_acks"]) >= 11, "eleven refused forms")
+
+
+# The astation_message hints (designs/messages-and-tasks.md §4.3): an
+# agent's message to the people in Astation, one hint to each native member
+# holding `manage` at the host's committed head, read here from the
+# contract: a task hint's twelve fields with this kind, the host's
+# signature and binding against log L, its window (after created_at, by at
+# most 900 s), each verifier's skew rule, staleness, the book (one hint per
+# `hint_id` and device; no hint follows a message's first, so nothing
+# dominates one: the same bytes again are idempotent, any other hint for
+# that pair, another `created_at` included, a duplicate), its sealed part:
+# jcs of {from_session?, message_id, text}.
+ASTATION_MESSAGE_KIND = "astation_message"
+ASTATION_MESSAGE_REFUSALS = ("malformed", "binding", "bad_signature", "invalid_times", "skew", "stale", "bad_sealed", "duplicate")
+
+
+def astation_message_pair(body):
+    """What a book keeps one hint for: the message's `hint_id` under its
+    host (account, genesis, host, generation) and the device. Not the
+    `created_at`: another hint for the pair is a duplicate, not a new hint."""
+    return (
+        body["account_id"], body["genesis_hash"], body["host_id"], body["host_trust_gen"],
+        body["hint_id"], body["recipient"]["device_id"],
+    )
+
+
+def astation_message_hint_verdict(wire, now, verifier, log, held):
+    """What `verifier` ("client" or "relay") makes of an astation_message
+    hint at `now`, after the hints in `held` (`astation_message_pair` ->
+    the bytes taken):
+    a refusal's code, or accepted, or idempotent. `log` is (account, genesis
+    hex, {host_id: (newest generation, alg, public)})."""
+    account, genesis, hosts = log
+    body = wire.get("body")
+    if not isinstance(body, dict) or body.get("type") != "atem-push-hint" or body.get("kind") != ASTATION_MESSAGE_KIND:
+        return "malformed"
+    if set(body) != TASK_HINT_KEYS:
+        return "malformed"
+    r = body["recipient"]
+    if not (
+        type(body["v"]) is int and body["v"] == 1
+        and isinstance(body["account_id"], str) and body["account_id"]
+        and isinstance(body["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["genesis_hash"])
+        and isinstance(body["host_id"], str) and body["host_id"]
+        and _unlock_nat(body["host_trust_gen"]) and body["host_trust_gen"] >= 1
+        and isinstance(body["hint_id"], str) and re.fullmatch(UUID_V4, body["hint_id"])
+        and _unlock_nat(body["created_at"]) and _unlock_nat(body["expires_at"])
+        and isinstance(r, dict) and sorted(r) == ["device_id", "enc_kid"] and isinstance(r["device_id"], str)
+        and isinstance(r["enc_kid"], str) and re.fullmatch(r"[0-9a-f]{16}", r["enc_kid"])
+        and isinstance(body["sealed_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["sealed_hash"])
+    ):
+        return "malformed"
+    # The host's newest key signs it; then the binding to the verifier's log.
+    if body["host_id"] not in hosts:
+        return "binding"
+    gen, alg, public = hosts[body["host_id"]]
+    if not verify(alg, public, b64u_decode(wire["sig"]), enc(["atem-push-hint-v1", jcs(body)])):
+        return "bad_signature"
+    if body["account_id"] != account or body["genesis_hash"] != genesis or body["host_trust_gen"] != gen:
+        return "binding"
+    created, expires = body["created_at"], body["expires_at"]
+    if not (expires > created and expires - created <= 900_000):
+        return "invalid_times"
+    if verifier == "client" and created > now + 300_000:
+        return "skew"
+    if verifier == "relay" and abs(created - now) > 120_000:
+        return "skew"
+    if expires + 300_000 <= now:
+        return "stale"
+    pair = astation_message_pair(body)
+    if pair in held:
+        return "idempotent" if held[pair] == wire else "duplicate"
+    if "enc" not in wire or "ct" not in wire or sha256(enc([b64u_decode(wire["enc"]), b64u_decode(wire["ct"])])).hex() != body["sealed_hash"]:
+        return "bad_sealed"
+    held[pair] = wire
+    return "accepted"
+
+
+def relay_receive_astation_message(wire, now, log, held):
+    """The relay's verdict on a received astation_message hint: bytes it
+    holds are idempotent whenever they come, before any check; else the
+    relay's verification and its book."""
+    if any(taken == wire for taken in held.values()):
+        return "idempotent"
+    return astation_message_hint_verdict(wire, now, "relay", log, held)
+
+
+def astation_message_facts_ok(facts):
+    """An astation_message hint's sealed facts: exactly {message_id, text}
+    with an optional from_session; a lowercase UUID v4 message, a session id
+    (absent when no session sent it, never null), and the start of the
+    message's text under the task hint detail's rules: at most 256 bytes
+    with no control (Cc) or format (Cf) character, empty allowed."""
+    return (
+        isinstance(facts, dict)
+        and set(facts) in ({"message_id", "text"}, {"message_id", "text", "from_session"})
+        and all(isinstance(facts[k], str) for k in facts)
+        and re.fullmatch(UUID_V4, facts["message_id"]) is not None
+        and ("from_session" not in facts or re.fullmatch(SESSION_ID, facts["from_session"]) is not None)
+        and len(facts["text"].encode()) <= 256
+        and not any(is_control(c) or is_format(c) for c in facts["text"])
+    )
+
+
+def astation_message_ack_ok(a):
+    """An astation_message hint's push_ack entry, exactly: `kind`, the five
+    identity fields read as a hint's, the hint's `created_at` and
+    `device_id` (a task hint's ack with this kind)."""
+    keys = {"kind", "account_id", "genesis_hash", "host_id", "host_trust_gen", "hint_id", "created_at", "device_id"}
+    if not isinstance(a, dict) or a.get("kind") != ASTATION_MESSAGE_KIND or set(a) != keys:
+        return False
+    return (
+        isinstance(a["account_id"], str) and a["account_id"] != ""
+        and isinstance(a["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", a["genesis_hash"]) is not None
+        and isinstance(a["host_id"], str) and a["host_id"] != ""
+        and _unlock_nat(a["host_trust_gen"]) and a["host_trust_gen"] >= 1
+        and _uuid4(a["hint_id"])
+        and _unlock_nat(a["created_at"])
+        and isinstance(a["device_id"], str)
+    )
+
+
+def managers_of(bodies):
+    """The native members holding `manage` once `bodies` (a chain from its
+    genesis, each entry in effect) applied: where a message's hints go."""
+    roles = {}
+    for body in bodies:
+        action = body["action"]
+        if action in ("genesis", "add", "recovery_add"):
+            member = body["member"]
+            roles[member["device_id"]] = member["roles"] if member["kind"] == "native" else []
+        elif action == "set_roles" and body["device_id"] in roles and roles[body["device_id"]] != []:
+            roles[body["device_id"]] = body["roles"]
+        elif action == "remove":
+            roles.pop(body["device_id"], None)
+    return sorted(device for device, held in roles.items() if "manage" in held)
+
+
+def check_astation_message(file, data, report, context):
+    """r9-vectors-push-hint's astation_message entries: every hint's signing
+    input and host signature, enc_kid, seal info from its fields, its sealed
+    part opened here and sealed again from ikmE, the facts exactly
+    {from_session?, message_id, text} and within their rules; a message's
+    hints one to each manager of log L; each hint's ack entry; every verdict
+    of the refused cases and sequences derived here; the refused facts; each
+    kind's verifier refusing the others; the acks that don't read."""
+    keys = context["keys"]
+    mlog = context["membership_log"]
+    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
+    chain = [entries[label] for label in LOG_L]
+    replay = Replay(chain)
+    gens = [g for (h, g) in replay.hosts if h == "host-a"]
+    host_key = replay.hosts[("host-a", max(gens))]
+    log = (mlog["account_id"], mlog["genesis_hash"], {"host-a": (max(gens), host_key["alg"], b64u_decode(host_key["pub"]))})
+    secrets = data["recipient_secrets"]
+    now = data["verifier_now"]
+
+    def seal_info(body, device):
+        return enc([
+            "atem-push-seal-v1", body["account_id"], unhex(body["genesis_hash"]), body["host_id"],
+            u64(body["host_trust_gen"]), ASTATION_MESSAGE_KIND, body["hint_id"], u64(body["created_at"]),
+            u64(body["expires_at"]), device, body["recipient"]["enc_kid"],
+        ])
+
+    hints = data["astation_message"]
+    details = data["astation_message_details"]
+    acks = data["astation_message_acks"]
+    with report.case(file, "astation_message: shape") as case:
+        case.equal((len(hints), len(details), len(acks)), (4, 4, 4), "four hints, each with its details and ack")
+        b = [h["body"] for h in hints]
+        f = [d["facts"] for d in details]
+        case.equal(f[0], f[1], "hints 0 and 1: one message")
+        case.equal(b[0]["hint_id"], b[1]["hint_id"], "one hint_id for the message, the same in every recipient's hint")
+        case.equal(sorted(x["recipient"]["device_id"] for x in b[:2]), managers_of(chain), "one hint to each native member holding manage at log L's head")
+        case.check(f[2]["message_id"] != f[0]["message_id"] and b[2]["hint_id"] != b[0]["hint_id"], "hint 2: another message")
+        case.check(not any(x["hint_id"] == y["message_id"] for x in b for y in f), "a hint_id is never a message's id")
+        case.check("from_session" in f[0] and "from_session" not in f[2], "a session's message, and one from the owner's terminal")
+        case.check(
+            astation_message_pair(b[3]) == astation_message_pair(b[0]) and b[3]["created_at"] != b[0]["created_at"] and f[3] == f[0],
+            "hint 3: hint 0's hint_id and device with another created_at",
+        )
+        case.check(all(x["expires_at"] - x["created_at"] == 900_000 for x in b), "a window of exactly 900000 ms")
+        case.equal(len(f[2]["text"].encode()), 256, "a text at the bound")
+    for i, (wire, d, ack) in enumerate(zip(hints, details, acks)):
+        with report.case(file, f"astation_message[{i}]") as case:
+            body = wire["body"]
+            signing_input = enc(["atem-push-hint-v1", jcs(body)])
+            case.equal(signing_input.hex(), d["signing_input_hex"], "signing input")
+            case.check(len(jcs(body).encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
+            for verifier in ("client", "relay"):
+                case.equal(astation_message_hint_verdict(wire, now, verifier, log, {}), "accepted", f"taken by a {verifier} at verifier_now")
+            case.check(not any(k in body for k in ("message_id", "from_session", "text", "task_id", "state", "detail")), "no sealed fact or other kind's field in the clear")
+            want = {"kind": ASTATION_MESSAGE_KIND, "created_at": body["created_at"], "device_id": body["recipient"]["device_id"]}
+            want.update({k: body[k] for k in PUSH_KEY_FIELDS + ("hint_id",)})
+            case.equal(ack, want, "ack entry")
+            case.check(astation_message_ack_ok(ack), "the ack reads")
+            device = body["recipient"]["device_id"]
+            case.equal((device, body["recipient"]["enc_kid"], body["sealed_hash"]), (d["device_id"], d["enc_kid"], d["sealed_hash"]), "the recipient and the sealed hash")
+            case.equal(enc_kid(keys.public(device, "enc")), body["recipient"]["enc_kid"], f"{device}'s enc_kid")
+            info = seal_info(body, device)
+            case.equal(info.hex(), d["info_hex"], "seal info from the body's fields (11 fields)")
+            enc_bytes, ct = b64u_decode(wire["enc"]), b64u_decode(wire["ct"])
+            case.equal((enc_bytes.hex(), ct.hex()), (d["enc_hex"], d["ct_hex"]), "enc and ct")
+            case.equal(sha256(enc([enc_bytes, ct])).hex(), body["sealed_hash"], "sealed_hash = SHA-256(enc([enc, ct]))")
+            plain = hpke_open(unhex(secrets[device]), enc_bytes, ct, info)
+            case.equal(plain.decode(), d["plain_jcs"], f"opens for {device}")
+            parsed = json.loads(plain, object_pairs_hook=_no_duplicates)
+            case.equal(parsed, d["facts"], "the facts")
+            case.equal(jcs(parsed), plain.decode(), "the plaintext is canonical")
+            case.check(astation_message_facts_ok(parsed), "exactly {from_session?, message_id, text}, within their rules")
+            other = "dev-mac" if device == "dev-phone" else "dev-phone"
+            try:
+                hpke_open(unhex(secrets[other]), enc_bytes, ct, info)
+                case.fail(f"{other} opened it")
+            except Exception:
+                case.check(True, f"{other} can't open it")
+            case.equal(sha256(enc(["atem-r9-test-ikm", d["ikm_label"]])).hex(), d["ikmE_hex"], "ikmE from its label")
+            case.equal(hpke_seal(keys.public(device, "enc"), info, plain, unhex(d["ikmE_hex"])), (enc_bytes, ct), "sealed again from ikmE: the same enc and ct")
+
+    invalid = data["astation_message_invalid"]
+    seen = set()
+    for c in invalid:
+        with report.case(file, f"astation_message_invalid {c['name']}") as case:
+            for verifier in ("client", "relay"):
+                held = {}
+                for i in c["book"]:
+                    case.equal(astation_message_hint_verdict(hints[i], c["now"], verifier, log, held), "accepted", f"book: astation_message[{i}]")
+                got = astation_message_hint_verdict(c["hint"], c["now"], verifier, log, held)
+                case.equal(got, c[verifier], f"{verifier}: {c['reason']}")
+                seen.add(got)
+            if "enc" in c["hint"] and c["client"] not in ("bad_sealed", "duplicate") and c["hint"] not in hints:
+                case.check(c["hint"]["enc"] == hints[0]["enc"] and c["hint"]["ct"] == hints[0]["ct"], "astation_message[0]'s envelope")
+    with report.case(file, "astation_message_invalid: coverage") as case:
+        case.check(set(ASTATION_MESSAGE_REFUSALS) <= seen, "every refusal", f"missing {sorted(set(ASTATION_MESSAGE_REFUSALS) - seen)}")
+        case.check("idempotent" in seen, "the same bytes again")
+        case.check("ignored_after_resolved" not in seen, "nothing dominates a message's hint")
+        case.check(any(c["client"] != c["relay"] for c in invalid), "a case the two verifiers judge apart")
+
+    for c in data["astation_message_invalid_facts"]:
+        with report.case(file, f"astation_message_invalid_facts {c['name']}") as case:
+            wire = c["hint"]
+            body = wire["body"]
+            for verifier in ("client", "relay"):
+                case.equal(astation_message_hint_verdict(wire, now, verifier, log, {}), "accepted", f"taken by a {verifier}")
+            case.equal(c["code"], "malformed", "refused at open as malformed")
+            device = c["device_id"]
+            case.equal(body["recipient"]["device_id"], device, "the recipient")
+            info = seal_info(body, device)
+            case.equal(info.hex(), c["info_hex"], "seal info from the body's fields")
+            plain = hpke_open(unhex(secrets[device]), b64u_decode(wire["enc"]), b64u_decode(wire["ct"]), info)
+            # Read back, not built with jcs: one case's facts hold a null.
+            case.equal(json.loads(plain, object_pairs_hook=_no_duplicates), c["facts"], "opens to exactly the stated facts")
+            case.check(not astation_message_facts_ok(c["facts"]), "facts a reader refuses")
+    with report.case(file, "astation_message_invalid_facts: coverage") as case:
+        facts = [c["facts"] for c in data["astation_message_invalid_facts"]]
+        case.check(any(isinstance(f.get("text"), str) and len(f["text"].encode()) == 257 for f in facts), "a text one byte over")
+        case.check(any("from_session" in f and f["from_session"] is None for f in facts), "a null from_session")
+        case.check(any(task_facts_ok(f) for f in facts), "a task hint's facts")
+
+    for s in data["astation_message_sequences"]:
+        with report.case(file, f"astation_message_sequences {s['name']}") as case:
+            held = {}
+            got = [relay_receive_astation_message(hints[i], now, log, held) for i in s["hints"]]
+            case.equal(got, s["verdicts"], "the relay's verdicts in order")
+    with report.case(file, "astation_message_sequences: coverage") as case:
+        orders = [s["hints"] for s in data["astation_message_sequences"] if "duplicate" in s["verdicts"]]
+        case.check(
+            any(o.index(0) < o.index(3) for o in orders) and any(o.index(3) < o.index(0) for o in orders),
+            "another created_at for a hint_id and device is a duplicate, whichever came first",
+        )
+
+    verdicts = {
+        "approval": lambda w, v: "accepted" if approval_hint_shaped(w["body"]) else "malformed",
+        "unlock": lambda w, v: unlock_hint_verdict(w, now, v, log, UnlockBook()),
+        "task": lambda w, v: task_hint_verdict(w, now, v, log, TaskBook()),
+        "key": lambda w, v: episode_hint_verdict(KEY_NEEDED, w, now, v, log, UnlockBook()),
+        "astation_message": lambda w, v: astation_message_hint_verdict(w, now, v, log, {}),
+    }
+    own = {
+        "astation_message": "astation_message", "open": "approval", "resolved": "approval",
+        "unlock_requested": "unlock", "task_status": "task", "key_needed": "key",
+    }
+    for c in data["astation_message_cross_kind"]:
+        with report.case(file, f"astation_message_cross_kind {c['name']}") as case:
+            source = data[c["from"]]
+            wire = source[c["index"]] if "index" in c else source
+            case.check(own[c["from"]] != c["verifier"], "another kind's verifier")
+            for verifier in ("client", "relay"):
+                case.equal(verdicts[own[c["from"]]](wire, verifier), "accepted", f"its own verifier takes it ({verifier})")
+                case.equal(verdicts[c["verifier"]](wire, verifier), c["code"], f"{c['verifier']} verifier ({verifier})")
+    with report.case(file, "astation_message_cross_kind: coverage") as case:
+        pairs = {(own[c["from"]], c["verifier"]) for c in data["astation_message_cross_kind"]}
+        others = set(verdicts) - {ASTATION_MESSAGE_KIND}
+        case.check(
+            {(ASTATION_MESSAGE_KIND, k) for k in others} | {(k, ASTATION_MESSAGE_KIND) for k in others} <= pairs,
+            "this kind to every other kind's verifier, and every other kind to this one's",
+        )
+
+    with report.case(file, "astation_message_invalid_acks") as case:
+        for c in data["astation_message_invalid_acks"]:
+            case.check(not astation_message_ack_ok(c["ack"]), f"{c['name']}: refused")
+        case.check(len(data["astation_message_invalid_acks"]) >= 9, "nine refused forms")
 
 
 # keys/keys-v1.json (K rotation v2): the host.keys ops' messages read again
@@ -3525,7 +4980,7 @@ def check_key_ops(file, data, report, context):
         case.check(opened_count >= 8, f"{opened_count} seals opened")
     # The migration proof's fixed field: the stores it covers, as bits
     # (memory 1, skills with their history 2, vault with its history 4); then
-    # the rows the report says are left (under projects the host can't name),
+    # the rows the report says are left (of repos the host can't name),
     # its own `remaining`, 0 to 2^53-1, which a custodian takes as given.
     MIGRATION_STORES = 1 | 2 | 4
     for r in data["migration_reports"]["reports"]:
@@ -3551,18 +5006,6 @@ def check_key_ops(file, data, report, context):
             case.equal(verified, c["verified"], "the report answers the expected enabling and K proves it")
 
 
-# R9.2's table of actions, in its order: the eleven of version 1 (v0.8.2 to
-# v0.8.5's rules), then delegated host work's five. A verifier of version 2
-# knows exactly these (R9.2 "How a verifier reports itself"; Atem's
-# proposal, for Astation's agreement).
-R9_2_ACTIONS = (
-    "genesis", "add", "remove", "set_roles", "add_host", "remove_host", "recovery_add",
-    "set_recovery_key", "recovery_approve", "recovery_veto", "k_backup",
-    "project_set", "project_remove", "host_sender_revoke", "host_sender_readmit", "host_enc_key",
-)
-VERIFIER_ACTION = r"[a-z][a-z0-9_]{0,31}"
-
-
 def verifier_ok(v):
     """A welcome's `verifier` as R9.2 and R9.8 write it: exactly version (1 to
     2^32 - 1) and actions (1-64 names of the grammar, sorted by bytes, each
@@ -3584,15 +5027,13 @@ def check_delegated_wire(file, data, report, context):
     """Delegated host work's session-v1 shapes (R9.14): host_enc_key_get, its
     host_enc_key answer, host_enc_key_new and its pending answer (the routine
     rotation, agreed with Astation 2026-11-23, #120 comment 7089435308), and
-    receipts with and without provenance; host_senders_status and its result
-    (host-work-v1 §11.5 "Host sender status", the request's 512-byte bound
-    as received); and the r9 welcome's optional verifier (R9.2, R9.8; Atem's
-    proposal). Each case's verdict is recomputed
+    receipts with and without provenance; and the r9 welcome's optional
+    verifier (R9.2, R9.8; Atem's proposal). Each case's verdict is recomputed
     here from the rules as R9.14, R9.8 and R9.2 write them, the valid
     answers' enc_sig is verified with host-a's host_key of log L over the
     enc() input built here, every exchange of host_enc_key_new gets the one
     pending key with its own request echoed, and the release's own verifier
-    is R9.2's sixteen actions at version 2."""
+    is R9.2's fourteen actions at version 3."""
     ID = r"[A-Za-z0-9._:-]{1,128}"
 
     def whole(case):
@@ -3664,44 +5105,14 @@ def check_delegated_wire(file, data, report, context):
         if has != [True, True] or data_.get("kind") != "prompt":
             return False
         sender = data_["sender"]
-        # A UUID v4 task, or a host sender's selector task (its UUID v5,
-        # host-work-v1 §11.5).
-        task = data_["task_id"]
         return (
             isinstance(sender, str)
-            and re.fullmatch(r"(member|service|host):" + ID, sender) is not None
-            and (
-                uuid4(task)
-                or sender.startswith("host:")
-                and isinstance(task, str)
-                and re.fullmatch(UUID_V5, task) is not None
-            )
+            and re.fullmatch(r"(member|service|browser|host):" + ID, sender) is not None
+            and uuid4(data_["task_id"])
         )
 
     def nat(v):
         return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2**53
-
-    def one(v):
-        return isinstance(v, int) and not isinstance(v, bool) and v == 1
-
-    def status_request_ok(case):
-        # host-work-v1 §11.5 "Host sender status": strict JSON of at most
-        # 512 bytes as received, exactly v (1), op and a lowercase UUID v4 id.
-        text = case["raw"] if "raw" in case else json.dumps(case["message"], separators=(",", ":"))
-        if len(text.encode()) > 512:
-            return False
-        data_ = session_data(whole(case), ["v", "op", "id"])
-        return data_ is not None and one(data_["v"]) and data_["op"] == "host_senders_status" and uuid4(data_["id"])
-
-    def status_result_ok(case):
-        # Its answer: exactly v (1), op, id and re (lowercase UUID v4s) and
-        # state, one of three words.
-        data_ = session_data(whole(case), ["v", "op", "id", "re", "state"])
-        return (
-            data_ is not None and one(data_["v"]) and data_["op"] == "host_senders_status_result"
-            and uuid4(data_["id"]) and uuid4(data_["re"])
-            and data_["state"] in ("disabled", "paused", "enabled")
-        )
 
     def welcome_ok(case):
         # R9.8's welcome as a client reads it: its fields (unknown ones
@@ -3731,18 +5142,25 @@ def check_delegated_wire(file, data, report, context):
         return "verifier" not in data_ or verifier_ok(data_["verifier"])
 
     with report.case(file, "verifier") as case:
-        actions = sorted(R9_2_ACTIONS, key=str.encode)
-        case.equal(data["verifier"], {"version": 2, "actions": actions}, "this release's verifier: version 2, R9.2's sixteen actions")
-        logged = context["membership_log"]
-        seen = {v["entry"]["body"].get("action") for v in logged["log"] + logged["others"]}
-        case.equal(sorted(seen, key=str.encode), actions, "every action of r9-vectors-membership-log, and only those")
+        case.equal(
+            data["verifier"],
+            {"version": VERIFIER_VERSION, "actions": KNOWN_ACTIONS},
+            f"this release's verifier: version {VERIFIER_VERSION}, the {len(KNOWN_ACTIONS)} actions it knows",
+        )
+        logged, verdicts = context["membership_log"], context["membership_verdicts"]
+        accepted, others = set(), set()
+        for v in logged["log"] + logged["others"]:
+            took = verdicts.get(v["label"], ("invalid",))[0] in ("valid", "deferred")
+            (accepted if took else others).add(v["entry"]["body"].get("action"))
+        case.equal(sorted(accepted, key=str.encode), KNOWN_ACTIONS, "the actions of the entries it accepts in r9-vectors-membership-log")
+        case.check(bool(others - set(KNOWN_ACTIONS)), f"an action it doesn't know there, held or refused ({', '.join(sorted(others - set(KNOWN_ACTIONS)))})")
         case.check(verifier_ok(data["verifier"]), "reported by the welcome's rules")
     with report.case(file, "welcome verifier") as case:
         valid = [c for c in data["welcome"] if c["valid"] and "message" in c]
         case.check(any("verifier" not in c["message"]["data"] for c in valid), "a welcome without verifier")
         case.check(any(c["message"]["data"].get("verifier") == data["verifier"] for c in valid), "a welcome with this release's")
         case.check(
-            any(set(c["message"]["data"].get("verifier", {}).get("actions", [])) - set(R9_2_ACTIONS) for c in valid),
+            any(set(c["message"]["data"].get("verifier", {}).get("actions", [])) - set(KNOWN_ACTIONS) for c in valid),
             "a welcome naming an action this release doesn't know, read",
         )
     with report.case(file, "welcome display_name") as case:
@@ -3757,8 +5175,6 @@ def check_delegated_wire(file, data, report, context):
         ("host_enc_key_pending", pending_ok, "R9.14's"),
         ("receipt", receipt_ok, "R9.14's"),
         ("welcome", welcome_ok, "R9.8's and R9.2's"),
-        ("host_senders_status", status_request_ok, "host-work-v1 §11.5's"),
-        ("host_senders_status_result", status_result_ok, "host-work-v1 §11.5's"),
     ):
         with report.case(file, section) as case:
             cases = data[section]
@@ -3766,17 +5182,11 @@ def check_delegated_wire(file, data, report, context):
             for c in cases:
                 case.equal(rule(c), c["valid"], f"{c['name']}: {'valid' if c['valid'] else 'refused'} by {rules} rules")
 
-    with report.case(file, "host_senders_status coverage") as case:
-        bound = sorted(len(c["raw"].encode()) for c in data["host_senders_status"] if c["name"].endswith("_512_bytes"))
-        case.equal(bound, [512, 513], "a request at the bound and one byte over it")
-        states = {c["message"]["data"]["state"] for c in data["host_senders_status_result"] if c["valid"]}
-        case.equal(states, {"disabled", "paused", "enabled"}, "each state read")
-
     keys = context["keys"]
     mlog = context["membership_log"]
     entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
     replay = Replay([entries[label] for label in LOG_L])
-    named = signer_key_in(replay, "host:host-a")
+    named = replay.hosts[("host-a", max(g for (h, g) in replay.hosts if h == "host-a"))]
     binding = data["host_enc_key_binding"]
     with report.case(file, "host_enc_key binding") as case:
         case.equal(binding["genesis_hash"], context["genesis_hash"].hex(), "log L's genesis")
@@ -3841,12 +5251,24 @@ MAIL_BODY_KEYS = sorted(
         "created_at", "expires_at", "signed_at_head", "sealed_hash",
     ]
 )
-MAX_MESSAGE_BYTES = 240 * 1024  # host-work-v1 §5: a Message's bound, and every other plaintext's
-REQUEST_WRAPPER_BYTES = len('{"kind":"request","message":}')  # 29
+# An envelope's body names its item too (designs/messages-and-tasks.md §4.1).
+MAIL_ITEM_KEYS = ["kind", "project_id"]
+MAX_PLAINTEXT_BYTES = 240 * 1024  # every plaintext between hosts
 MAX_MAIL_OBJECT_BYTES = 512 * 1024  # one mailbox call (owner choice 13)
 MAX_LIFETIME_MS = 24 * 3600 * 1000
 MAX_CREATED_AHEAD_MS = 60_000
-MAIL_REFUSAL_CODES = {"forbidden", "unauthorized", "stale_target", "invalid_request", "request_id_reused", "busy"}
+# The reasons a receiver's verdict names (II.4.2's checks,
+# designs/messages-and-tasks.md §4.1's project rule, and why a receipt is
+# only kept as data, designs/projects.md §6).
+MAIL_REASONS = {
+    "malformed", "wrong_kind", "pin_mismatch", "not_for_this_host", "recipient_generation_not_current",
+    "enc_key_not_accepted", "unknown_sender", "removed_sender", "stale_sender_generation", "generation_ahead",
+    "messaging_off", "sender_left_the_project", "signed_at_head_wrong_hash", "not_the_recipient", "bad_signature", "bad_times",
+    "lifetime_too_long", "expired", "created_too_far_ahead", "sealed_hash_mismatch", "open_failed",
+    "plaintext_null", "plaintext_too_large", "plaintext_malformed", "invalid_item",
+    "does_not_answer_outbox_row",
+    "result not delivered: no project with messaging holds both hosts", "result not delivered: sender removed",
+}
 UUID_V5 = r"[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 MAIL_HOST_ID = r"[A-Za-z0-9._:-]{1,128}"
 HEX64 = r"[0-9a-f]{64}"
@@ -3863,8 +5285,7 @@ def uuid_v5(namespace, name):
     return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
 
 
-# RFC 9562's NAMESPACE_OID: a reply's result_id and a selector's task ids
-# (host-work-v1 §11.5).
+# RFC 9562's NAMESPACE_OID: a reply's result_id (host-work-v1 §11.5).
 NAMESPACE_OID = "6ba7b812-9dad-11d1-80b4-00c04fd430c8"
 
 
@@ -3922,14 +5343,20 @@ def mail_evidence(wire):
 
 def mail_well_formed(wire):
     """Check 1's strict reading of a mailbox object: exact fields in their
-    grammar, a sealed part of the right shape, a body within 4,096 bytes."""
+    grammar (an envelope's `kind` and `project_id` too), a sealed part of
+    the right shape, a body within 4,096 bytes."""
     try:
         if sorted(wire) != ["body", "ct", "enc", "sig"]:
             return False
         body = wire["body"]
-        if not isinstance(body, dict) or sorted(body) != MAIL_BODY_KEYS:
+        if not isinstance(body, dict) or body.get("type") not in MAIL_LABELS:
             return False
-        if body["type"] not in MAIL_LABELS or body["v"] != 1 or type(body["v"]) is not int:
+        envelope = body["type"] == "atem-envelope"
+        if sorted(body) != sorted(MAIL_BODY_KEYS + (MAIL_ITEM_KEYS if envelope else [])):
+            return False
+        if envelope and not (body["kind"] in ITEM_KINDS and is_uuid(body["project_id"], 4)):
+            return False
+        if body["v"] != 1 or type(body["v"]) is not int:
             return False
         if not (isinstance(body["account_id"], str) and 1 <= len(body["account_id"].encode()) <= 128):
             return False
@@ -3983,156 +5410,46 @@ def has_null(value):
     return False
 
 
-def snapshot_ok(s, task_id=None):
-    """A context snapshot as work_complete takes one (memory or vault); with
-    `task_id`, a complete's, also a `result` snapshot naming that task's own
-    reply: its id `result:<result_id(task_id)>` (host-work-v1 §11.5, Atem's
-    reading for Astation)."""
-    if not (
-        isinstance(s, dict)
-        and sorted(s) == ["digest", "id", "kind", "text", "version"]
-        and safe_int(s["version"], 1)
-        and isinstance(s["text"], str)
-        and s["digest"] == sha256(s["text"].encode()).hex()
-    ):
+def item_request_shape_ok(value):
+    """An envelope's `request` (designs/messages-and-tasks.md §4.1): its
+    exact fields, the ids and the target in their grammar. What its text and
+    context may be is `item_request_ok`'s."""
+    names = ["context", "kind", "target", "text", "workflow_id"]
+    if sorted(value) != sorted(names + [k for k in ("from_session", "reply_to") if k in value]):
         return False
-    if s["kind"] in ("memory", "vault"):
-        return True
-    return task_id is not None and s["kind"] == "result" and names_reply(s, task_id)
-
-
-def names_reply(s, task_id):
-    """A `result` snapshot naming task `task_id`'s own reply (host-work-v1
-    §11.5): id `result:<result_id>`, version 1, its text exactly
-    jcs({"digest"?, "result_id", "task_id"}), the digest a SHA-256 hex."""
-    rid = result_id_of(task_id)
-    try:
-        named = json.loads(s["text"])
-    except ValueError:
-        return False
-    if not isinstance(named, dict):
-        return False
-    keys = sorted(named)
-    if keys not in (["result_id", "task_id"], ["digest", "result_id", "task_id"]):
-        return False
-    if "digest" in named and not (isinstance(named["digest"], str) and re.fullmatch(HEX64, named["digest"])):
-        return False
+    target = value["target"]
     return (
-        s["id"] == "result:" + rid
-        and s["version"] == 1
-        and named["result_id"] == rid
-        and named["task_id"] == task_id
-        and s["text"] == jcs(named)
+        isinstance(target, dict) and set(target) <= {"repo", "session"}
+        and ("repo" not in target or _repo_part(target["repo"]))
+        and ("session" not in target or _session_id(target["session"]))
+        and is_uuid(value["workflow_id"], 4)
+        and ("from_session" not in value or _session_id(value["from_session"]))
+        and ("reply_to" not in value or is_uuid(value["reply_to"], 4))
+        and isinstance(value["text"], str)
+        and _snapshots_shaped(value["context"])
     )
 
 
-def reply_ok(r):
-    """A reply as reply_query returns it once submitted, still kept."""
-    return (
-        isinstance(r, dict)
-        and set(r) in ({"result_id", "state", "digest", "text", "context", "dropped"}, {"result_id", "state", "digest", "text", "context", "submitted_at", "dropped"})
-        and is_uuid(r["result_id"], 5)
-        and r["state"] == "submitted"
-        and safe_int(r.get("submitted_at"))
-        and r["dropped"] is False
-        # Its format only, as the core checks it: the runtime's digest covers
-        # more than the text.
-        and isinstance(r["digest"], str)
-        and re.fullmatch(HEX64, r["digest"]) is not None
-        and isinstance(r["context"], list)
-        and all(snapshot_ok(s) for s in r["context"])
-    )
-
-
-# host-work-v1 §4 "Status": a task's states; `detail` at most 1024 bytes.
-WORK_STATES = {
-    "queued", "blocked", "submitting", "submitted", "awaiting_result",
-    "completed", "failed", "cancelled", "expired", "outcome_unknown",
-}
-MAX_SELECT_AGENTS = 32  # one message reaches at most 32 agents (collaboration §5)
-
-
-def work_receipt_ok(w):
-    """A §5 `work` receipt as a sealed plaintext carries it: task_id,
-    receipt_id (UUID v4), state, detail, and `result` (a reference {kind, id,
-    version, digest}) exactly when completed, omitted while null."""
-    if not isinstance(w, dict):
-        return False
-    keys = sorted(w)
-    if keys not in (["detail", "receipt_id", "state", "task_id"], ["detail", "receipt_id", "result", "state", "task_id"]):
-        return False
-    if not (is_uuid(w["receipt_id"], 4) and w["state"] in WORK_STATES):
-        return False
-    if not (isinstance(w["detail"], str) and len(w["detail"].encode()) <= 1024):
-        return False
-    if ("result" in w) != (w["state"] == "completed"):
-        return False
-    r = w.get("result")
-    # A task its host sender completed with the reply it got back carries
-    # that `result` snapshot's reference, naming its own reply (host-work-v1
-    # §11.5).
-    own = isinstance(r, dict) and r.get("id") == "result:" + result_id_of(w["task_id"])
-    return r is None or (
-        isinstance(r, dict)
-        and sorted(r) == ["digest", "id", "kind", "version"]
-        and r["kind"] in (("memory", "vault", "result") if own else ("memory", "vault"))
-        and safe_int(r["version"], 1)
-        and isinstance(r["digest"], str)
-        and re.fullmatch(HEX64, r["digest"]) is not None
-    )
-
-
-def delivery_ok(recipient_id, d):
-    """One recipient's delivery in a status object (host-work-v1 §5
-    "Publish", and §11.5 "Status forms of a selector's resolution"):
-    stored; refused with a code a receipt carries; work, its task the
-    recipient's own; no_match, exactly {state}; resolved, 1 to 32 work
-    receipts each naming a distinct selector task (a UUID v5), never the
-    recipient's id."""
-    if not isinstance(d, dict):
-        return False
-    state = d.get("state")
-    if state == "stored":
-        return sorted(d) == ["state"]
-    if state == "refused":
-        return sorted(d) == ["code", "state"] and d["code"] in ("forbidden", "stale_target")
-    if state == "work":
-        return sorted(d) == ["state", "work"] and work_receipt_ok(d["work"]) and d["work"]["task_id"] == recipient_id
-    if state == "no_match":
-        return sorted(d) == ["state"]
-    if state == "resolved":
-        tasks = d.get("tasks")
-        if sorted(d) != ["state", "tasks"] or not isinstance(tasks, list) or not 1 <= len(tasks) <= MAX_SELECT_AGENTS:
-            return False
-        if not all(work_receipt_ok(t) and is_uuid(t["task_id"], 5) for t in tasks):
-            return False
-        ids = [t["task_id"] for t in tasks]
-        return len(set(ids)) == len(ids) and recipient_id not in ids
-    return False
-
-
-def receipts_ok(recipients):
-    ids = [r.get("recipient_id") for r in recipients if isinstance(r, dict)]
-    return (
-        isinstance(recipients, list)
-        and 1 <= len(recipients)
-        and len(ids) == len(recipients) == len(set(ids))
-        and all(is_uuid(i, 4) for i in ids)
-        and all(
-            sorted(r) == ["delivery", "recipient_id"]
-            and delivery_ok(r["recipient_id"], r["delivery"])
-            for r in recipients
-        )
-    )
+def item_request_ok(value, body):
+    """Whether a request is an item of the body's kind a host may take: a
+    task as work_enqueue takes one (`work_task_valid`), answering no
+    message; a message's text and context as §1 has them."""
+    if body["kind"] == "message":
+        return content_ok(value["text"], value["context"])
+    r, target = body["recipient"], value["target"]
+    return "reply_to" not in value and work_task_valid({
+        "task_id": body["id"], "workflow_id": value["workflow_id"],
+        "target": dict(target, account_id=body["account_id"], atem_device_id=r["host_id"],
+                       host_trust_gen=r["host_trust_gen"], project_id=body["project_id"]),
+        "expires_at": body["expires_at"], "prompt": value["text"], "context": value["context"],
+    })
 
 
 def mail_plaintext(kind, plain):
-    """Step 6's strict reading of a plaintext: (reason, value). Strict I-JSON
-    with no null, one of the shapes with exactly its fields, within its bound
-    (a request's Message 240 KiB, so its plaintext 29 bytes more; every other
-    plaintext 240 KiB) and nothing but its canonical form."""
-    bound = MAX_MESSAGE_BYTES + (REQUEST_WRAPPER_BYTES if kind == "atem-envelope" else 0)
-    if len(plain) > bound:
+    """Step 6's strict reading of a plaintext: (reason, value). At most
+    240 KiB, strict I-JSON with no null, one of the shapes with exactly its
+    fields, and nothing but its canonical form."""
+    if len(plain) > MAX_PLAINTEXT_BYTES:
         return "plaintext_too_large", None
     try:
         text = plain.decode("utf-8")
@@ -4146,67 +5463,21 @@ def mail_plaintext(kind, plain):
     shape = sorted(value)
     k = value["kind"]
     if kind == "atem-envelope":
-        task_ok = lambda t: is_uuid(t, 4) or is_uuid(t, 5)
-        if k == "request" and shape == ["kind", "message"] and isinstance(value["message"], dict):
-            if len(jcs(value["message"]).encode()) > MAX_MESSAGE_BYTES:
-                return "plaintext_too_large", None
-        elif k == "cancel" and shape == ["kind", "task_id"] and task_ok(value["task_id"]):
-            pass
-        elif k == "complete" and shape == ["kind", "result", "task_id"] and task_ok(value["task_id"]) and snapshot_ok(value["result"], value["task_id"]):
-            pass
-        else:
-            return "plaintext_malformed", None
+        ok = k == "request" and item_request_shape_ok(value) or k in ("cancel", "resume", "done") and shape == ["id", "kind"] and is_uuid(value["id"], 4)
     else:
-        if k == "status" and "object_id" in value:
-            ok = shape == ["kind", "object_id", "refused"] and is_uuid(value["object_id"], 4) and value["refused"] in MAIL_REFUSAL_CODES
-        elif k == "status":
-            ok = shape == ["kind", "message_id", "recipients"] and is_uuid(value["message_id"], 4) and receipts_ok(value["recipients"])
-        elif k == "result":
-            ok = shape == ["kind", "reply", "task_id"] and (is_uuid(value["task_id"], 4) or is_uuid(value["task_id"], 5)) and reply_ok(value["reply"])
-        else:
-            ok = False
-        if not ok:
-            return "plaintext_malformed", None
-    if not (kind == "atem-envelope" and k == "request") and len(plain) > MAX_MESSAGE_BYTES:
-        return "plaintext_too_large", None
-    if jcs(value) != text:
+        ok = receipt_why(text) is None
+    if not ok or jcs(value) != text:
         return "plaintext_malformed", None
     return None, value
-
-
-class MailList:
-    """What a receiver's device list says about hosts, replayed from its
-    entries (log L and a chain): current and removed hosts with the key of
-    their newest add_host, the seq of each (host, generation)'s add_host, the
-    sending state (authorized(g) at the first add_host or a readmit, revoked
-    at a revoke; a removal keeps it), and each entry's hash."""
-
-    def __init__(self, account_id, genesis_hash, vectors):
-        self.account_id, self.genesis_hash = account_id, genesis_hash
-        self.current, self.removed, self.add_hosts, self.senders, self.hashes = {}, {}, {}, {}, {}
-        self.head = 0
-        for vector in vectors:
-            body = vector["entry"]["body"]
-            seq, action = body["seq"], body["action"]
-            self.head = seq
-            self.hashes[seq] = vector["entry_hash"]
-            if action == "add_host":
-                host = body["host"]
-                self.current[host["host_id"]] = (host["host_trust_gen"], b64u_decode(host["host_key"]["pub"]))
-                self.removed.pop(host["host_id"], None)
-                self.add_hosts[(host["host_id"], host["host_trust_gen"])] = seq
-                self.senders.setdefault(host["host_id"], ("authorized", seq))
-            elif action == "remove_host":
-                self.removed[body["host_id"]] = self.current.pop(body["host_id"])
-            elif action == "host_sender_revoke":
-                self.senders[body["host_id"]] = ("revoked", seq)
-            elif action == "host_sender_readmit":
-                self.senders[body["host_id"]] = ("authorized", seq)
 
 
 def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, outbox):
     """The receiver's verdict on a mailbox object (II.4.2 checks 1 to 6, and
     for a result II.4.4's), from the spec: (verdict, opened plaintext).
+    `hosts` is the receiver's device list (a `DeviceList`): its hosts,
+    current or removed, with the key of their newest add_host, the seq of
+    each (host, generation)'s add_host, each entry's hash, and whether a
+    live project with messaging holds two hosts (designs/projects.md §6).
     `receiver_keys` maps each kid it accepts to its secret; `generated` is
     every kid it made at its generation."""
     body = wire.get("body")
@@ -4244,7 +5515,7 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
     # The key part waits when the head is beyond this host's and the key is
     # one it made: its own new host_enc_key may be in the entries it lacks.
     head = body["signed_at_head"]
-    ahead = head["seq"] > hosts.head
+    ahead = head["seq"] > hosts.head[0]
     secret = receiver_keys.get(recipient["enc_kid"])
     if secret is None and not ahead:
         return refused("enc_key_not_accepted")
@@ -4274,24 +5545,22 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
             return refused("enc_key_not_accepted")
         return {"verdict": "pending", "host_id": sid, "host_trust_gen": sgen}, None
 
-    removed = sid not in hosts.current
-    known = hosts.current.get(sid) or hosts.removed.get(sid)
+    known = hosts.hosts.get(sid)
     if known is None:
         return wait(None) if ahead else refused("unknown_sender")
-    newest, key = known
+    removed, newest, key = known["removed"], known["gen"], b64u_decode(known["key"]["pub"])
     if sgen < newest:
         return refused("stale_sender_generation")
     generation_ahead = sgen > newest
-    state, at = hosts.senders[sid]
+    # The sender may message this host at this list's head: an envelope under
+    # the project it names (designs/messages-and-tasks.md §4.1). A result of
+    # one that may not is kept as data, not refused.
+    may_message = not removed and bool(hosts.messaging_projects(sid, receiver["host_id"]))
     if not ahead:
         if removed and (envelope or generation_ahead):
             return refused("removed_sender")
         if generation_ahead:
             return refused("generation_ahead")
-        if state == "revoked" and envelope:
-            return refused("revoked_sender")
-        if state == "authorized" and head["seq"] < at:
-            return refused("signed_at_head_before_generation")
         added = hosts.add_hosts.get((sid, sgen))
         if added is None or added > head["seq"]:
             return refused("generation_ahead")
@@ -4304,7 +5573,6 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
         if removed and envelope and not generation_ahead:
             return refused(mail_times(body, now) or "removed_sender")
         return wait(None if generation_ahead else key)
-    standing = "revoked" if state == "revoked" else "removed" if removed else "current"
     if secret is None:
         return refused("enc_key_not_accepted")
     # 4. The signature, with the key of the sender's newest add_host, and the
@@ -4319,6 +5587,12 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
     reason = mail_times(body, now)
     if reason:
         return authenticated(reason)
+    # The project the envelope names (designs/messages-and-tasks.md §4.1),
+    # said to the sender by a receipt: so judged once the copy is its own.
+    if envelope:
+        why = hosts.project_refusal(body["project_id"], sid, receiver["host_id"])
+        if why:
+            return authenticated(why)
     # 6. The open, the plaintext.
     try:
         plain = hpke_open(secret, enc_bytes, ct, mail_seal_info(body))
@@ -4329,43 +5603,22 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
         return authenticated(reason)
     principal = "host:" + sid
     if envelope:
-        if value["kind"] == "request":
-            message = value["message"]
-            if (message.get("message_id"), message.get("created_at"), message.get("expires_at"), message.get("sender")) != (
-                body["id"], body["created_at"], body["expires_at"], principal
-            ):
-                return authenticated("plaintext_mismatch")
-            # No attachments in this version: no mark (a task's attachments
-            # are its message's mark).
-            if "mark" in message:
-                return authenticated("attachments_not_allowed")
-            # A host sender's Message (the part of valid_from_host written here).
-            if message.get("kind", "request") != "request" or "reply_to" in message or "from_session" in message:
-                return authenticated("invalid_message")
+        if value["kind"] == "request" and not item_request_ok(value, body):
+            return authenticated("invalid_item")
         return {"verdict": "open", "sender": principal}, plain
-    # A reply names its task (host-work-v1 §11.5, "result_id"): checked with
-    # the plaintext, before the outbox row.
-    if value["kind"] == "result" and value["reply"]["result_id"] != result_id_of(value["task_id"]):
-        return authenticated("result_id_mismatch")
-    answers = (
-        value.get("message_id") == outbox["message_id"]
-        if value["kind"] == "status" and "message_id" in value
-        else value["object_id"] in [outbox["message_id"]] + outbox["cancel_complete_ids"]
-        if value["kind"] == "status"
-        else value["task_id"] in outbox["task_ids"]
-    )
-    if not answers:
+    if value["id"] != outbox["item_id"]:
         return authenticated("does_not_answer_outbox_row")
-    if standing == "current":
+    if may_message:
         return {"verdict": "accepted", "sender": principal}, plain
-    detail = f"result not delivered: sender {standing}"
-    return {"verdict": "not_delivered", "sender": principal, "reason": detail}, plain
+    detail = "sender removed" if removed else "no project with messaging holds both hosts"
+    return {"verdict": "not_delivered", "sender": principal, "reason": f"result not delivered: {detail}"}, plain
 
 
 def check_host_envelope(file, data, report, context):
     """Envelopes and results between hosts (delegated host-work II.4.2,
-    II.4.4; host-work-v1 §11.5). The entries: chained on log L, hashed and
-    signed by dev-mac, each enc_sig by the host. Each object: its body's jcs
+    II.4.4; host-work-v1 §11.5). The entries: hashed, signed by dev-mac,
+    and valid on log L and their chain by the verifier written above. Each
+    object: its body's jcs
     and size, the signing input, the signature (by the test key it names, by
     nobody over a body changed after signing), `info` from the body's fields,
     `sealed_hash`, the open with the recipient key, the plaintext and its
@@ -4380,27 +5633,27 @@ def check_host_envelope(file, data, report, context):
     account_id, genesis = data["account_id"], data["genesis_hash"]
     entries = {v["label"]: v for v in data["entries"]}
     objects = {v["label"]: v for v in data["objects"]}
-    dev_mac = b64u_decode(log_l[0]["entry"]["body"]["member"]["auth_key"]["pub"])
 
     with report.case(file, "account") as case:
         case.equal((account_id, genesis), (mlog["account_id"], mlog["genesis_hash"]), "log L's account and genesis")
         case.check(len(entries) == len(data["entries"]) and len(objects) == len(data["objects"]), "labels used once")
 
-    def chain_of(labels):
-        return log_l + [entries[label] for label in labels]
+    lists = {}
+
+    def list_after(labels):
+        """The receiver's device list: log L and the entries `labels`."""
+        labels = tuple(labels)
+        if labels not in lists:
+            lists[labels] = device_list([v["entry"] for v in log_l] + [entries[label]["entry"] for label in labels])
+        return lists[labels]
 
     for vector in data["entries"]:
         with report.case(file, vector["label"]) as case:
             body = vector["entry"]["body"]
-            before = chain_of(vector["chain"])
-            text = jcs(body)
-            case.check(len(text.encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
-            case.equal(sha256(enc(["atem-membership-hash-v1", text])).hex(), vector["entry_hash"], "entry_hash")
-            case.equal((body["seq"], body["prev_hash"]), (len(before) + 1, before[-1]["entry_hash"]), "follows L + chain")
-            case.equal((body["account_id"], body["genesis_hash"], body["signer"]), (account_id, genesis, "dev-mac"), "account, genesis, signer")
-            signing_input = enc(["atem-membership-entry-v1", text])
-            case.check(verify("p256", dev_mac, b64u_decode(vector["entry"]["sig"]), signing_input), "p256 signature by dev-mac")
-            hosts = MailList(account_id, genesis, before)
+            case.equal(sha256(enc(["atem-membership-hash-v1", jcs(body)])).hex(), vector["entry_hash"], "entry_hash")
+            verdict = entry_verdict(list_after(vector["chain"]), vector["entry"])[0]
+            case.equal(verdict, ("valid",), f"valid on L + [{', '.join(vector['chain'])}]")
+            case.equal(body["signer"], "dev-mac", "signed by dev-mac")
             if body["action"] == "add_host":
                 host = body["host"]
                 name = host_key_name(host["host_id"], host["host_trust_gen"])
@@ -4408,10 +5661,6 @@ def check_host_envelope(file, data, report, context):
             if body["action"] == "host_enc_key":
                 enc_pub = b64u_decode(body["enc_key"]["pub"])
                 case.check(keys.name_of(enc_pub) is not None, f"enc_key is a test key ({keys.name_of(enc_pub)})")
-                enc_input = enc(["atem-host-enc-key-v1", account_id, unhex(genesis), body["host_id"], u64(body["host_trust_gen"]), enc_pub])
-                gen, host_key = hosts.current[body["host_id"]]
-                case.equal(gen, body["host_trust_gen"], "the host's newest generation")
-                case.check(verify("ed25519", host_key, b64u_decode(body["enc_sig"]), enc_input), "enc_sig by the host's key")
 
     plaintexts = {}
     for vector in data["objects"]:
@@ -4460,61 +5709,42 @@ def check_host_envelope(file, data, report, context):
                 case.equal((len(plain), sha256(plain).hex()), (sealed["plaintext_bytes"], sealed["plaintext_sha256"]), f"opens for {to}: its length and SHA-256")
             case.equal(hpke_seal(keys.public(to, "enc"), info, plain, ikm), (enc_bytes, ct), "sealed again from ikmE: the same enc and ct")
             plaintexts[label] = plain
-            # The objects at the bounds: a Message of exactly 240 KiB in its
-            # 29-byte wrapper, and one a byte longer.
             at_bound = {"request_max": 0, "request_over": 1}
             if label in at_bound:
-                message_size = len(jcs(json.loads(plain)["message"]).encode())
-                want = MAX_MESSAGE_BYTES + at_bound[label]
-                case.equal((message_size, len(plain)), (want, want + REQUEST_WRAPPER_BYTES), "Message and plaintext at the bound")
+                case.equal(len(plain), MAX_PLAINTEXT_BYTES + at_bound[label], "the plaintext at the bound")
             if vector["built"]:
                 reason, _ = mail_plaintext(body["type"], plain)
                 case.equal(reason, None, "a builder's plaintext: strict, canonical, within its bound")
 
+    verdicts = []
     for check in data["checks"]:
         with report.case(file, f"check {check['label']}") as case:
-            hosts = MailList(account_id, genesis, chain_of(check["chain"]))
+            hosts = list_after(check["chain"])
             receiver = check["receiver"]
             receiver_keys = {enc_kid(keys.public(name, "enc")): unhex(keys.keys[name]["enc"]["secret_hex"]) for name in receiver["keys"]}
             generated = {enc_kid(keys.public(name, "enc")) for name in receiver["generated"]}
             wire = objects[check["object"]]["object"]
             got, plain = mail_verdict(wire, check["call"], hosts, receiver_keys, generated, receiver, check["now"], check.get("outbox"))
+            verdicts.append((check, got))
             case.equal(got, check["expect"], f"{check['call']} on L + {len(check['chain'])}: {got['verdict']} {got.get('reason', '')}")
             if plain is not None:
                 case.equal(plain, plaintexts.get(check["object"]), "the plaintext the object sealed")
     with report.case(file, "coverage") as case:
-        reasons = {c["expect"].get("reason") for c in data["checks"]} - {None}
-        verdicts = {c["expect"]["verdict"] for c in data["checks"]}
-        case.equal(verdicts, {"open", "pending", "refused", "refused_authenticated", "accepted", "not_delivered"}, "every verdict")
-        case.check(len(reasons) >= 31, f"{len(reasons)} reasons")
-        case.check("result_id_mismatch" in reasons, "result_id_mismatch")
-        # A result failing both the result_id check and the row's: its
-        # reply names another task's result_id, and the row doesn't list
-        # its task. The result_id check runs first (Atem's reading, agreed).
-        both = []
-        for c in data["checks"]:
-            plain = plaintexts.get(c["object"])
-            if c["call"] != "accept_result" or plain is None:
-                continue
-            value = json.loads(plain)
-            if value.get("kind") != "result":
-                continue
-            if value["reply"]["result_id"] != result_id_of(value["task_id"]) and value["task_id"] not in c["outbox"]["task_ids"]:
-                both.append((c["label"], c["expect"].get("reason")))
-        case.check(both and all(reason == "result_id_mismatch" for _, reason in both), f"a result failing both checks is result_id_mismatch ({both})")
-    with report.case(file, "status forms") as case:
-        forms = set()
-        for v in data["objects"]:
-            plain = v.get("sealed", {}).get("plaintext")
-            if v["kind"] == "result" and plain is not None:
-                value = json.loads(plain)
-                for r in value.get("recipients", []):
-                    forms.add(r["delivery"]["state"])
-        case.check({"no_match", "resolved"} <= forms, f"a status carries each selector form ({sorted(forms)})")
-        resolved = json.loads(objects["status_resolved"]["sealed"]["plaintext"])
-        task = resolved["recipients"][0]["delivery"]["tasks"][0]["task_id"]
-        name = json.dumps([resolved["message_id"], resolved["recipients"][0]["recipient_id"], "ses-ab23cd45ef67"], separators=(",", ":"))
-        case.equal(task, uuid_v5(NAMESPACE_OID, name.encode()), "the example's task is the selector task id of session ses-ab23cd45ef67")
+        reasons = {got.get("reason") for _, got in verdicts} - {None}
+        case.equal(
+            {got["verdict"] for _, got in verdicts},
+            {"open", "pending", "refused", "refused_authenticated", "accepted", "not_delivered"},
+            "every verdict",
+        )
+        case.equal(reasons, MAIL_REASONS, f"each of the {len(MAIL_REASONS)} reasons derived")
+    with report.case(file, "receipt forms") as case:
+        read = [
+            json.loads(v["sealed"]["plaintext"]) for v in data["objects"]
+            if v["kind"] == "result" and "plaintext" in v.get("sealed", {}) and receipt_why(v["sealed"]["plaintext"]) is None
+        ]
+        case.equal({r["status"] for r in read}, {"delivered", "paused", "completed", "cancelled"}, "a wait, a turn over, an answer, an end")
+        case.check(any("answer" in r for r in read), "an answer read")
+        case.check(any("reason" in r and item_reason(r["status"], r["reason"]) == {"name": "unknown"} for r in read), "a reason the reader doesn't know read")
     with report.case(file, "result_id") as case:
         # host-work-v1 §11.5's examples of the derivation.
         case.equal(
@@ -4617,19 +5847,15 @@ def _text(v):
 
 def work_task_shape_ok(t):
     """A WorkTask as work_enqueue's reader takes its shape (host-work-v1
-    §4): exactly its fields (attachments only when there is one), each of
-    its type. What makes it one work_enqueue takes is work_task_valid's."""
+    §4): exactly its fields (attachments and a mark only when there is one),
+    each of its type, its target one session or a project. What makes it one
+    work_enqueue takes is work_task_valid's."""
     if not isinstance(t, dict):
         return False
     base = ["context", "expires_at", "prompt", "target", "task_id", "workflow_id"]
-    if sorted(t) not in (sorted(base), sorted(base + ["attachments"])):
+    if sorted(t) != sorted(base + [k for k in ("attachments", "mark") if k in t]):
         return False
-    target = t["target"]
-    if not (isinstance(target, dict) and sorted(target) == ["account_id", "atem_device_id", "host_trust_gen", "process_gen", "session_id"]):
-        return False
-    if not all(_text(target[k]) for k in ("account_id", "atem_device_id", "process_gen", "session_id")):
-        return False
-    if not (safe_int(target["host_trust_gen"]) and safe_int(t["expires_at"])):
+    if item_target_why(t["target"]) is not None or not safe_int(t["expires_at"]):
         return False
     if not all(_text(t[k]) for k in ("task_id", "workflow_id", "prompt")):
         return False
@@ -4642,17 +5868,30 @@ def work_task_shape_ok(t):
     )
     if not (isinstance(t["context"], list) and all(snapshot(s) for s in t["context"])):
         return False
-    if "attachments" in t:
-        a = t["attachments"]
-        attachment = lambda x: (
-            isinstance(x, dict)
-            and sorted(x) == ["attachment_id", "digest", "media_type", "size"]
-            and all(_text(x[k]) for k in ("attachment_id", "digest", "media_type"))
-            and safe_int(x["size"])
-        )
-        # An empty list isn't the canonical form (omitted).
-        return isinstance(a, list) and len(a) >= 1 and all(attachment(x) for x in a)
-    return True
+    attachment = lambda x: (
+        isinstance(x, dict)
+        and sorted(x) == ["attachment_id", "digest", "media_type", "size"]
+        and all(_text(x[k]) for k in ("attachment_id", "digest", "media_type"))
+        and safe_int(x["size"])
+    )
+    annotation = lambda x: (
+        isinstance(x, dict)
+        and sorted(x) == ["text", "tool", "x", "y"]
+        and _text(x["text"]) and _text(x["tool"]) and safe_int(x["x"]) and safe_int(x["y"])
+    )
+    if "mark" in t:
+        m = t["mark"]
+        if not (
+            isinstance(m, dict)
+            and sorted(m) == ["annotations", "mark_id", "screenshot", "title", "url"]
+            and all(_text(m[k]) for k in ("mark_id", "title", "url"))
+            and attachment(m["screenshot"])
+            and isinstance(m["annotations"], list) and all(annotation(x) for x in m["annotations"])
+        ):
+            return False
+    a = t.get("attachments", [{}])
+    # An empty list isn't the canonical form (omitted).
+    return "attachments" not in t or isinstance(a, list) and len(a) >= 1 and all(attachment(x) for x in a)
 
 
 def _clean(text):
@@ -4661,42 +5900,42 @@ def _clean(text):
 
 
 def work_task_valid(t):
-    """A WorkTask work_enqueue takes (host-work-v1 §4), its target already
-    the request's host: a prompt with something besides White_Space, UUID v4
-    task and workflow ids, a session id and a UUID v4 process generation,
+    """A WorkTask work_enqueue takes (host-work-v1 §4), without a mark or
+    attachments, its target already the request's host and read: a prompt
+    with something besides White_Space, UUID v4 task and workflow ids,
     a prompt of at most 17 KiB without NUL or another control character but
-    newline and tab, at most 8 snapshots each memory or vault as
-    work_complete takes them with a clean text, at most 4 attachments, and
-    a framed prompt within 32,768 bytes."""
-    target = t["target"]
+    newline and tab, at most 8 memory or vault snapshots with a clean text,
+    and a framed prompt within 32,768 bytes."""
     prompt = t["prompt"]
     if all(c in WHITE_SPACE for c in prompt):
         return False
     if not (is_uuid(t["task_id"], 4) and is_uuid(t["workflow_id"], 4)):
-        return False
-    if not (re.fullmatch(SESSION_ID, target["session_id"]) and is_uuid(target["process_gen"], 4)):
         return False
     if len(prompt.encode()) > MAX_TASK_PROMPT_BYTES or "\0" in prompt or not _clean(prompt):
         return False
     context = t["context"]
     if len(context) > 8 or not all(task_snapshot_ok(s) and _clean(s["text"]) for s in context):
         return False
-    if len(t.get("attachments", [])) > 4:
-        return False
-    raw = len(prompt.encode()) + sum(len(s["text"].encode()) for s in context)
+    return framed_ok(prompt, context)
+
+
+def framed_ok(text, context):
+    """Whether a text and its snapshots render to a prompt within 32,768
+    bytes, where the raw sizes alone decide it."""
+    raw = len(text.encode()) + sum(len(s["text"].encode()) for s in context)
     if raw > MAX_FRAMED_PROMPT_BYTES:
         return False
-    lines = prompt.count("\n") + sum(s["text"].count("\n") for s in context) + 1 + len(context)
+    lines = text.count("\n") + sum(s["text"].count("\n") for s in context) + 1 + len(context)
     if raw > FRAMED_SAFE_RAW_BYTES or lines > FRAMED_SAFE_LINES:
-        raise NotDerivable("a task near the framed bound: the framing vectors' checker decides it")
+        raise NotDerivable("an item near the framed bound: the framing vectors' checker decides it")
     return True
 
 
 def native_plaintext(plain):
     """§1.8 step 6's strict reading: (reason, value). At most 240 KiB, strict
-    I-JSON, no null, one of the four kinds with exactly its fields (an
+    I-JSON, no null, one of the three kinds with exactly its fields (an
     interrupt's rollback exactly {task_id}, a UUID v4 other than the task's;
-    a complete's snapshot memory or vault; a task's optional pad, spaces
+    a task's optional pad, spaces
     (U+0020) only, at most 4,096 bytes, read and dropped: reviews of rows 1
     to 3, Atem's proposal), and nothing but its canonical form. `delete` is
     no kind (owner decision 2026-12-15). The value has no pad."""
@@ -4716,12 +5955,9 @@ def native_plaintext(plain):
     pad = value.get("pad") if k == "task" else None
     if k == "task":
         ok = (
-            shape == sorted(["host", "kind", "route_id", "route_revision", "task"] + (["pad"] if "pad" in value else []))
+            shape == sorted(["host", "kind", "task"] + (["pad"] if "pad" in value else []))
             and (pad is None or (isinstance(pad, str) and len(pad.encode()) <= MAX_NATIVE_PAD_BYTES and set(pad) <= {" "}))
             and host_target_ok(value["host"])
-            and _text(value["route_id"])
-            and re.fullmatch(OPAQUE_ID, value["route_id"]) is not None
-            and safe_int(value["route_revision"], 1)
             and work_task_shape_ok(value["task"])
             # A task's ids are in the grammar (security review M1).
             and is_uuid(value["task"]["task_id"], 4)
@@ -4741,8 +5977,6 @@ def native_plaintext(plain):
         )
     elif k == "interrupt":
         ok = shape == ["kind", "task_id"] and v4("task_id")
-    elif k == "complete":
-        ok = shape == ["kind", "result", "task_id"] and v4("task_id") and task_snapshot_ok(value["result"])
     else:
         ok = False
     if not ok or jcs(value) != text:
@@ -4766,7 +6000,7 @@ def native_says(value, body):
     rollback's: an object id is fresh, security review M2 and the review of
     row 2), a task's host and target are the body's
     account and recipient and its expires_at the body's (else
-    plaintext_mismatch); no attachments (attachments_not_allowed); a
+    plaintext_mismatch); no attachments and no mark (attachments_not_allowed); a
     WorkTask work_enqueue takes (invalid_task). None when it passes."""
     named = value["task"]["task_id"] if value["kind"] == "task" else value["task_id"]
     rollback = value.get("rollback", {}).get("task_id")
@@ -4781,7 +6015,7 @@ def native_says(value, body):
     named = {k: target[k] for k in ("account_id", "atem_device_id", "host_trust_gen")}
     if host != ours or named != host or task["expires_at"] != body["expires_at"]:
         return "plaintext_mismatch"
-    if task.get("attachments"):
+    if "attachments" in task or "mark" in task:
         return "attachments_not_allowed"
     if not work_task_valid(task):
         return "invalid_task"
@@ -5088,12 +6322,10 @@ def check_native_envelope(file, data, report, context):
                 name = m["device_id"]
                 case.equal(b64u_decode(m["auth_key"]["pub"]), keys.public(name, "auth"), f"{name}'s auth key")
             if body["action"] == "host_enc_key":
-                hosts = MailList(account_id, genesis, before)
-                enc_pub = b64u_decode(body["enc_key"]["pub"])
-                gen, host_key = hosts.current[body["host_id"]]
-                case.equal(gen, body["host_trust_gen"], "the host's newest generation")
-                enc_input = enc(["atem-host-enc-key-v1", account_id, unhex(genesis), body["host_id"], u64(body["host_trust_gen"]), enc_pub])
-                case.check(verify("ed25519", host_key, b64u_decode(body["enc_sig"]), enc_input), "enc_sig by the host's key")
+                # The host's newest generation, its enc_sig by that add_host's
+                # key, a key never set since: the verifier's own checks.
+                verdict = entry_verdict(device_list([v["entry"] for v in before]), vector["entry"])[0]
+                case.equal(verdict, ("valid",), "valid on L + chain")
 
     def key_of(name_part):
         name, part = name_part.split("/")
@@ -5146,7 +6378,7 @@ def check_native_envelope(file, data, report, context):
                 case.equal((len(plain), sha256(plain).hex()), (sealed["plaintext_bytes"], sealed["plaintext_sha256"]), f"opens for {to}: its length and SHA-256")
             case.equal(hpke_seal(keys.public(to, "enc"), info, plain, ikm), (enc_bytes, ct), "sealed again from ikmE: the same enc and ct")
             plaintexts[label] = plain
-            at_bound = {"complete_max": 0, "complete_over": 1}
+            at_bound = {"task_max": 0, "task_over": 1}
             if label in at_bound:
                 case.equal(len(plain), MAX_NATIVE_PLAINTEXT_BYTES + at_bound[label], "the plaintext at the bound")
             if vector["built"]:
@@ -5181,7 +6413,7 @@ def check_native_envelope(file, data, report, context):
                 lst = NativeList(account_id, genesis, chain, check.get("wait_ended", False))
                 got, plain = native_verdict(wire, lst, receiver, receiver_keys, generated, check["now"])
             else:
-                hosts = MailList(account_id, genesis, chain)
+                hosts = device_list([v["entry"] for v in chain])
                 got, plain = mail_verdict(wire, check["call"], hosts, receiver_keys, generated, receiver, check["now"], None)
             case.equal(got, check["expect"], f"{check['call']} on L + {len(check['chain'])}: {got['verdict']} {got.get('reason', '')}")
             if plain is not None:
@@ -5225,7 +6457,7 @@ def check_native_envelope(file, data, report, context):
             if v["built"] and text is not None:
                 value = json.loads(text)
                 kinds.add(value["kind"] + ("+rollback" if "rollback" in value else ""))
-        case.equal(kinds, {"task", "cancel", "interrupt", "interrupt+rollback", "complete"}, "a built object of every kind")
+        case.equal(kinds, {"task", "cancel", "interrupt", "interrupt+rollback"}, "a built object of every kind")
         algs = {key_of(objects[c["object"]]["signed_with"])[0] for c in data["checks"] if c["expect"]["verdict"] == "open"}
         case.equal(algs, {"p256", "ed25519"}, "opens signed by a P-256 and an Ed25519 native")
 
@@ -5243,20 +6475,10 @@ SAFE_MAX = 2**53 - 1
 RELAY_ID = r"[A-Za-z0-9._:-]{1,128}"
 RELAY_EFFECTS = ["revocation", "interrupt", "hold", "release", "cover"]
 RELAY_RESULTS = ["applied", "duplicate", "pending", "refused"]
-# Wire rule 3 and 4: the effects a record's result names, in this order; a
-# host sender's revoke entry's.
+# Wire rule 3: the effects a record's result names, in this order.
 RECORD_EFFECT_SETS = [["cover"], ["revocation"], ["revocation", "interrupt"], ["hold"], ["release"], ["interrupt"]]
-ENTRY_EFFECT_SETS = [["revocation"], ["revocation", "interrupt"]]
 STATION_TO_HOST_OPS = ["control_sync_result", "heads", "membership_fetch_result", "control_sync_refused", "membership_fetch_refused", "control_ack_refused"]
 HOST_TO_STATION_OPS = ["control_sync", "control_ack", "membership_fetch"]
-
-
-class Refused(Exception):
-    """A reader's refusal, with the code it gives."""
-
-    def __init__(self, code):
-        super().__init__(code)
-        self.code = code
 
 
 def relay_parse(text):
@@ -5468,21 +6690,8 @@ def _read_control_ack(v):
     _relay_exact(v, ["type", "op", "account_id", "genesis_hash", "host_id", "host_trust_gen", "origin", "feed_id", "cursor", "results"])
     parsed = []
     for result in _relay_array(v, "results", RELAY_MAX_ITEMS):
-        if not isinstance(result, dict):
-            raise Refused("malformed")
-        has_record, has_entry = "record_id" in result, "entry" in result
-        if has_record == has_entry:
-            raise Refused("malformed")  # wire rule 4: exactly one of two forms
-        if has_record:
-            _relay_exact(result, ["record_id", "effects"])
-            record_id, effects = _relay_text(result, "record_id"), _relay_effects(result)
-            parsed.append(("record", record_id, None, None, effects))
-        else:
-            _relay_exact(result, ["entry", "applied_seq", "effects"])
-            entry = _relay_exact(result["entry"], ["seq", "entry_hash"])
-            seq = _relay_uint(entry, "seq")
-            _relay_hex32(_relay_text(entry, "entry_hash"))
-            parsed.append(("entry", None, seq, _relay_uint(result, "applied_seq"), _relay_effects(result)))
+        _relay_exact(result, ["record_id", "effects"])
+        parsed.append((_relay_text(result, "record_id"), _relay_effects(result)))
     account_id = _relay_text(v, "account_id")
     _relay_hex32(_relay_text(v, "genesis_hash"))
     host_id = _relay_text(v, "host_id")
@@ -5493,25 +6702,14 @@ def _read_control_ack(v):
         raise Refused("malformed")
     _relay_origin(origin)
     _relay_uuid4(feed)
-    records, entries = set(), set()
-    for kind, record_id, seq, applied_seq, effects in parsed:
-        names = [e for e, _ in effects]
-        if kind == "record":
-            _relay_uuid4(record_id)
-            if names not in RECORD_EFFECT_SETS:
-                raise Refused("malformed")  # wire rule 3
-            fresh = record_id not in records
-            records.add(record_id)
-        else:
-            if seq < 1 or names not in ENTRY_EFFECT_SETS:
-                raise Refused("malformed")
-            # wire rule 5: applied or duplicate only once applied_seq reached seq
-            if any(o in ("applied", "duplicate") for _, o in effects) and applied_seq < seq:
-                raise Refused("malformed")
-            fresh = seq not in entries
-            entries.add(seq)
-        if not fresh:
+    records = set()
+    for record_id, effects in parsed:
+        _relay_uuid4(record_id)
+        if [e for e, _ in effects] not in RECORD_EFFECT_SETS:
+            raise Refused("malformed")  # wire rule 3
+        if record_id in records:
             raise Refused("malformed")  # wire rule 6: nothing twice
+        records.add(record_id)
 
 
 def _read_membership_fetch(v):
@@ -5695,7 +6893,6 @@ def check_station_calls(file, data, report, context):
 
     stations = {(s["origin"], s["feed_id"]) for s in control["stations"].values()}
     records = {compact_ijson(v["record"]): v for v in control["records"]}
-    entries = {e["label"]: e for e in mlog["log"] + mlog["others"]}
     log_entries = mlog["log"]
     head = mlog["head"]
 
@@ -5785,17 +6982,9 @@ def check_station_calls(file, data, report, context):
                     case.check(all(w in WHY_CODES for w in whys), "each reason a code of the vocabulary", f"got {whys}")
                 for result in f["results"]:
                     effects = [e["effect"] for e in result["effects"]]
-                    if "record_id" in result:
-                        bodies = by_id.get(result["record_id"])
-                        if bodies is not None:
-                            case.check(effects in [record_effects(b) for b in bodies], f"{result['record_id'][-4:]}: the effects its {bodies[0]['action']} carries", f"got {effects}")
-                    else:
-                        entry = next((e for e in entries.values() if e["entry_hash"] == result["entry"]["entry_hash"]), None)
-                        case.check(entry is not None, "an entry of the device-list vectors")
-                        if entry is not None:
-                            body = entry["entry"]["body"]
-                            case.equal((body["seq"], body["action"]), (result["entry"]["seq"], "host_sender_revoke"), "its seq and a host sender's revoke")
-                            case.equal(effects, ["revocation", "interrupt"] if body["interrupt_running"] else ["revocation"], "the effects its revoke carries")
+                    bodies = by_id.get(result["record_id"])
+                    if bodies is not None:
+                        case.check(effects in [record_effects(b) for b in bodies], f"{result['record_id'][-4:]}: the effects its {bodies[0]['action']} carries", f"got {effects}")
             if op == "membership_fetch":
                 fetch_after = f["after"]
             if op == "membership_fetch_result":
@@ -6193,9 +7382,11 @@ def _read_mailbox_put(v, text, served):
 
 
 def _read_mailbox_stored(v):
-    _relay_exact(v, ["type", "op", "request_id", "id"])
+    _relay_exact(v, ["type", "op", "request_id", "id", "online"])
     _relay_uuid4(_relay_text(v, "request_id"))
     _relay_uuid4(_relay_text(v, "id"))
+    if not isinstance(v.get("online"), bool):
+        raise Refused("malformed")
 
 
 def _read_mailbox_put_refused(v):
@@ -6363,6 +7554,7 @@ class MailStation:
         self.hosts = {h["host_id"]: h["host_trust_gen"] for h in scenario["hosts"]}
         self.keys = keys
         self.natives = natives_of(keys, scenario.get("natives", []))
+        self.online = []  # the hosts with a link to the Station
         self.max_served = data["max_served_object_bytes"]
         self.lifetime = data["max_lifetime_ms"]
         self.heads_base = relay_parse(data["heads_base"])
@@ -6466,11 +7658,12 @@ class MailStation:
         limit's `room` for an object of `size`), then stored."""
         body = obj["body"]
         object_hash = mail_evidence(obj)
+        online = rkey[1] in self.online
         held = self.boxes.get(rkey, {"stored": {}})["stored"]  # only a store mints a mailbox
         for position, e in held.items():
             if (e["sender"], e["id"]) == (sender, body["id"]):
                 if e["object_hash"] == object_hash:
-                    return {"outcome": "already_stored", "position": position}, answer("mailbox_stored")
+                    return {"outcome": "already_stored", "position": position}, answer("mailbox_stored", online=online)
                 return refuse("id_reused")
         kind = rkey[0]
         if (
@@ -6485,7 +7678,7 @@ class MailStation:
             "position": box["head"], "sender": sender, "id": body["id"],
             "object_hash": object_hash, "bytes": size, "expires_at": body["expires_at"], "object": obj,
         }
-        return {"outcome": "stored", "position": box["head"]}, answer("mailbox_stored")
+        return {"outcome": "stored", "position": box["head"]}, answer("mailbox_stored", online=online)
 
     def native_put(self, text, now):
         """A phone's put over its carrier (§2.2): the shared reader, then
@@ -6645,19 +7838,16 @@ def check_mailbox_calls(file, data, report, context):
         sizes = {v["label"]: v["bytes"] for v in data["native_objects"]}
         case.check(sizes["n1"] <= NATIVE_RESERVED_OBJECT_BYTES < sizes["big1"], f"a small object ({sizes['n1']}) and a large one ({sizes['big1']}) on either side of 4 KiB")
         case.equal((sizes["stop_4096"], sizes["stop_4097"]), (4096, 4097), "the stops at the line")
-        # Review of row 2: what each carries, opened with its host's key: a
-        # task (every big one) padded over 4 KiB, a stop (a complete) not.
+        # Review of row 2: each big one, opened with its host's key, is a task
+        # padded over 4 KiB. A small one's plaintext is only its size.
         objects = {v["label"]: v["object"] for v in data["native_objects"]}
         for label, v in objects.items():
-            if not (label.startswith("big") or label in ("n1", "stop_4096", "stop_4097")):
+            if not label.startswith("big"):
                 continue
             body = v["body"]
             to = "host-a-enc-1" if body["recipient"]["host_id"] == "host-a" else "host-b-enc-1"
             plain = json.loads(hpke_open(unhex(keys.keys[to]["enc"]["secret_hex"]), b64u_decode(v["enc"]), b64u_decode(v["ct"]), native_seal_info(body)))
-            if label.startswith("big"):
-                case.check(plain["kind"] == "task" and set(plain.get("pad", "x")) == {" "} and sizes[label] > NATIVE_RESERVED_OBJECT_BYTES, f"{label}: a task padded over 4 KiB")
-            else:
-                case.check(plain["kind"] == "complete" and "pad" not in plain, f"{label}: a stop, unpadded")
+            case.check(plain["kind"] == "task" and set(plain.get("pad", "x")) == {" "} and sizes[label] > NATIVE_RESERVED_OBJECT_BYTES, f"{label}: a task padded over 4 KiB")
 
     for v in data["object_hash"]:
         with report.case(file, f"object_hash {v['name']}") as case:
@@ -6744,6 +7934,8 @@ def check_mailbox_calls(file, data, report, context):
                     station.reset(event["host_id"], event["host_trust_gen"], event["reset"], event.get("kind", "host"))
                 elif kind == "hosts":
                     station.hosts = {h["host_id"]: h["host_trust_gen"] for h in event["hosts"]}
+                elif kind == "links":
+                    station.online = event["online"]
                 elif kind == "tick":
                     station.expire(event["at"])
                 else:
@@ -6851,7 +8043,150 @@ def check_host_route(file, data, report, context):
     for vector in data["valid"]:
         with report.case(file, f"valid {vector['label']}") as case:
             check_valid(case, vector)
+    check_removed_routes(file, data, report, context)
     check_route_replies(file, data, report)
+
+
+def route_proof_body_ok(proof):
+    """Whether `proof` is exactly a route proof's `{body, sig}` (R9.7b): the
+    body's nine fields, its type and v, ids of 1 to 256 bytes, a 64-hex
+    genesis hash, a 32-byte nonce and a head `{seq >= 1, hash}`."""
+    def is_id(value):
+        return isinstance(value, str) and 1 <= len(value.encode("utf-8")) <= 256
+
+    def is_hash(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    if not isinstance(proof, dict) or set(proof) != {"body", "sig"} or not isinstance(proof["sig"], str):
+        return False
+    body = proof["body"]
+    if not isinstance(body, dict) or set(body) != ROUTE_BODY_FIELDS:
+        return False
+    if body["type"] != ROUTE_BODY_TYPE or type(body["v"]) is not int or body["v"] != 1:
+        return False
+    if not all(is_id(body[field]) for field in ("account_id", "host_id", "atem_id", "room")):
+        return False
+    if not is_hash(body["genesis_hash"]):
+        return False
+    try:
+        if len(b64u_decode(body["nonce"])) != 32:
+            return False
+        b64u_decode(proof["sig"])
+    except ValueError:
+        return False
+    head = body["head"]
+    return (
+        isinstance(head, dict) and set(head) == {"seq", "hash"}
+        and type(head["seq"]) is int and head["seq"] >= 1 and is_hash(head["hash"])
+    )
+
+
+def removed_route_verdict(bodies, proof, nonce, room, atem_id):
+    """A removed host's proof (designs/projects.md section 10), judged from
+    the contract against the verifier's list `bodies` (never frozen here)
+    and its own challenge: ("ok", host_id, host_trust_gen, removed_at_seq)
+    or ("refused", code). The route proof's checks in R9.7b's order with
+    its codes, except the host: it must be one the list removed and hasn't
+    added again, and the signature must be by the key of its newest
+    add_host before that removal."""
+    if not route_proof_body_ok(proof):
+        return ("refused", "malformed")
+    body = proof["body"]
+    genesis = sha256(enc(["atem-membership-hash-v1", jcs(bodies[0])])).hex()
+    if body["account_id"] != bodies[0]["account_id"] or body["genesis_hash"] != genesis:
+        return ("refused", "wrong_account")
+    # The host's standing at the verifier's head: its newest add_host, and
+    # the remove_host after it, if any.
+    added, removed_at = None, None
+    for entry in bodies:
+        if entry["action"] == "add_host" and entry["host"]["host_id"] == body["host_id"]:
+            added, removed_at = entry["host"], None
+        elif entry["action"] == "remove_host" and entry["host_id"] == body["host_id"] and added is not None:
+            removed_at = entry["seq"]
+    if added is None or removed_at is None:
+        return ("refused", "unknown_host")
+    key = added["host_key"]
+    if not verify(key["alg"], b64u_decode(key["pub"]), b64u_decode(proof["sig"]), enc([ROUTE_LABEL, jcs(body)])):
+        return ("refused", "bad_signature")
+    head = body["head"]
+    if head["seq"] > len(bodies):
+        return ("refused", "stale_log")
+    if sha256(enc(["atem-membership-hash-v1", jcs(bodies[head["seq"] - 1])])).hex() != head["hash"]:
+        return ("refused", "fork")
+    if body["nonce"] != nonce:
+        return ("refused", "nonce_mismatch")
+    if body["room"] != room:
+        return ("refused", "room_mismatch")
+    if body["atem_id"] != atem_id:
+        return ("refused", "atem_id_mismatch")
+    return ("ok", body["host_id"], added["host_trust_gen"], removed_at)
+
+
+def check_removed_routes(file, data, report, context):
+    """The `removed` section: the two entries it chains on (their place,
+    hash and dev-mac's signature), and every case's verdict derived by
+    `removed_route_verdict` from the list its `chain` names, the file's
+    challenge and the relay's atem_id."""
+    mlog = context["membership_log"]
+    extra = {e["label"]: e for e in data["entries"]}
+    log_l = [v["entry"]["body"] for v in mlog["log"]]
+    challenge = data["challenge"]
+    removed = data["removed"]
+
+    def bodies(chain):
+        return log_l + [extra[label]["entry"]["body"] for label in chain]
+
+    chains = {tuple(v["chain"]) for v in removed["valid"] + removed["invalid"]}
+    with report.case(file, "removed: the chains") as case:
+        dev_mac = next(
+            body["member"]["auth_key"] for body in log_l
+            if body["action"] in ("genesis", "add") and body["member"]["device_id"] == "dev-mac"
+        )
+        for chain in sorted(chains):
+            base = list(log_l)
+            for label in chain:
+                e = extra[label]
+                body = e["entry"]["body"]
+                case.equal(body["prev_hash"], sha256(enc(["atem-membership-hash-v1", jcs(base[-1])])).hex(), f"{label} chains on {list(chain)}")
+                case.equal(body["seq"], len(base) + 1, f"{label} seq")
+                case.equal(sha256(enc(["atem-membership-hash-v1", jcs(body)])).hex(), e["entry_hash"], f"{label} entry_hash")
+                case.equal(body["signer"], "dev-mac", f"{label} signer")
+                case.check(
+                    verify(dev_mac["alg"], b64u_decode(dev_mac["pub"]), b64u_decode(e["entry"]["sig"]), enc(["atem-membership-entry-v1", jcs(body)])),
+                    f"{label} signed by dev-mac",
+                )
+                base.append(body)
+
+    def verdict(vector):
+        return removed_route_verdict(
+            bodies(vector["chain"]), vector["message"]["proof"],
+            challenge["message"]["nonce"], challenge["room"], challenge["atem_id"],
+        )
+
+    for vector in removed["valid"]:
+        with report.case(file, f"removed valid {vector['label']}") as case:
+            expect = vector["expect"]
+            case.equal(sorted(expect), ["host_id", "host_trust_gen", "removed_at_seq"], "expect's fields")
+            case.equal(verdict(vector), ("ok", expect["host_id"], expect["host_trust_gen"], expect["removed_at_seq"]), "the verdict")
+            removing = bodies(vector["chain"])[expect["removed_at_seq"] - 1]
+            case.equal((removing["action"], removing.get("host_id")), ("remove_host", expect["host_id"]), "the removing entry")
+    for vector in removed["invalid"]:
+        with report.case(file, f"removed invalid {vector['label']}") as case:
+            case.equal(verdict(vector), ("refused", vector["code"]), "the verdict")
+    with report.case(file, "removed: coverage") as case:
+        codes = {v["code"] for v in removed["invalid"]}
+        case.equal(codes, set(ROUTE_REFUSAL_CODES) - {"frozen"}, "every code but frozen (a verifier's own state)")
+        unknown = [v for v in removed["invalid"] if v["code"] == "unknown_host"]
+
+        def standing(vector):
+            host_id = vector["message"]["proof"]["body"]["host_id"]
+            adds = [b for b in bodies(vector["chain"]) if b["action"] == "add_host" and b["host"]["host_id"] == host_id]
+            return "never" if not adds else "current"
+
+        case.equal({standing(v) for v in unknown}, {"never", "current"}, "unknown_host: a current host and one never added")
+        case.check(any(len(v["chain"]) == 0 for v in unknown), "a current host on log L alone")
+        gens = {v["expect"]["host_trust_gen"] for v in removed["valid"]}
+        case.check(len(gens) >= 2, "removed at two trust generations")
 
 
 # The relay's verdicts on a proof (R9.7b) and the Station's notice on an open
@@ -7365,7 +8700,7 @@ def check_verifier_report(file, data, report, context):
     process."""
     keys = context["keys"]
     mlog = context["membership_log"]
-    inventory = {"version": 2, "actions": sorted(R9_2_ACTIONS, key=str.encode)}
+    inventory = {"version": VERIFIER_VERSION, "actions": KNOWN_ACTIONS}
     entries = {e["label"]: e for e in data["entries"]}
     with report.case(file, "entries") as case:
         check_report_entries(case, data, mlog)
@@ -7466,12 +8801,6 @@ SR_VERIFY_ORDER = [
     "signer_mismatch", "slot_mismatch", "challenge_mismatch", "recovery_mismatch", "records_mismatch",
     "processes_mismatch", "expired",
 ]
-CONTROL_LABEL = "atem-host-work-control-v1"
-# A control record's body fields (record.rs, delegated host-work I.5.3).
-CONTROL_FIELDS = {
-    "type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key", "signer",
-    "action", "interrupt_running", "revoke_seq", "record_id", "issued_at", "about",
-}
 
 
 def sr_device_id(text, prefix):
@@ -7493,49 +8822,13 @@ def sr_flat(value):
 
 
 def sr_control_body(value):
-    """A control record's body exactly as ControlBody::from_json reads it
-    (R9.1's object rules, then I.5.3's two forms), or Refused("malformed")."""
-    if not isinstance(value, dict) or not sr_flat(value):
+    """A control record's body as the builder reads a journal's: the
+    control vectors' reader (read_control_body), every refusal of it
+    `malformed`."""
+    try:
+        return read_control_body(value)
+    except Refused:
         raise Refused("malformed")
-    if value.get("type") != "atem-host-work-control" or type(value.get("v")) is not int or value["v"] != 1:
-        raise Refused("malformed")
-    if len(jcs(value).encode()) > MAX_BODY_BYTES or not set(value) <= CONTROL_FIELDS:
-        raise Refused("malformed")
-    about = value.get("about")
-    if not isinstance(about, dict) or not set(about) <= {"integration_id", "by"}:
-        raise Refused("malformed")
-    account = value.get("account_id")
-    ok = isinstance(account, str) and 1 <= len(account.encode()) <= 128
-    ok = ok and isinstance(value.get("genesis_hash"), str) and re.fullmatch(HEX64, value["genesis_hash"]) is not None
-    principal, signer, action = value.get("principal"), value.get("signer"), value.get("action")
-    service = sr_device_id(principal, "service:")
-    host = isinstance(principal, str) and principal.startswith("host:") and re.fullmatch(OPAQUE_ID, principal[5:]) is not None
-    ok = ok and (service or host)
-    ok = ok and (signer == principal or sr_device_id(signer, "member:"))
-    ok = ok and action in ("cover", "revoke", "hold", "release", "interrupt_running")
-    if ok and service:
-        ok = (
-            relay_origin_ok(value.get("origin"))
-            and isinstance(value.get("feed_id"), str) and re.fullmatch(UUID_V4, value["feed_id"]) is not None
-            and isinstance(value.get("principal_key"), str) and re.fullmatch(HEX64, value["principal_key"]) is not None
-            and "revoke_seq" not in value
-            and (isinstance(value.get("interrupt_running"), bool) if action == "revoke" else "interrupt_running" not in value)
-            and isinstance(about.get("integration_id"), str) and re.fullmatch(OPAQUE_ID, about["integration_id"]) is not None
-        )
-    elif ok:
-        ok = (
-            action == "interrupt_running"
-            and not {"origin", "feed_id", "principal_key", "interrupt_running"} & set(value)
-            and "integration_id" not in about
-            and vr_int(value.get("revoke_seq"), 1)
-        )
-    ok = ok and isinstance(value.get("record_id"), str) and re.fullmatch(UUID_V4, value["record_id"]) is not None
-    ok = ok and vr_int(value.get("issued_at"))
-    by = about.get("by")
-    ok = ok and isinstance(by, str) and re.fullmatch(r"[a-z_]{1,32}", by) is not None
-    if not ok:
-        raise Refused("malformed")
-    return value
 
 
 # Why a body isn't one of the plan's records, in the order the predicate
@@ -7547,12 +8840,10 @@ def sr_plan_record(body, lst, member, origin):
     """The plan predicate (B2) on a control-record body as sr_control_body
     reads it, from the file's note: None when it is one of the plan's
     records by `member:<member>` at `origin` (a service's revoke or
-    interrupt_running naming `origin`, or a host principal's
-    interrupt_running, which names none), else why not, in the order
-    checked: another_account, another_genesis, another_signer, then
-    another_origin. This member's cover, hold or release is
-    Refused("malformed") (judged after the signer, before the origin: a
-    native manager signs none)."""
+    interrupt_running naming `origin`), else why not, in the order checked:
+    another_account, another_genesis, another_signer, then another_origin.
+    This member's cover, hold or release is Refused("malformed") (judged
+    after the signer, before the origin: a native manager signs none)."""
     if body["account_id"] != lst.account_id:
         return "another_account"
     if body["genesis_hash"] != lst.genesis_hash:
@@ -7561,9 +8852,7 @@ def sr_plan_record(body, lst, member, origin):
         return "another_signer"
     if body["action"] in ("cover", "hold", "release"):
         raise Refused("malformed")
-    if body["principal"].startswith("service:"):
-        return None if body["origin"] == origin else "another_origin"
-    return None
+    return None if body["origin"] == origin else "another_origin"
 
 
 def sr_of_plan(body, lst, member, origin):
@@ -7981,7 +9270,7 @@ def check_signer_report(file, data, report, context):
         case.equal(sorted(reasons), sorted(SR_OUT_OF_PLAN), "every reason")
         labels = {c["label"] for c in data["plan_predicate"]}
         for label in (
-            "service_revoke", "service_interrupt", "host_interrupt", "host_interrupt_at_another_origin",
+            "service_revoke", "service_interrupt", "about_a_host",
             "another_origin", "another_member", "another_account", "another_genesis", "cover", "hold", "release",
             "hold_at_another_origin", "frozen_list", "demoted_manager", "origin_not_exact", "member_a_service",
         ):
@@ -8027,149 +9316,46 @@ RC_CODES = [
 ]
 RC_INTENT_FIELDS = [
     "about.by", "about.integration_id", "account_id", "action", "genesis_hash", "interrupt_running", "origin",
-    "principal", "principal_key", "revoke_seq",
+    "principal", "principal_key",
 ]
 
 
 def rc_read(text):
     """A control record as check_resigned_copy reads one: strict I-JSON
-    within 16 KiB, exactly body and sig, the body exactly a control
-    record's (sr_control_body), or Refused("malformed")."""
-    value = vr_strict(text, VR_MAX_OBJECT_BYTES)
-    if not isinstance(value, dict) or sorted(value) != ["body", "sig"]:
-        raise Refused("malformed")
-    body = sr_control_body(value["body"])
+    within 16 KiB, then the control vectors' reader (read_control_record),
+    every refusal of either `malformed`. Returns (body, sig)."""
     try:
-        sig = b64u_decode(value["sig"])
-    except ValueError:
+        return read_control_record(vr_strict(text, VR_MAX_OBJECT_BYTES))
+    except Refused:
         raise Refused("malformed")
-    return body, sig
-
-
-def rc_keys_ever(lst, bodies, device_id):
-    """Every auth_key `device_id` had in the list's history (an add, the
-    genesis, or a recovery_add that took effect)."""
-    keys = []
-    for body in bodies:
-        if body["action"] in ("genesis", "add") and body["member"]["device_id"] == device_id:
-            keys.append(body["member"]["auth_key"])
-        if body["action"] == "recovery_add" and body["member"]["device_id"] == device_id and device_id in lst.recovered:
-            keys.append(body["member"]["auth_key"])
-    return keys
 
 
 def rc_intent(o, c, candidate):
     """The stop intent field by field in the body's order: (code, detail)
-    of the first that differs, or the feed a service's copy names (None for
-    a host principal's)."""
+    of the first that differs, or the feed the copy names."""
     for field in ("account_id", "genesis_hash", "origin"):
-        if o.get(field) != c.get(field):
+        if o[field] != c[field]:
             return ("intent_mismatch", field), None
-    feed = None
-    if "feed_id" in o:
-        if c["feed_id"] == o["feed_id"]:
-            feed = "original"
-        elif c["feed_id"] == candidate:
-            feed = "candidate"
-        else:
-            return ("feed_mismatch", None), None
-    for field in ("principal", "principal_key", "action", "interrupt_running", "revoke_seq"):
+    if c["feed_id"] == o["feed_id"]:
+        feed = "original"
+    elif c["feed_id"] == candidate:
+        feed = "candidate"
+    else:
+        return ("feed_mismatch", None), None
+    for field in ("principal", "principal_key", "action", "interrupt_running"):
         if o.get(field) != c.get(field):
             return ("intent_mismatch", field), None
     for sub in ("integration_id", "by"):
-        if o["about"].get(sub) != c["about"].get(sub):
+        if o["about"][sub] != c["about"][sub]:
             return ("intent_mismatch", f"about.{sub}"), None
     return None, feed
 
 
-def rc_verify_control(body, sig, lst, bodies):
-    """verify_control's verdict on a control record, derived here from the
-    replayed list (I.5.4): the account; the principal's own key (a host's
-    never; a service's from its history, its principal_key naming it); a
-    member: signer's standing (a current native manager signs revoke and
-    interrupt_running only; one not yet in the list waits; a native without
-    manage, or one that lost it or was removed, is refused once what the
-    list doesn't hold yet waited); the principal (a service of the list with
-    the key named; a host's revoke_seq naming its host_sender_revoke); the
-    signature. {"verdict": "valid", "signer"} or {"verdict", "reason"}."""
-    def refused(reason):
-        return {"verdict": "refused", "reason": reason}
-
-    def pending(reason):
-        return {"verdict": "pending", "reason": reason}
-
-    if body["account_id"] != lst.account_id or body["genesis_hash"] != lst.genesis_hash:
-        return refused("wrong_account")
-    message = enc([CONTROL_LABEL, jcs(body)])
-
-    def signed(key):
-        return verify(key["alg"], b64u_decode(key["pub"]), sig, message)
-
-    principal, signer = body["principal"], body["signer"]
-
-    def service_key(pid):
-        member = lst.members.get(pid)
-        if member is None:
-            return pending("principal_unknown")
-        if member["kind"] != "service":
-            return refused("not_a_service")
-        for key in rc_keys_ever(lst, bodies, pid):
-            if sha256(b64u_decode(key["pub"])).hex() == body.get("principal_key"):
-                return key
-        return refused("key_mismatch")
-
-    def principal_check():
-        if principal.startswith("service:"):
-            key = service_key(principal[len("service:"):])
-            return key if "verdict" in key else None
-        host_id, seq = principal[len("host:"):], body["revoke_seq"]
-        if seq <= len(bodies):
-            entry = bodies[seq - 1]
-            ok = entry["action"] == "host_sender_revoke" and entry.get("host_id") == host_id
-            return None if ok else refused("not_a_revoke")
-        added = any(b["action"] == "add_host" and b["host"]["host_id"] == host_id for b in bodies)
-        return pending("revoke_not_in_list" if added else "principal_unknown")
-
-    if signer == principal:
-        if principal.startswith("host:"):
-            return refused("host_key_signed")
-        key = service_key(principal[len("service:"):])
-        if "verdict" in key:
-            return key
-        return {"verdict": "valid", "signer": principal} if signed(key) else refused("bad_signature")
-    device_id = signer[len("member:"):]
-    if body["action"] not in ("revoke", "interrupt_running"):
-        return refused("signer_not_allowed")
-    member = lst.members.get(device_id)
-
-    def not_a_manager():
-        if device_id not in lst.managed:
-            return "signer_not_allowed"
-        return "removed_manager" if any(signed(k) for k in rc_keys_ever(lst, bodies, device_id)) else "bad_signature"
-
-    if member is not None and member["standing"] == "active" and member["kind"] == "native" and "manage" in member["roles"]:
-        standing = "manager"
-    elif member is None or member["standing"] == "pending":
-        standing = "unknown"
-    elif member["kind"] == "native" and member["standing"] == "active":
-        standing = "not_manager"
-    else:
-        return refused(not_a_manager())
-    wrong = principal_check()
-    if wrong is not None:
-        return wrong
-    if standing == "unknown":
-        return pending("signer_unknown")
-    if standing == "not_manager":
-        return refused(not_a_manager())
-    return {"verdict": "valid", "signer": signer} if signed(member["auth_key"]) else refused("bad_signature")
-
-
-def rc_check(c, lst, bodies, copy_verdict):
+def rc_check(c, devices, frozen):
     """check_resigned_copy, from the file's note: {"code", "detail"?} of the
-    first check that fails, or the copy. `copy_verdict` gives the copy's
-    verify_control verdict on the case's list (rc_verify_control, derived
-    here; the file's `checks` only cross-check it)."""
+    first check that fails, or the copy. `devices` is the case's list
+    (`frozen`: its carriage froze it); the copy's verify_control verdict is
+    control_verdict's on it."""
     def refused(code, detail=None):
         return {"code": code, **({"detail": detail} if detail is not None else {})}
 
@@ -8178,12 +9364,12 @@ def rc_check(c, lst, bodies, copy_verdict):
     except Refused:
         return refused("malformed", "original")
     try:
-        k, _ = rc_read(c["copy_json"])
+        k, ksig = rc_read(c["copy_json"])
     except Refused:
         return refused("malformed", "copy")
     if re.fullmatch(UUID_V4, c["candidate_feed_id"]) is None:
         return refused("malformed", "candidate_feed_id")
-    if lst.frozen:
+    if frozen:
         return refused("malformed", "list frozen")
     if o["action"] not in ("revoke", "interrupt_running"):
         return refused("not_a_stop")
@@ -8191,18 +9377,17 @@ def rc_check(c, lst, bodies, copy_verdict):
     # at some seq, its signature under any key it had; never the principal's
     # own key.
     if o["signer"] == o["principal"]:
-        kind = "host_key_signed" if o["principal"].startswith("host:") else "service_key_signed"
-        return refused("original_invalid", kind)
+        return refused("original_invalid", "service_key_signed")
     signer_id = o["signer"][len("member:"):]
-    keys = rc_keys_ever(lst, bodies, signer_id)
+    keys = [key for _, key in devices.keys_ever(signer_id)]
     if not keys:
         return refused("original_invalid", "unknown_signer")
-    if signer_id not in lst.managed:
+    if not devices.was_manager(signer_id):
         return refused("original_invalid", "not_a_manager")
     message = enc([CONTROL_LABEL, jcs(o)])
     if not any(verify(key["alg"], b64u_decode(key["pub"]), osig, message) for key in keys):
         return refused("original_invalid", "bad_signature")
-    v = copy_verdict()
+    v = control_verdict(k, ksig, devices)
     if v["verdict"] != "valid":
         return refused("copy_invalid", v["reason"])
     if not v["signer"].startswith("member:"):
@@ -8212,34 +9397,46 @@ def rc_check(c, lst, bodies, copy_verdict):
     mismatch, feed = rc_intent(o, k, c["candidate_feed_id"])
     if mismatch is not None:
         return refused(*mismatch)
-    out = {
+    return {
         "original_record_id": o["record_id"], "copy_record_id": k["record_id"], "signer": v["signer"],
-        "principal": k["principal"], "action": k["action"],
+        "principal": k["principal"], "action": k["action"], "feed": feed,
     }
-    if feed is not None:
-        out["feed"] = feed
-    return out
 
 
 def check_resigned_copy(file, data, report, context):
     """Every case's answer derived here from the file's note (check_resigned_copy,
-    host-work-v1 §11.1 condition (c)): the chain's entries; each record's
-    jcs, signing input and signature by its test key; each case's refusal
-    code and detail, or its copy, from the bytes (the strict reading, the
-    action, the original's signature under its signer's keys from the list's
-    history, the stop intent field by field), the copy's verify_control
-    verdict taken from its `checks`; and each checker_passes case: the
-    snapshot checker's answer (snapshot_answer, the control vectors' rules)
-    consistent while the copy check refuses."""
+    host-work-v1 §11.1 condition (c)): the chain's entries, each valid to
+    the device-list verifier on those before it; each record's jcs, signing
+    input and signature by its test key, its parse and its verify_control
+    verdict on each of the file's chains (the control vectors' reader and
+    control_verdict); each case's refusal code and detail, or its copy,
+    from the bytes (the strict reading, the action, the original's
+    signature under its signer's keys from the list's history, the copy's
+    verify_control verdict, the stop intent field by field); and each
+    checker_passes case: the snapshot checker's answer (snapshot_answer,
+    the control vectors' rules) consistent while the copy check refuses."""
     keys = context["keys"]
     mlog = context["membership_log"]
     by_label = {r["label"]: r for r in data["records"]}
+    wires = {e["label"]: e["entry"] for e in data["entries"]}
+    lists = {}
+
+    def devices(chain):
+        """The verifier's list after log L and the file's entries `chain`."""
+        if tuple(chain) not in lists:
+            lists[tuple(chain)] = device_list([v["entry"] for v in mlog["log"]] + [wires[label] for label in chain])
+        return lists[tuple(chain)]
+
+    def frozen(c):
+        return report_list(c, data, mlog, VrList).frozen
+
     with report.case(file, "entries") as case:
         check_report_entries(case, data, mlog)
-        hs7 = next(v["entry"] for v in mlog["others"] if v["label"] == "HS7_revoke")
-        entries_by_label = {e["label"]: e for e in data["entries"]}
-        case.equal(jcs(entries_by_label["RC7_hs7_revoke"]["entry"]), jcs(hs7), "RC7_hs7_revoke is HS7_revoke, byte for byte")
         case.equal(data["codes"], RC_CODES, "the codes in their order")
+    chains = [e["on"] + [e["label"]] for e in data["entries"]]
+    with report.case(file, "chains") as case:
+        for chain in chains:
+            case.check(devices(chain) is not None, f"L + {chain}: each entry valid on those before it")
     for rec in data["records"]:
         with report.case(file, f"record {rec['label']}") as case:
             wire = rec["record"]
@@ -8252,64 +9449,54 @@ def check_resigned_copy(file, data, report, context):
                 verify(entry.get("alg", "ed25519"), keys.public(name, part), b64u_decode(wire["sig"]), enc([CONTROL_LABEL, text])),
                 f"signed by {rec['signed_with']}",
             )
-            if "parse_error" in rec:
-                try:
-                    rc_read(json.dumps(wire))
-                    case.fail("its record_id or a field out of its grammar: refused")
-                except Refused:
-                    case.check(True, "refused by the strict reading")
-            else:
-                case.equal(enc([CONTROL_LABEL, text]).hex(), rec["signing_input_hex"], "signing input")
-                # Each verdict derived here from the replayed chain; `checks`
-                # is the cross-check.
-                for check in rec["checks"]:
-                    chain = {"chain": check["chain"]}
-                    derived = rc_verify_control(wire["body"], b64u_decode(wire["sig"]), report_list(chain, data, mlog, SrList), report_bodies(data, mlog, check["chain"]))
-                    case.equal(derived, {k: check[k] for k in ("verdict", "signer", "reason") if k in check}, f"verify_control on L + {check['chain']}")
-    codes, fields = set(), set()
+            try:
+                body, sig = read_control_record(wire)
+            except Refused as e:
+                case.equal(e.code, rec.get("parse_error"), f"refused {e.code} by the strict reading")
+                case.check("checks" not in rec, "no verdict for a record that doesn't read")
+                continue
+            case.check("parse_error" not in rec, "read by the strict reading")
+            case.equal(enc([CONTROL_LABEL, text]).hex(), rec["signing_input_hex"], "signing input")
+            case.equal([check["chain"] for check in rec["checks"]], [[]] + chains, "a verdict on L and on each of the file's chains")
+            for check in rec["checks"]:
+                derived = control_verdict(body, sig, devices(check["chain"]))
+                derived.pop("key_seq", None)
+                case.equal(dict(derived, chain=check["chain"]), check, f"verify_control on L + {check['chain']}")
+    codes, fields, feeds = set(), set(), set()
     for c in data["cases"]:
         with report.case(file, f"case {c['label']}") as case:
-            lst = report_list(c, data, mlog, SrList)
-            bodies = report_bodies(data, mlog, c["chain"])
-
-            def copy_verdict():
-                k, ksig = rc_read(c["copy_json"])
-                return rc_verify_control(k, ksig, lst, bodies)
-
             for key in ("original", "copy"):
                 if key in c:
                     case.equal(c[f"{key}_json"], jcs(by_label[c[key]]["record"]), f"{key}_json is {c[key]}")
-            got = rc_check(c, lst, bodies, copy_verdict)
+            got = rc_check(c, devices(c["chain"]), frozen(c))
             want = c["expect"] if "expect" in c else {k: c[k] for k in ("code", "detail") if k in c}
             case.equal(got, want, "the answer, derived from the bytes")
             if "code" in got:
                 codes.add(got["code"])
                 if got["code"] == "intent_mismatch":
                     fields.add(got["detail"])
+            else:
+                feeds.add(got["feed"])
     with report.case(file, "coverage") as case:
         case.equal(sorted(codes), sorted(RC_CODES), "every code")
         case.equal(sorted(fields), RC_INTENT_FIELDS, "each field of the stop intent mismatched once")
-        valid = [c for c in data["cases"] if "expect" in c]
-        case.check({c["expect"].get("feed") for c in valid} == {"original", "candidate", None}, "both feeds and a host principal's")
-    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
+        case.equal(feeds, {"original", "candidate"}, "a copy on each feed")
     for p in data["checker_passes"]:
         with report.case(file, f"checker passes {p['label']}") as case:
             snap = dict(p["snapshot"], chain=p["chain"])
-            got, _, _ = snapshot_answer(case, snap, by_label, entries)
+            lst = devices(p["chain"])
+
+            def verdict(label):
+                return control_verdict(*read_control_record(by_label[label]["record"]), lst)
+
+            got = snapshot_answer(case, snap, by_label, verdict, lst)
             case.equal(got, snap["expect"], "the snapshot checker's answer")
             case.equal(got, {"consistent": True}, "consistent")
-            lst = report_list(p, data, mlog, SrList)
-            bodies = report_bodies(data, mlog, p["chain"])
             pair = {
                 "original_json": jcs(by_label[p["original"]]["record"]), "copy_json": jcs(by_label[p["copy"]]["record"]),
                 "candidate_feed_id": p["candidate_feed_id"],
             }
-
-            def copy_verdict():
-                k, ksig = rc_read(pair["copy_json"])
-                return rc_verify_control(k, ksig, lst, bodies)
-
-            case.equal(rc_check(pair, lst, bodies, copy_verdict), {"code": p["code"], "detail": p["detail"]}, "the copy check refuses it")
+            case.equal(rc_check(pair, lst, frozen(p)), {"code": p["code"], "detail": p["detail"]}, "the copy check refuses it")
 
 
 # ----------------------------------------------- r9-vectors-station-binding
@@ -8636,31 +9823,22 @@ OP_FEATURES = {
     "host_agent_options": "host.agent_options",
     "host_launch_report": "host.agent_options",
     "host_launch_sign_in": "host.agent_options",
-    "host_routes": "host.routes",
     "work_enqueue": "host.work",
     "work_query": "host.work",
     "work_cancel": "host.work",
-    "work_complete": "host.work",
     "reply_query": "host.reply",
-    "work_interrupt": "host.delegated",
-    "work_resolve": "host.delegated",
-    "alert_list": "host.alerts",
-    "message_publish": "host.messages",
-    "message_query": "host.messages",
+    "work_interrupt": "host.work",
     "attachment_put": "host.attachments",
 }
 
 
 def request_available(data, features):
     """Whether a host listing `features` takes a request (its `data`): its
-    op's feature, and each gated form's own: `host_routes` with
-    `include_workspace` also `host.workspaces`, `host_launch` with `auth` or
+    op's feature, and each gated form's own: `host_launch` with `auth` or
     `model` also `host.agent_options`, `work_interrupt` with `rollback` also
     `host.interrupt_rollback` (owner decision 2026-12-15, for Astation's
     agreement)."""
     needs = {OP_FEATURES[data["op"]]}
-    if data["op"] == "host_routes" and data.get("include_workspace") is True:
-        needs.add("host.workspaces")
     if data["op"] == "host_launch" and ("auth" in data or "model" in data):
         needs.add("host.agent_options")
     if data["op"] == "work_interrupt" and "rollback" in data:
@@ -8691,33 +9869,16 @@ def check_host_work_gates(file, data, report):
 
 # ------------------------------------------- host-work/requests-v1 (task ops)
 
-# The requests naming a task (host-work-v1 §4 "Query, cancel, complete",
-# §11.2): their exact fields beyond v, id, host, op and task_id.
-TASK_OPS = {
-    "work_query": [],
-    "reply_query": [],
-    "work_cancel": [],
-    "work_complete": ["result"],
-    "work_interrupt": [],
-    "work_resolve": ["resolution"],
-}
-# The owner's ops (§11.2): they name a host sender's selector task (its
-# UUID v5, §11.5) as well as a UUID v4; the others a UUID v4 only.
-# `reply_query` among them: Astation's ask, #120 comment 7082465179.
-OWNER_TASK_OPS = {"work_query", "reply_query", "work_interrupt", "work_resolve"}
-WORK_STATES = {
-    "queued", "blocked", "submitting", "submitted", "awaiting_result",
-    "completed", "failed", "cancelled", "expired", "outcome_unknown",
-}
+# The requests naming a task (host-work-v1 §4, §11.2).
+TASK_OPS = ("work_query", "reply_query", "work_cancel", "work_interrupt")
 OPAQUE_ID = r"[A-Za-z0-9._:-]{1,128}"
 MAX_REQUEST_BYTES = 256 * 1024
 
 
 def task_snapshot_ok(s):
-    """A context snapshot a channel's work_complete or work_resolve{done}
-    carries (§4): memory or vault (a `result` kind is local only), exactly
-    its fields, an opaque id, a version from 1, a text of at most 128 KiB
-    without NUL whose SHA-256 is the digest."""
+    """A context snapshot a task carries (§4): memory or vault (a `result`
+    kind is local only), exactly its fields, an opaque id, a version from 1,
+    a text of at most 128 KiB without NUL whose SHA-256 is the digest."""
     return (
         isinstance(s, dict)
         and sorted(s) == ["digest", "id", "kind", "text", "version"]
@@ -8730,8 +9891,9 @@ def task_snapshot_ok(s):
 
 
 def failed_detail_ok(d):
-    """`failed.detail` (§11.2): 1-1024 bytes, something besides White_Space,
-    no control character and no Cf character."""
+    """A failed launch's `detail` (host-work-v1 §3): 1-1024
+    bytes, something besides White_Space, no control character and no Cf
+    character."""
     import unicodedata
 
     return (
@@ -8752,13 +9914,10 @@ def host_target_ok(h):
 
 
 def task_request_ok(text):
-    """A whole request naming a task, as host-work-v1 §1, §4 and §11.2 write
-    it: strict JSON, `{"type":"session","data":{...}}`, the op's exact
-    fields, v 1, a UUID v4 id, the host, the task id (a lowercase UUID v4,
-    or for the owner's ops a UUID v5 too), and the op's own field;
-    `work_interrupt`'s optional `rollback` exactly `{task_id}`, a lowercase
-    UUID v4 other than the interrupted task's (owner decision 2026-12-15,
-    for Astation's agreement)."""
+    """A whole request naming a task: strict JSON, then `reply_query` as
+    host-work-v1 §4 writes it (exactly v, id, host, op and a UUID v4
+    task_id), the others as designs/messages-and-tasks.md §4.2 does
+    (`item_request_why`)."""
     try:
         message = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
     except (ValueError, NotStrict):
@@ -8768,96 +9927,18 @@ def task_request_ok(text):
     d = message["data"]
     if not isinstance(d, dict) or d.get("op") not in TASK_OPS:
         return False
-    op = d["op"]
-    rollback = op == "work_interrupt" and "rollback" in d
-    if sorted(d) != sorted(["v", "id", "host", "op", "task_id"] + TASK_OPS[op] + (["rollback"] if rollback else [])):
-        return False
-    if len(json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
-        return False
-    task = d["task_id"]
-    task_ok = is_uuid(task, 4) or op in OWNER_TASK_OPS and is_uuid(task, 5)
-    if not (d["v"] == 1 and type(d["v"]) is int and is_uuid(d["id"], 4) and host_target_ok(d["host"]) and task_ok):
-        return False
-    if rollback:
-        r = d["rollback"]
-        return isinstance(r, dict) and sorted(r) == ["task_id"] and is_uuid(r["task_id"], 4) and r["task_id"] != task
-    if op == "work_complete":
-        return task_snapshot_ok(d["result"])
-    if op == "work_resolve":
-        r = d["resolution"]
-        if not isinstance(r, dict):
-            return False
-        if r.get("kind") == "failed":
-            return sorted(r) == ["detail", "kind"] and failed_detail_ok(r["detail"])
-        if r.get("kind") == "done":
-            return sorted(r) == ["kind", "result"] and task_snapshot_ok(r["result"])
-        return False
-    return True
-
-
-def resolver_ok(resolved):
-    """`resolved{by, at}` (§11.2): `local`, or `member:`/`service:` and an
-    opaque id; the host's wall clock, a safe integer."""
+    if d["op"] != "reply_query":
+        return item_request_why(message) is None
     return (
-        isinstance(resolved, dict)
-        and sorted(resolved) == ["at", "by"]
-        and isinstance(resolved["by"], str)
-        and (resolved["by"] == "local" or re.fullmatch(r"(member|service):" + OPAQUE_ID, resolved["by"]) is not None)
-        and safe_int(resolved["at"])
-    )
-
-
-def naming_result_ok(s, task_id):
-    """The `result` snapshot naming task `task_id`'s own reply, as a
-    `completed` status may carry it (designs/task-results.md §1.2, agreed
-    with Astation, #120 7689758065; host-work-v1 §11.5): `snapshot_ok`'s
-    `result` branch, the one reading of a complete's (exactly a snapshot's
-    fields, its digest its text's SHA-256, and `names_reply`'s naming)."""
-    return isinstance(s, dict) and s.get("kind") == "result" and snapshot_ok(s, task_id)
-
-
-def work_status_ok(w):
-    """A `work` status (§4 "Status", §11.2): its task a UUID v4 or a host
-    sender's selector task (its UUID v5: a status answers only the request
-    that named its task), the attempt's UUID v4 `receipt_id`, a state, a
-    detail of at most 1024 bytes, a result exactly when completed (a
-    memory or vault snapshot, or the one naming the task's own reply:
-    task-results §1.2), and `resolved` only on a settled status, never
-    null."""
-    if not isinstance(w, dict):
-        return False
-    keys = set(w)
-    if not {"task_id", "receipt_id", "state", "detail"} <= keys <= {"task_id", "receipt_id", "state", "detail", "result", "resolved"}:
-        return False
-    result = w.get("result")
-    return (
-        (is_uuid(w["task_id"], 4) or is_uuid(w["task_id"], 5))
-        and is_uuid(w["receipt_id"], 4)
-        and w["state"] in WORK_STATES
-        and isinstance(w["detail"], str) and len(w["detail"].encode()) <= 1024
-        and (result is None or task_snapshot_ok(result) or naming_result_ok(result, w["task_id"]))
-        and (w["state"] == "completed") == (result is not None)
-        and ("resolved" not in w or resolver_ok(w["resolved"]) and w["state"] in ("completed", "failed"))
-    )
-
-
-def work_result_ok(r):
-    """A `host_work_result` of kind `work` (§7), as its data."""
-    return (
-        isinstance(r, dict)
-        and sorted(r) == ["attachment_gen", "channel_id", "host", "id", "op", "re", "result", "v"]
-        and r["v"] == 1 and type(r["v"]) is int and r["op"] == "host_work_result"
-        and all(is_uuid(r[k], 4) for k in ("id", "re", "attachment_gen"))
-        and host_target_ok(r["host"])
-        and isinstance(r["channel_id"], str) and r["channel_id"] != ""
-        and isinstance(r["result"], dict) and sorted(r["result"]) == ["kind", "work"] and r["result"]["kind"] == "work"
-        and work_status_ok(r["result"]["work"])
+        sorted(d) == sorted(["v", "id", "host", "op", "task_id"])
+        and d["v"] == 1 and type(d["v"]) is int
+        and is_uuid(d["id"], 4) and host_target_ok(d["host"]) and is_uuid(d["task_id"], 4)
     )
 
 
 def channel_reply_ok(r):
-    """A reply as `reply_query` returns it (§4 "Reply"), in any state (the
-    host envelope's `reply_ok` takes a submitted one only): exactly its fields
+    """A reply as `reply_query` returns it (§4 "Reply"), in any state (a
+    receipt's answer is a submitted one, `receipt_why`): exactly its fields
     (`submitted_at` null, or omitted, before it is submitted), a lowercase
     UUID v5 `result_id`, a state, a SHA-256 hex digest, a text of at most
     16 KiB with no control character but newline and tab, 0-8 context
@@ -8906,36 +9987,22 @@ def reply_result_ok(r):
 def task_answer(request, result):
     """Whether a result (its data) answers a request naming a task: its `re`
     and host, then a reply naming the task's `result_id` (or none yet), or
-    the task's own status (with `work_complete`'s result, or settled the way
-    `work_resolve` asked)."""
-    d = request["data"]
-    if result["re"] != d["id"] or result["host"] != d["host"]:
-        return False
-    body, op = result["result"], d["op"]
-    if body["kind"] == "reply":
-        return op == "reply_query" and (body["reply"] is None or body["reply"]["result_id"] == result_id_of(d["task_id"]))
-    if body["kind"] != "work" or op == "reply_query" or body["work"]["task_id"] != d["task_id"]:
-        return False
-    w = body["work"]
-    if op == "work_complete":
-        return w.get("result") == d["result"]
-    if op == "work_resolve":
-        r = d["resolution"]
-        settled = w["state"] == "failed" if r["kind"] == "failed" else w["state"] == "completed" and w.get("result") == r["result"]
-        return "resolved" in w and settled
-    return True
+    the task's status (`item_result_answers`)."""
+    d, body = request["data"], result["result"]
+    if d["op"] == "reply_query":
+        return (
+            result["re"] == d["id"] and result["host"] == d["host"] and body["kind"] == "reply"
+            and (body["reply"] is None or body["reply"]["result_id"] == result_id_of(d["task_id"]))
+        )
+    return body["kind"] == "item" and item_result_answers(request, result)
 
 
 def check_host_work_task_requests(file, data, report):
     """host-work/requests-v1's requests that name a task (§4, §11.2): each
-    case's verdict recomputed from the rules as written there (the owner's
-    `work_query`, `reply_query`, `work_interrupt` and `work_resolve` take a
-    host sender's selector task, its UUID v5, as well as a UUID v4,
-    Astation's asks on #120 comments 7028723996 and 7082465179; the other
-    ops a UUID v4 only); its `work` results' (a selector task's status among
-    them) and `reply` results' (a selector task's reply in each state among
-    them); and the `answers` cases' correlation, each result read first.
-    The file's other cases are the Rust runner's and the binding suites'."""
+    case's verdict recomputed from the rules as written there; its `item` and
+    `reply` results'; and the `answers` cases' correlation, each result read
+    first. The file's other cases are the Rust runner's and the binding
+    suites'."""
 
     def op_of(c):
         m = c.get("message")
@@ -8943,16 +10010,7 @@ def check_host_work_task_requests(file, data, report):
 
     with report.case(file, "task requests") as case:
         cases = [c for c in data["cases"] if op_of(c) in TASK_OPS]
-        for op in OWNER_TASK_OPS:
-            case.check(
-                any(op_of(c) == op and c["valid"] and is_uuid(c["message"]["data"]["task_id"], 5) for c in cases),
-                f"{op}: a selector task's id read",
-            )
-            case.check(
-                any(op_of(c) == op and not c["valid"] and isinstance(c["message"]["data"].get("task_id"), str) and c["message"]["data"]["task_id"].lower() != c["message"]["data"]["task_id"] for c in cases),
-                f"{op}: an uppercase id refused",
-            )
-        for op in set(TASK_OPS) - OWNER_TASK_OPS:
+        for op in TASK_OPS:
             case.check(
                 any(op_of(c) == op and not c["valid"] and is_uuid(c["message"]["data"]["task_id"], 5) for c in cases),
                 f"{op}: a UUID v5 refused",
@@ -8972,66 +10030,20 @@ def check_host_work_task_requests(file, data, report):
             "work_interrupt: a rollback of the interrupted task itself refused",
         )
         case.check(any(c["name"] == "work_interrupt_rollback_null" and not c["valid"] and "raw" in c for c in data["cases"]), "work_interrupt: a rollback null refused")
-        # Requests don't change with results at the turn's end (task-results
-        # §1.2): a request's result is a memory or vault snapshot, never
-        # the one naming the task's reply.
-        request_result = {
-            "work_complete": lambda d: d.get("result"),
-            "work_resolve": lambda d: (d.get("resolution") or {}).get("result"),
-        }
-        for op, result_of in request_result.items():
-            case.check(
-                any(
-                    op_of(c) == op and not c["valid"]
-                    and isinstance(result_of(c["message"]["data"]), dict)
-                    and naming_result_ok(result_of(c["message"]["data"]), c["message"]["data"]["task_id"])
-                    for c in cases
-                ),
-                f"{op}: a result naming the task's reply refused",
-            )
         for c in cases:
             text = c["raw"] if "raw" in c else json.dumps(c["message"], ensure_ascii=False)
             case.equal(task_request_ok(text), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'} by §4 and §11.2's rules")
-    with report.case(file, "work results") as case:
-        works = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "work"]
-        case.check(any(c["valid"] and is_uuid(c["result"]["result"]["work"]["task_id"], 5) for c in works), "a selector task's status read")
-        # Results at the turn's end (task-results §1.2): a completed status
-        # naming its task's own reply, with the reply's digest and without,
-        # a selector task's too; any other `result` snapshot refused.
-        def named(c):
-            w = c["result"]["result"]["work"]
-            r = w.get("result")
-            if not (isinstance(r, dict) and r.get("kind") == "result" and isinstance(r.get("text"), str)):
-                return None
-            try:
-                return w["task_id"], json.loads(r["text"])
-            except ValueError:
-                return None
-
-        def naming_read(c, with_digest, version):
-            n = named(c)
-            return c["valid"] and n is not None and isinstance(n[1], dict) and ("digest" in n[1]) == with_digest and is_uuid(n[0], version)
-
-        case.check(any(naming_read(c, True, 4) for c in works), "a completed status naming its task's reply read")
-        case.check(any(naming_read(c, False, 4) for c in works), "a completed status naming no reply read")
-        case.check(any(naming_read(c, True, 5) for c in works), "a selector task's completed status naming its reply read")
-        for name in (
-            "work_completed_naming_another_tasks_reply",
-            "work_completed_result_copies_the_reply",
-            "work_completed_naming_another_version",
-            "work_completed_naming_not_canonical",
-            "work_awaiting_result_with_the_naming_result",
-        ):
-            case.check(any(c["name"] == name and not c["valid"] for c in works), f"{name} refused")
-        for c in works:
-            case.equal(work_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "item results") as case:
+        items = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "item"]
+        case.check(any(c["valid"] for c in items) and any(not c["valid"] for c in items), "both verdicts")
+        for c in items:
+            case.equal(item_response_why(c["result"]) is None, c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "reply results") as case:
         replies = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "reply"]
-        selector_result = result_id_of("80160896-4fcd-5e6e-adac-98bac5497321")
         for state in ("publishing", "submitted", "refused"):
             case.check(
-                any(c["valid"] and c["result"]["result"]["reply"]["state"] == state and c["result"]["result"]["reply"]["result_id"] == selector_result for c in replies),
-                f"a selector task's {state} reply read",
+                any(c["valid"] and c["result"]["result"]["reply"] and c["result"]["result"]["reply"]["state"] == state for c in replies),
+                f"a {state} reply read",
             )
         case.check(any(c["valid"] and c["result"]["result"]["reply"]["dropped"] is True for c in replies), "a dropped reply read")
         for c in replies:
@@ -9039,139 +10051,27 @@ def check_host_work_task_requests(file, data, report):
     with report.case(file, "answers") as case:
         for c in data["answers"]:
             if c["request"]["data"].get("op") not in TASK_OPS:
-                continue  # `check_host_work_routes`'
+                continue  # the workspaces' and agent options' checks'
             text = json.dumps(c["request"], ensure_ascii=False)
             case.check(task_request_ok(text), f"{c['name']}: its request reads")
-            case.check(work_result_ok(c["result"]) or reply_result_ok(c["result"]), f"{c['name']}: its result reads")
+            case.check(item_response_why(c["result"]) is None or reply_result_ok(c["result"]), f"{c['name']}: its result reads")
             case.equal(task_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
         case.check(
-            any(c["answers"] and c["request"]["data"]["op"] == "reply_query" and is_uuid(c["request"]["data"]["task_id"], 5) and c["result"]["result"]["kind"] == "reply" and c["result"]["result"]["reply"] is not None for c in data["answers"]),
-            "a selector task's reply answers its reply_query",
+            any(c["answers"] and c["request"]["data"]["op"] == "reply_query" and c["result"]["result"]["kind"] == "reply" and c["result"]["result"]["reply"] is not None for c in data["answers"]),
+            "a task's reply answers its reply_query",
         )
-
-        def naming_status(c):
-            body = c["result"]["result"]
-            return body["kind"] == "work" and isinstance(body["work"].get("result"), dict) and body["work"]["result"]["kind"] == "result"
-
-        for op, answers in (("work_query", True), ("work_complete", False)):
-            case.check(
-                any(c["answers"] == answers and c["request"]["data"]["op"] == op and naming_status(c) for c in data["answers"]),
-                f"a status naming its task's reply {'answers' if answers else 'does not answer'} a {op}",
-            )
-
-
-# ------------------------------- host-work/requests-v1 (turn end details)
-
-# The contract texts of a task's status as its turn ends
-# (designs/task-results.md §1.4, §1.12; agreed with Astation, #120
-# 7689758065): (case name, state, detail, whether reply_query answers null).
-TURN_END_DETAILS = [
-    ("turn_interrupted", "failed", "turn interrupted", False),
-    ("interrupted_at_deadline", "expired", "interrupted at deadline", False),
-    ("turn_done_without_an_answer", "completed", "turn done without an answer", True),
-    ("answer_unreadable", "completed", "turn done; its answer could not be read", True),
-    ("answer_cut", "completed", "turn done; its final answer is the reply, cut to 16 KiB", False),
-    ("reading_its_answer", "submitted", "turn ended; reading its answer", False),
-]
-
-
-def naming_snapshot(task_id, reply_digest):
-    """The `result` snapshot naming task `task_id`'s own reply (host-work-v1
-    §11.5): jcs({digest?, result_id, task_id}), without `digest` when it
-    names no reply."""
-    named = {"result_id": result_id_of(task_id), "task_id": task_id}
-    if reply_digest is not None:
-        named["digest"] = reply_digest
-    text = jcs(named)
-    return {"kind": "result", "id": "result:" + named["result_id"], "version": 1,
-            "digest": sha256(text.encode()).hex(), "text": text}
-
-
-def check_host_work_turn_end_details(file, data, report):
-    """host-work/requests-v1's `turn_end_details` (designs/task-results.md
-    §1.12): the contract texts clients match, case to state and detail,
-    exactly §1.4's; each read as a `work` status in its state (a `completed`
-    one carrying the result naming its task's own reply, with the reply's
-    digest, or without it where `reply_query` answers null); and each
-    `completed` one is the detail of a `work` result vector read with that
-    naming."""
-    with report.case(file, "turn end details") as case:
-        cases = data.get("turn_end_details")
-        if not case.check(isinstance(cases, list) and all(isinstance(c, dict) for c in cases), "a list of cases"):
-            return
-        got = [(c.get("name"), c.get("state"), c.get("detail"), "reply" in c and c["reply"] is None) for c in cases]
-        case.equal(got, TURN_END_DETAILS, "§1.4's contract texts, case to state and detail")
         case.check(
-            all(set(c) <= {"name", "case", "state", "detail", "reply"} and isinstance(c.get("case"), str) and c["case"] for c in cases),
-            "each case named, described and nothing else",
+            all(
+                c["request"]["data"].get("op") in {*TASK_OPS, *WORKSPACE_OPS, "host_launch_query"} or agent_options_answer_case(c)
+                for c in data["answers"]
+            ),
+            "every answers case checked",
         )
-        works = [
-            c["result"]["result"]["work"] for c in data["results"]
-            if c["valid"] and isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "work"
-        ]
-        task_id = "22222222-2222-4222-8222-222222222222"
-        for name, state, detail, null_reply in TURN_END_DETAILS:
-            result = None
-            if state == "completed":
-                result = naming_snapshot(task_id, None if null_reply else sha256(b"the reply").hex())
-            status = {"task_id": task_id, "receipt_id": "55555555-5555-4555-8555-555555555555",
-                      "state": state, "detail": detail, "result": result}
-            case.check(work_status_ok(status), f"{name}: its status ({state}) reads")
-            if state != "completed":
-                continue
 
-            def named(w):
-                r = w.get("result")
-                if not (isinstance(r, dict) and r.get("kind") == "result" and naming_result_ok(r, w["task_id"])):
-                    return None
-                return json.loads(r["text"])
-
-            case.check(
-                any(
-                    w["state"] == state and w["detail"] == detail and named(w) is not None
-                    and ("digest" in named(w)) != null_reply
-                    for w in works
-                ),
-                f"{name}: a work result vector with it",
-            )
-
-
-# ------------------------------- host-work/requests-v1 (wait details)
-
-# The contract texts of a delegated task's wait at the host's start check
-# (designs/offline-tasks.md §3.7, §7.3; asked by Astation, #120 7689760742,
-# item 8): (case name, state, detail).
-WAIT_DETAILS = [
-    ("native_mailbox_part_closed", "blocked", "waiting for the Station's mailbox"),
-    ("native_own_inbox_row", "blocked", "waiting for the Station's mailbox"),
-    ("native_station_part_closed_too", "blocked", "revocations not yet checked"),
-    ("host_sender_mailbox_part", "blocked", "revocations not yet checked"),
-    # Atem's reading, agreed with Astation (#120 7808168877): a caught-up
-    # channel stands in for the feed and device-list parts.
-    ("native_behind_its_caught_up_channel", "blocked", "waiting for the Station's mailbox"),
-]
-
-
-def check_host_work_wait_details(file, data, report):
-    """host-work/requests-v1's `wait_details` (designs/offline-tasks.md
-    §3.7, §7.3): the contract texts clients match, case to state and
-    detail, exactly offline-tasks.md §7.3's table; each read as a `work`
-    status in its state, with no result."""
-    with report.case(file, "wait details") as case:
-        cases = data.get("wait_details")
-        if not case.check(isinstance(cases, list) and all(isinstance(c, dict) for c in cases), "a list of cases"):
-            return
-        got = [(c.get("name"), c.get("state"), c.get("detail")) for c in cases]
-        case.equal(got, WAIT_DETAILS, "§7.3's contract texts, case to state and detail")
         case.check(
-            all(set(c) == {"name", "case", "state", "detail"} and isinstance(c.get("case"), str) and c["case"] for c in cases),
-            "each case named, described and nothing else",
+            any(c["answers"] and c["request"]["data"]["op"] == "work_query" for c in data["answers"]),
+            "a task's status answers a work_query",
         )
-        task_id = "22222222-2222-4222-8222-222222222222"
-        for name, state, detail in WAIT_DETAILS:
-            status = {"task_id": task_id, "receipt_id": "55555555-5555-4555-8555-555555555555",
-                      "state": state, "detail": detail, "result": None}
-            case.check(work_status_ok(status), f"{name}: its status ({state}) reads")
 
 
 # ------------------------------- host-work/requests-v1 (rollback refusals)
@@ -9184,7 +10084,6 @@ ROLLBACK_REFUSED_PREFIX = "rollback task refused: "
 ROLLBACK_REASONS = [
     "a rollback task can't be rolled back",
     "the task already has a rollback task",
-    "hosting is paused",
 ]
 # (case name, code, detail, whether the reader takes it as a rollback
 # refusal): the host's rollback refusals, then the stop's own and near
@@ -9192,9 +10091,7 @@ ROLLBACK_REASONS = [
 ROLLBACK_REFUSALS = [
     ("rollback_of_a_rollback", "forbidden", ROLLBACK_REFUSED_PREFIX + ROLLBACK_REASONS[0], True),
     ("already_rolled_back", "forbidden", ROLLBACK_REFUSED_PREFIX + ROLLBACK_REASONS[1], True),
-    ("hosting_paused", "busy", ROLLBACK_REFUSED_PREFIX + ROLLBACK_REASONS[2], True),
     ("rollback_task_forbidden", "forbidden", ROLLBACK_REFUSED_PREFIX + "forbidden", True),
-    ("too_many_unresolved_outcomes", "busy", ROLLBACK_REFUSED_PREFIX + "too many unresolved outcomes", True),
     ("queue_full", "busy", ROLLBACK_REFUSED_PREFIX + "the task queue is full", True),
     ("stop_refused_journal_halted", "busy", "journal halted; restart Atem", False),
     ("stop_refused_without_detail", "forbidden", "", False),
@@ -9238,47 +10135,9 @@ def check_host_work_rollback_refusals(file, data, report):
             )
 
 
-# ------------------------------------------ host-work/requests-v1 (routes)
+# ----------------------------------------- host-work/requests-v1 (results)
 
-# `host_routes` (`host.routes`, agreed with Astation, #120 comment
-# 7370905131): the routes whose consent admits the caller, for a task
-# composer. A session is named by both of its ids or by none.
-MAX_ROUTES = 64
-MAX_ROUTE_SESSIONS = 64
 SESSION_ID = r"ses-[a-z2-7]{12}"
-
-
-def routes_request_ok(text):
-    """A whole `host_routes` request: strict JSON, `{"type":"session",
-    "data":{...}}`, exactly v 1, a UUID v4 id, the host and the op, and
-    `session_id` (`ses-` and 12 of `[a-z2-7]`) with `process_gen` (a
-    lowercase UUID v4) both or neither; `include_workspace`, the workspace
-    form's opt-in (#120 comment 7476817767), only the JSON `true`."""
-    try:
-        message = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
-    except (ValueError, NotStrict):
-        return False
-    if not isinstance(message, dict) or sorted(message) != ["data", "type"] or message["type"] != "session":
-        return False
-    d = message["data"]
-    if not isinstance(d, dict) or d.get("op") != "host_routes":
-        return False
-    if "include_workspace" in d:
-        if d["include_workspace"] is not True:
-            return False
-        d = {k: v for k, v in d.items() if k != "include_workspace"}
-    keys = sorted(d)
-    plain = sorted(["v", "id", "host", "op"])
-    if keys == plain:
-        session_ok = True
-    elif keys == sorted(plain + ["session_id", "process_gen"]):
-        session_ok = (
-            isinstance(d["session_id"], str) and re.fullmatch(SESSION_ID, d["session_id"]) is not None
-            and is_uuid(d["process_gen"], 4)
-        )
-    else:
-        return False
-    return d["v"] == 1 and type(d["v"]) is int and is_uuid(d["id"], 4) and host_target_ok(d["host"]) and session_ok
 
 
 def profiles_request_ok(text):
@@ -9305,32 +10164,6 @@ def label_ok(label):
     return isinstance(label, str) and 1 <= len(label.encode()) <= 128 and not any(unicodedata.category(c) == "Cc" for c in label)
 
 
-def route_ok(r):
-    """One route of a `routes` result: exactly id, revision, profile_id,
-    label and sessions; opaque ids, a revision from 1 (a safe integer), the
-    profile's label, and at most 64 sessions of exactly `session_id` and
-    `process_gen` (a lowercase UUID v4), sorted by `session_id`, each once."""
-    if not isinstance(r, dict) or sorted(r) != ["id", "label", "profile_id", "revision", "sessions"]:
-        return False
-    sessions = r["sessions"]
-    if not isinstance(sessions, list) or len(sessions) > MAX_ROUTE_SESSIONS:
-        return False
-    for s in sessions:
-        if not (
-            isinstance(s, dict) and sorted(s) == ["process_gen", "session_id"]
-            and isinstance(s["session_id"], str) and re.fullmatch(SESSION_ID, s["session_id"]) is not None
-            and is_uuid(s["process_gen"], 4)
-        ):
-            return False
-    ids = [s["session_id"].encode() for s in sessions]
-    return (
-        all(isinstance(r[k], str) and re.fullmatch(OPAQUE_ID, r[k]) is not None for k in ("id", "profile_id"))
-        and safe_int(r["revision"], 1)
-        and label_ok(r["label"])
-        and all(a < b for a, b in zip(ids, ids[1:]))
-    )
-
-
 def host_result_ok(r, kind, body_ok):
     """A `host_work_result` (§7) of `kind`, as its data, its body read by
     `body_ok` (the body's fields besides `kind`)."""
@@ -9344,22 +10177,6 @@ def host_result_ok(r, kind, body_ok):
         and isinstance(r["result"], dict) and r["result"].get("kind") == kind
         and body_ok(r["result"])
     )
-
-
-def routes_result_ok(r):
-    """A `routes` result: at most 64 routes, each valid, sorted by `id` (by
-    bytes) and each once; nothing beside them."""
-
-    def body_ok(b):
-        routes = b.get("routes")
-        if sorted(b) != ["kind", "routes"] or not isinstance(routes, list) or len(routes) > MAX_ROUTES:
-            return False
-        if not all(route_ok(x) for x in routes):
-            return False
-        ids = [x["id"].encode() for x in routes]
-        return all(a < b for a, b in zip(ids, ids[1:]))
-
-    return host_result_ok(r, "routes", body_ok)
 
 
 def profiles_result_ok(r):
@@ -9379,250 +10196,6 @@ def profiles_result_ok(r):
         )
 
     return host_result_ok(r, "profiles", body_ok)
-
-
-def workspace_route_ok(r):
-    """One route of a `workspace_routes` result (the workspace form,
-    #120 comment 7476817767): a `routes` result's route, its sessions each
-    exactly `session_id`, `process_gen` and `workspace_id` (`ws-` and 12 of
-    `[a-z2-7]`, required), the same order and bounds."""
-    if not isinstance(r, dict) or not isinstance(r.get("sessions"), list):
-        return False
-    sessions = r["sessions"]
-    if not all(
-        isinstance(s, dict) and sorted(s) == ["process_gen", "session_id", "workspace_id"]
-        and isinstance(s["workspace_id"], str) and re.fullmatch(r"ws-[a-z2-7]{12}", s["workspace_id"]) is not None
-        for s in sessions
-    ):
-        return False
-    ordinary = dict(r)
-    ordinary["sessions"] = [{"session_id": s["session_id"], "process_gen": s["process_gen"]} for s in sessions]
-    return route_ok(ordinary)
-
-
-def workspace_routes_result_ok(r):
-    """A `workspace_routes` result: at most 64 routes, each a valid
-    workspace route, sorted by `id` (by bytes) and each once; nothing
-    beside them; and one session in one workspace: a session (its id at its
-    process generation) under several routes names the same `workspace_id`
-    under each (Atem's reading, for Astation)."""
-
-    def body_ok(b):
-        routes = b.get("routes")
-        if sorted(b) != ["kind", "routes"] or not isinstance(routes, list) or len(routes) > MAX_ROUTES:
-            return False
-        if not all(workspace_route_ok(x) for x in routes):
-            return False
-        ids = [x["id"].encode() for x in routes]
-        workspace_of = {}
-        for x in routes:
-            for s in x["sessions"]:
-                if workspace_of.setdefault((s["session_id"], s["process_gen"]), s["workspace_id"]) != s["workspace_id"]:
-                    return False
-        return all(a < b for a, b in zip(ids, ids[1:]))
-
-    return host_result_ok(r, "workspace_routes", body_ok)
-
-
-def routes_answer(request, result):
-    """Whether a result (its data) answers a request: its `re` and host, a
-    `routes` result to a `host_routes` without `include_workspace` and a
-    `workspace_routes` result to one with it (each form only to its own
-    request), and, asked for one session, every route listing that session
-    at the process generation asked."""
-    d = request["data"]
-    if result["re"] != d["id"] or result["host"] != d["host"]:
-        return False
-    body = result["result"]
-    if d["op"] == "host_profiles":
-        return body["kind"] == "profiles"
-    if d["op"] != "host_routes":
-        return False
-    wanted = "workspace_routes" if d.get("include_workspace") is True else "routes"
-    if body["kind"] != wanted:
-        return False
-    if "session_id" not in d:
-        return True
-    return all(
-        any(s["session_id"] == d["session_id"] and s["process_gen"] == d["process_gen"] for s in r["sessions"])
-        for r in body["routes"]
-    )
-
-
-# The workspace form's vectors (#120 comment 7476817767), each required by
-# name with its verdict: deleting or flipping one turns the check red.
-WORKSPACE_ROUTES_CASES = {
-    "list_workspace_routes": True,
-    "list_workspace_routes_of_a_session": True,
-    "host_routes_include_workspace_false": False,
-    "host_routes_include_workspace_false_of_a_session": False,
-    "host_routes_include_workspace_null": False,
-    "host_routes_include_workspace_string": False,
-    "host_routes_include_workspace_number": False,
-    "host_routes_include_workspace_session_id_needs_its_process_gen": False,
-}
-WORKSPACE_ROUTES_RESULTS = {
-    "workspace_routes_empty": True,
-    "workspace_routes_sorted_by_id": True,
-    "workspace_routes_64": True,
-    "workspace_route_sessions_64": True,
-    "workspace_route_sessions_share_a_workspace": True,
-    "workspace_route_label_128_bytes": True,
-    "workspace_route_label_format_character": True,
-    "workspace_routes_one_session_in_two_routes_one_workspace": True,
-    "workspace_routes_at_most_64": False,
-    "workspace_route_sessions_at_most_64": False,
-    "workspace_routes_out_of_order": False,
-    "workspace_routes_each_once": False,
-    "workspace_route_sessions_in_order": False,
-    "workspace_route_session_once_at_one_generation": False,
-    "workspace_route_never_names_principals": False,
-    "workspace_route_revision_from_one": False,
-    "workspace_route_revision_is_a_safe_integer": False,
-    "workspace_route_revision_string": False,
-    "workspace_route_revision_negative": False,
-    "workspace_route_revision_boolean": False,
-    "workspace_route_id_is_an_opaque_id": False,
-    "workspace_route_profile_id_is_an_opaque_id": False,
-    "workspace_route_label_not_empty": False,
-    "workspace_route_label_at_most_128_bytes": False,
-    "workspace_route_label_without_control_characters": False,
-    "workspace_route_label_null": False,
-    "workspace_route_needs_a_label": False,
-    "workspace_route_label_c1_control": False,
-    "workspace_route_label_delete": False,
-    "workspace_route_unknown_field": False,
-    "workspace_route_needs_its_sessions": False,
-    "workspace_route_session_listed_twice": False,
-    "workspace_route_session_twice_in_two_workspaces": False,
-    "workspace_route_session_id_form": False,
-    "workspace_route_process_gen_is_uuid_v4": False,
-    "workspace_route_session_unknown_field": False,
-    "workspace_route_session_needs_its_workspace_id": False,
-    "workspace_route_session_workspace_id_null": False,
-    "workspace_route_session_workspace_id_form": False,
-    "workspace_route_session_workspace_id_upper_case": False,
-    "workspace_route_session_workspace_id_not_a_string": False,
-    "workspace_route_session_extra_field": False,
-    "workspace_routes_unknown_result_field": False,
-    "workspace_routes_null": False,
-    "workspace_routes_one_session_in_two_workspaces": False,
-    "workspace_routes_named_session_in_two_workspaces": False,
-    "routes_with_a_workspace_session": False,
-}
-WORKSPACE_ROUTES_ANSWERS = {
-    "workspace_routes_answer_their_request": True,
-    "no_workspace_route_answers_their_request": True,
-    "workspace_routes_of_a_session_list_it": True,
-    "no_workspace_route_answers_a_session": True,
-    "a_workspace_route_without_the_session_does_not_answer": False,
-    "a_workspace_route_with_the_session_at_another_generation_does_not_answer": False,
-    "workspace_routes_do_not_answer_ordinary_host_routes": False,
-    "empty_workspace_routes_do_not_answer_ordinary_host_routes": False,
-    "workspace_routes_do_not_answer_ordinary_host_routes_of_a_session": False,
-    "ordinary_routes_do_not_answer_a_workspace_request": False,
-    "empty_ordinary_routes_do_not_answer_a_workspace_request": False,
-    "ordinary_routes_do_not_answer_a_workspace_request_of_a_session": False,
-    "workspace_routes_do_not_answer_host_profiles": False,
-    "workspace_routes_with_another_re_do_not_answer": False,
-    "workspace_routes_for_another_host_do_not_answer": False,
-}
-
-
-def check_host_work_routes(file, data, report):
-    """host-work/requests-v1's `host_routes` requests, `routes` results and
-    the `answers` cases about either: each verdict recomputed from the rules
-    above, and the correlation of each `answers` case, its request and
-    result read first."""
-
-    def op_of(c):
-        m = c.get("message")
-        return m["data"].get("op") if isinstance(m, dict) and isinstance(m.get("data"), dict) else None
-
-    with report.case(file, "workspace routes coverage") as case:
-        for section, required, verdict in (
-            ("cases", WORKSPACE_ROUTES_CASES, "valid"),
-            ("results", WORKSPACE_ROUTES_RESULTS, "valid"),
-            ("answers", WORKSPACE_ROUTES_ANSWERS, "answers"),
-        ):
-            have = {c["name"]: c[verdict] for c in data[section]}
-            for name, want in required.items():
-                case.check(have.get(name) is want, f"{section}: {name} ({verdict} {want})")
-        # The cases do what their names say.
-        by_name = {c["name"]: c for c in data["cases"]}
-        case.check('"include_workspace":null' in by_name["host_routes_include_workspace_null"].get("raw", "").replace(" ", ""), "include_workspace null, as raw text")
-        case.check(by_name["host_routes_include_workspace_string"]["message"]["data"]["include_workspace"] == "true", "include_workspace a string")
-        case.check(type(by_name["host_routes_include_workspace_number"]["message"]["data"]["include_workspace"]) is int, "include_workspace a number")
-        results = {c["name"]: c["result"]["result"] for c in data["results"]}
-        case.check(len(results["workspace_route_sessions_64"]["routes"][0]["sessions"]) == MAX_ROUTE_SESSIONS, "64 sessions read")
-        case.check(len(results["workspace_route_sessions_at_most_64"]["routes"][0]["sessions"]) == MAX_ROUTE_SESSIONS + 1, "65 sessions refused")
-        answers = {c["name"]: c for c in data["answers"]}
-        for name in ("empty_workspace_routes_do_not_answer_ordinary_host_routes", "empty_ordinary_routes_do_not_answer_a_workspace_request"):
-            case.check(answers[name]["result"]["result"]["routes"] == [], f"{name}: an empty list")
-        for name in ("a_workspace_route_without_the_session_does_not_answer", "a_workspace_route_with_the_session_at_another_generation_does_not_answer", "ordinary_routes_do_not_answer_a_workspace_request_of_a_session", "workspace_routes_do_not_answer_ordinary_host_routes_of_a_session"):
-            case.check("session_id" in answers[name]["request"]["data"], f"{name}: names a session")
-    with report.case(file, "routes requests") as case:
-        cases = [c for c in data["cases"] if op_of(c) == "host_routes" or "host_routes" in c.get("raw", "")]
-        case.check(any(c["valid"] and "session_id" not in c["message"]["data"] for c in cases if "message" in c), "the caller's routes read")
-        case.check(any(c["valid"] and "session_id" in c["message"]["data"] for c in cases if "message" in c), "one session's routes read")
-        case.check(any(c["valid"] and c["message"]["data"].get("include_workspace") is True for c in cases if "message" in c), "the workspace form asked")
-        case.check(any(not c["valid"] and c["message"]["data"].get("include_workspace") is False for c in cases if "message" in c), "include_workspace false refused")
-        case.check(
-            any(not c["valid"] and ("session_id" in c["message"]["data"]) != ("process_gen" in c["message"]["data"]) for c in cases if "message" in c),
-            "one id without the other refused",
-        )
-        for c in cases:
-            text = c["raw"] if "raw" in c else json.dumps(c["message"], ensure_ascii=False)
-            case.equal(routes_request_ok(text), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
-    with report.case(file, "routes results") as case:
-        routes = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "routes"]
-        case.check(any(c["valid"] and len(c["result"]["result"]["routes"]) == MAX_ROUTES for c in routes), "64 routes read")
-        case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("routes"), list) and len(c["result"]["result"]["routes"]) == MAX_ROUTES + 1 for c in routes), "65 routes refused")
-        for c in routes:
-            case.equal(routes_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
-    with report.case(file, "workspace routes results") as case:
-        routes = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "workspace_routes"]
-        case.check(any(c["valid"] and len(c["result"]["result"]["routes"]) == MAX_ROUTES for c in routes), "64 routes read")
-        case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("routes"), list) and len(c["result"]["result"]["routes"]) == MAX_ROUTES + 1 for c in routes), "65 routes refused")
-        def sessions_of(c):
-            body = c["result"]["result"]
-            routes_ = body.get("routes") if isinstance(body.get("routes"), list) else []
-            return [s for r in routes_ if isinstance(r, dict) and isinstance(r.get("sessions"), list) for s in r["sessions"] if isinstance(s, dict)]
-
-        case.check(any(not c["valid"] and any("workspace_id" not in s for s in sessions_of(c)) for c in routes), "an ordinary session entry refused")
-        case.check(
-            any(
-                not c["valid"] and isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "routes"
-                and any("workspace_id" in s for s in sessions_of(c))
-                for c in data["results"]
-            ),
-            "a workspace session in an ordinary result refused",
-        )
-        for c in routes:
-            case.equal(workspace_routes_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
-    with report.case(file, "routes answers") as case:
-        answers = [c for c in data["answers"] if c["request"]["data"].get("op") in ("host_routes", "host_profiles") and not agent_options_answer_case(c)]
-        case.check(any(c["answers"] and "session_id" in c["request"]["data"] and c["result"]["result"]["routes"] for c in answers), "a session's routes answer it")
-        kinds = lambda c: (c["request"]["data"].get("include_workspace") is True, c["result"]["result"]["kind"])
-        case.check(any(not c["answers"] and kinds(c) == (True, "routes") for c in answers), "an ordinary result to the workspace form answers nothing")
-        case.check(any(not c["answers"] and kinds(c) == (False, "workspace_routes") for c in answers), "a workspace result to the ordinary form answers nothing")
-        case.check(any(c["answers"] and kinds(c) == (True, "workspace_routes") for c in answers), "a workspace result answers the workspace form")
-        for c in answers:
-            text = json.dumps(c["request"], ensure_ascii=False)
-            case.check(routes_request_ok(text) or profiles_request_ok(text), f"{c['name']}: its request reads")
-            case.check(
-                routes_result_ok(c["result"]) or workspace_routes_result_ok(c["result"]) or profiles_result_ok(c["result"]),
-                f"{c['name']}: its result reads",
-            )
-            case.equal(routes_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
-        case.equal(
-            len(answers)
-            + sum(c["request"]["data"].get("op") in TASK_OPS for c in data["answers"])
-            + sum(c["request"]["data"].get("op") in WORKSPACE_OPS | {"host_launch_query"} and not agent_options_answer_case(c) for c in data["answers"])
-            + sum(agent_options_answer_case(c) for c in data["answers"]),
-            len(data["answers"]),
-            "every answers case checked",
-        )
 
 
 # --------------------------------------- host-work/requests-v1 (workspaces)
@@ -9704,15 +10277,22 @@ def ref_pattern_ok(v):
 
 
 def repo_key_ok(v):
-    """A repo's project key: `<host>/<path>`, 1-1024 bytes of printable
-    ASCII but space and A-Z, the host non-empty without `:` or `@`, the path
-    non-empty and not ending in `/` (Atem's reading)."""
-    if not isinstance(v, str) or not 1 <= len(v.encode()) <= MAX_ROOT_PATH_BYTES:
-        return False
-    if not all(0x21 <= ord(c) <= 0x7E and not "A" <= c <= "Z" for c in v) or "/" not in v:
+    """A repo key (designs/projects.md section 3), the one rule: exactly
+    what the shared core makes of some Git remote. So `<host>/<path>` with a
+    host and a path, no `A`-`Z`, the path with no outer `/` and no `.git`
+    ending, no control (Cc) or format (Cf) character, no White_Space and
+    none of `@`, `:`, `?` and `#`; on this wire at most 1024 bytes."""
+    if not isinstance(v, str) or len(v.encode()) > MAX_ROOT_PATH_BYTES or "/" not in v:
         return False
     host, path = v.split("/", 1)
-    return host != "" and ":" not in host and "@" not in host and path != "" and not path.endswith("/")
+    return (
+        host != ""
+        and path != ""
+        and not path.startswith("/")
+        and not path.endswith("/")
+        and not path.endswith(".git")
+        and not any("A" <= c <= "Z" or c in "@:?#" or c in WHITE_SPACE or is_control(c) or is_format(c) for c in v)
+    )
 
 
 def project_key_ok(v):
@@ -9789,7 +10369,7 @@ def workspace_request_ok(text):
     if op == "host_launch":
         required = base | {"request_id", "profile_id", "profile_revision", "expires_at", "workspace"}
         return (
-            required <= keys <= required | {"auth", "model"}
+            required <= keys <= required | {"auth", "model", "project_id"}
             and is_uuid(d["request_id"], 4)
             and isinstance(d["profile_id"], str) and re.fullmatch(OPAQUE_ID, d["profile_id"]) is not None
             and safe_int(d["profile_revision"], 1)
@@ -9797,6 +10377,7 @@ def workspace_request_ok(text):
             and workspace_spec_ok(d["workspace"])
             and ("auth" not in d or auth_mode_ok(d["auth"]))
             and ("model" not in d or model_name_ok(d["model"]))
+            and ("project_id" not in d or is_uuid(d["project_id"], 4))
         )
     if op == "workspace_list":
         return (
@@ -9961,8 +10542,8 @@ def deleted_result_ok(r):
 
 def launch_result_ok(r):
     """A `launch` result (§3): exactly request_id, session_id, process_gen
-    and state, and a `detail` only on a `failed` launch, of a failed
-    resolution's form (`failed_detail_ok`), never `null` (agent
+    and state, and a `detail` only on a `failed` launch
+    (`failed_detail_ok`), never `null` (agent
     workspaces, Stage 2: Atem's reading, for Astation)."""
 
     def body_ok(b):
@@ -10040,6 +10621,33 @@ def check_host_work_workspaces(file, data, report):
                 and all(not c["valid"] for c in launches if isinstance(c["message"]["data"].get("workspace"), dict) and isinstance(c["message"]["data"]["workspace"].get("path"), str) and component in c["message"]["data"]["workspace"]["path"].split("/")),
                 f"a launch path with {what} refused",
             )
+        # A repo is a repo key by the one rule (designs/projects.md section
+        # 3), within this wire's 1024 bytes: each shape here, read or
+        # refused as that rule says.
+        repos = {
+            c["message"]["data"]["workspace"]["create"]["repo"]: c["valid"]
+            for c in launches
+            if isinstance(c["message"]["data"].get("workspace"), dict)
+            and isinstance(c["message"]["data"]["workspace"].get("create"), dict)
+            and isinstance(c["message"]["data"]["workspace"]["create"].get("repo"), str)
+            and sorted(c["message"]["data"]["workspace"]["create"]) == ["ref", "repo"]
+            and c["message"]["data"]["workspace"]["create"]["ref"] == {"branch": "main"}
+        }
+        for what, shape, valid in (
+            ("with `@` after the host", lambda r: "@" in r.split("/", 1)[-1] and ":" not in r, False),
+            ("with `:` after the host", lambda r: ":" in r.split("/", 1)[-1] and "@" not in r, False),
+            ("with `?`", lambda r: "?" in r, False),
+            ("with `#`", lambda r: "#" in r, False),
+            ("ending in `.git`", lambda r: r.endswith(".git") and "@" not in r, False),
+            ("with an outer `/` in its path", lambda r: "//" in r, False),
+            ("with White_Space", lambda r: any(ch in WHITE_SPACE for ch in r), False),
+            ("with a format character", lambda r: any(is_format(ch) for ch in r), False),
+            ("of 1025 bytes", lambda r: len(r.encode()) == MAX_ROOT_PATH_BYTES + 1, False),
+            ("of 1024 bytes", lambda r: len(r.encode()) == MAX_ROOT_PATH_BYTES, True),
+            ("outside ASCII", lambda r: any(ord(ch) > 0x9F and ch not in WHITE_SPACE and not is_format(ch) for ch in r), True),
+        ):
+            found = [v for r, v in repos.items() if shape(r)]
+            case.check(found and all(v == valid for v in found), f"a repo {what} {'read' if valid else 'refused'}")
         for c in cases:
             case.equal(workspace_request_ok(text_of(c)), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "workspace results") as case:
@@ -10394,6 +11002,858 @@ def check_host_work_agent_options(file, data, report):
             case.equal(agent_options_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
 
 
+# ------------------------------- host-work/requests-v1 (session projects)
+
+# The two contract texts of a refused `host_launch` (designs/projects.md §4),
+# each `forbidden`.
+NAME_A_PROJECT = "the workspace is in several projects; name one"
+NOT_IN_THAT_PROJECT = "the workspace isn't in that project"
+
+
+def check_host_work_launch_digests(file, data, report):
+    """host-work/requests-v1's `host_launch` cases with a `digest`: the
+    SHA-256 of the JCS of the request's data without v, op, id and
+    request_id (host-work-v1 §3), `project_id` in it when there is one."""
+    with report.case(file, "launch digests") as case:
+        launches = [c for c in data["cases"] if "digest" in c and c.get("message", {}).get("data", {}).get("op") == "host_launch"]
+        for c in launches:
+            asked = {k: v for k, v in c["message"]["data"].items() if k not in ("v", "op", "id", "request_id")}
+            case.check(c["valid"], f"{c['name']}: a valid launch")
+            case.equal(hashlib.sha256(jcs(asked).encode()).hexdigest(), c["digest"], f"{c['name']}: digest")
+        case.check(any("project_id" in c["message"]["data"] for c in launches), "a launch naming a project")
+        case.check(any("project_id" not in c["message"]["data"] for c in launches), "a launch naming none")
+        case.equal(len({c["digest"] for c in launches}), len(launches), "every digest another")
+
+
+def check_session_projects(file, data, report):
+    """host-work/requests-v1's `session_projects` (designs/projects.md §4):
+    each case's matches, project and launch verdict derived from the
+    projects and the documents, whose digests are computed here."""
+    with report.case(file, "session projects") as case:
+        group = data["session_projects"]
+        documents = {}
+        for text in group["documents"]:
+            document = json.loads(text, object_pairs_hook=_no_duplicates)
+            case.equal(sorted(document), ["project_id", "repos", "salt", "v"], "a document's fields")
+            case.equal(document["repos"], sorted(set(document["repos"])), "its repos sorted, each once")
+            documents[hashlib.sha256(text.encode()).hexdigest()] = document
+
+        def repos_of(project):
+            document = documents.get(project.get("repos_hash"))
+            return document["repos"] if document and document["project_id"] == project["id"] else []
+
+        seen = set()
+        for c in group["cases"]:
+            matches = [p["id"] for p in group["projects"] if c["host_id"] in p["hosts"] and c["repo_key"] in repos_of(p)]
+            named = c["named"]
+            if len(matches) == 1:
+                project = matches[0]
+            else:
+                project = named if named in matches else None
+            if named is not None and named not in matches:
+                launch = {"code": "forbidden", "detail": NOT_IN_THAT_PROJECT}
+            elif named is None and len(matches) > 1:
+                launch = {"code": "forbidden", "detail": NAME_A_PROJECT}
+            else:
+                launch = {"project_id": project}
+            case.equal(c["matches"], matches, f"{c['name']}: matches")
+            case.equal(c["project_id"], project, f"{c['name']}: the session's project")
+            case.equal(c["launch"], launch, f"{c['name']}: a launch")
+            seen.add(launch.get("detail", "refused by none"))
+        case.equal(seen, {NAME_A_PROJECT, NOT_IN_THAT_PROJECT, "refused by none"}, "both refusals and a launch")
+        case.check(any(p.get("repos_hash") and p["repos_hash"] not in documents for p in group["projects"]), "a document not held")
+        case.check(any("repos_hash" not in p for p in group["projects"]), "a project without repos")
+
+
+# ------------------------------------------------------ host-work/items-v1
+
+# Items of v0.20.0 (designs/messages-and-tasks.md), read here from the
+# document: §5's statuses, §6's reasons, §7's receipt, §3's address, §4.2's
+# target and status shape, §9's decisions, §12's activity list. Each reader
+# below gives why it refuses a value (the member or rule), or None.
+
+# §5, in its order: (status, a receipt may carry it, a message can have it,
+# a task can have it).
+ITEM_STATUSES = (
+    ("sent", False, True, True),
+    ("relayed", False, True, True),
+    ("delivered", True, True, True),
+    ("consumed", True, True, True),
+    ("working", True, False, True),
+    ("paused", True, False, True),
+    ("completed", True, False, True),
+    ("cancelled", True, True, True),
+)
+ITEM_STATUS = {s[0]: {"receipt": s[1], "message": s[2], "task": s[3]} for s in ITEM_STATUSES}
+# §6's table: the texts with no varying part, by the status they stand
+# beside. A reason's name in code is its text with `_` for each space.
+ITEM_REASONS = {
+    "delivered": (
+        "no agent running", "agent not ready", "agent working", "host not ready",
+        "waiting for attachments", "sender on hold",
+    ),
+    "paused": (
+        "waiting for approval", "waiting for an answer",
+        "interrupted", "failed", "needs a decision", "answer not read",
+    ),
+    "cancelled": (
+        "by sender", "by owner", "expired", "no decision",
+        "sender left the project", "messaging off", "sender removed", "not accepted",
+    ),
+}
+# A Paused task's reasons while its turn is alive; with the others it is over.
+ITEM_TURN_ALIVE = ("waiting for approval", "waiting for an answer")
+ITEM_KINDS = ("message", "task")
+# §4.2 "Features": the feature a host lists to serve each request. A cancel,
+# a task's query and a message's query need none beyond the one hosting lists
+# for them already.
+ITEM_FEATURES = {
+    "work_resume": "host.work", "work_done": "host.work", "activity_list": "host.activity",
+    "work_cancel": "host.work", "work_query": "host.work",
+    "message_publish": "host.messages", "message_query": "host.messages",
+    "work_interrupt": "host.work",
+}
+# A `work_interrupt` with `rollback` goes only to a host listing this too
+# (host-work-v1 §11.2).
+ITEM_ROLLBACK_FEATURE = "host.interrupt_rollback"
+MAX_ITEM_SESSIONS = 32  # the agents one message reaches (messages-and-tasks.md §3)
+MAX_ACTIVITY_ENTRIES = 64
+MAX_ITEM_ADDRESS_BYTES = 32 + 1 + 128 + 1 + 256 + 1 + 16
+
+
+def item_finished(kind, status):
+    """§5: an item is finished when it is Completed or Cancelled, or, for a
+    message, Consumed. A status alone doesn't say."""
+    return status in ("completed", "cancelled") or (kind == "message" and status == "consumed")
+
+
+def _session_id(v):
+    return isinstance(v, str) and re.fullmatch(SESSION_ID, v) is not None
+
+
+def _opaque_id(v):
+    return isinstance(v, str) and re.fullmatch(OPAQUE_ID, v) is not None
+
+
+def _host_id(v):
+    """The host id rule (designs/atem-identity.md): 1 to 128 of
+    [A-Za-z0-9-]."""
+    return isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9-]{1,128}", v) is not None
+
+
+def item_reason_known(text):
+    """The table's reason `text` is, with the status it stands beside:
+    (status, {name, its varying parts}), or None. `<host> is offline`: an
+    id of the host id rule. `taken by <k> of <n> agents`: decimals of
+    one or two digits with no leading zero, k < n <= 32. `several agents
+    match: <ids>`: two or more session ids joined by ", ", ascending."""
+    for status, texts in ITEM_REASONS.items():
+        if text in texts:
+            reason = {"name": text.replace(" ", "_")}
+            if status == "paused":
+                reason["turn_over"] = text not in ITEM_TURN_ALIVE
+            return status, reason
+    if text.endswith(" is offline"):
+        host = text[: -len(" is offline")]
+        return ("relayed", {"name": "host_offline", "host": host}) if _host_id(host) else None
+    if text.startswith("taken by ") and text[len("taken by "):].endswith(" agents"):
+        counts = text[len("taken by "): -len(" agents")].split(" of ", 1)
+        if len(counts) != 2 or not all(re.fullmatch(r"0|[1-9][0-9]?", c) for c in counts):
+            return None
+        k, n = int(counts[0]), int(counts[1])
+        return ("delivered", {"name": "taken_by", "k": k, "n": n}) if k < n <= MAX_ITEM_SESSIONS else None
+    if text.startswith("several agents match: "):
+        sessions = text[len("several agents match: "):].split(", ")
+        ok = len(sessions) >= 2 and all(_session_id(s) for s in sessions) and all(a < b for a, b in zip(sessions, sessions[1:]))
+        return ("cancelled", {"name": "several_agents_match", "sessions": sessions}) if ok else None
+    return None
+
+
+def item_reason(status, text):
+    """`text` as a reason beside `status` (§6): None when it is no reason
+    beside any status (empty, over 256 bytes, a control or format
+    character: the task hint detail's rules); the table's reason when it
+    is one beside that status; else an unknown reason, which keeps its
+    text and refuses nothing."""
+    if not isinstance(text, str) or text == "" or len(text.encode()) > 256 or any(is_control(c) or is_format(c) for c in text):
+        return None
+    known = item_reason_known(text)
+    return known[1] if known is not None and known[0] == status else {"name": "unknown"}
+
+
+def several_agents_match_text(matched):
+    """The reason for the agents `matched`: their ids ascending, each once,
+    as many as fit in 256 bytes; None for fewer than two."""
+    sessions = sorted(set(matched))
+    if len(sessions) < 2 or not all(_session_id(s) for s in sessions):
+        return None
+    head = "several agents match: "
+    return head + ", ".join(sessions[: (256 - len(head) + 2) // (16 + 2)])
+
+
+def _item_members(value, required, optional=()):
+    """A JSON object with every member of `required`, any of `optional`,
+    nothing else and no null."""
+    if not isinstance(value, dict):
+        return "not an object"
+    if not all(k in value for k in required) or any(k not in required and k not in optional for k in value) or any(v is None for v in value.values()):
+        return "members"
+    return None
+
+
+def item_state_read(o):
+    """`status`, `reason` and `n` as written: (status, reason or None, n),
+    or why not."""
+    status = o["status"]
+    if not isinstance(status, str) or status not in ITEM_STATUS:
+        return "status"
+    reason = None
+    if "reason" in o:
+        reason = item_reason(status, o["reason"])
+        if reason is None:
+            return "reason"
+    if not safe_int(o["n"]):
+        return "n"
+    return status, reason, o["n"]
+
+
+def item_state_why(kind, status, reason, n, receipt):
+    """What holds of a status, its reason and its counter wherever they
+    stand: the status one the item's kind has; Paused and Cancelled always
+    with a reason. One rule for `n`: Sent and Relayed only with 0, and 0
+    only with Sent, Relayed or Cancelled: a sending host's own statuses,
+    held before the target's first receipt (a Cancelled it recorded
+    itself). An item's status in an answer and an activity entry carry
+    them; a receipt (`receipt`) never does: its status is one a receipt
+    carries and its `n` counts from 1."""
+    if (kind is not None and not ITEM_STATUS[status][kind]) or (receipt and not ITEM_STATUS[status]["receipt"]):
+        return "status"
+    if reason is None and status in ("paused", "cancelled"):
+        return "reason"
+    if status in ("sent", "relayed"):
+        n_ok = n == 0
+    else:
+        n_ok = n >= 1 or (not receipt and status == "cancelled")
+    return None if n_ok else "n"
+
+
+def _snapshots_shaped(value):
+    """Context snapshots as they are written: a list of objects with
+    exactly a snapshot's members, each of its type."""
+    return isinstance(value, list) and all(
+        isinstance(s, dict) and sorted(s) == ["digest", "id", "kind", "text", "version"]
+        and s["kind"] in ("memory", "vault", "result")
+        and all(isinstance(s[k], str) for k in ("digest", "id", "text"))
+        and type(s["version"]) is int and 0 <= s["version"] < 2**64
+        for s in value
+    )
+
+
+def content_ok(text, context):
+    """A message's text and context (§1): at most 16 KiB with no control
+    character but a line feed or a tab, 0 to 8 memory or vault snapshots
+    with such a text, text that isn't blank or at least one snapshot, and a
+    framed prompt within 32,768 bytes (§13)."""
+    return (
+        len(text.encode()) <= 16 * 1024
+        and (any(c not in WHITE_SPACE for c in text) or len(context) >= 1)
+        and _clean(text)
+        and len(context) <= 8
+        and all(task_snapshot_ok(s) and _clean(s["text"]) for s in context)
+        and framed_ok(text, context)
+    )
+
+
+def item_why(value):
+    """An `item` object (§4.2): exactly `id`, `kind`, `status`, `n`, `at`
+    and an optional `reason`; a message to astation that a member device
+    reads (§4.3) also `text` and `context` together, with an optional
+    `from_session`: a text of at most 16 KiB with no control character but
+    a line feed or a tab, 0 to 8 memory or vault snapshots, a session id;
+    text that isn't blank, or at least one snapshot (§1)."""
+    why = _item_members(value, ["id", "kind", "status", "n", "at"], ["reason", "text", "context", "from_session"])
+    if why:
+        return why
+    state = item_state_read(value)
+    if isinstance(state, str):
+        return state
+    status, reason, n = state
+    content = "text" in value and "context" in value
+    if content:
+        if not isinstance(value["text"], str):
+            return "text"
+        if not _snapshots_shaped(value["context"]):
+            return "context"
+        if "from_session" in value and not isinstance(value["from_session"], str):
+            return "from_session"
+    elif any(k in value for k in ("text", "context", "from_session")):
+        return "content"
+    if not isinstance(value["id"], str):
+        return "id"
+    if value["kind"] not in ITEM_KINDS:
+        return "kind"
+    if not safe_int(value["at"]):
+        return "at"
+    if not is_uuid(value["id"], 4):
+        return "id"
+    why = item_state_why(value["kind"], status, reason, n, False)
+    if why:
+        return why
+    if content and not (
+        value["kind"] == "message"
+        and content_ok(value["text"], value["context"])
+        and ("from_session" not in value or _session_id(value["from_session"]))
+    ):
+        return "content"
+    return None
+
+
+def _safe_integer(text):
+    n = int(text)
+    if abs(n) > 2**53 - 1:
+        raise NotStrict(f"integer out of range: {text}")
+    return n
+
+
+def receipt_why(plain):
+    """A receipt's sealed plaintext (§7): strict JSON within a host
+    plaintext's bound, exactly `kind: "receipt"`, `id`, `status`, `at`, `n`
+    and an optional `reason` and `answer`, canonical. The status is one a
+    receipt carries and `n` counts from 1. `answer`, the reply object of
+    host-work-v1 §4 "Reply" with each of its members, comes only with
+    `completed`, in state `submitted` and not dropped, its `result_id` the
+    task's."""
+    if len(plain.encode()) > MAX_PLAINTEXT_BYTES:
+        return "not strict JSON"
+    try:
+        value = json.loads(plain, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant, parse_int=_safe_integer)
+    except ValueError:
+        return "not strict JSON"
+    why = _item_members(value, ["kind", "id", "status", "at", "n"], ["reason", "answer"])
+    if why:
+        return why
+    if value["kind"] != "receipt":
+        return "kind"
+    state = item_state_read(value)
+    if isinstance(state, str):
+        return state
+    status, reason, n = state
+    answer = value.get("answer")
+    reply_keys = ["context", "digest", "dropped", "result_id", "state", "submitted_at", "text"]
+    if "answer" in value and not (isinstance(answer, dict) and sorted(answer) == reply_keys and _snapshots_shaped(answer["context"])):
+        return "answer"
+    if not isinstance(value["id"], str):
+        return "id"
+    if not safe_int(value["at"]):
+        return "at"
+    if not is_uuid(value["id"], 4):
+        return "id"
+    why = item_state_why(None, status, reason, n, True)
+    if why:
+        return why
+    if "answer" in value and not (
+        status == "completed"
+        and channel_reply_ok(answer)
+        and answer["state"] == "submitted"
+        and not answer["dropped"]
+        and answer["result_id"] == result_id_of(value["id"])
+    ):
+        return "answer"
+    if jcs(value) != plain:
+        return "not canonical"
+    return None
+
+
+def _repo_part(v):
+    """An address's repo part, also a target's `repo`: 1 to 256 bytes, no
+    empty part between its `/`, and no control or format character and no
+    white space, as a repo key holds none."""
+    return (
+        isinstance(v, str) and 1 <= len(v.encode()) <= 256 and all(v.split("/"))
+        and not any(is_control(c) or is_format(c) or c in WHITE_SPACE for c in v)
+    )
+
+
+def item_address(text):
+    """An address by §3's splitting rule: (why, None), or (None, parts):
+    `{"astation": True}` for the word in any case, else the project (1 to
+    32 of [A-Za-z0-9-], never that word), then the host (the device list's
+    id rule), then the repo (the parts left, joined again) and the session
+    (the last part when it is a session id)."""
+    if len(text.encode()) > MAX_ITEM_ADDRESS_BYTES:
+        return "too long", None
+    if text.isascii() and text.lower() == "astation":
+        return None, {"astation": True}
+    project, *rest = text.split("/")
+    if re.fullmatch(r"[A-Za-z0-9-]{1,32}", project) is None or project.lower() == "astation":
+        return "project", None
+    parts = {"project": project}
+    if rest:
+        host, *rest = rest
+        if not _opaque_id(host):
+            return "host", None
+        parts["host"] = host
+    session = rest.pop() if rest and _session_id(rest[-1]) else None
+    if rest:
+        if not _repo_part("/".join(rest)):
+            return "repo", None
+        parts["repo"] = "/".join(rest)
+    if session is not None:
+        parts["session"] = session
+    return None, parts
+
+
+def item_target_why(value):
+    """A channel request's `target` (§4.2): the host triple with exactly
+    `session_id` and `process_gen` (one session named directly), or with
+    `project_id` and an optional `repo` and `session`."""
+    triple = ["account_id", "atem_device_id", "host_trust_gen"]
+    direct = isinstance(value, dict) and "session_id" in value
+    names = ["session_id", "process_gen"] if direct else ["project_id", "repo", "session"]
+    why = _item_members(value, triple + names[: 2 if direct else 1], names[2 if direct else 1:])
+    if why:
+        return why
+    for key in triple[:2]:
+        if not isinstance(value[key], str):
+            return key
+    if not safe_int(value["host_trust_gen"]):
+        return "host_trust_gen"
+    for key in names:
+        if key in value and not isinstance(value[key], str):
+            return key
+    if not host_target_ok({k: value[k] for k in triple}):
+        return "host"
+    rules = {
+        "session_id": _session_id, "process_gen": lambda v: is_uuid(v, 4),
+        "project_id": lambda v: is_uuid(v, 4), "repo": _repo_part, "session": _session_id,
+    }
+    for key in names:
+        if key in value and not rules[key](value[key]):
+            return key
+    return None
+
+
+def item_message_ok(m, host):
+    """`message_publish`'s `message` (§4.2): exactly its eight members, UUID
+    v4 `message_id` and `workflow_id`, a member's or a service's principal
+    as `sender`, its times (the expiry after the creation, at most 24 hours
+    later), a target on the request's host, and a message's content."""
+    if _item_members(m, ["message_id", "workflow_id", "sender", "created_at", "expires_at", "target", "text", "context"]):
+        return False
+    return (
+        is_uuid(m["message_id"], 4)
+        and is_uuid(m["workflow_id"], 4)
+        and isinstance(m["sender"], str)
+        and m["sender"].partition(":")[0] in ("member", "service")
+        and _opaque_id(m["sender"].partition(":")[2])
+        and safe_int(m["created_at"])
+        and safe_int(m["expires_at"])
+        and 0 < m["expires_at"] - m["created_at"] <= 24 * 60 * 60 * 1000
+        and item_target_why(m["target"]) is None
+        and all(m["target"][k] == host[k] for k in ("account_id", "atem_device_id", "host_trust_gen"))
+        and isinstance(m["text"], str)
+        and _snapshots_shaped(m["context"])
+        and content_ok(m["text"], m["context"])
+    )
+
+
+def item_request_why(message):
+    """A whole `work_resume`, `work_done`, `activity_list`,
+    `message_publish`, `work_cancel`, `work_query`, `message_query` or
+    `work_interrupt` request (§4.2, §9, §12),
+    `{"type":"session","data":{...}}`: why its `data` is refused, or
+    None. Within a request's bound, one of the eight ops, the op's exact
+    members (never null), v 1, a UUID v4 id, the host triple; a decision
+    names its task and its `request_id` (UUID v4s), a list optionally one
+    project and its cursor `after`; a cancel, a query and an interrupt name
+    their item by a UUID v4 (`message_id` for a message's query, `task_id`
+    for the others, a cancel's the id of a task or of a message); an
+    interrupt's optional `rollback` is exactly `{task_id}`, a UUID v4 other
+    than the interrupted task's."""
+    if not (isinstance(message, dict) and sorted(message) == ["data", "type"] and message["type"] == "session"):
+        return "not a session message"
+    d = message["data"]
+    if len(json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
+        return "too large"
+    op = d.get("op") if isinstance(d, dict) else None
+    if op in ("work_resume", "work_done"):
+        why = _item_members(d, ["v", "op", "id", "host", "task_id", "request_id"])
+    elif op == "activity_list":
+        why = _item_members(d, ["v", "op", "id", "host", "after"], ["project_id"])
+    elif op in ("work_cancel", "work_query"):
+        why = _item_members(d, ["v", "op", "id", "host", "task_id"])
+    elif op == "message_publish":
+        why = _item_members(d, ["v", "op", "id", "host", "message"])
+    elif op == "message_query":
+        why = _item_members(d, ["v", "op", "id", "host", "message_id"])
+    elif op == "work_interrupt":
+        why = _item_members(d, ["v", "op", "id", "host", "task_id"], ["rollback"])
+    else:
+        return "op" if isinstance(d, dict) else "not an object"
+    if why:
+        return why
+    if type(d["v"]) is not int or d["v"] != 1:
+        return "v"
+    if not is_uuid(d["id"], 4):
+        return "id"
+    if not host_target_ok(d["host"]):
+        return "host"
+    if op == "activity_list":
+        if "project_id" in d and not is_uuid(d["project_id"], 4):
+            return "project_id"
+        return None if safe_int(d["after"]) else "after"
+    if op == "message_publish":
+        return None if item_message_ok(d["message"], d["host"]) else "message"
+    if op == "message_query":
+        return None if is_uuid(d["message_id"], 4) else "message_id"
+    if not is_uuid(d["task_id"], 4):
+        return "task_id"
+    if op in ("work_resume", "work_done"):
+        return None if is_uuid(d["request_id"], 4) else "request_id"
+    if "rollback" in d:
+        r = d["rollback"]
+        if not (isinstance(r, dict) and sorted(r) == ["task_id"] and is_uuid(r["task_id"], 4) and r["task_id"] != d["task_id"]):
+            return "rollback"
+    return None
+
+
+def item_request_available(message, features):
+    """Whether a host whose welcome lists `features` is sent the request
+    (read): its feature, and for a `work_interrupt` with `rollback`
+    `host.interrupt_rollback` too."""
+    d = message["data"]
+    return ITEM_FEATURES[d["op"]] in features and ("rollback" not in d or ITEM_ROLLBACK_FEATURE in features)
+
+
+def activity_entry_why(value):
+    """An activity entry (§12): exactly `seq` (from 1), `id`, `kind`,
+    `from` (`{sender, session?}`: a principal, a session id), `to`
+    (`{astation: true}`, a message only, or `{host_id, sessions?}`: the
+    agents reached, each once, at most 32 for a message and one for a task,
+    left out while none was), `status`, `n`, `created_at`, `changed_at` and
+    an optional `project_id` and `reason`; no text, context or answer. A
+    `host:` sender follows the host id rule. Any of the eight statuses:
+    `n` 0 with Sent and Relayed, and with a Cancelled the host recorded
+    itself."""
+    why = _item_members(value, ["seq", "id", "kind", "from", "to", "status", "n", "created_at", "changed_at"], ["project_id", "reason"])
+    if why:
+        return why
+    sender, to = value["from"], value["to"]
+    if _item_members(sender, ["sender"], ["session"]) or not all(isinstance(v, str) for v in sender.values()):
+        return "from"
+    astation = isinstance(to, dict) and "astation" in to
+    if astation:
+        if _item_members(to, ["astation"]) or to["astation"] is not True:
+            return "to"
+    else:
+        sessions = to.get("sessions") if isinstance(to, dict) else None
+        if _item_members(to, ["host_id"], ["sessions"]) or not isinstance(to["host_id"], str):
+            return "to"
+        if "sessions" in to and not (isinstance(sessions, list) and 1 <= len(sessions) <= MAX_ITEM_SESSIONS and all(isinstance(s, str) for s in sessions)):
+            return "to"
+    state = item_state_read(value)
+    if isinstance(state, str):
+        return state
+    status, reason, n = state
+    if not safe_int(value["seq"]):
+        return "seq"
+    if not isinstance(value["id"], str):
+        return "id"
+    if value["kind"] not in ITEM_KINDS:
+        return "kind"
+    if "project_id" in value and not isinstance(value["project_id"], str):
+        return "project_id"
+    for key in ("created_at", "changed_at"):
+        if not safe_int(value[key]):
+            return key
+    if value["seq"] == 0:
+        return "seq"
+    if not is_uuid(value["id"], 4):
+        return "id"
+    if "project_id" in value and not is_uuid(value["project_id"], 4):
+        return "project_id"
+    form, _, name = sender["sender"].partition(":")
+    sender_ok = _host_id(name) if form == "host" else form in ("member", "service", "browser") and _opaque_id(name)
+    if not sender_ok or ("session" in sender and not _session_id(sender["session"])):
+        return "from"
+    if astation:
+        to_ok = value["kind"] == "message"
+    else:
+        reached = to.get("sessions", [])
+        to_ok = (
+            _opaque_id(to["host_id"])
+            and len(reached) <= (MAX_ITEM_SESSIONS if value["kind"] == "message" else 1)
+            and all(_session_id(s) for s in reached)
+            and len(set(reached)) == len(reached)
+        )
+    if not to_ok:
+        return "to"
+    return item_state_why(value["kind"], status, reason, n, False)
+
+
+def item_result_why(value):
+    """A result's body: `{kind: "item", item}`, or one page of the activity
+    list, `{kind: "activity", entries, next, more}`: at most 64 entries in
+    ascending `seq`, `next` (the cursor to ask with next) never behind the
+    last of them."""
+    kind = value.get("kind") if isinstance(value, dict) else None
+    if kind == "item":
+        return _item_members(value, ["kind", "item"]) or item_why(value["item"])
+    if kind != "activity":
+        return "kind"
+    why = _item_members(value, ["kind", "entries", "next", "more"])
+    if why:
+        return why
+    entries = value["entries"]
+    if not isinstance(entries, list) or len(entries) > MAX_ACTIVITY_ENTRIES:
+        return "entries"
+    for entry in entries:
+        why = activity_entry_why(entry)
+        if why:
+            return why
+    if not safe_int(value["next"]):
+        return "next"
+    if type(value["more"]) is not bool:
+        return "more"
+    if not all(a["seq"] < b["seq"] for a, b in zip(entries, entries[1:])):
+        return "entries"
+    if entries and value["next"] < entries[-1]["seq"]:
+        return "next"
+    return None
+
+
+def item_response_why(data):
+    """A `host_work_result` (its data) answering one of the eight requests:
+    exactly `v` 1, `op`, `id`, `re`, `host`, `attachment_gen`, `channel_id`
+    and `result`."""
+    bad = "invalid host work result"
+    h = data.get("host") if isinstance(data, dict) else None
+    if (
+        _item_members(data, ["v", "op", "id", "re", "host", "attachment_gen", "channel_id", "result"])
+        or not (isinstance(h, dict) and sorted(h) == ["account_id", "atem_device_id", "host_trust_gen"])
+        or not (isinstance(h["account_id"], str) and isinstance(h["atem_device_id"], str) and type(h["host_trust_gen"]) is int and h["host_trust_gen"] >= 0)
+        or not all(isinstance(data[k], str) for k in ("id", "re", "attachment_gen", "channel_id"))
+    ):
+        return bad
+    why = item_result_why(data["result"])
+    if why:
+        return why
+    if not (
+        type(data["v"]) is int and data["v"] == 1 and data["op"] == "host_work_result"
+        and all(is_uuid(data[k], 4) for k in ("id", "re", "attachment_gen"))
+        and host_target_ok(h) and data["channel_id"] != ""
+    ):
+        return bad
+    return None
+
+
+def item_result_answers(request, result):
+    """Whether a result (its data, read) answers a request (the whole
+    message, read): its `re` and host triple; then the status of the item
+    the request names: a task's for a decision, a `work_query` and a
+    `work_interrupt` (never its rollback task's), a task's or a message's
+    for a `work_cancel`, a message's for a `message_publish` and a
+    `message_query`, which alone may come with the message's content (§4.3); or a page that follows the
+    cursor asked with: every entry after it, `next` never behind it and
+    ahead of it when `more`, and with a project asked for only that
+    project's entries."""
+    d, body = request["data"], result["result"]
+    if result["re"] != d["id"] or result["host"] != d["host"]:
+        return False
+    if body["kind"] == "item":
+        item, op = body["item"], d["op"]
+        if op == "message_query":
+            return item["id"] == d["message_id"] and item["kind"] == "message"
+        if op == "message_publish":
+            return item["id"] == d["message"]["message_id"] and item["kind"] == "message" and "text" not in item
+        if op == "work_cancel":
+            return item["id"] == d["task_id"] and "text" not in item
+        return op in ("work_resume", "work_done", "work_query", "work_interrupt") and item["id"] == d["task_id"] and item["kind"] == "task"
+    if d["op"] != "activity_list":
+        return False
+    entries, after = body["entries"], d["after"]
+    return (
+        (not entries or entries[0]["seq"] > after)
+        and body["next"] >= after
+        and (not body["more"] or body["next"] > after)
+        and ("project_id" not in d or all(e.get("project_id") == d["project_id"] for e in entries))
+    )
+
+
+def activity_changed_why(message):
+    """The unsolicited `activity_changed` (§12), a whole `session` message:
+    exactly `v` 1, `op`, a UUID v4 `id` and one `entry`."""
+    bad = "invalid activity_changed"
+    if not (isinstance(message, dict) and sorted(message) == ["data", "type"] and message["type"] == "session"):
+        return bad
+    data = message["data"]
+    if _item_members(data, ["v", "op", "id", "entry"]):
+        return bad
+    if not (type(data["v"]) is int and data["v"] == 1 and data["op"] == "activity_changed" and is_uuid(data["id"], 4)):
+        return bad
+    return activity_entry_why(data["entry"])
+
+
+def check_items(file, data, report):
+    """host-work/items-v1 (designs/messages-and-tasks.md): the statuses'
+    table, every reason read beside its status (the table's, the unknown
+    ones, the refused ones), the `several agents match` text, and every
+    item, receipt, address, target, request, gate, activity entry, result,
+    correlation and `activity_changed`: each verdict, and each refused
+    case's `why`, recomputed here from the rules above."""
+    with report.case(file, "file") as case:
+        case.equal(data.get("name"), "items-v1", "name")
+        sections = (
+            "statuses", "reasons", "reasons_unknown", "reasons_refused", "several_agents_match",
+            "items", "items_refused", "receipts", "receipts_refused", "addresses", "addresses_refused",
+            "targets", "targets_refused", "requests", "requests_refused", "gates", "entries", "entries_refused",
+            "results", "results_refused", "answers", "activity_changed", "activity_changed_refused",
+        )
+        case.equal(sorted(data), sorted(sections + ("name", "note")), "exactly its sections")
+
+    with report.case(file, "statuses") as case:
+        want = [
+            {
+                "status": s[0], "finished_message": item_finished("message", s[0]), "finished_task": item_finished("task", s[0]),
+                "receipt": s[1], "message": s[2], "task": s[3],
+            }
+            for s in ITEM_STATUSES
+        ]
+        case.equal(data["statuses"], want, "the eight statuses in §5's order, with what holds of each")
+
+    with report.case(file, "reasons") as case:
+        for c in data["reasons"]:
+            case.equal(item_reason(c["status"], c["text"]), c["reason"], f"{c['text'][:48]!r} beside {c['status']}")
+            for other in ITEM_STATUS:
+                if other != c["status"]:
+                    case.equal(item_reason(other, c["text"]), {"name": "unknown"}, f"{c['text'][:48]!r} beside {other}: unknown")
+        held = {(c["status"], c["text"]) for c in data["reasons"]}
+        table = {(status, text) for status, texts in ITEM_REASONS.items() for text in texts}
+        case.check(table <= held, "every reason of §6's table without a varying part", f"missing {sorted(table - held)}")
+        names = {c["reason"]["name"] for c in data["reasons"]}
+        case.check({"host_offline", "taken_by", "several_agents_match"} <= names, "each reason with a varying part")
+    with report.case(file, "reasons_unknown") as case:
+        for c in data["reasons_unknown"]:
+            case.equal(item_reason(c["status"], c["text"]), {"name": "unknown"}, f"{c['text'][:48]!r} beside {c['status']}")
+        case.check(
+            any(item_reason_known(c["text"]) is not None for c in data["reasons_unknown"]),
+            "another status's reason among them",
+        )
+    with report.case(file, "reasons_refused") as case:
+        for c in data["reasons_refused"]:
+            for status in ITEM_STATUS:
+                case.check(item_reason(status, c["text"]) is None, f"{c['name']} beside {status}: no reason")
+    with report.case(file, "several_agents_match") as case:
+        c = data["several_agents_match"]
+        case.equal(several_agents_match_text(c["matched"]), c["text"], "the ids ascending, each once, as many as fit")
+        case.check(len(set(c["matched"])) < len(c["matched"]) and len(c["text"].encode()) <= 256, "an agent matched twice; a text within 256 bytes")
+        case.check(len(c["text"].split(", ")) < len(set(c["matched"])), "more agents than fit")
+        case.equal(item_reason_known(c["text"]), ("cancelled", {"name": "several_agents_match", "sessions": c["text"].split(": ")[1].split(", ")}), "the text reads back")
+
+    def group(name, why_of, value_of):
+        """A section and its refused twin: each case reads, or is refused
+        with exactly its `why`."""
+        with report.case(file, name) as case:
+            for c in data[name]:
+                case.equal(why_of(value_of(c)), None, f"{c.get('name', c.get('text'))}: read")
+        with report.case(file, f"{name}_refused") as case:
+            for c in data[f"{name}_refused"]:
+                case.equal(why_of(value_of(c)), c["why"], f"{c.get('name', c.get('text'))!r}")
+
+    group("items", item_result_why, lambda c: c["result"])
+    with report.case(file, "items: coverage") as case:
+        read = [c["result"]["item"] for c in data["items"]]
+        for kind in ITEM_KINDS:
+            want = {s for s in ITEM_STATUS if ITEM_STATUS[s][kind]}
+            case.equal({i["status"] for i in read if i["kind"] == kind}, want, f"a {kind} in each status it can have")
+            # A sending host's own status, before the target's first receipt.
+            case.equal({i["status"] for i in read if i["kind"] == kind and i["n"] == 0}, {"sent", "relayed", "cancelled"}, f"a {kind} with n 0: sent, relayed and cancelled")
+        case.check(any(i["status"] == "cancelled" and i["n"] >= 1 for i in read), "a cancelled from a receipt, n from 1")
+        refused = [c["result"]["item"] for c in data["items_refused"] if c["why"] == "n" and isinstance(c["result"].get("item"), dict)]
+        case.check({i.get("status") for i in refused if i.get("n") == 0} >= {"delivered", "consumed", "working", "paused", "completed"}, "n 0 refused beside every other status")
+        case.check({i.get("status") for i in refused if type(i.get("n")) is int and i["n"] >= 1} >= {"sent", "relayed"}, "sent and relayed refused with n from 1")
+        case.check(any("text" in i and "from_session" in i for i in read) and any("text" in i and "from_session" not in i for i in read), "a message to astation read, from a session and from the owner's terminal")
+    group("receipts", receipt_why, lambda c: c["plain"])
+    with report.case(file, "receipts: coverage") as case:
+        read = [json.loads(c["plain"]) for c in data["receipts"]]
+        case.equal({r["status"] for r in read}, {s for s in ITEM_STATUS if ITEM_STATUS[s]["receipt"]}, "each status a receipt carries")
+        refused = [json.loads(c["plain"]) for c in data["receipts_refused"] if c["why"] in ("status", "n") and c["plain"].startswith("{")]
+        case.check({(r["status"], c) for r in refused for c in [r["n"]]} >= {("sent", 0), ("relayed", 0), ("cancelled", 0)}, "a sending host's own statuses refused in a receipt")
+        case.check(any("answer" in r for r in read) and any(r["status"] == "completed" and "answer" not in r for r in read), "completed with its answer, and with none")
+    group("addresses", lambda text: item_address(text)[0], lambda c: c["text"])
+    with report.case(file, "addresses: parts") as case:
+        for c in data["addresses"]:
+            parts = {k: v for k, v in c.items() if k != "text"}
+            case.equal(item_address(c["text"])[1], parts, f"{c['text'][:48]!r}: its parts")
+            back = "astation" if parts.get("astation") else "/".join(parts[k] for k in ("project", "host", "repo", "session") if k in parts)
+            case.equal(back, c["text"], f"{c['text'][:48]!r}: formats back")
+    group("targets", item_target_why, lambda c: c["target"])
+    with report.case(file, "requests") as case:
+        for c in data["requests"]:
+            case.equal(item_request_why(c["message"]), None, f"{c['name']}: read")
+            case.equal(ITEM_FEATURES[c["message"]["data"]["op"]], c["feature"], f"{c['name']}: its feature")
+        case.equal({c["message"]["data"]["op"] for c in data["requests"]}, set(ITEM_FEATURES), "each of the eight requests")
+        asked = {(c["message"]["data"]["task_id"], "rollback" in c["message"]["data"]) for c in data["requests"] if c["message"]["data"]["op"] == "work_interrupt"}
+        case.equal({rollback for _, rollback in asked}, {True, False}, "an interrupt with a rollback, and one without")
+        cancelled = {c["message"]["data"]["task_id"] for c in data["requests"] if c["message"]["data"]["op"] == "work_cancel"}
+        case.check(len(cancelled) >= 2, "a cancel of a task, and one of a message")
+    with report.case(file, "requests_refused") as case:
+        for c in data["requests_refused"]:
+            case.equal(item_request_why(c["message"]), c["why"], f"{c['name']!r}")
+    with report.case(file, "gates") as case:
+        for g in data["gates"]:
+            # `rollback: true` only: a `work_interrupt` that carries a
+            # `rollback`.
+            rollback = "rollback" in g
+            fields = ["available", "features", "request"] + (["rollback"] if rollback else [])
+            case.check(sorted(g) == fields, f"{g.get('request')}: exactly its fields")
+            case.check(not rollback or (g["rollback"] is True and g["request"] == "work_interrupt"), f"{g.get('request')}: a rollback only with an interrupt")
+            asked = [
+                c["message"] for c in data["requests"]
+                if c["message"]["data"]["op"] == g["request"] and ("rollback" in c["message"]["data"]) == rollback
+            ]
+            case.check(len(asked) >= 1, f"{g['request']}: a request of the file", f"rollback {rollback}")
+            for message in asked:
+                case.equal(item_request_available(message, g["features"]), g["available"], f"{g['request']} with {g['features']}")
+        for op in ITEM_FEATURES:
+            case.equal({g["available"] for g in data["gates"] if g["request"] == op}, {True, False}, f"{op}: both verdicts")
+        with_rollback = [g for g in data["gates"] if "rollback" in g]
+        case.equal({g["available"] for g in with_rollback}, {True, False}, "an interrupt with a rollback: both verdicts")
+        case.check(
+            any(not g["available"] and ITEM_FEATURES["work_interrupt"] in g["features"] for g in with_rollback),
+            "a rollback refused for want of host.interrupt_rollback alone",
+        )
+    group("entries", activity_entry_why, lambda c: c["entry"])
+    with report.case(file, "entries: coverage") as case:
+        read = [c["entry"] for c in data["entries"]]
+        case.check(all(not ({"text", "context", "answer"} & set(e)) for e in read), "no text, context or answer")
+        case.check(
+            all((e["n"] == 0) == (e["status"] in ("sent", "relayed")) for e in read if e["status"] != "cancelled"),
+            "n 0 exactly with sent and relayed, a cancelled aside",
+        )
+        case.check({"sent", "relayed"} <= {e["status"] for e in read}, "a sender's own sent and relayed")
+        case.equal({e["n"] == 0 for e in read if e["status"] == "cancelled"}, {True, False}, "a cancelled the host recorded itself (n 0), and one a receipt told")
+        case.check(any("astation" in e["to"] for e in read) and any("sessions" not in e["to"] and "astation" not in e["to"] for e in read), "one to the people in Astation; one that reached no agent yet")
+        case.equal({e["from"]["sender"].split(":")[0] for e in read}, {"host", "member", "service", "browser"}, "each form of sender")
+    group("results", item_response_why, lambda c: c["result"])
+    with report.case(file, "answers") as case:
+        for c in data["answers"]:
+            case.check(item_request_why(c["request"]) is None and item_response_why(c["result"]) is None, f"{c['name']}: a request and a result that read")
+            case.equal(item_result_answers(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
+        case.equal({c["answers"] for c in data["answers"]}, {True, False}, "both verdicts")
+        for op in ITEM_FEATURES:
+            case.equal({c["answers"] for c in data["answers"] if c["request"]["data"]["op"] == op}, {True, False}, f"{op}: both verdicts")
+        case.check(
+            any(c["answers"] and c["request"]["data"]["op"] == "message_query" and "text" in c["result"]["result"]["item"] for c in data["answers"]),
+            "a message's query answered with the message's content",
+        )
+        case.check(
+            any(c["answers"] and c["request"]["data"]["op"] == "work_cancel" and c["result"]["result"]["item"]["kind"] == "message" for c in data["answers"]),
+            "a cancel answered with a message's status",
+        )
+    group("activity_changed", activity_changed_why, lambda c: c["message"])
+
+
 # ------------------------------------------------- session/descriptors-v1
 
 # SESSION_ID, OPAQUE_ID, WHITE_SPACE and safe_int are the ones above.
@@ -10454,7 +11914,8 @@ def has_lone_surrogate(v):
 def descriptor_read(text):
     """A descriptor's text as a client reads it: None when it is refused (not
     strict JSON: a duplicate key, a lone surrogate or an unsafe integer
-    literal anywhere, checked first; a v1 field missing or broken), else its
+    literal anywhere, checked first; a v1 field missing or broken, or a
+    project_id that is no lowercase UUID v4, null included), else its
     optional fields as read, a value the reader doesn't know read as
     absent."""
     try:
@@ -10492,6 +11953,8 @@ def descriptor_read(text):
         and isinstance(d["capabilities"], list)
         and all(isinstance(c, str) for c in d["capabilities"])
     )
+    if "project_id" in d:
+        ok = ok and isinstance(d["project_id"], str) and re.fullmatch(UUID_V4, d["project_id"]) is not None
     if not ok:
         return None
     models = d.get("models")
@@ -10500,6 +11963,7 @@ def descriptor_read(text):
         "models": models if distinct_strings(models, model_name_ok) and len(models) <= MAX_MODELS else [],
         "sign_in": "needed" if d.get("sign_in") == "needed" else None,
         "last_message": last_message_read(d.get("last_message")),
+        "project_id": d.get("project_id"),
     }
 
 
@@ -10535,6 +11999,8 @@ def check_session_descriptors(file, data, report):
         case.check(any(c["set"]["last_message"] is None for c in absent), "null: absent")
         case.check(any("raw" in c and c["valid"] for c in cases), "a fraction at: absent")
         case.check(any(not c["valid"] for c in cases), "a broken v1 field refused")
+        case.check(any(c["valid"] and c["read"]["project_id"] for c in cases), "a project_id read")
+        case.check(any(not c["valid"] and "project_id" in c.get("set", {}) and c["set"]["project_id"] is None for c in cases), "a project_id null refused")
         for what in ("\\ud800", '"preview":"Run","preview"', "9007199254740992"):
             case.check(any(not c["valid"] and what in c.get("raw", "") for c in cases), f"strict JSON first: {what} refused")
 
@@ -10926,14 +12392,17 @@ def check_held_model(base, on, tail):
 def hello_refusal_next_step(message):
     """What a client does after a host refused its hello with `message`, a
     session `error` as sent (session-v1 R9.11; R9.5 "A host paired during
-    the recovery", #234 item 2): read as a client's reader reads it (`op`
-    `error`, `code` a string, the optional fields well typed, `entry_hash`
-    64 lowercase hex), else None; then `busy` with both `entry_hash` and
-    `effective_at` is a host waiting for the account's recovery
-    (`host_waits_for_recovery`), a plain `busy` otherwise; `recovery_pending`
-    with both is this device's own wait, else stop; `membership_invalid`
-    with `need_before` and `membership_incomplete` reconnect; anything else
-    stops."""
+    the recovery", #234 item 2; designs/projects.md §8): read as a client's
+    reader reads it (`op` `error`, `code` a string, the optional fields well
+    typed, `entry_hash` 64 lowercase hex, `unknown_action` an object with a
+    `seq` of 1 to 2^53 - 1 and a well-formed action name, its other members
+    ignored), else None; then `busy` with `unknown_action` is a host whose
+    list is held there (`host_needs_update`), whatever else it carries; with
+    both `entry_hash` and `effective_at` a host waiting for the account's
+    recovery (`host_waits_for_recovery`); a plain `busy` otherwise;
+    `recovery_pending` with both is this device's own wait, else stop;
+    `membership_invalid` with `need_before` and `membership_incomplete`
+    reconnect; anything else stops."""
     if not isinstance(message, dict) or message.get("type") != "session":
         return None
     data = message.get("data")
@@ -10948,8 +12417,16 @@ def hello_refusal_next_step(message):
             return None
     if "entry_hash" in data and not (isinstance(data["entry_hash"], str) and re.fullmatch(HEX64, data["entry_hash"])):
         return None
+    unknown = data.get("unknown_action")
+    if "unknown_action" in data:
+        if not isinstance(unknown, dict) or not u64(unknown.get("seq")) or not 1 <= unknown["seq"] <= 2**53 - 1:
+            return None
+        if not isinstance(unknown.get("action"), str) or re.fullmatch(VERIFIER_ACTION, unknown["action"]) is None:
+            return None
     code, entry_hash, effective_at = data["code"], data.get("entry_hash"), data.get("effective_at")
     if code == "busy":
+        if unknown is not None:
+            return {"type": "host_needs_update", "seq": unknown["seq"], "action": unknown["action"]}
         if entry_hash is not None and effective_at is not None:
             return {"type": "host_waits_for_recovery", "entry_hash": entry_hash, "effective_at": effective_at}
         return {"type": "retry_later"}
@@ -11073,14 +12550,15 @@ def check_held_tail(file, data, report, context):
     r7 = entry_hash_of(entries["R7"])
     with report.case(file, "hello refusals") as case:
         refusals = data["hello_refusals"]
-        waits = [v for v in refusals if (v["next"] or {}).get("type") == "host_waits_for_recovery"]
+        steps = [hello_refusal_next_step(v["error"]) for v in refusals]
+        waits = [step for step in steps if (step or {}).get("type") == "host_waits_for_recovery"]
         case.check(bool(waits), "a host waiting for the account's recovery")
-        case.check(all(v["next"]["entry_hash"] == r7 for v in waits), "the recovery it waits for is R7")
-        case.check(any(v["next"] is None for v in refusals), "a refusal the client doesn't read")
-        for kind in ("retry_later", "wait_for_recovery", "reconnect", "stop"):
-            case.check(any((v["next"] or {}).get("type") == kind for v in refusals), f"a {kind}")
-        for v in refusals:
-            case.equal(hello_refusal_next_step(v["error"]), v["next"], v["case"])
+        case.check(all(step["entry_hash"] == r7 for step in waits), "the recovery it waits for is R7")
+        case.check(any(step is None for step in steps), "a refusal the client doesn't read")
+        for kind in ("host_needs_update", "retry_later", "wait_for_recovery", "reconnect", "stop"):
+            case.check(any((step or {}).get("type") == kind for step in steps), f"a {kind}")
+        for v, step in zip(refusals, steps):
+            case.equal(step, v["next"], v["case"])
 
 
 # ---------------------------------------------------------------------- main
@@ -11089,6 +12567,7 @@ def check_held_tail(file, data, report, context):
 CHECKERS = [
     ("r9-vectors-keys", check_keys),
     ("r9-vectors-membership-log", check_membership_log),
+    ("r9-vectors-required-verifier", check_required_verifier),
     ("r9-vectors-held-tail", check_held_tail),
     ("r9-vectors-host-route", check_host_route),
     ("r9-vectors-host-work-control", check_host_work_control),
@@ -11134,13 +12613,14 @@ def main(argv):
     requests = "host-work/requests-v1"
     requests_data = load_strict(fixtures / f"{requests}.json")
     check_host_work_task_requests(requests, requests_data, report)
-    check_host_work_turn_end_details(requests, requests_data, report)
-    check_host_work_wait_details(requests, requests_data, report)
     check_host_work_rollback_refusals(requests, requests_data, report)
-    check_host_work_routes(requests, requests_data, report)
     check_host_work_workspaces(requests, requests_data, report)
     check_host_work_agent_options(requests, requests_data, report)
     check_host_work_gates(requests, requests_data, report)
+    check_host_work_launch_digests(requests, requests_data, report)
+    check_session_projects(requests, requests_data, report)
+    items = "host-work/items-v1"
+    check_items(items, load_strict(fixtures / f"{items}.json"), report)
     descriptors = "session/descriptors-v1"
     check_session_descriptors(descriptors, load_strict(fixtures / f"{descriptors}.json"), report)
     submits = "session/submit-v1"

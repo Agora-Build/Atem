@@ -265,23 +265,13 @@ pub fn ref_pattern_ok(pattern: &str) -> bool {
         }
 }
 
-/// A repo as `[[repos]].repo` names it, the project key of its `origin`
-/// (`github.com/agora-build/atem`, [`crate::project::project_key_of_remote`]):
-/// **Atem's reading**, `<host>/<path>`, 1 to [`MAX_ROOT_PATH_BYTES`] bytes
-/// of printable ASCII other than space and `A`-`Z` (the key is lowercase),
-/// the host non-empty with no `:` or `@`, the path non-empty and not ending
-/// in `/`.
+/// A repo as `[[repos]].repo` and this wire name it: the repo key of its
+/// `origin` (`github.com/agora-build/atem`), by the one rule for a repo key
+/// ([`crate::repo::is_repo_key`]: exactly what
+/// [`crate::repo::repo_key_of_remote`] makes of some remote), of at most
+/// [`MAX_ROOT_PATH_BYTES`] bytes, this wire's own bound.
 pub fn is_repo_key(repo: &str) -> bool {
-    (1..=MAX_ROOT_PATH_BYTES).contains(&repo.len())
-        && repo
-            .bytes()
-            .all(|b| (0x21..=0x7e).contains(&b) && !b.is_ascii_uppercase())
-        && repo.split_once('/').is_some_and(|(host, path)| {
-            !host.is_empty()
-                && !host.contains([':', '@'])
-                && !path.is_empty()
-                && !path.ends_with('/')
-        })
+    repo.len() <= MAX_ROOT_PATH_BYTES && crate::repo::is_repo_key(repo)
 }
 
 /// A project key as the host reports it (a remote's, or `local:<folder
@@ -702,13 +692,19 @@ mod tests {
     }
 
     #[test]
-    fn repo_keys_are_lowercase_host_and_path() {
+    fn repo_keys_are_the_one_rules_within_the_wires_bound() {
+        let longest = format!("h/{}", "a".repeat(MAX_ROOT_PATH_BYTES - 2));
         for repo in [
             "github.com/agora-build/atem",
             "gitlab.example.org/a/b/c",
             "h/p",
+            // What a remote's key may hold, the wire's `repo` may.
+            "gitea.example/\u{e9}quipe/d\u{e9}p\u{f4}t",
+            "github.com/a~b%c",
+            longest.as_str(),
         ] {
             assert!(is_repo_key(repo), "{repo}");
+            assert!(crate::repo::is_repo_key(repo), "{repo}");
         }
         for repo in [
             "",
@@ -720,11 +716,29 @@ mod tests {
             "git@github.com/a",
             "github.com:22/a",
             "github.com/a b",
-            "github.com/\u{e9}",
             "local:atem",
+            "local:atem/a",
+            // What no remote's key holds: one of `@`, `:`, `?` and `#`
+            // after the host too, a `.git` ending, an outer `/`, white
+            // space or an invisible character.
+            "github.com/agora-build/atem@v1",
+            "github.com/agora-build/atem:v1",
+            "github.com/agora-build/atem?x=1",
+            "github.com/agora-build/atem#frag",
+            "github.com/agora-build/atem.git",
+            "github.com/agora-build/atem.GIT",
+            "github.com//agora-build/atem",
+            "github.com/a\u{a0}b",
+            "github.com/a\u{200b}b",
+            "github.com/a\u{7f}b",
         ] {
             assert!(!is_repo_key(repo), "{repo:?}");
+            assert!(!crate::repo::is_repo_key(repo), "{repo:?}");
         }
+        // The bound is the wire's, not the rule's.
+        let over = format!("h/{}", "a".repeat(MAX_ROOT_PATH_BYTES - 1));
+        assert_eq!(over.len(), MAX_ROOT_PATH_BYTES + 1);
+        assert!(crate::repo::is_repo_key(&over) && !is_repo_key(&over));
     }
 
     fn create(edit: impl FnOnce(&mut CreateSpec)) -> CreateSpec {

@@ -9,16 +9,11 @@ const HISTORY_FILE: &str = ".atem_history";
 
 /// Known commands for exact matching (without the "atem" prefix).
 const KNOWN_COMMANDS: &[&str] = &[
-    "project list",
-    "project list --show-certificates",
-    "project show",
     "config show",
     "token rtc create",
     "token rtc decode",
     "token rtm create",
     "token rtm decode",
-    "login",
-    "logout",
     "pair",
     "unpair",
     "help",
@@ -44,9 +39,6 @@ fn try_exact_match(input: &str) -> Option<String> {
     }
 
     // Check partial command starts that need arguments
-    if stripped.starts_with("project use ") {
-        return Some(format!("atem {}", stripped));
-    }
     if stripped.starts_with("token rtc decode ") {
         return Some(format!("atem {}", stripped));
     }
@@ -128,18 +120,14 @@ fn print_help() {
     println!("Atem REPL - Interactive command shell with AI assistance");
     println!();
     println!("Available commands:");
-    println!("  project list [--show-certificates]  List all Agora projects");
-    println!("  project use <APP_ID>                Set current project");
-    println!("  project show                        Show current project");
     println!("  config show                         Show configuration");
     println!("  token rtc create [options]           Generate RTC token");
-    println!("    --channel <NAME>  --uid <ID>  --role publisher|subscriber  --expire <SECS>");
+    println!("    --channel <NAME>  --rtc-user-id <ID>  --role publisher|subscriber  --expire <SECS>");
     println!("  token rtc decode <TOKEN>            Decode RTC token");
     println!("  token rtm create [options]           Generate RTM token");
     println!("    --rtm-user-id <ID>  --expire <SECS>");
     println!();
     println!("You can also type natural language and AI will interpret it.");
-    println!("  Example: \"show me all my projects\"");
     println!("  Example: \"create an rtc token for channel test123\"");
     println!();
     println!("  help   Show this help");
@@ -183,12 +171,7 @@ pub async fn run_repl() -> Result<()> {
     let mut rl = DefaultEditor::new()?;
 
     // Load history
-    #[cfg(test)]
-    let history_path = crate::test_profile::dir().join(HISTORY_FILE);
-    #[cfg(not(test))]
-    let history_path = dirs::config_dir()
-        .map(|d| d.join("atem").join(HISTORY_FILE))
-        .unwrap_or_else(|| std::path::PathBuf::from(HISTORY_FILE));
+    let history_path = crate::config::AtemConfig::config_dir().join(HISTORY_FILE);
     let _ = rl.load_history(&history_path);
 
     loop {
@@ -294,42 +277,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_match_project_list() {
+    fn exact_match_a_command() {
         assert_eq!(
-            try_exact_match("project list"),
-            Some("atem project list".to_string())
+            try_exact_match("config show"),
+            Some("atem config show".to_string())
         );
     }
 
     #[test]
     fn exact_match_with_atem_prefix() {
         assert_eq!(
-            try_exact_match("atem project list"),
-            Some("atem project list".to_string())
+            try_exact_match("atem config show"),
+            Some("atem config show".to_string())
         );
     }
 
     #[test]
     fn exact_match_case_insensitive() {
         assert_eq!(
-            try_exact_match("Project List"),
-            Some("atem project list".to_string())
-        );
-    }
-
-    #[test]
-    fn exact_match_with_flags() {
-        assert_eq!(
-            try_exact_match("project list --show-certificates"),
-            Some("atem project list --show-certificates".to_string())
-        );
-    }
-
-    #[test]
-    fn exact_match_project_use() {
-        assert_eq!(
-            try_exact_match("project use abc123"),
-            Some("atem project use abc123".to_string())
+            try_exact_match("Config Show"),
+            Some("atem config show".to_string())
         );
     }
 
@@ -342,14 +309,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_match_config_show() {
-        assert_eq!(
-            try_exact_match("config show"),
-            Some("atem config show".to_string())
-        );
-    }
-
-    #[test]
     fn no_match_for_unknown() {
         assert_eq!(try_exact_match("do something random"), None);
     }
@@ -357,8 +316,8 @@ mod tests {
     #[test]
     fn shell_split_simple() {
         assert_eq!(
-            shell_split("project list --show-certificates"),
-            vec!["project", "list", "--show-certificates"]
+            shell_split("token rtc create --with-rtm"),
+            vec!["token", "rtc", "create", "--with-rtm"]
         );
     }
 
@@ -373,8 +332,8 @@ mod tests {
     #[test]
     fn command_to_args_strips_prefix() {
         assert_eq!(
-            command_to_args("atem project list"),
-            vec!["project", "list"]
+            command_to_args("atem config show"),
+            vec!["config", "show"]
         );
     }
 

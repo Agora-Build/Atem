@@ -367,20 +367,57 @@ unsafe fn no_descriptor_past_exec(sweep_to: libc::c_int, by_fcntl: bool) {
     }
 }
 
+/// A user's account, from the password database.
+pub struct Account {
+    pub name: String,
+    pub home: PathBuf,
+    pub shell: PathBuf,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// `uid`'s account. The one lookup: `getpwuid` answers in a buffer that all
+/// threads share.
+pub fn account(uid: u32) -> Option<Account> {
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call, and the strings read
+    // below point into `buffer`, which outlives them.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() {
+        return None;
+    }
+    let text = |at: *const libc::c_char| match at.is_null() {
+        true => &[],
+        // SAFETY: a string of the entry just read.
+        false => unsafe { std::ffi::CStr::from_ptr(at) }.to_bytes(),
+    };
+    let path = |at| PathBuf::from(OsStr::from_bytes(text(at)));
+    Some(Account {
+        name: std::str::from_utf8(text(entry.pw_name)).ok()?.to_string(),
+        home: path(entry.pw_dir),
+        shell: path(entry.pw_shell),
+        uid,
+        gid: entry.pw_gid,
+    })
+}
+
 /// The user's login shell if it is executable, else `/bin/sh`
 /// (`portable-pty`'s rule for a `SHELL` the environment doesn't set).
 fn login_shell() -> OsString {
-    // SAFETY: `getpwuid` returns null or a valid entry, read at once.
-    let entry = unsafe { libc::getpwuid(libc::getuid()) };
-    if !entry.is_null() {
-        // SAFETY: a non-null entry's `pw_shell` is a NUL-terminated string.
-        let shell = unsafe { std::ffi::CStr::from_ptr((*entry).pw_shell) };
-        let shell = OsStr::from_bytes(shell.to_bytes());
-        if !shell.is_empty() && executable(Path::new(shell)) {
-            return shell.to_owned();
-        }
-    }
-    "/bin/sh".into()
+    account(unsafe { libc::getuid() })
+        .map(|account| account.shell)
+        .filter(|shell| !shell.as_os_str().is_empty() && executable(shell))
+        .map_or_else(|| "/bin/sh".into(), |shell| shell.into_os_string())
 }
 
 fn access(path: &Path, mode: libc::c_int) -> bool {

@@ -38,6 +38,45 @@ pub fn write_pin(
     host_trust_gen: u64,
     host_seed: &[u8; 32],
 ) {
+    write_pin_files(config, log, host_id, host_trust_gen, host_seed, || {});
+}
+
+/// [`write_pin`] under a running runtime, as a pairing writes one
+/// (`MembershipHost::pin`): the old list removed first and the new one
+/// written last, holding their lock (`trust_gen.lock`) until `rest` (what
+/// else the pairing writes) is written too. In between, time for the runtime
+/// to look at them several times.
+pub fn write_pin_live(
+    config: &Path,
+    log: &TestLog,
+    host_id: &str,
+    host_trust_gen: u64,
+    host_seed: &[u8; 32],
+    rest: impl FnOnce(),
+) {
+    use std::os::fd::AsRawFd;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(config.join("pairing/trust_gen.lock"))
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    std::fs::remove_file(config.join("pairing/membership.json")).unwrap();
+    write_pin_files(config, log, host_id, host_trust_gen, host_seed, || {
+        std::thread::sleep(std::time::Duration::from_millis(400))
+    });
+    rest();
+}
+
+fn write_pin_files(
+    config: &Path,
+    log: &TestLog,
+    host_id: &str,
+    host_trust_gen: u64,
+    host_seed: &[u8; 32],
+    before_the_list: impl FnOnce(),
+) {
     let pairing = config.join("pairing");
     let journal = config.join("runtime").join("journal");
     private_dir(&pairing);
@@ -52,6 +91,7 @@ pub fn write_pin(
                 "pub": atem_client::encoding::b64u(&host_pub)})
         .to_string(),
     );
+    before_the_list();
     let head = log.log.head();
     private_file(
         &journal.join("membership_applied"),
@@ -120,7 +160,7 @@ pub struct Router<'a> {
     pub astation: &'a FakeAstation,
     pub link: u64,
     channels: HashMap<String, VecDeque<Out>>,
-    /// Link messages that aren't envelopes (r8 replies), in order.
+    /// Link messages that aren't envelopes, in order.
     pub other: VecDeque<Value>,
 }
 

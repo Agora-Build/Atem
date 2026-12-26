@@ -453,10 +453,6 @@ fn stop_of(sealed: &str) -> NativeStopData {
             task_id,
             rollback_task_id: v.get("rollback").map(|r| s(&r["task_id"])),
         },
-        "complete" => NativeStopData::Complete {
-            task_id,
-            result_json: v["result"].to_string(),
-        },
         other => panic!("no stop {other}"),
     }
 }
@@ -530,7 +526,7 @@ fn the_phones_builders_seal_what_the_host_opens() {
         );
         object.object_json.len()
     };
-    // A task: work_enqueue's task, route and revision.
+    // A task: work_enqueue's task.
     let sealed: Value = serde_json::from_str(&f.sealed("task")).unwrap();
     let task = phone_task(&phone, &b, mail_like(&f, "task"), &sealed);
     let size = check_body("task", &task);
@@ -539,16 +535,17 @@ fn the_phones_builders_seal_what_the_host_opens() {
         host_b_opens(&f, &phone, &task).to_bytes().unwrap().to_vec(),
         unpadded(&f.sealed("task")).into_bytes()
     );
-    // Each stop, P-256 and Ed25519.
+    // Each stop, a task to a project's address, and Ed25519.
     for label in [
         "cancel",
         "interrupt",
         "interrupt_rollback",
-        "complete",
+        "task_to_a_project",
         "task_desk",
     ] {
         let sealed = f.sealed(label);
-        let object = if label == "task_desk" {
+        let is_task = label.starts_with("task");
+        let object = if is_task {
             let v: Value = serde_json::from_str(&sealed).unwrap();
             phone_task(&phone, &b, mail_like(&f, label), &v)
         } else {
@@ -562,7 +559,7 @@ fn the_phones_builders_seal_what_the_host_opens() {
             .unwrap()
         };
         let size = check_body(label, &object);
-        assert_eq!(size > 4096, label == "task_desk", "{label}: {size}");
+        assert_eq!(size > 4096, is_task, "{label}: {size}");
         assert_eq!(
             host_b_opens(&f, &phone, &object)
                 .to_bytes()
@@ -595,8 +592,6 @@ fn phone_task(
         format!("{}/auth", mail.device_id),
         log.clone(),
         mail,
-        s(&sealed["route_id"]),
-        sealed["route_revision"].as_u64().unwrap(),
         sealed["task"].to_string(),
     )
     .unwrap()
@@ -660,8 +655,6 @@ fn the_phones_builders_refuse_what_no_host_takes() {
         "dev-phone/auth".into(),
         b.clone(),
         longer,
-        s(&sealed["route_id"]),
-        1,
         sealed["task"].to_string(),
     );
     assert!(malformed(r).ends_with("plaintext_mismatch"));
@@ -673,8 +666,6 @@ fn the_phones_builders_refuse_what_no_host_takes() {
         "dev-phone/auth".into(),
         b.clone(),
         mail_like(&f, "task"),
-        "direct".into(),
-        1,
         task.to_string(),
     );
     assert!(r.is_err());

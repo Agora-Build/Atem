@@ -1,46 +1,116 @@
 //! Canonical memory/skill types shared by the store, relay API, and adapters.
 use anyhow::{anyhow, Result};
+use atem_client::rows::scope::RowScope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// A row's scope with its id (designs/memory-and-vault-scopes.md), as this
+/// host keeps it; on the wire it is a [`RowScope`]. In JSON (queued changes,
+/// a skill's marker) it is `scope` and `scope_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "scope", content = "scope_id", rename_all = "lowercase")]
 pub enum Scope {
     #[default]
     Global,
-    Project,
-    Machine,
+    /// A host, by its `atem_id`.
+    Host(String),
+    /// A project, by its id.
+    Project(String),
+    /// A repo, by its repo key, or by the hash it was pulled under while
+    /// this host can't name that ([`Scope::is_unnamed`]).
+    Repo(String),
 }
 
 impl Scope {
-    pub fn as_str(&self) -> &'static str {
+    /// The contract's name of the scope.
+    pub fn name(&self) -> &'static str {
         match self {
             Scope::Global => "global",
-            Scope::Project => "project",
-            Scope::Machine => "machine",
+            Scope::Host(_) => "host",
+            Scope::Project(_) => "project",
+            Scope::Repo(_) => "repo",
         }
     }
 
-    pub fn parse(s: &str) -> Result<Scope> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "global" => Ok(Scope::Global),
-            "project" => Ok(Scope::Project),
-            "machine" => Ok(Scope::Machine),
-            other => Err(anyhow!("unknown scope '{}': expected global, project, or machine", other)),
+    /// Its id; empty for `global`.
+    pub fn id(&self) -> &str {
+        match self {
+            Scope::Global => "",
+            Scope::Host(id) | Scope::Project(id) | Scope::Repo(id) => id,
+        }
+    }
+
+    /// The scope of [`Scope::name`] and [`Scope::id`].
+    pub fn of(name: &str, id: &str) -> Result<Scope> {
+        match (name, id) {
+            ("global", "") => Ok(Scope::Global),
+            ("host", id) if !id.is_empty() => Ok(Scope::Host(id.into())),
+            ("project", id) if !id.is_empty() => Ok(Scope::Project(id.into())),
+            ("repo", id) if !id.is_empty() => Ok(Scope::Repo(id.into())),
+            _ => Err(anyhow!("no scope {name:?} with id {id:?}")),
+        }
+    }
+
+    /// A repo pulled as a keyed hash this host has no name for yet: its row
+    /// is kept and not applied until the name is known (designs/atem-memory.md
+    /// "Repos not known here yet"). A repo key never has a hash's shape.
+    pub fn is_unnamed(&self) -> bool {
+        self.unnamed().is_some()
+    }
+
+    /// The hash of a repo this host can't name.
+    pub fn unnamed(&self) -> Option<&str> {
+        match self {
+            Scope::Repo(repo) if atem_client::repo::is_repo_key_hash(repo) => Some(repo),
+            _ => None,
+        }
+    }
+
+    /// The options that name it in a command Atem prints, wherever that is
+    /// run (`--scope project` and `--scope repo` name what is there);
+    /// `address` gives a project's by its id. None for a project it doesn't
+    /// know and for a repo this host can't name.
+    pub fn flag(&self, address: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+        match self {
+            Scope::Global | Scope::Host(_) => Some(format!("--scope {}", self.name())),
+            Scope::Project(id) => address(id).map(|address| format!("--project {address}")),
+            Scope::Repo(repo) => (!self.is_unnamed()).then(|| format!("--repo {repo}")),
+        }
+    }
+
+    /// The scope as a row carries it; `hashed` gives a repo key's scope
+    /// (its hash needs the account key).
+    pub fn row(&self, hashed: impl FnOnce(&str) -> Result<RowScope>) -> Result<RowScope> {
+        match self {
+            Scope::Repo(repo) if !self.is_unnamed() => hashed(repo),
+            Scope::Global => Ok(RowScope::global()),
+            Scope::Host(id) => Ok(RowScope::for_host(id)?),
+            Scope::Project(id) => Ok(RowScope::for_project(id)?),
+            Scope::Repo(hash) => Ok(RowScope::read("repo", "", "", hash)?),
         }
     }
 }
 
-/// One memory. On the wire (and in queued ops) it round-trips through
-/// `MemoryWire`, which still carries `deleted: bool` for older atems/relays.
+impl From<&RowScope> for Scope {
+    /// A repo's stays the hash it came as (`EncryptionContext` names it).
+    fn from(row: &RowScope) -> Scope {
+        match row.scope() {
+            "host" => Scope::Host(row.host().into()),
+            "project" => Scope::Project(row.project().into()),
+            "repo" => Scope::Repo(row.repo().into()),
+            _ => Scope::Global,
+        }
+    }
+}
+
+/// One memory: plain, under its [`Scope`], in the store and the queue;
+/// sealed, under its [`RowScope`], on the wire ([`WireMemory`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(from = "MemoryWire", into = "MemoryWire")]
-pub struct Memory {
+pub struct Memory<S = Scope> {
     pub id: String,
-    pub scope: Scope,
-    pub project: String,
-    pub machine: String,
+    #[serde(flatten)]
+    pub scope: S,
     pub content: String,
     pub content_hash: String,
     pub confidence: String,
@@ -58,7 +128,29 @@ pub struct Memory {
     pub seq: i64,
 }
 
-impl Memory {
+/// A memory row as `/api/memory` carries it.
+pub type WireMemory = Memory<RowScope>;
+
+impl<S> Memory<S> {
+    /// This row with its scope, text and hash replaced (sealed or opened).
+    pub fn with<T>(self, scope: T, content: String, content_hash: String) -> Memory<T> {
+        Memory {
+            id: self.id,
+            scope,
+            content,
+            content_hash,
+            confidence: self.confidence,
+            source_agent: self.source_agent,
+            source_machine: self.source_machine,
+            created_at: self.created_at,
+            deleted_at: self.deleted_at,
+            valid_at: self.valid_at,
+            invalid_at: self.invalid_at,
+            superseded_by: self.superseded_by,
+            seq: self.seq,
+        }
+    }
+
     pub fn is_deleted(&self) -> bool {
         self.deleted_at.is_some()
     }
@@ -72,87 +164,15 @@ impl Memory {
     pub fn valid_from(&self) -> i64 {
         self.valid_at.unwrap_or(self.created_at)
     }
-
-    /// Its project is one this Atem can't name yet; see `is_unresolved_project`.
-    pub fn has_unresolved_project(&self) -> bool {
-        is_unresolved_project(&self.project)
-    }
-}
-
-/// A project pulled as the relay's `h1.` keyed hash that this Atem has no
-/// name for yet (encryption on, the project never used here). The row keeps
-/// the hash until the name is known, and is never applied meanwhile (see
-/// designs/atem-memory.md "Projects not known here yet"). A project key
-/// never has this shape: it is `<host>/<path>` (a `/` is neither hex nor a
-/// kid character) or `local:<folder>`.
-pub fn is_unresolved_project(project: &str) -> bool {
-    atem_client::project::is_project_hash(project)
-}
-
-/// The wire/queue shape of `Memory`. Rows without the 1.1 fields (an older
-/// relay, or ops queued by an older atem) parse with them unset; a legacy
-/// `deleted: true` without `deleted_at` counts as deleted now.
-#[derive(Serialize, Deserialize)]
-struct MemoryWire {
-    id: String,
-    scope: Scope,
-    #[serde(default)]
-    project: String,
-    #[serde(default)]
-    machine: String,
-    content: String,
-    content_hash: String,
-    confidence: String,
-    source_agent: String,
-    source_machine: String,
-    created_at: i64,
-    #[serde(default)]
-    deleted: bool,
-    #[serde(default)]
-    deleted_at: Option<i64>,
-    #[serde(default)]
-    valid_at: Option<i64>,
-    #[serde(default)]
-    invalid_at: Option<i64>,
-    #[serde(default)]
-    superseded_by: Option<String>,
-    #[serde(default)]
-    seq: i64,
-}
-
-impl From<MemoryWire> for Memory {
-    fn from(w: MemoryWire) -> Memory {
-        Memory {
-            deleted_at: w.deleted_at.or_else(|| w.deleted.then(now_secs)),
-            id: w.id, scope: w.scope, project: w.project, machine: w.machine,
-            content: w.content, content_hash: w.content_hash, confidence: w.confidence,
-            source_agent: w.source_agent, source_machine: w.source_machine, created_at: w.created_at,
-            valid_at: w.valid_at, invalid_at: w.invalid_at, superseded_by: w.superseded_by, seq: w.seq,
-        }
-    }
-}
-
-impl From<Memory> for MemoryWire {
-    fn from(m: Memory) -> MemoryWire {
-        MemoryWire {
-            deleted: m.deleted_at.is_some(),
-            id: m.id, scope: m.scope, project: m.project, machine: m.machine,
-            content: m.content, content_hash: m.content_hash, confidence: m.confidence,
-            source_agent: m.source_agent, source_machine: m.source_machine, created_at: m.created_at,
-            deleted_at: m.deleted_at, valid_at: m.valid_at, invalid_at: m.invalid_at,
-            superseded_by: m.superseded_by, seq: m.seq,
-        }
-    }
 }
 
 /// One skill version. `files` maps a relative path to raw bytes and is
-/// serialized as `{path: base64}`: the form the local store and queue keep
-/// (and the Station stores). The skill file transport on the wire is `skill_wire`.
+/// serialized as `{path: base64}`: the form the local store and queue keep.
+/// On the wire it is a `skill_wire::WireSkill`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Skill {
+    #[serde(flatten)]
     pub scope: Scope,
-    #[serde(default)]
-    pub project: String,
     pub name: String,
     pub version: i64,
     #[serde(with = "b64map")]
@@ -161,17 +181,8 @@ pub struct Skill {
     pub source_agent: String,
     pub source_machine: String,
     pub created_at: i64,
-    #[serde(default)]
     pub deleted: bool,
-    #[serde(default)]
     pub seq: i64,
-}
-
-impl Skill {
-    /// Its project is one this Atem can't name yet; see `is_unresolved_project`.
-    pub fn has_unresolved_project(&self) -> bool {
-        is_unresolved_project(&self.project)
-    }
 }
 
 /// A pulled skill version whose files don't open on this Atem (they fail to
@@ -181,10 +192,8 @@ impl Skill {
 /// replaces it. It keeps no files and no plain text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldSkill {
+    /// As its readable versions are stored.
     pub scope: Scope,
-    /// As its readable versions are stored: the name when this Atem knows
-    /// it, else the hash it was pulled under.
-    pub project: String,
     pub name: String,
     pub version: i64,
     pub seq: i64,
@@ -413,36 +422,46 @@ mod tests {
     }
 
     #[test]
-    fn memory_wire_keeps_deleted_flag_and_new_fields() {
+    fn a_queued_memory_round_trips_with_its_scope() {
         let m = Memory {
+            scope: Scope::Repo("github.com/a/b".into()),
             id: "mem_1".into(), content: "x".into(), created_at: 5, deleted_at: Some(9),
             valid_at: Some(3), invalid_at: Some(8), superseded_by: Some("mem_2".into()), seq: 4,
             ..Default::default()
         };
         let v = serde_json::to_value(&m).unwrap();
-        assert_eq!(v["deleted"], true);
         assert_eq!((v["deleted_at"].clone(), v["valid_at"].clone(), v["invalid_at"].clone()), (serde_json::json!(9), serde_json::json!(3), serde_json::json!(8)));
         assert_eq!(v["superseded_by"], "mem_2");
-        assert_eq!(v["scope"], "global");
-        let back: Memory = serde_json::from_value(v).unwrap();
-        assert_eq!(back, m);
+        assert_eq!((v["scope"].as_str(), v["scope_id"].as_str()), (Some("repo"), Some("github.com/a/b")));
+        assert_eq!(serde_json::from_value::<Memory>(v).unwrap(), m);
     }
 
     #[test]
-    fn legacy_memory_json_still_parses() {
-        let row = |deleted: bool| serde_json::json!({
-            "id": "mem_1", "scope": "project", "project": "p", "content": "x", "content_hash": "h",
-            "confidence": "high", "source_agent": "cli", "source_machine": "m", "created_at": 5,
-            "deleted": deleted, "seq": 2,
+    fn a_wire_row_reads_its_four_scope_fields_strictly() {
+        let row = |scope: &str, host: &str, project: &str, repo: &str| serde_json::json!({
+            "id": "mem_1", "scope": scope, "host": host, "project": project, "repo": repo,
+            "content": "e1.x", "content_hash": "h1.x", "confidence": "high", "source_agent": "cli",
+            "source_machine": "m", "created_at": 5, "deleted_at": null, "valid_at": null,
+            "invalid_at": null, "superseded_by": null, "seq": 2,
         });
-        let m: Memory = serde_json::from_value(row(false)).unwrap();
-        assert!(m.is_valid() && !m.is_deleted() && m.valid_at.is_none() && m.superseded_by.is_none());
-        assert_eq!(m.valid_from(), 5);
-        let gone: Memory = serde_json::from_value(row(true)).unwrap();
-        assert!(gone.is_deleted() && !gone.is_valid());
-        let mut invalid = m.clone();
-        invalid.invalid_at = Some(6);
-        assert!(!invalid.is_valid() && !invalid.is_deleted());
+        let project = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
+        let hash = format!("h1.0123abcd.{}", "a".repeat(64));
+        for (fields, scope) in [
+            (("global", "", "", ""), Scope::Global),
+            (("host", "atem-1", "", ""), Scope::Host("atem-1".into())),
+            (("project", "", project, ""), Scope::Project(project.into())),
+            (("repo", "", "", hash.as_str()), Scope::Repo(hash.clone())),
+        ] {
+            let value = row(fields.0, fields.1, fields.2, fields.3);
+            let read: WireMemory = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(Scope::from(&read.scope), scope);
+            assert_eq!(serde_json::to_value(&read).unwrap(), value);
+            let sent = scope.row(|_| unreachable!("no repo key")).unwrap();
+            assert_eq!(sent, read.scope);
+        }
+        for fields in [("machine", "m", "", ""), ("global", "m", "", ""), ("repo", "", "", "github.com/a/b"), ("host", "", "", "")] {
+            assert!(serde_json::from_value::<WireMemory>(row(fields.0, fields.1, fields.2, fields.3)).is_err(), "{fields:?}");
+        }
     }
 
     #[test]
@@ -458,10 +477,28 @@ mod tests {
     }
 
     #[test]
-    fn scope_parse_and_str() {
-        assert_eq!(Scope::parse("Project").unwrap(), Scope::Project);
-        assert!(Scope::parse("team").is_err());
-        assert_eq!(Scope::Machine.as_str(), "machine");
+    fn a_scope_is_its_name_and_id() {
+        for scope in [Scope::Global, Scope::Host("h".into()), Scope::Project("p".into()), Scope::Repo("github.com/a/b".into())] {
+            assert_eq!(Scope::of(scope.name(), scope.id()).unwrap(), scope);
+            assert!(!scope.is_unnamed());
+        }
+        assert!(Scope::of("global", "x").is_err());
+        assert!(Scope::of("host", "").is_err());
+        assert!(Scope::of("machine", "m").is_err());
+        assert!(Scope::Repo(format!("h1.0123abcd.{}", "a".repeat(64))).is_unnamed());
+    }
+
+    /// A printed command names its scope whole: what `--scope project` and
+    /// `--scope repo` name depends on where it is run.
+    #[test]
+    fn a_printed_scope_is_the_same_wherever_it_is_run() {
+        let flag = |scope: Scope| scope.flag(|id| (id == "p").then(|| "dialf".to_string()));
+        assert_eq!(flag(Scope::Global).as_deref(), Some("--scope global"));
+        assert_eq!(flag(Scope::Host("h".into())).as_deref(), Some("--scope host"));
+        assert_eq!(flag(Scope::Project("p".into())).as_deref(), Some("--project dialf"));
+        assert_eq!(flag(Scope::Repo("github.com/a/b".into())).as_deref(), Some("--repo github.com/a/b"));
+        assert_eq!(flag(Scope::Project("gone".into())), None);
+        assert_eq!(flag(Scope::Repo(format!("h1.0123abcd.{}", "a".repeat(64)))), None);
     }
 
     #[test]
@@ -490,7 +527,7 @@ mod tests {
         let mut files = BTreeMap::new();
         files.insert("SKILL.md".to_string(), b"hello".to_vec());
         let s = Skill {
-            scope: Scope::Global, project: String::new(), name: "demo".into(), version: 1,
+            scope: Scope::Global, name: "demo".into(), version: 1,
             content_hash: skill_hash(&files), files,
             source_agent: "cli".into(), source_machine: "m".into(),
             created_at: 1, deleted: false, seq: 0,

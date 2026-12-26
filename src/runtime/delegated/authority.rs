@@ -1,37 +1,39 @@
 //! Interaction authority (design I.3.1, I.4.5; host-work-v1 §11.2
-//! "Authority"; step 4's Decision 15): who may query, cancel or complete a
-//! delegated sender's task once it was admitted, and read its reply.
+//! "Authority"; step 4's Decision 15): who may query a task over a channel
+//! once it was admitted, decide it (cancel, resume, done) and read its reply.
 //!
 //! - **The sender** ([`Caller::Sender`]): the principal and key that
 //!   enqueued it (the admission record's), with its current authority on
 //!   the host's device list: still a member under that key (a new key is a
 //!   new member, R9.2), no `revoke` record, its grant unexpired, `notify`
 //!   and `prompt` in that grant, and the grant still covering the task's
-//!   target (design I.3.3: "readable within the new grant"; a `projects`
-//!   entry the task's project matched at admission covers it with no hash,
-//!   `Admission::project_matches`). A changed
-//!   `control_gen` doesn't forbid anything (a renewal, any `set_roles`),
-//!   and neither does a route change (I.4.5).
+//!   target (design I.3.3: "readable within the new grant"): the session
+//!   its agent is and the project that one belongs to, or what its address
+//!   names while it has no agent (`StartTask::reaches`). A changed `control_gen` doesn't forbid
+//!   anything (a renewal, any `set_roles`; I.4.5). A browser grant is the sender of its own tasks: its
+//!   channel's authority is its grant's, resolved for each request (R9.6),
+//!   and the grant never changes. `local` has no channel: the sending
+//!   session and the owner's terminal ask on the host's own socket
+//!   (`collab_bridge.rs`).
 //! - **The owner** ([`Caller::Owner`]): a native member holding `control`
-//!   at the host's current head, under its own key. It reads any delegated
-//!   task, a revoked or removed sender's included (Decision 15); what it may
-//!   do beyond reading is the bridge's (`work_query`, `reply_query`,
-//!   `work_resolve` and `work_interrupt` here).
+//!   at the host's current head, under its own key. It reads, cancels and
+//!   interrupts any task, a revoked or removed sender's included
+//!   (Decision 15; designs/messages-and-tasks.md §9).
 //! - **`work_interrupt`** ([`interrupter`], host-work-v1 §11.2): the same
 //!   rule, and the sender's current grant also holds `interrupt`; the
 //!   owner needs nothing more (`control` holds it).
 //!
-//! v1 tasks never come here: they keep host-work v1's caller rule.
 //! Anything refused is `forbidden`, with no detail (host-work-v1 §7: §11.6
 //! names none for it); [`Refused`] says why, for tests and logs only.
 use super::{Admission, DelegatedSender, SenderStanding};
+use crate::runtime::host_work::may_send_task;
 use atem_client::channel::Principal;
 use atem_client::membership::entry::{MemberKind, Role};
 use atem_client::membership::{MemberStatus, Membership};
 use atem_client::principal::{Authority, Need, Op, Refusal};
 use atem_client::session::host_work::digest;
 
-/// Who asks about a delegated task (design I.4.5).
+/// Who asks about a task (design I.4.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
     /// The task's sender, with its current authority.
@@ -64,11 +66,6 @@ pub enum Refused {
     /// so it is answered `busy`, never let through (ruling T32b). The owner
     /// still reads.
     Unchecked,
-    /// The sender, whose current grant covers the task's target only if a
-    /// `projects` comparison that can't be made yet matches (a locked cred
-    /// agent, a hash just asked for: Task 32 review m1): `busy`, never a
-    /// `forbidden` that might not stand.
-    ProjectPending,
     /// The sender, asking `work_interrupt` with no `interrupt` in its
     /// current grant (host-work-v1 §11.2).
     NoInterrupt,
@@ -79,7 +76,7 @@ impl Refused {
     /// what decides can't be read yet, else `forbidden`.
     pub fn code(self) -> &'static str {
         match self {
-            Refused::Unchecked | Refused::ProjectPending => "busy",
+            Refused::Unchecked => "busy",
             _ => "forbidden",
         }
     }
@@ -100,13 +97,9 @@ pub struct Grounds<'a> {
     /// The time a grant's expiry is compared with: the host's wall clock,
     /// or the delegated clock's `D` when that is later.
     pub now_ms: u64,
-    /// Whether the task's session is in a `projects` scope entry, for a
-    /// kid the admission didn't see (an entry it matched at admission
-    /// decides without it, `Admission::project_matches`): none while that
-    /// can't be compared (a locked cred agent, a hash not made yet), which
-    /// leaves it out of scope, as [`Refused::ProjectPending`] when that
-    /// comparison alone decides.
-    pub projects: &'a dyn Fn(&str) -> Option<bool>,
+    /// The task's project (`StartTask::reaches`; none: its session belongs to
+    /// none, and a `projects` scope leaves it out).
+    pub project: Option<&'a str>,
 }
 
 /// A caller rule ([`interaction`] or [`interrupter`]), as the bridge
@@ -114,7 +107,7 @@ pub struct Grounds<'a> {
 pub type Rule = fn(&str, &[u8], &Admission, &str, &Grounds<'_>) -> Result<Caller, Refused>;
 
 /// Who `caller_principal`, under the raw auth key `caller_key`, is to the
-/// delegated task admitted as `task` on session `session_id` (see the
+/// task admitted as `task` on session `session_id` (see the
 /// module doc): the sender when its current authority holds, else the owner
 /// when it is one, else refused, with the sender's own reason when it is the
 /// sender.
@@ -187,16 +180,29 @@ fn sender_authority(
                 device_id: device_id.clone(),
             },
         ),
-        DelegatedSender::Service { device_id, .. } => (
+        DelegatedSender::Service { device_id } => (
             device_id,
             Principal::Service {
                 device_id: device_id.clone(),
             },
         ),
+        // Its channel resolved the grant for this request: unexpired, not
+        // revoked, its issuer still holding `control` (R9.6), its session
+        // and ops those the task was admitted under.
+        DelegatedSender::Browser { .. } => {
+            let interrupts = task.ops_at_admission.iter().any(|op| op == "interrupt");
+            return if interrupt && !interrupts {
+                Err(Refused::NoInterrupt)
+            } else {
+                Ok(())
+            };
+        }
         // A host sender has no channel (design II.2.1): its interactions are
-        // signed envelopes (II.7), never a channel's request, so no caller
-        // here is it. The owner still reads its tasks.
-        DelegatedSender::Host { .. } => return Err(Refused::NotTheSender),
+        // signed envelopes (II.7), never a channel's request. `local` has
+        // none either. The owner still reads their tasks.
+        DelegatedSender::Host { .. } | DelegatedSender::Local => {
+            return Err(Refused::NotTheSender);
+        }
     };
     let member = at
         .list
@@ -216,64 +222,28 @@ fn sender_authority(
             _ => Refused::NotCovered,
         },
     )?;
-    // A `projects` entry the task's project matched at admission covers it
-    // without a hash (I1): the live comparison only for a kid it didn't see.
-    let projects = |entry: &str| task.project_matches(entry, at.projects);
-    if !grant.allows(Need::Op(Op::Notify)) || !grant.allows(Need::Op(Op::Prompt)) {
+    if !may_send_task(&grant, at.host_id, session_id, at.project) {
         return Err(Refused::NotCovered);
     }
-    // Decided on the device list alone, like the ops above: before a
-    // comparison that may still be pending (PR 11), so it is never a `busy`
-    // that turns into `forbidden`.
     if interrupt && !grant.allows(Need::Op(Op::Interrupt)) {
         return Err(Refused::NoInterrupt);
     }
-    if !grant.session_in_scope(at.host_id, session_id, &projects) {
-        // In scope if every comparison still pending matched: not yet
-        // decided, never narrowed (as the start check's `waiting for
-        // unlock`); out of it whatever they say: not covered.
-        let pending_in =
-            grant.session_in_scope(at.host_id, session_id, &|e| projects(e).or(Some(true)));
-        return Err(if pending_in {
-            Refused::ProjectPending
-        } else {
-            Refused::NotCovered
-        });
-    }
     Ok(())
-}
-
-/// Who a caller is to a message's delegated tasks together (`message_query`
-/// and a `message_publish` retry), from what [`interaction`] said of each:
-/// every task must let it through; a refusal that stands (`forbidden`) is
-/// answered whatever the recipients' order, before one that can't be
-/// decided yet (`busy`), so a caller that would be refused anyway isn't
-/// told to retry (Task 32 re-review N3). With none refused: the owner when
-/// any task saw the owner in it.
-pub fn every_caller(
-    each: impl IntoIterator<Item = Result<Caller, Refused>>,
-) -> Result<Caller, Refused> {
-    let mut caller = Caller::Sender;
-    let mut undecided = None;
-    for one in each {
-        match one {
-            Ok(Caller::Owner) => caller = Caller::Owner,
-            Ok(Caller::Sender) => {}
-            Err(refused) if refused.code() == "busy" => {
-                undecided.get_or_insert(refused);
-            }
-            Err(refused) => return Err(refused),
-        }
-    }
-    match undecided {
-        Some(refused) => Err(refused),
-        None => Ok(caller),
-    }
 }
 
 /// A native member holding `control` at the head, under its own key: the
 /// owner's voice (design I.4.5).
 pub fn owner(caller_principal: &str, caller_key: &[u8], list: &Membership) -> bool {
+    holds(Role::Control, caller_principal, caller_key, list)
+}
+
+/// A native member holding `manage` at the head, under its own key: one of
+/// the people in Astation (designs/messages-and-tasks.md §4.3).
+pub fn manager(caller_principal: &str, caller_key: &[u8], list: &Membership) -> bool {
+    holds(Role::Manage, caller_principal, caller_key, list)
+}
+
+fn holds(role: Role, caller_principal: &str, caller_key: &[u8], list: &Membership) -> bool {
     let Some(device_id) = caller_principal.strip_prefix("member:") else {
         return false;
     };
@@ -281,66 +251,19 @@ pub fn owner(caller_principal: &str, caller_key: &[u8], list: &Membership) -> bo
         m.status == MemberStatus::Active
             && m.member.auth_key.as_bytes() == caller_key
             && matches!(&m.member.kind,
-                MemberKind::Native { roles, .. } if roles.contains(&Role::Control))
+                MemberKind::Native { roles, .. } if roles.contains(&role))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::delegated::{FeedRef, SenderClass, classify};
     use crate::session_protocol::membership::r9log::{TestLog, auth, host_now, secret};
     use atem_client::KeyProvider;
 
     const HOST: &str = "host-i";
     const S1: &str = "ses-aaaaaaaaaaaa";
     const S2: &str = "ses-bbbbbbbbbbbb";
-
-    struct Covers;
-
-    impl crate::runtime::delegated::ControlView for Covers {
-        fn standing(&self, _: &str) -> SenderStanding {
-            SenderStanding {
-                coverage: Some(FeedRef {
-                    origin: "https://station-dev.agora.build".into(),
-                    feed_id: "feed-1".into(),
-                }),
-                ..SenderStanding::default()
-            }
-        }
-    }
-
-    /// Task 32 re-review N3: a message's tasks answer as one: a definitive
-    /// refusal (`forbidden`) wins over one that can't be decided yet
-    /// (`busy`) whatever the order of the recipients; otherwise the first
-    /// `busy`; with none, the owner when any task saw one.
-    #[test]
-    fn a_definitive_refusal_wins_over_busy_in_either_order() {
-        use Refused::*;
-        let both = |a: Result<Caller, Refused>, b| {
-            (
-                every_caller([a, b]).map_err(Refused::code),
-                every_caller([b, a]).map_err(Refused::code),
-            )
-        };
-        assert_eq!(
-            both(Err(ProjectPending), Err(NotCovered)),
-            (Err("forbidden"), Err("forbidden"))
-        );
-        assert_eq!(
-            both(Err(Unchecked), Err(Revoked)),
-            (Err("forbidden"), Err("forbidden"))
-        );
-        assert_eq!(
-            both(Ok(Caller::Sender), Err(ProjectPending)),
-            (Err("busy"), Err("busy"))
-        );
-        assert_eq!(
-            both(Ok(Caller::Sender), Ok(Caller::Owner)),
-            (Ok(Caller::Owner), Ok(Caller::Owner))
-        );
-        assert_eq!(every_caller([]), Ok(Caller::Sender));
-    }
 
     /// A bot expiry a day ahead (the verifier's limit is 90 days).
     fn later() -> u64 {
@@ -375,28 +298,19 @@ mod tests {
 
     /// `principal`'s task as admitted on `log`'s head.
     fn admitted(log: &TestLog, principal: &str) -> Admission {
-        let (who, sender) = match principal.strip_prefix("member:") {
-            Some(id) => (
-                Principal::Native {
-                    device_id: id.into(),
-                },
-                classify(principal, &log.log, &Covers),
-            ),
-            None => (
-                Principal::Service {
-                    device_id: principal.strip_prefix("service:").unwrap().into(),
-                },
-                classify(principal, &log.log, &Covers),
-            ),
+        let who = match principal.strip_prefix("member:") {
+            Some(id) => Principal::Native {
+                device_id: id.into(),
+            },
+            None => Principal::Service {
+                device_id: principal.strip_prefix("service:").unwrap().into(),
+            },
         };
         let mut now = host_now();
         now.wall_ms = 0;
         let authority =
             Authority::resolve(&log.log, &who, None, HOST, 1, &now, &|_| false).unwrap();
-        let SenderClass::Delegated(sender) = sender else {
-            panic!("{principal} is delegated");
-        };
-        Admission::freeze(&authority, sender, "r", 1, log.log.head().seq)
+        Admission::freeze(&authority, &log.log).unwrap()
     }
 
     fn ask(
@@ -418,7 +332,7 @@ mod tests {
                 unchecked: false,
                 host_id: HOST,
                 now_ms,
-                projects: &|_| Some(false),
+                project: None,
             },
         )
     }
@@ -486,7 +400,7 @@ mod tests {
                     unchecked: true,
                     host_id: HOST,
                     now_ms: 0,
-                    projects: &|_| Some(false),
+                    project: None,
                 },
             )
         };
@@ -629,7 +543,7 @@ mod tests {
                 unchecked: false,
                 host_id: HOST,
                 now_ms: 0,
-                projects: &|_| None,
+                project: None,
             },
         );
         assert_eq!(s2, Ok(Caller::Sender), "a task on S2 still is");
@@ -646,7 +560,7 @@ mod tests {
                 unchecked: false,
                 host_id: HOST,
                 now_ms: 0,
-                projects: &|_| None,
+                project: None,
             },
         );
         assert_eq!(s2, Err(Refused::NotCovered));
@@ -676,7 +590,7 @@ mod tests {
                     unchecked: false,
                     host_id: HOST,
                     now_ms: 0,
-                    projects: &|_| Some(false),
+                    project: None,
                 },
             )
         };
@@ -731,7 +645,7 @@ mod tests {
             unchecked: false,
             host_id: HOST,
             now_ms: 0,
-            projects: &|_| Some(false),
+            project: None,
         };
         assert_eq!(
             interrupter("service:svc-bot", &key(&log, "svc-bot"), &bot, S1, &at),
@@ -739,83 +653,28 @@ mod tests {
         );
     }
 
-    /// PR 11 (PR 8's `interrupter` with PR 10's `ProjectPending`): a sender
-    /// asking `work_interrupt` without `interrupt` in its grant is refused
-    /// for good (`forbidden`) even while a `projects` comparison of its task
-    /// is still pending: the missing op is decided on the device list alone,
-    /// so it is checked before the comparison, as `notify` and `prompt` are,
-    /// never a `busy` that turns into `forbidden` once the hash is made. Its
-    /// other requests still wait for the comparison (`busy`).
+    /// designs/projects.md §4: a sender scoped to `projects` covers its
+    /// task while the task's session belongs to a listed project.
     #[test]
-    fn a_missing_interrupt_is_forbidden_before_a_pending_project() {
-        const ENTRY: &str =
-            "h1.0a0b0c0d.8888888888888888888888888888888888888888888888888888888888888888";
+    fn a_projects_scope_covers_a_task_of_a_listed_project_only() {
         let mut log = log(later());
+        let project = log.set_project("build", &[HOST], false);
+        let other = log.set_project("docs", &[HOST], false);
         log.add_service_projects(
             "svc-proj",
             &[HOST],
-            Some(&[ENTRY]),
-            None,
-            &["message", "notify", "prompt", "view"],
-            later(),
-        );
-        let task = admitted(&log, "service:svc-proj");
-        let none = SenderStanding::default();
-        let at = Grounds {
-            list: &log.log,
-            standing: &none,
-            unchecked: false,
-            host_id: HOST,
-            now_ms: 0,
-            // The comparison can't be made yet (a hash not made).
-            projects: &|_| None,
-        };
-        let key = key(&log, "svc-proj");
-        assert_eq!(
-            interaction("service:svc-proj", &key, &task, S1, &at).map_err(Refused::code),
-            Err("busy"),
-            "its other requests wait"
-        );
-        assert_eq!(
-            interrupter("service:svc-proj", &key, &task, S1, &at),
-            Err(Refused::NoInterrupt)
-        );
-        assert_eq!(Refused::NoInterrupt.code(), "forbidden");
-    }
-
-    /// Task 20 review I1: the `projects` entries the task's project matched
-    /// at admission cover it with no hash (its session gone, the cred agent
-    /// locked or its hashes dropped); a narrowing to another project under
-    /// that kid doesn't, whatever a live comparison says; only under a kid
-    /// the admission didn't see does the live comparison decide. An
-    /// admission without frozen entries keeps the live rule.
-    #[test]
-    fn frozen_project_entries_cover_without_a_hash() {
-        use atem_client::membership::ServiceScope;
-        const PA: &str =
-            "h1.0a0b0c0d.1111111111111111111111111111111111111111111111111111111111111111";
-        const PB: &str =
-            "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
-        const PC: &str =
-            "h1.0b0b0b0b.3333333333333333333333333333333333333333333333333333333333333333";
-        let mut log = log(later());
-        log.add_service_projects(
-            "svc-proj",
-            &[HOST],
-            Some(&[PA, PB]),
+            Some(&[project.as_str()]),
             None,
             &["notify", "prompt", "view"],
             later(),
         );
-        let frozen = admitted(&log, "service:svc-proj").with_projects(vec![PA.into()]);
-        let live = admitted(&log, "service:svc-proj");
-        assert!(live.projects_matched.is_empty());
+        let task = admitted(&log, "service:svc-proj");
         let none = SenderStanding::default();
-        let at = |log: &TestLog, task: &Admission, projects: &dyn Fn(&str) -> Option<bool>| {
+        let at = |project: Option<&str>| {
             interaction(
                 "service:svc-proj",
-                &key(log, "svc-proj"),
-                task,
+                &key(&log, "svc-proj"),
+                &task,
                 S1,
                 &Grounds {
                     list: &log.log,
@@ -823,42 +682,12 @@ mod tests {
                     unchecked: false,
                     host_id: HOST,
                     now_ms: 0,
-                    projects,
+                    project,
                 },
             )
         };
-        assert_eq!(at(&log, &frozen, &|_| None), Ok(Caller::Sender));
-        assert_eq!(at(&log, &frozen, &|_| Some(false)), Ok(Caller::Sender));
-        // Without frozen entries, a comparison not made yet decides nothing
-        // (`busy`, never a `forbidden` that might not stand: Task 32 review
-        // m1); one made decides.
-        assert_eq!(at(&log, &live, &|_| None), Err(Refused::ProjectPending));
-        assert_eq!(at(&log, &live, &|_| Some(false)), Err(Refused::NotCovered));
-        assert_eq!(at(&log, &live, &|e| Some(e == PA)), Ok(Caller::Sender));
-        // Narrowed to the other project under that kid.
-        log.narrow_service(
-            "svc-proj",
-            &ServiceScope::new([HOST])
-                .projects(Some([PB]))
-                .ops(["notify", "prompt"]),
-            None,
-        );
-        assert_eq!(at(&log, &frozen, &|_| Some(true)), Err(Refused::NotCovered));
-        // Scoped under a kid the admission didn't see: the live comparison.
-        log.set_service(
-            "svc-proj",
-            &ServiceScope::new([HOST])
-                .projects(Some([PC]))
-                .ops(["notify", "prompt"]),
-            later(),
-        );
-        assert_eq!(at(&log, &frozen, &|e| Some(e == PC)), Ok(Caller::Sender));
-        assert_eq!(
-            at(&log, &frozen, &|_| Some(false)),
-            Err(Refused::NotCovered)
-        );
-        // Its hash not made yet (a locked agent, a project just asked for):
-        // `busy` (m1).
-        assert_eq!(at(&log, &frozen, &|_| None), Err(Refused::ProjectPending));
+        assert_eq!(at(Some(&project)), Ok(Caller::Sender));
+        assert_eq!(at(Some(&other)), Err(Refused::NotCovered));
+        assert_eq!(at(None), Err(Refused::NotCovered));
     }
 }

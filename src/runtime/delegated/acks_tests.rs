@@ -6,7 +6,8 @@ use super::*;
 use crate::runtime::delegated::station::LinkKind;
 use crate::session_protocol::membership::r9log::{auth, secret};
 use atem_client::control::{
-    ControlAbout, ControlBody, ControlFeed, PendingReason, Why, build_control, principal_key_of,
+    ControlAbout, ControlBody, ControlFeed, ControlPrincipal, PendingReason, Why, build_control,
+    principal_key_of,
 };
 use atem_client::{KeyProvider, SoftwareKeys};
 
@@ -44,18 +45,18 @@ fn record_with_id(
     let body = ControlBody {
         account_id: "acct".into(),
         genesis_hash: Hash32([1; 32]),
-        feed: Some(ControlFeed {
+        feed: ControlFeed {
             origin: ORIGIN.into(),
             feed_id: FEED.into(),
-        }),
-        principal: ControlPrincipal::Service(service.into()),
-        principal_key: Some(principal_key_of(&public).unwrap()),
+        },
+        principal: ControlPrincipal::service(service).unwrap(),
+        principal_key: principal_key_of(&public).unwrap(),
         signer,
         action,
         record_id: record_id.into(),
         issued_at,
         about: ControlAbout {
-            integration_id: Some(format!("i-{service}")),
+            integration_id: format!("i-{service}"),
             by: "owner".into(),
         },
     };
@@ -129,6 +130,7 @@ fn claim() -> Claim {
 /// The book of a fresh database.
 fn fresh() -> (Connection, AckBook) {
     let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(TABLES).unwrap();
     let book = AckBook::load(&db).unwrap();
     (db, book)
 }
@@ -171,13 +173,7 @@ fn send_at(
 
 /// The record ids of the results the acks carry, in order.
 fn ids(acks: &[Vec<AckResult>]) -> Vec<String> {
-    acks.iter()
-        .flatten()
-        .map(|r| match r {
-            AckResult::Record { record_id, .. } => record_id.clone(),
-            AckResult::Entry { .. } => panic!("no entry results in step 4"),
-        })
-        .collect()
+    acks.iter().flatten().map(|r| r.record_id.clone()).collect()
 }
 
 /// The table's rows: key, `resend_until_ms`, `sent_gen`.
@@ -214,7 +210,7 @@ fn results_carry_exactly_the_records_effects() {
     let interrupt = record(
         "svc-other",
         ControlSigner::Principal,
-        ControlAction::InterruptRunning { revoke_seq: None },
+        ControlAction::InterruptRunning,
         ISSUED + 3,
     );
     let results = [
@@ -246,12 +242,12 @@ fn results_carry_exactly_the_records_effects() {
     let acked: Vec<Acked> = results
         .iter()
         .enumerate()
-        .map(|(i, (record, applied))| Acked::of(record, applied, Some(&at(i as u64 + 1))))
+        .map(|(i, (record, applied))| Acked::of(record, applied, &at(i as u64 + 1)))
         .collect();
     commit(&db, &mut book, &acked);
     let expected: Vec<AckResult> = results
         .iter()
-        .map(|(record, applied)| AckResult::Record {
+        .map(|(record, applied)| AckResult {
             record_id: record.record_id().to_owned(),
             effects: applied.effects.clone(),
         })
@@ -289,15 +285,11 @@ fn results_carry_exactly_the_records_effects() {
         (EffectKind::Revocation, ApplicationResult::Duplicate, None),
         (EffectKind::Interrupt, ApplicationResult::Duplicate, None),
     ]);
-    commit(
-        &db,
-        &mut book,
-        &[Acked::of(&revoke, &duplicate, Some(&at(5)))],
-    );
+    commit(&db, &mut book, &[Acked::of(&revoke, &duplicate, &at(5))]);
     let due = book.due(&link(1), Some((FEED, 5)), &claim(), Some(ISSUED));
     assert_eq!(
         due.into_iter().map(|d| d.ack.results).collect::<Vec<_>>(),
-        [vec![AckResult::Record {
+        [vec![AckResult {
             record_id: revoke.record_id().to_owned(),
             effects: duplicate.effects,
         }]]
@@ -312,7 +304,7 @@ fn results_carry_exactly_the_records_effects() {
 fn own_revoke_results_resent_every_10_minutes_until_issued_at_plus_25h() {
     let (db, mut book) = fresh();
     let revoke = own_revoke(false, ISSUED);
-    let acked = Acked::of(&revoke, &in_force(EffectKind::Revocation), Some(&at(1)));
+    let acked = Acked::of(&revoke, &in_force(EffectKind::Revocation), &at(1));
     assert_eq!(acked.resend, Resend::Until(ISSUED + RESEND_FOR_MS));
     assert_eq!(RESEND_FOR_MS, 25 * HOUR);
     assert_eq!(RESEND_EVERY_MS, 10 * MIN);
@@ -343,11 +335,7 @@ fn own_revoke_results_resent_every_10_minutes_until_issued_at_plus_25h() {
     commit(
         &db,
         &mut again,
-        &[Acked::of(
-            &late,
-            &in_force(EffectKind::Revocation),
-            Some(&at(2)),
-        )],
+        &[Acked::of(&late, &in_force(EffectKind::Revocation), &at(2))],
     );
     let after = ISSUED + 2 * RESEND_FOR_MS;
     assert_eq!(
@@ -377,7 +365,7 @@ fn other_in_force_results_once_per_connection() {
     let interrupt = record(
         BOT,
         ControlSigner::Principal,
-        ControlAction::InterruptRunning { revoke_seq: None },
+        ControlAction::InterruptRunning,
         ISSUED + 1,
     );
     let cover = record(
@@ -406,11 +394,11 @@ fn other_in_force_results_once_per_connection() {
         Some(Why::Pending(PendingReason::SignerUnknown)),
     )]);
     let acked = [
-        Acked::of(&native, &in_force(EffectKind::Revocation), Some(&at(1))),
-        Acked::of(&interrupt, &in_force(EffectKind::Interrupt), Some(&at(2))),
-        Acked::of(&cover, &in_force(EffectKind::Cover), Some(&at(3))),
-        Acked::of(&hold, &in_force(EffectKind::Hold), Some(&at(4))),
-        Acked::of(&waiting, &pending, Some(&at(5))),
+        Acked::of(&native, &in_force(EffectKind::Revocation), &at(1)),
+        Acked::of(&interrupt, &in_force(EffectKind::Interrupt), &at(2)),
+        Acked::of(&cover, &in_force(EffectKind::Cover), &at(3)),
+        Acked::of(&hold, &in_force(EffectKind::Hold), &at(4)),
+        Acked::of(&waiting, &pending, &at(5)),
     ];
     let kinds: Vec<Resend> = acked.iter().map(|a| a.resend).collect();
     assert_eq!(
@@ -472,7 +460,7 @@ fn other_in_force_results_once_per_connection() {
         commit(
             &db,
             &mut book,
-            &[Acked::of(revoke, &duplicate, Some(&at(n as u64 + 1)))],
+            &[Acked::of(revoke, &duplicate, &at(n as u64 + 1))],
         );
     }
     assert_eq!(ids(&send(&db, &mut book, &link(1), 5, ISSUED)).len(), 5);
@@ -506,8 +494,8 @@ fn an_ack_refusal_advances_nothing() {
         &db,
         &mut book,
         &[
-            Acked::of(&revoke, &in_force(EffectKind::Revocation), Some(&at(1))),
-            Acked::of(&native, &in_force(EffectKind::Revocation), Some(&at(2))),
+            Acked::of(&revoke, &in_force(EffectKind::Revocation), &at(1)),
+            Acked::of(&native, &in_force(EffectKind::Revocation), &at(2)),
         ],
     );
     assert_eq!(ids(&send(&db, &mut book, &link(1), 2, ISSUED)).len(), 2);
@@ -540,7 +528,7 @@ fn an_ack_refusal_advances_nothing() {
     commit(
         &db,
         &mut book,
-        &[Acked::of(&hold, &in_force(EffectKind::Hold), Some(&at(3)))],
+        &[Acked::of(&hold, &in_force(EffectKind::Hold), &at(3))],
     );
     assert!(send(&db, &mut book, &link(1), 3, ISSUED + 20 * MIN).is_empty());
     assert_eq!(table(&db).len(), 3, "the hold still owed");
@@ -554,32 +542,36 @@ fn an_ack_refusal_advances_nothing() {
 /// §11.4 "the ack of the cursor itself goes on": a commit that moved the
 /// cursor with no result (a page of no record) is acknowledged once, with
 /// none; a result read from a feed of another Station (one the host left)
-/// goes nowhere and leaves the book; one read at no position (a record
-/// carried over a channel) names the own Station's feed (wire rule 9).
+/// goes nowhere and leaves the book; one read from an earlier feed of the
+/// own Station (a reset replaced it) names the feed read now (wire rule 9).
 #[test]
-fn the_cursor_goes_on_and_feedless_results_name_the_own_feed() {
+fn the_cursor_goes_on_and_another_stations_results_leave() {
     let (db, mut book) = fresh();
     let first = send(&db, &mut book, &link(1), 3, ISSUED);
     assert_eq!(first, [Vec::<AckResult>::new()], "the cursor");
     assert!(send(&db, &mut book, &link(1), 3, ISSUED).is_empty());
     assert_eq!(send(&db, &mut book, &link(1), 4, ISSUED).len(), 1);
     let elsewhere = own_revoke(false, ISSUED);
-    let carried = record(
+    let earlier = record(
         BOT,
         ControlSigner::Member("dev-mac".into()),
-        ControlAction::InterruptRunning { revoke_seq: None },
+        ControlAction::InterruptRunning,
         ISSUED,
     );
     let other = FeedPos {
         origin: "https://station-other.agora.build".into(),
         ..at(9)
     };
+    let replaced = FeedPos {
+        feed_id: "22222222-2222-4222-8222-222222222222".into(),
+        ..at(2)
+    };
     commit(
         &db,
         &mut book,
         &[
-            Acked::of(&elsewhere, &in_force(EffectKind::Revocation), Some(&other)),
-            Acked::of(&carried, &in_force(EffectKind::Interrupt), None),
+            Acked::of(&elsewhere, &in_force(EffectKind::Revocation), &other),
+            Acked::of(&earlier, &in_force(EffectKind::Interrupt), &replaced),
         ],
     );
     let due = book.due(&link(1), Some((FEED, 4)), &claim(), Some(ISSUED));
@@ -588,10 +580,10 @@ fn the_cursor_goes_on_and_feedless_results_name_the_own_feed() {
         (due[0].ack.origin.as_str(), due[0].ack.feed_id.as_str()),
         (ORIGIN, FEED)
     );
-    assert_eq!(ids(&[due[0].ack.results.clone()]), [carried.record_id()]);
+    assert_eq!(ids(&[due[0].ack.results.clone()]), [earlier.record_id()]);
     send(&db, &mut book, &link(1), 4, ISSUED);
     let stored: Vec<String> = table(&db).into_iter().map(|(key, _, _)| key).collect();
-    assert_eq!(stored, [carried.record_id()], "the other Station's left");
+    assert_eq!(stored, [earlier.record_id()], "the other Station's left");
 }
 
 /// Review I1 (ruling T36a): the per-principal bound takes only results that
@@ -623,14 +615,14 @@ fn the_bound_never_takes_an_applied_effect_or_an_own_revoke() {
         &[Acked::of(
             &natives[0],
             &in_force(EffectKind::Revocation),
-            Some(&at(1)),
+            &at(1),
         )],
     );
     for (n, native) in natives[1..5].iter().enumerate() {
         commit(
             &db,
             &mut book,
-            &[Acked::of(native, &duplicate, Some(&at(n as u64 + 2)))],
+            &[Acked::of(native, &duplicate, &at(n as u64 + 2))],
         );
     }
     let own = own_revoke(true, ISSUED + 10);
@@ -638,11 +630,11 @@ fn the_bound_never_takes_an_applied_effect_or_an_own_revoke() {
         (EffectKind::Revocation, ApplicationResult::Duplicate, None),
         (EffectKind::Interrupt, ApplicationResult::Applied, None),
     ]);
-    commit(&db, &mut book, &[Acked::of(&own, &interrupt, Some(&at(6)))]);
+    commit(&db, &mut book, &[Acked::of(&own, &interrupt, &at(6))]);
     commit(
         &db,
         &mut book,
-        &[Acked::of(&natives[5], &duplicate, Some(&at(7)))],
+        &[Acked::of(&natives[5], &duplicate, &at(7))],
     );
     assert_eq!(
         ids(&send(&db, &mut book, &link(1), 7, ISSUED + 20)).len(),
@@ -675,11 +667,7 @@ fn a_suspended_connections_once_results_go_again_on_the_next_exactly_once() {
     commit(
         &db,
         &mut book,
-        &[Acked::of(
-            &early,
-            &in_force(EffectKind::Cover),
-            Some(&at(1)),
-        )],
+        &[Acked::of(&early, &in_force(EffectKind::Cover), &at(1))],
     );
     assert_eq!(
         ids(&send(&db, &mut book, &link(1), 1, ISSUED)),
@@ -689,7 +677,7 @@ fn a_suspended_connections_once_results_go_again_on_the_next_exactly_once() {
     commit(
         &db,
         &mut book,
-        &[Acked::of(&hold, &in_force(EffectKind::Hold), Some(&at(2)))],
+        &[Acked::of(&hold, &in_force(EffectKind::Hold), &at(2))],
     );
     assert_eq!(
         ids(&send(&db, &mut book, &link(2), 2, ISSUED + MIN)),
@@ -731,11 +719,7 @@ fn a_suspension_resets_every_connection_on_its_socket() {
     commit(
         &db,
         &mut book,
-        &[Acked::of(
-            &elsewhere,
-            &in_force(EffectKind::Cover),
-            Some(&at(1)),
-        )],
+        &[Acked::of(&elsewhere, &in_force(EffectKind::Cover), &at(1))],
     );
     assert_eq!(
         ids(&send(&db, &mut book, &on(1, 1), 1, ISSUED)),
@@ -745,7 +729,7 @@ fn a_suspension_resets_every_connection_on_its_socket() {
     commit(
         &db,
         &mut book,
-        &[Acked::of(&hold, &in_force(EffectKind::Hold), Some(&at(2)))],
+        &[Acked::of(&hold, &in_force(EffectKind::Hold), &at(2))],
     );
     assert_eq!(
         ids(&send(&db, &mut book, &on(2, 7), 2, ISSUED + MIN)),
@@ -775,7 +759,7 @@ fn a_refusal_after_a_suspension_holds_its_own_connection() {
     commit(
         &db,
         &mut book,
-        &[Acked::of(&hold, &in_force(EffectKind::Hold), Some(&at(1)))],
+        &[Acked::of(&hold, &in_force(EffectKind::Hold), &at(1))],
     );
     assert_eq!(
         ids(&send(&db, &mut book, &on(1, 7), 1, ISSUED)),
@@ -828,8 +812,8 @@ fn a_refused_connections_once_results_go_again_on_the_next() {
         &db,
         &mut book,
         &[
-            Acked::of(&cover, &in_force(EffectKind::Cover), Some(&at(1))),
-            Acked::of(&waiting, &pending, Some(&at(2))),
+            Acked::of(&cover, &in_force(EffectKind::Cover), &at(1)),
+            Acked::of(&waiting, &pending, &at(2)),
         ],
     );
     let both = [cover.record_id(), waiting.record_id()];
@@ -845,7 +829,7 @@ fn a_refused_connections_once_results_go_again_on_the_next() {
     commit(
         &db,
         &mut book,
-        &[Acked::of(&hold, &in_force(EffectKind::Hold), Some(&at(3)))],
+        &[Acked::of(&hold, &in_force(EffectKind::Hold), &at(3))],
     );
     assert_eq!(
         ids(&send(&db, &mut book, &link(3), 3, ISSUED + 3 * MIN)),
@@ -864,11 +848,7 @@ fn a_refused_connections_once_results_go_again_on_the_next() {
     commit(
         &db,
         &mut book,
-        &[Acked::of(
-            &release,
-            &in_force(EffectKind::Release),
-            Some(&at(4)),
-        )],
+        &[Acked::of(&release, &in_force(EffectKind::Release), &at(4))],
     );
     send(&db, &mut book, &link(3), 4, ISSUED + 14 * MIN);
     let mut again = AckBook::load(&db).unwrap();
@@ -919,8 +899,8 @@ fn a_second_body_never_replaces_the_first_bodys_result() {
         &db,
         &mut book,
         &[
-            Acked::of(&first, &in_force(EffectKind::Revocation), Some(&at(1))),
-            Acked::of(&other, &in_force(EffectKind::Revocation), Some(&at(2))),
+            Acked::of(&first, &in_force(EffectKind::Revocation), &at(1)),
+            Acked::of(&other, &in_force(EffectKind::Revocation), &at(2)),
         ],
     );
     send(&db, &mut book, &link(1), 2, ISSUED);
@@ -933,7 +913,7 @@ fn a_second_body_never_replaces_the_first_bodys_result() {
         commit(
             &db,
             &mut book,
-            &[Acked::of(&second, &collision, Some(&at(3 + n)))],
+            &[Acked::of(&second, &collision, &at(3 + n))],
         );
     }
     let lines = book.take_lines();
@@ -950,11 +930,11 @@ fn a_second_body_never_replaces_the_first_bodys_result() {
     assert_eq!(
         results,
         [
-            AckResult::Record {
+            AckResult {
                 record_id: id.clone(),
                 effects: in_force(EffectKind::Revocation).effects,
             },
-            AckResult::Record {
+            AckResult {
                 record_id: other.record_id().into(),
                 effects: in_force(EffectKind::Revocation).effects,
             },
@@ -972,18 +952,18 @@ fn a_second_body_never_replaces_the_first_bodys_result() {
         ApplicationResult::Pending,
         Some(Why::Pending(PendingReason::SignerUnknown)),
     )]);
-    commit(&db, &mut book, &[Acked::of(&late, &waits, Some(&at(5)))]);
+    commit(&db, &mut book, &[Acked::of(&late, &waits, &at(5))]);
     commit(
         &db,
         &mut book,
-        &[Acked::of(&late, &in_force(EffectKind::Hold), None)],
+        &[Acked::of(&late, &in_force(EffectKind::Hold), &at(5))],
     );
     let due = book.due(&link(1), Some((FEED, 5)), &claim(), Some(ISSUED + MIN));
     assert_eq!(
         due.into_iter()
             .flat_map(|d| d.ack.results)
             .collect::<Vec<_>>(),
-        [AckResult::Record {
+        [AckResult {
             record_id: late.record_id().into(),
             effects: in_force(EffectKind::Hold).effects,
         }]
@@ -1005,7 +985,7 @@ fn a_batch_splits_at_64_results_and_at_a_shared_record_id() {
                 ControlAction::Cover,
                 ISSUED,
             );
-            Acked::of(&cover, &in_force(EffectKind::Cover), Some(&at(n + 1)))
+            Acked::of(&cover, &in_force(EffectKind::Cover), &at(n + 1))
         })
         .collect();
     commit(&db, &mut book, &covers);
@@ -1029,7 +1009,7 @@ fn a_batch_splits_at_64_results_and_at_a_shared_record_id() {
                 ISSUED,
                 &id,
             );
-            Acked::of(&hold, &in_force(EffectKind::Hold), Some(&at(66)))
+            Acked::of(&hold, &in_force(EffectKind::Hold), &at(66))
         })
         .collect();
     commit(&db, &mut book, &shared);
@@ -1053,7 +1033,7 @@ fn with_no_reading_of_d_an_own_revoke_goes_per_connection_only() {
         &[Acked::of(
             &revoke,
             &in_force(EffectKind::Revocation),
-            Some(&at(1)),
+            &at(1),
         )],
     );
     let id = [revoke.record_id()];
@@ -1080,7 +1060,7 @@ fn rows_that_dont_read_are_logged_once_and_skipped() {
     commit(
         &db,
         &mut book,
-        &[Acked::of(&good, &in_force(EffectKind::Hold), Some(&at(1)))],
+        &[Acked::of(&good, &in_force(EffectKind::Hold), &at(1))],
     );
     // Each wrong in one way: a key that isn't a record id, effects that
     // don't read, a reason beside `applied`, effects no record carries, a
@@ -1174,17 +1154,13 @@ fn an_applied_row_served_again_stays_kept() {
         (EffectKind::Revocation, ApplicationResult::Applied, None),
         (EffectKind::Interrupt, ApplicationResult::Applied, None),
     ]);
-    commit(
-        &db,
-        &mut book,
-        &[Acked::of(&natives[0], &both, Some(&at(1)))],
-    );
+    commit(&db, &mut book, &[Acked::of(&natives[0], &both, &at(1))]);
     let duplicate = applied(&[(EffectKind::Revocation, ApplicationResult::Duplicate, None)]);
     for (n, native) in natives[1..].iter().enumerate() {
         commit(
             &db,
             &mut book,
-            &[Acked::of(native, &duplicate, Some(&at(n as u64 + 2)))],
+            &[Acked::of(native, &duplicate, &at(n as u64 + 2))],
         );
     }
     assert_eq!(ids(&send(&db, &mut book, &link(1), 5, ISSUED)).len(), 5);
@@ -1193,11 +1169,7 @@ fn an_applied_row_served_again_stays_kept() {
         (EffectKind::Revocation, ApplicationResult::Duplicate, None),
         (EffectKind::Interrupt, ApplicationResult::Duplicate, None),
     ]);
-    commit(
-        &db,
-        &mut book,
-        &[Acked::of(&natives[0], &again, Some(&at(1)))],
-    );
+    commit(&db, &mut book, &[Acked::of(&natives[0], &again, &at(1))]);
     assert_eq!(
         book.rows[0].resend,
         Resend::PerConnection,
@@ -1261,7 +1233,7 @@ fn the_states_collision_verdict_decides_the_first_body() {
         ApplicationResult::Pending,
         Some(Why::Pending(PendingReason::SignerUnknown)),
     )]);
-    commit(&db, &mut book, &[Acked::of(&first, &pending, Some(&at(1)))]);
+    commit(&db, &mut book, &[Acked::of(&first, &pending, &at(1))]);
     send(&db, &mut book, &link(1), 1, ISSUED);
     // The second body applies (the first never counted): it replaces the
     // first's result, beside another principal's result.
@@ -1273,8 +1245,8 @@ fn the_states_collision_verdict_decides_the_first_body() {
         &db,
         &mut book,
         &[
-            Acked::of(&second, &both, Some(&at(2))),
-            Acked::of(&other, &in_force(EffectKind::Revocation), Some(&at(3))),
+            Acked::of(&second, &both, &at(2)),
+            Acked::of(&other, &in_force(EffectKind::Revocation), &at(3)),
         ],
     );
     assert!(book.take_lines().is_empty(), "no collision");
@@ -1283,11 +1255,11 @@ fn the_states_collision_verdict_decides_the_first_body() {
     assert_eq!(
         acks,
         [
-            vec![AckResult::Record {
+            vec![AckResult {
                 record_id: id.clone(),
                 effects: both.effects.clone(),
             }],
-            vec![AckResult::Record {
+            vec![AckResult {
                 record_id: other.record_id().into(),
                 effects: in_force(EffectKind::Revocation).effects,
             }],
@@ -1336,7 +1308,7 @@ fn the_states_collision_verdict_decides_the_first_body() {
     commit(
         &db,
         &mut loaded,
-        &[Acked::of(&hold, &in_force(EffectKind::Hold), Some(&at(4)))],
+        &[Acked::of(&hold, &in_force(EffectKind::Hold), &at(4))],
     );
     send(&db, &mut loaded, &link(1), 4, ISSUED);
     send(&db, &mut loaded, &link(2), 4, ISSUED);
@@ -1351,7 +1323,7 @@ fn the_states_collision_verdict_decides_the_first_body() {
             &[Acked::of(
                 &replayed,
                 &collided(in_force(EffectKind::Hold)),
-                Some(&at(5 + n)),
+                &at(5 + n),
             )],
         );
     }
@@ -1380,11 +1352,7 @@ fn two_refused_connections_in_a_row_lose_no_send_once_result() {
     commit(
         &db,
         &mut book,
-        &[Acked::of(
-            &cover,
-            &in_force(EffectKind::Cover),
-            Some(&at(1)),
-        )],
+        &[Acked::of(&cover, &in_force(EffectKind::Cover), &at(1))],
     );
     assert_eq!(
         ids(&send(&db, &mut book, &link(1), 1, ISSUED)),
@@ -1405,7 +1373,7 @@ fn two_refused_connections_in_a_row_lose_no_send_once_result() {
                 ISSUED,
                 &id,
             );
-            Acked::of(&hold, &in_force(EffectKind::Hold), Some(&at(2 + n as u64)))
+            Acked::of(&hold, &in_force(EffectKind::Hold), &at(2 + n as u64))
         })
         .collect();
     commit(&db, &mut book, &holds);
@@ -1419,317 +1387,4 @@ fn two_refused_connections_in_a_row_lose_no_send_once_result() {
     book.on_refused();
     let resent = ids(&send(&db, &mut book, &link(3), 3, ISSUED + MIN));
     assert!(resent.contains(&cover.record_id().to_owned()), "{resent:?}");
-}
-
-// ------------------------------------------- host senders' revoke entries
-
-/// A host sender's revoke entry at `seq`, its hash made up (the book never
-/// checks one against a list).
-fn entry_ref(seq: u64) -> EntryRef {
-    EntryRef {
-        seq,
-        entry_hash: Hash32([seq as u8; 32]),
-    }
-}
-
-/// The keys of the results the acks carry, in order: a record's id, or
-/// `entry:<seq>`.
-fn keys(acks: &[Vec<AckResult>]) -> Vec<String> {
-    acks.iter()
-        .flatten()
-        .map(|r| match r {
-            AckResult::Record { record_id, .. } => record_id.clone(),
-            AckResult::Entry { entry, .. } => format!("entry:{}", entry.seq),
-        })
-        .collect()
-}
-
-fn in_force_effect(effect: EffectKind) -> EffectResult {
-    EffectResult {
-        effect,
-        result: ApplicationResult::Applied,
-        why: None,
-    }
-}
-
-/// Host-work-v1 §11.4 wire rules 3 to 6 and 9 (rule 4's entry form): a host
-/// sender's revoke entry's result, written with its effects, names the
-/// entry (`seq`, `entry_hash`) and host-work's applied device-list `seq`
-/// they were written with: the revocation `applied`, and the interrupt too
-/// when the entry asked for one, each with no reason. It is feedless and
-/// goes in an ack that names the host's own Station's feed and cursor
-/// (rule 9), beside records' results, one result per `record_id` and per
-/// entry `seq` (rule 6); the shared writer takes it and its reader reads
-/// it back. Durable: a book loaded again owes the same.
-#[test]
-fn a_host_sender_revoke_entry_is_acknowledged_in_the_entry_form() {
-    use atem_client::control::ControlAck;
-    let (db, mut book) = fresh();
-    let cover = record(BOT, ControlSigner::Principal, ControlAction::Cover, ISSUED);
-    let plain = Acked::entry("host-b", entry_ref(7), false, 9);
-    let interrupting = Acked::entry("host-c", entry_ref(9), true, 9);
-    assert_eq!(
-        (
-            plain.origin.as_str(),
-            plain.feed_id.as_str(),
-            plain.principal.as_str(),
-            plain.resend,
-            plain.collision
-        ),
-        ("", "", "host:host-b", Resend::PerConnection, false)
-    );
-    commit(
-        &db,
-        &mut book,
-        &[
-            Acked::of(&cover, &in_force(EffectKind::Cover), Some(&at(1))),
-            plain,
-            interrupting,
-        ],
-    );
-    let due = book.due(&link(1), Some((FEED, 1)), &claim(), Some(ISSUED));
-    assert_eq!(due.len(), 1, "{due:?}");
-    let ack = &due[0].ack;
-    assert_eq!(
-        (ack.origin.as_str(), ack.feed_id.as_str(), ack.cursor),
-        (ORIGIN, FEED, 1)
-    );
-    assert_eq!(
-        ack.results,
-        [
-            AckResult::Record {
-                record_id: cover.record_id().to_owned(),
-                effects: vec![in_force_effect(EffectKind::Cover)],
-            },
-            AckResult::Entry {
-                entry: entry_ref(7),
-                applied_seq: 9,
-                effects: vec![in_force_effect(EffectKind::Revocation)],
-            },
-            AckResult::Entry {
-                entry: entry_ref(9),
-                applied_seq: 9,
-                effects: vec![
-                    in_force_effect(EffectKind::Revocation),
-                    in_force_effect(EffectKind::Interrupt)
-                ],
-            },
-        ]
-    );
-    let wire = ack.to_json().unwrap().to_string();
-    assert_eq!(&ControlAck::decode(wire.as_bytes()).unwrap(), ack);
-    assert!(wire.contains(r#""applied_seq":9"#), "{wire}");
-    // The table: the entry's key, its hash and the applied `seq`.
-    let rows: Vec<(String, String, String, Option<i64>)> = db
-        .prepare("SELECT principal, key, digest, applied_seq FROM control_acks ORDER BY rowid")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(rows[0].3, None, "a record's row has none");
-    assert_eq!(
-        rows[1..],
-        [
-            (
-                "host:host-b".to_owned(),
-                "entry:7".to_owned(),
-                Hash32([7; 32]).to_hex(),
-                Some(9)
-            ),
-            (
-                "host:host-c".to_owned(),
-                "entry:9".to_owned(),
-                Hash32([9; 32]).to_hex(),
-                Some(9)
-            ),
-        ]
-    );
-    // Durable: a book loaded again owes the same.
-    let again = AckBook::load(&db).unwrap();
-    assert_eq!(
-        again.due(&link(1), Some((FEED, 1)), &claim(), Some(ISSUED)),
-        due
-    );
-}
-
-/// §11.4 "When a host acknowledges": a host sender's revoke entry's result,
-/// in force and bounded by no deadline, goes once per connection (a
-/// restart's first included), whatever the time, and never leaves the
-/// book. It puts its effects in force, so a principal's bound on results
-/// that are entirely `duplicate` never takes it.
-#[test]
-fn an_entry_result_goes_once_per_connection() {
-    let (db, mut book) = fresh();
-    let entry = Acked::entry("host-b", entry_ref(7), true, 7);
-    assert!(!Row::bounded(entry.resend, &entry.effects));
-    commit(&db, &mut book, &[entry]);
-    let key = ["entry:7"];
-    assert_eq!(keys(&send(&db, &mut book, &link(1), 1, ISSUED)), key);
-    assert!(send(&db, &mut book, &link(1), 1, ISSUED + 11 * MIN).is_empty());
-    assert!(send(&db, &mut book, &link(1), 1, ISSUED + 30 * HOUR).is_empty());
-    assert_eq!(keys(&send(&db, &mut book, &link(2), 1, ISSUED)), key);
-    let mut again = AckBook::load(&db).unwrap();
-    assert_eq!(keys(&send(&db, &mut again, &link(2), 1, ISSUED)), key);
-    assert!(send(&db, &mut again, &link(2), 1, ISSUED).is_empty());
-    assert_eq!(table(&db).len(), 1, "kept: {:?}", table(&db));
-}
-
-/// A table of a build before entry results (no `applied_seq`) gets the
-/// column at load, its rows kept and owed as before. A row naming an entry
-/// whose key isn't `entry:<seq>` doesn't read: kept as it is, never sent,
-/// logged once (as any row the writer wouldn't take).
-#[test]
-fn an_older_table_gets_the_entry_column() {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(
-        "CREATE TABLE control_acks (
-            origin TEXT NOT NULL, feed_id TEXT NOT NULL, key TEXT NOT NULL, principal TEXT NOT NULL,
-            digest TEXT NOT NULL, effects TEXT NOT NULL, resend_until_ms INTEGER, sent_gen INTEGER,
-            sent_ms INTEGER, alone INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(principal, key))",
-    )
-    .unwrap();
-    let cover = record(BOT, ControlSigner::Principal, ControlAction::Cover, ISSUED);
-    db.execute(
-        "INSERT INTO control_acks(origin,feed_id,key,principal,digest,effects,resend_until_ms)
-        VALUES(?1,?2,?3,?4,?5,?6,0)",
-        params![
-            ORIGIN,
-            FEED,
-            cover.record_id(),
-            format!("service:{BOT}"),
-            Hash32::of(cover.object().jcs().as_bytes()).to_hex(),
-            r#"[{"effect":"cover","result":"applied"}]"#,
-        ],
-    )
-    .unwrap();
-    let mut book = AckBook::load(&db).unwrap();
-    let columns: Vec<String> = db
-        .prepare("SELECT name FROM pragma_table_info('control_acks')")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert!(
-        columns.ends_with(&["applied_seq".to_owned(), "superseded_by".to_owned()]),
-        "{columns:?}"
-    );
-    commit(
-        &db,
-        &mut book,
-        &[Acked::entry("host-b", entry_ref(4), false, 5)],
-    );
-    let again = AckBook::load(&db).unwrap();
-    let due = again.due(&link(1), Some((FEED, 1)), &claim(), Some(ISSUED));
-    assert_eq!(
-        keys(&due.into_iter().map(|d| d.ack.results).collect::<Vec<_>>()),
-        [cover.record_id(), "entry:4"]
-    );
-    for key in ["entry:x", "entry:04", "entry:0", "entry:+7", "entry:", "7"] {
-        db.execute(
-            "INSERT INTO control_acks(origin,feed_id,key,principal,digest,effects,resend_until_ms,applied_seq)
-            VALUES('','',?1,'host:host-z',?2,'[{\"effect\":\"revocation\",\"result\":\"applied\"}]',NULL,9)",
-            params![key, Hash32([1; 32]).to_hex()],
-        )
-        .unwrap();
-    }
-    let mut odd = AckBook::load(&db).unwrap();
-    assert_eq!(odd.dump()["unreadable"], 6);
-    assert_eq!(odd.take_lines().len(), 1);
-    let due = odd.due(&link(1), Some((FEED, 1)), &claim(), Some(ISSUED));
-    assert_eq!(
-        keys(&due.into_iter().map(|d| d.ack.results).collect::<Vec<_>>()),
-        [cover.record_id(), "entry:4"]
-    );
-}
-
-/// The rows' `superseded_by`, by key.
-fn superseded(db: &Connection) -> Vec<(String, Option<i64>)> {
-    db.prepare("SELECT key, superseded_by FROM control_acks ORDER BY rowid")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
-}
-
-/// Host-work-v1 §11.4 "A host sender's revoke entry", "Resends" (ruling
-/// R57, L2): once host-work applied a later `host_sender_readmit` of the
-/// same host, the revoke's result is kept (its row and `superseded_by`,
-/// the readmit's `seq`) but no longer due, durably; a revoke of the host
-/// after the readmit, or of another host, is due as before. A result
-/// written already lifted (the readmit in the same catch-up) is never due,
-/// and the table-only path (`AckBook::owe`) marks the rows it holds alike.
-#[test]
-fn an_entry_result_lifted_by_a_readmit_is_kept_not_resent() {
-    let (db, mut book) = fresh();
-    commit(
-        &db,
-        &mut book,
-        &[
-            Acked::entry("host-b", entry_ref(7), false, 7),
-            Acked::entry("host-c", entry_ref(8), false, 8),
-        ],
-    );
-    assert_eq!(
-        keys(&send(&db, &mut book, &link(1), 1, ISSUED)),
-        ["entry:7", "entry:8"]
-    );
-    let tx = db.unchecked_transaction().unwrap();
-    let mut next = book.clone();
-    next.on_readmitted(&tx, &[("host:host-b".to_owned(), 9)])
-        .unwrap();
-    tx.commit().unwrap();
-    book = next;
-    assert_eq!(
-        keys(&send(&db, &mut book, &link(2), 1, ISSUED)),
-        ["entry:8"],
-        "entry 7 lifted, entry 8 another host's"
-    );
-    assert_eq!(
-        superseded(&db),
-        [
-            ("entry:7".to_owned(), Some(9)),
-            ("entry:8".to_owned(), None)
-        ]
-    );
-    // Durable: a book loaded again doesn't send it either.
-    let mut again = AckBook::load(&db).unwrap();
-    assert_eq!(
-        keys(&send(&db, &mut again, &link(3), 1, ISSUED)),
-        ["entry:8"]
-    );
-    // A revoke after the readmit is due; one written already lifted isn't.
-    let mut lifted = Acked::entry("host-b", entry_ref(12), false, 13);
-    lifted.superseded = Some(13);
-    commit(
-        &db,
-        &mut again,
-        &[Acked::entry("host-b", entry_ref(10), true, 13), lifted],
-    );
-    assert_eq!(
-        keys(&send(&db, &mut again, &link(4), 1, ISSUED)),
-        ["entry:8", "entry:10"]
-    );
-    // The table-only path marks the rows it holds.
-    let tx = db.unchecked_transaction().unwrap();
-    AckBook::owe(&tx, &[], &[("host:host-b".to_owned(), 11)]).unwrap();
-    tx.commit().unwrap();
-    let rows = superseded(&db);
-    assert_eq!(
-        rows,
-        [
-            ("entry:7".to_owned(), Some(9)),
-            ("entry:8".to_owned(), None),
-            ("entry:10".to_owned(), Some(11)),
-            ("entry:12".to_owned(), Some(13)),
-        ]
-    );
-    let mut loaded = AckBook::load(&db).unwrap();
-    assert_eq!(
-        keys(&send(&db, &mut loaded, &link(5), 1, ISSUED)),
-        ["entry:8"]
-    );
-    assert_eq!(table(&db).len(), 4, "every row kept");
 }

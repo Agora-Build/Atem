@@ -143,7 +143,7 @@ impl RawClocks for LinuxClocks {
 
 /// One clock in ns. These clocks exist on every kernel Atem runs on (2.6.39
 /// and later), and a time namespace keeps them non-negative.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
 fn clock_ns(id: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -165,12 +165,6 @@ pub(crate) fn boot_ns() -> u64 {
 #[cfg(target_os = "macos")]
 pub(crate) fn boot_ns() -> u64 {
     continuous_ns()
-}
-
-/// Elsewhere no counter that counts suspend is known: `CLOCK_MONOTONIC`.
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) fn boot_ns() -> u64 {
-    clock_ns(libc::CLOCK_MONOTONIC)
 }
 
 #[cfg(target_os = "macos")]
@@ -261,11 +255,6 @@ fn os_boot_id() -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn os_boot_id() -> Option<String> {
-    None
-}
-
 // The machine identity (Decision 17).
 
 /// The label of the machine identity's hash.
@@ -328,11 +317,6 @@ fn machine_id() -> Option<String> {
             .to_string()
             .to_ascii_uppercase()
     })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn machine_id() -> Option<String> {
-    None
 }
 
 // The time namespace (Decision 17).
@@ -401,7 +385,7 @@ fn sync_report() -> Synced {
 }
 
 /// macOS: `Unknown` until the real-OS check confirms `ntp_gettime` as
-/// `timed`'s report (`macos_ntp_state`); elsewhere none is known.
+/// `timed`'s report (`macos_ntp_state`).
 #[cfg(not(target_os = "linux"))]
 fn sync_report() -> Synced {
     Synced::Unknown
@@ -427,40 +411,18 @@ fn adjtimex_status() -> Option<libc::c_int> {
     (rc >= 0).then_some(tx.status)
 }
 
-/// `ntp_gettime` as `<sys/timex.h>` declares it.
-#[cfg(target_os = "macos")]
-type NtpGettime = unsafe extern "C" fn(*mut libc::ntptimeval) -> libc::c_int;
-
-/// libSystem's `ntp_gettime`, looked up at run time: it is macOS 10.13+
-/// (the 10.12 SDK has no `<sys/timex.h>`), and Atem runs on 10.12, where a
-/// linked reference could keep the whole binary from loading. `None` where
-/// the symbol is absent.
-#[cfg(target_os = "macos")]
-fn ntp_gettime_symbol() -> Option<NtpGettime> {
-    // SAFETY: a lookup in the loaded images by a NUL-terminated name.
-    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"ntp_gettime".as_ptr()) };
-    if symbol.is_null() {
-        return None;
-    }
-    // SAFETY: the symbol is libSystem's `ntp_gettime`, whose C signature is
-    // `NtpGettime`'s.
-    Some(unsafe { std::mem::transmute::<*mut libc::c_void, NtpGettime>(symbol) })
-}
-
 /// macOS's `ntp_gettime` clock state (`TIME_OK` 0 … `TIME_ERROR` 5), for
 /// the real-OS check that confirms or refutes it as `timed`'s report; `None`
-/// when it can't be read (no `ntp_gettime` before macOS 10.13), and off
-/// macOS. xnu returns the state as the call's own result, so every state
-/// but `TIME_OK` comes back as -1 with the state in `errno`; the structure
-/// holds it either way.
+/// when it can't be read, and off macOS. xnu returns the state as the
+/// call's own result, so every state but `TIME_OK` comes back as -1 with the
+/// state in `errno`; the structure holds it either way.
 #[cfg(target_os = "macos")]
 pub fn macos_ntp_state() -> Option<i32> {
-    let ntp_gettime = ntp_gettime_symbol()?;
     // SAFETY: an all-zero `ntptimeval` is a valid value.
     let mut ntv: libc::ntptimeval = unsafe { std::mem::zeroed() };
     ntv.time_state = -1;
     // SAFETY: `ntv` is a valid ntptimeval for the call to fill.
-    unsafe { ntp_gettime(&mut ntv) };
+    unsafe { libc::ntp_gettime(&mut ntv) };
     (libc::TIME_OK..=libc::TIME_ERROR)
         .contains(&ntv.time_state)
         .then_some(ntv.time_state)
@@ -843,17 +805,6 @@ mod tests {
         assert!((libc::TIME_OK..=libc::TIME_ERROR).contains(&state));
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn ntp_gettime_is_resolved_at_run_time_and_answers_on_a_current_macos() {
-        // Looked up in the loaded images (macOS 10.13+), never linked, so a
-        // 10.12 Mac still loads atem and gets `None` here.
-        assert!(ntp_gettime_symbol().is_some(), "libSystem has ntp_gettime");
-        for _ in 0..100 {
-            assert!(macos_ntp_state().is_some());
-        }
-    }
-
     #[test]
     fn read_takes_every_field_from_this_host() {
         let first = read();
@@ -1037,22 +988,20 @@ mod tests {
     #[test]
     #[ignore = "prints one JSON line of this host's readings (clock-real-os.yml)"]
     fn real_os_report_macos() {
-        let ntp = ntp_gettime_symbol().map(|ntp_gettime| {
-            // SAFETY: an all-zero `ntptimeval` is a valid value.
-            let mut ntv: libc::ntptimeval = unsafe { std::mem::zeroed() };
-            ntv.time_state = -1;
-            // SAFETY: `ntv` is a valid ntptimeval for the call to fill.
-            let rc = unsafe { ntp_gettime(&mut ntv) };
-            let errno = (rc == -1)
-                .then(|| std::io::Error::last_os_error().raw_os_error())
-                .flatten();
-            serde_json::json!({
-                "return": rc,
-                "errno": errno,
-                "time_state": ntv.time_state,
-                "maxerror": ntv.maxerror,
-                "esterror": ntv.esterror,
-            })
+        // SAFETY: an all-zero `ntptimeval` is a valid value.
+        let mut ntv: libc::ntptimeval = unsafe { std::mem::zeroed() };
+        ntv.time_state = -1;
+        // SAFETY: `ntv` is a valid ntptimeval for the call to fill.
+        let rc = unsafe { libc::ntp_gettime(&mut ntv) };
+        let errno = (rc == -1)
+            .then(|| std::io::Error::last_os_error().raw_os_error())
+            .flatten();
+        let ntp = serde_json::json!({
+            "return": rc,
+            "errno": errno,
+            "time_state": ntv.time_state,
+            "maxerror": ntv.maxerror,
+            "esterror": ntv.esterror,
         });
         let counter = i128::from(continuous_ns());
         let booted_at = kern_boottime_ns();

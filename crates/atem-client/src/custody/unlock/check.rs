@@ -23,16 +23,17 @@
 //! 7. `copy_too_old`: the copy's `created_at` is more than W before its
 //!    clock ([`W_MS`]; exactly W still releases). Past this point it
 //!    releases only through the stale-key confirmation ([`Mode::Stale`]),
-//!    and auto-unlock never does.
+//!    and an automatic unlock never does ([`super::auto`], whose condition 5
+//!    this is).
 //!
 //! Each refusal is a `denied.code` ([`DeniedCode`]), recorded by the host and
 //! never ending the unlock. Then the owner is asked ([`Verdict`]): every
 //! grant needs a fresh confirmation (no 5-minute reuse: the grant's signing
-//! asks every time); beyond W, through the
-//! stale-key path only, a second, distinct confirmation after the first,
-//! never remembered, batched or reused; a policy auto-unlock inside W (build
-//! step 7) needs none. The owner's denial is `owner_denied` ("Deny and
-//! revoke" too), the one code that ends an unlock.
+//! asks every time); beyond W, through the stale-key path only, a second,
+//! distinct confirmation after the first, never remembered, batched or
+//! reused. An automatic unlock ([`super::check_request_auto`]) needs none.
+//! The owner's denial is `owner_denied` ("Deny and revoke" too), the one
+//! code that ends an unlock.
 //!
 //! **A frozen list** (a fork, §R9.4; Atem's reading, for Astation's
 //! agreement): a custodian whose own list is frozen releases nothing. Its
@@ -211,15 +212,14 @@ impl std::fmt::Display for RequestRefusal {
 
 impl std::error::Error for RequestRefusal {}
 
-/// How the custodian means to release: asking the owner ([`Mode::Prompt`]),
+/// How the custodian asks the owner: for the grant ([`Mode::Prompt`]), or
 /// through the stale-key confirmation the owner chose for a copy beyond W
-/// ([`Mode::Stale`]), or by a policy auto-unlock ([`Mode::Auto`], build step
-/// 7's; never beyond W).
+/// ([`Mode::Stale`]). An automatic unlock is no mode of the caller's:
+/// [`super::check_request_auto`] decides it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mode {
     Prompt,
     Stale,
-    Auto,
 }
 
 impl Mode {
@@ -228,15 +228,22 @@ impl Mode {
         match self {
             Mode::Prompt => "prompt",
             Mode::Stale => "stale",
-            Mode::Auto => "auto",
         }
     }
 
     pub fn of_str(mode: &str) -> Option<Mode> {
-        [Mode::Prompt, Mode::Stale, Mode::Auto]
+        [Mode::Prompt, Mode::Stale]
             .into_iter()
             .find(|m| m.as_str() == mode)
     }
+}
+
+/// How a request is released: with the owner asked, or by itself. Only
+/// [`super::check_request_auto`] makes the second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Release {
+    Asked(Mode),
+    Auto,
 }
 
 /// A confirmation the owner gives before a grant is signed.
@@ -269,7 +276,8 @@ pub enum Verdict {
     /// A copy beyond W, through the stale-key path: the grant's fresh
     /// confirmation, then the stale-key confirmation with these facts.
     StaleKeyPrompt(StaleKey),
-    /// A policy auto-unlock inside W: no confirmation.
+    /// An automatic unlock, every condition of it met
+    /// ([`super::check_request_auto`]): no confirmation.
     AutoRelease,
 }
 
@@ -296,7 +304,7 @@ impl Verdict {
 /// A request every check passed, with what the grant needs: the request
 /// (and its exact statement and hash), the copy held, the custodian (with
 /// the `auth_key` its list names) and the verdict. Only
-/// [`check_request`] makes one.
+/// [`check_request`] and [`super::check_request_auto`] make one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedRequest {
     request: UnlockRequest,
@@ -304,11 +312,30 @@ pub struct CheckedRequest {
     request_hash: Hash32,
     held: CustodyBody,
     custodian: Custodian,
-    mode: Mode,
+    release: Release,
     verdict: Verdict,
 }
 
 impl CheckedRequest {
+    pub(crate) fn of(
+        custodian: Custodian,
+        request: UnlockRequest,
+        held: &CustodyBody,
+        statement: &[u8],
+        release: Release,
+        verdict: Verdict,
+    ) -> CheckedRequest {
+        CheckedRequest {
+            request_hash: request_hash(statement),
+            statement: statement.to_vec(),
+            request,
+            held: held.clone(),
+            custodian,
+            release,
+            verdict,
+        }
+    }
+
     pub fn request(&self) -> &UnlockRequest {
         &self.request
     }
@@ -338,9 +365,17 @@ impl CheckedRequest {
         &self.verdict
     }
 
-    /// How the custodian meant to release, as it was checked.
-    pub fn mode(&self) -> Mode {
-        self.mode
+    /// How the custodian meant to ask the owner, as it was checked; none
+    /// for an automatic unlock.
+    pub fn mode(&self) -> Option<Mode> {
+        match self.release {
+            Release::Asked(mode) => Some(mode),
+            Release::Auto => None,
+        }
+    }
+
+    pub(crate) fn release(&self) -> Release {
+        self.release
     }
 }
 
@@ -398,15 +433,9 @@ pub(crate) fn require_held<'a>(
     }
 }
 
-/// Steps 6 and 7 at the custodian's clock `now_ms`, and the verdict `mode`
-/// gives.
-pub(crate) fn release_verdict(
-    request: &UnlockRequest,
-    held: &CustodyBody,
-    now_ms: u64,
-    mode: Mode,
-) -> Result<Verdict, RequestRefusal> {
-    // 6. In i128: `time` is any u64 of seconds.
+/// Step 6 at the custodian's clock `now_ms`.
+pub(crate) fn require_time(request: &UnlockRequest, now_ms: u64) -> Result<(), RequestRefusal> {
+    // In i128: `time` is any u64 of seconds.
     let skew = (i128::from(request.time) * 1000 - i128::from(now_ms)).abs();
     if skew > i128::from(REQUEST_WINDOW_MS) {
         return Err(RequestRefusal::new(
@@ -414,12 +443,21 @@ pub(crate) fn release_verdict(
             format!("the request's time is {skew} ms from the custodian's clock"),
         ));
     }
-    // 7.
+    Ok(())
+}
+
+/// Step 7 at the custodian's clock `now_ms`, and the verdict `release`
+/// gives.
+pub(crate) fn release_verdict_at_w(
+    held: &CustodyBody,
+    now_ms: u64,
+    release: Release,
+) -> Result<Verdict, RequestRefusal> {
     let age = now_ms.saturating_sub(held.rotation.created_at);
     Ok(if age > W_MS {
-        match mode {
-            Mode::Stale => Verdict::StaleKeyPrompt(StaleKey::of(held, now_ms)),
-            Mode::Prompt | Mode::Auto => {
+        match release {
+            Release::Asked(Mode::Stale) => Verdict::StaleKeyPrompt(StaleKey::of(held, now_ms)),
+            Release::Asked(Mode::Prompt) | Release::Auto => {
                 return Err(RequestRefusal::new(
                     DeniedCode::CopyTooOld,
                     format!(
@@ -429,29 +467,33 @@ pub(crate) fn release_verdict(
             }
         }
     } else {
-        match mode {
-            Mode::Auto => Verdict::AutoRelease,
-            Mode::Prompt | Mode::Stale => Verdict::Prompt,
+        match release {
+            Release::Auto => Verdict::AutoRelease,
+            Release::Asked(Mode::Prompt | Mode::Stale) => Verdict::Prompt,
         }
     })
 }
 
-/// A custodian's checks of a request, in the design's order: `custodian`
-/// (its device id) at `list`'s head, `held` the copy it holds for the
-/// request's host (read now; none if it holds none), the request's exact
-/// `statement` and its unlock-auth `signature`, its clock `now_ms`
-/// ([`crate::custody::custodian_now`]), and how it means to release
-/// (`mode`). Gives the [`Verdict`] with what the grant needs, or the
-/// refusal its `denied` carries.
-pub fn check_request(
+/// Steps 6 and 7 at the custodian's clock `now_ms`, and the verdict
+/// `release` gives.
+pub(crate) fn release_verdict(
+    request: &UnlockRequest,
+    held: &CustodyBody,
+    now_ms: u64,
+    release: Release,
+) -> Result<Verdict, RequestRefusal> {
+    require_time(request, now_ms)?;
+    release_verdict_at_w(held, now_ms, release)
+}
+
+/// Steps 1 to 5: the custodian, the request and the held copy.
+pub(crate) fn require_request<'a>(
     list: &Membership,
     custodian: &str,
-    held: Option<&CustodyBody>,
+    held: Option<&'a CustodyBody>,
     statement: &[u8],
     signature: &[u8],
-    now_ms: u64,
-    mode: Mode,
-) -> Result<CheckedRequest, RequestRefusal> {
+) -> Result<(Custodian, UnlockRequest, &'a CustodyBody), RequestRefusal> {
     // 1.
     let custodian = require_custodian(list, custodian)?;
     // 2.
@@ -488,15 +530,29 @@ pub fn check_request(
             held: Some(kid),
         });
     }
-    // 6 and 7.
-    let verdict = release_verdict(&request, held, now_ms, mode)?;
-    Ok(CheckedRequest {
-        request_hash: request_hash(statement),
-        statement: statement.to_vec(),
-        request,
-        held: held.clone(),
-        custodian,
-        mode,
-        verdict,
-    })
+    Ok((custodian, request, held))
+}
+
+/// A custodian's checks of a request, in the design's order: `custodian`
+/// (its device id) at `list`'s head, `held` the copy it holds for the
+/// request's host (read now; none if it holds none), the request's exact
+/// `statement` and its unlock-auth `signature`, its clock `now_ms`
+/// ([`crate::custody::custodian_now`]), and how it means to ask the owner
+/// (`mode`). Gives the [`Verdict`] with what the grant needs, or the
+/// refusal its `denied` carries.
+pub fn check_request(
+    list: &Membership,
+    custodian: &str,
+    held: Option<&CustodyBody>,
+    statement: &[u8],
+    signature: &[u8],
+    now_ms: u64,
+    mode: Mode,
+) -> Result<CheckedRequest, RequestRefusal> {
+    let (custodian, request, held) = require_request(list, custodian, held, statement, signature)?;
+    let release = Release::Asked(mode);
+    let verdict = release_verdict(&request, held, now_ms, release)?;
+    Ok(CheckedRequest::of(
+        custodian, request, held, statement, release, verdict,
+    ))
 }

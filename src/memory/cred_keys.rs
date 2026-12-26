@@ -1,6 +1,6 @@
 //! The cred agent's part of account Credentials' read path
-//! (e2e-encryption.md "Reading", steps 3 and 7, and "Credentials: open
-//! questions (#236)", question 6, agreed with Astation, #236 7671136081).
+//! (e2e-encryption.md "Reading", steps 3 and 7, and "The cred agent's ops",
+//! agreed with Astation, #236 7671136081).
 //!
 //! Credential keys stay in their grants, sealed to this device's key: no
 //! change to `device_keys.sealed`. Each op names the grant it uses (the
@@ -13,13 +13,18 @@
 //! hasn't seen is opened afresh, never matched by kid or scope alone.
 //!
 //! No reply carries a key: an index grant gives `scope_hmac`s and
-//! `name_hmac`s, a scope grant a value (to the one command that asked, on
-//! the same-user socket) or display names. A refusal carries a code
-//! (`Coded`, the socket's `code`): `cred_locked`, `list_unavailable`, or
-//! the shared core's refusal class, so the caller's exit code is decided
-//! by the same class the core gives.
-use std::collections::HashMap;
+//! `name_hmac`s, a scope grant what a row of its kind may give the one
+//! command that asked, on the same-user socket: a named value's value, a
+//! connection's public fields, the list of names ([`Opened`]). A
+//! connection's secret is used here: an Agora certificate signs a token
+//! ([`CredKeyring::token`]) and never leaves the agent; an `api_key` goes
+//! only to Atem's own code, for the service it is for
+//! ([`CredKeyring::key`]). A refusal carries a code
+//! (`Coded`, the socket's `code`): `cred_locked`, `list_unavailable`,
+//! `no_secret`, or the shared core's refusal class, so the caller's exit
+//! code is decided by the same class the core gives.
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -27,8 +32,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use atem_client::credentials::grant::{SealedGrant, open_grant_with_secret};
+use atem_client::credentials::names::Reference;
+use atem_client::credentials::sealed::{Content, open_value};
 use atem_client::credentials::statements::GrantType;
-use atem_client::credentials::value::{self, C1, CredText, TextBinding, ct_hash};
+use atem_client::credentials::value::TextBinding;
 use atem_client::credentials::verify::{Device, VerifiedGrant, verify_grant, verify_row};
 use atem_client::credentials::{IndexKeys, Refusal, RefusalClass, Scope};
 use atem_client::encoding::Hash32;
@@ -36,10 +43,7 @@ use atem_client::membership::Membership;
 
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
-
-/// What the agent's `status` says it serves (`"creds": 1`): the ops of this
-/// module (#236 question 6: added to protocol v2, no bump).
-pub const CREDS_VERSION: u32 = 1;
+use crate::token::TokenSpec;
 
 /// `Response.code` of a credential op refused because the keys are locked
 /// (or were never unlocked): `atem cred get` exit 4, the launch mode's
@@ -48,14 +52,14 @@ pub const CRED_LOCKED: &str = "cred_locked";
 /// `Response.code` of a credential op refused because the committed device
 /// list can't judge a signer (none pinned, damaged, frozen or held): exit 5.
 pub const LIST_UNAVAILABLE: &str = "list_unavailable";
+/// `Response.code` of a connection that lacks the secret asked for: exit 1.
+pub const NO_SECRET: &str = "no_secret";
 
 /// The most scopes one `cred_hmacs` computes (a directory holds at most
 /// 1,024).
 pub const MAX_SCOPES: usize = 1024;
 /// The most names one `cred_hmacs` computes in each scope.
 pub const MAX_NAMES: usize = 16;
-/// The most rows one `cred_names` opens (a manifest lists at most 1,024).
-pub const MAX_ROWS: usize = 1024;
 /// The most opened keys the agent keeps; past it the oldest go (they are
 /// opened again from their grant when asked).
 const MAX_OPENED: usize = 256;
@@ -96,31 +100,28 @@ impl Coded {
     }
 }
 
-/// A scope `cred_hmacs` computes: global, or a project's lowercase
-/// canonical key (a `local:` key, an empty one or one that isn't its own
-/// lowercase is refused `malformed`, as the shared core's `Scope::project`
-/// refuses it).
+/// A scope as an op names it: its kind (`global`, `host`, `project` or
+/// `repo`) and, for all but global, its id. One the shared core's
+/// `Scope::of` refuses is refused `malformed` (a repo key that is a
+/// `local:` key, empty or not its own lowercase among them).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CredScope {
-    Global,
-    Project { key: String },
+pub struct CredScope {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 impl CredScope {
     fn scope(&self) -> Result<Scope> {
-        match self {
-            CredScope::Global => Ok(Scope::Global),
-            CredScope::Project { key } => Scope::project(key).map_err(Coded::refusal),
-        }
+        Scope::of(&self.kind, self.id.as_deref()).map_err(Coded::refusal)
     }
 }
 
 impl From<&Scope> for CredScope {
     fn from(scope: &Scope) -> Self {
-        match scope {
-            Scope::Global => CredScope::Global,
-            Scope::Project(key) => CredScope::Project { key: key.clone() },
+        CredScope {
+            kind: scope.kind().into(),
+            id: scope.id().map(str::to_owned),
         }
     }
 }
@@ -134,12 +135,64 @@ pub struct CredHmacs {
     pub name_hmacs: Vec<String>,
 }
 
-/// A row whose display name `cred_names` opens: the signed row and its
-/// display name's `c1.` text (no value).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CredNameRow {
+/// A row an op reads: the row of the reference `name` in `scope`, its
+/// value's `c1.` text and the scope grant it opens under, and the session
+/// the command that asks runs in (none outside a session).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CredRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub grant: GrantWire,
     pub row: SignedWire,
+    pub value: String,
     pub name: String,
+    pub scope: CredScope,
+}
+
+/// What the agent hands over of a row.
+#[derive(Clone, PartialEq, Eq)]
+pub enum OpenedContent {
+    /// A named value's value (`cred_open`), or what stands for a reference
+    /// in a start request (`cred_key`).
+    Value(Zeroizing<String>),
+    /// A connection's public fields, by name.
+    Connection(BTreeMap<String, String>),
+    /// The list of names, as its sealed JSON.
+    Names(String),
+    /// A token an Agora connection signed, and its App ID (`cred_token`).
+    Token { token: String, app_id: String },
+}
+
+/// An opened row: its content, and the sessions a row in a host's scope is
+/// kept to (designs/credentials.md "For one session"; empty: any caller).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Opened {
+    pub content: OpenedContent,
+    pub sessions: Vec<String>,
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match &self.content {
+            OpenedContent::Value(_) => "value",
+            OpenedContent::Connection(_) => "connection",
+            OpenedContent::Names(_) => "names",
+            OpenedContent::Token { .. } => "token",
+        };
+        write!(f, "Opened({kind}, {:?}, ..)", self.sessions)
+    }
+}
+
+/// Whether `reference` is an Agora connection's.
+pub fn is_agora(reference: &Reference) -> bool {
+    reference
+        .service()
+        .is_some_and(|service| service.eq_ignore_ascii_case("Agora"))
+}
+
+/// The credential `reference` has no `what`.
+fn no_secret(reference: &Reference, what: &str) -> anyhow::Error {
+    Coded::error(NO_SECRET, format!("{} has no {what}", reference.as_str()))
 }
 
 /// What an op runs with: this device (its id and the public half of the
@@ -329,19 +382,14 @@ impl CredKeyring {
             .collect()
     }
 
-    /// The scope key of `grant` and the binding of `row` (verified with
-    /// `value_c1` when given), the row in the grant's scope and kid.
-    fn row_under(
-        &mut self,
-        holder: &Holder,
-        grant: &GrantWire,
-        row: &SignedWire,
-        value_c1: Option<&str>,
-    ) -> Result<(Zeroizing<[u8; 32]>, TextBinding, Hash32)> {
-        let (verified, key) = self.scope_key(holder, grant)?;
-        let (statement, signature) = signed_of(row)?;
-        let row =
-            verify_row(&holder.list, &statement, &signature, value_c1).map_err(Coded::refusal)?;
+    /// `asked`'s reference and content, under its scope grant. The row's
+    /// sealed JSON is read by the shared core's `open_value`, which refuses
+    /// one of another kind than its reference's (`mismatch`).
+    fn content(&mut self, holder: &Holder, asked: &CredRow) -> Result<(Reference, Content)> {
+        let (verified, key) = self.scope_key(holder, &asked.grant)?;
+        let (statement, signature) = signed_of(&asked.row)?;
+        let row = verify_row(&holder.list, &statement, &signature, Some(&asked.value))
+            .map_err(Coded::refusal)?;
         if verified.scope_hmac != Some(row.scope_hmac) || verified.kid != row.kid {
             return Err(Coded::error(
                 RefusalClass::Mismatch.code(),
@@ -355,51 +403,76 @@ impl CredKeyring {
             name_hmac: row.name_hmac,
             version: row.version,
         };
-        Ok((key, binding, row.name_ct_hash))
+        let reference = Reference::parse(&asked.name).map_err(Coded::refusal)?;
+        let scope = asked.scope.scope()?;
+        let content =
+            open_value(&key, &binding, &reference, &scope, &asked.value).map_err(Coded::refusal)?;
+        Ok((reference, content))
     }
 
-    /// `cred_open`: the value of `row`, whose value's `c1.` text is
-    /// `value_c1`, under the scope grant `grant`.
-    pub(crate) fn open_value(
-        &mut self,
-        holder: &Holder,
-        grant: &GrantWire,
-        row: &SignedWire,
-        value_c1: &str,
-    ) -> Result<Zeroizing<String>> {
-        let (key, binding, _) = self.row_under(holder, grant, row, Some(value_c1))?;
-        value::open(CredText::Value, &key, &binding, value_c1).map_err(Coded::refusal)
+    /// `cred_open`: what the row gives its reader ([`Opened`]).
+    pub(crate) fn open(&mut self, holder: &Holder, asked: &CredRow) -> Result<Opened> {
+        let (_, content) = self.content(holder, asked)?;
+        let sessions = content.sessions().to_vec();
+        let content = match &content {
+            Content::Value(named) => {
+                OpenedContent::Value(Zeroizing::new(named.value().expose().to_owned()))
+            }
+            // Its secret goes with `content`, wiped.
+            Content::Connection(connection) => {
+                OpenedContent::Connection(connection.public().iter().cloned().collect())
+            }
+            Content::Names(_) => {
+                OpenedContent::Names(content.to_json().map_err(Coded::refusal)?.to_string())
+            }
+        };
+        Ok(Opened { content, sessions })
     }
 
-    /// `cred_names`: the display name of each row, under the scope grant
-    /// `grant` (no value is read).
-    pub(crate) fn open_names(
+    /// `cred_token`: the token `spec` for the Agora connection of the row,
+    /// signed with its certificate, and its App ID.
+    pub(crate) fn token(
         &mut self,
         holder: &Holder,
-        grant: &GrantWire,
-        rows: &[CredNameRow],
-    ) -> Result<Vec<String>> {
-        if rows.len() > MAX_ROWS {
-            return Err(Coded::error(
-                RefusalClass::Malformed.code(),
-                format!("at most {MAX_ROWS} rows a request"),
-            ));
-        }
-        rows.iter()
-            .map(|r| {
-                let (key, binding, name_ct_hash) = self.row_under(holder, grant, &r.row, None)?;
-                let c1 = C1::parse(&r.name).map_err(Coded::refusal)?;
-                if c1.kid() != binding.kid || ct_hash(&r.name) != name_ct_hash {
-                    return Err(Coded::error(
-                        RefusalClass::Mismatch.code(),
-                        "name_ct_hash isn't the SHA-256 of the display name's c1. text",
-                    ));
-                }
-                value::open(CredText::DisplayName, &key, &binding, &r.name)
-                    .map(|name| name.to_string())
-                    .map_err(Coded::refusal)
-            })
-            .collect()
+        asked: &CredRow,
+        spec: &TokenSpec,
+    ) -> Result<Opened> {
+        let (reference, content) = self.content(holder, asked)?;
+        let fields = match &content {
+            Content::Connection(connection) if is_agora(&reference) => connection
+                .public_field("app_id")
+                .zip(connection.secret_field("certificate")),
+            _ => None,
+        };
+        let (app_id, certificate) = fields.ok_or_else(|| no_secret(&reference, "certificate"))?;
+        Ok(Opened {
+            content: OpenedContent::Token {
+                token: spec.build(app_id, certificate.expose())?,
+                app_id: app_id.to_string(),
+            },
+            sessions: content.sessions().to_vec(),
+        })
+    }
+
+    /// `cred_key`: what a start request carries in place of the row's
+    /// reference: a named value's value, an Agora connection's App ID,
+    /// another connection's `api_key`. For Atem's own code; no command
+    /// prints it.
+    pub(crate) fn key(&mut self, holder: &Holder, asked: &CredRow) -> Result<Opened> {
+        let (reference, content) = self.content(holder, asked)?;
+        let key = match &content {
+            Content::Value(named) => named.value().expose(),
+            Content::Connection(connection) => connection
+                .public_field("app_id")
+                .filter(|_| is_agora(&reference))
+                .or_else(|| connection.secret_field("api_key").map(|key| key.expose()))
+                .ok_or_else(|| no_secret(&reference, "api_key"))?,
+            Content::Names(_) => return Err(no_secret(&reference, "value")),
+        };
+        Ok(Opened {
+            content: OpenedContent::Value(Zeroizing::new(key.to_owned())),
+            sessions: content.sessions().to_vec(),
+        })
     }
 }
 

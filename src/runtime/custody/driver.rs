@@ -140,8 +140,9 @@ pub struct ListFacts {
     pub host_removed: bool,
     /// The custodians at the head (`custody::custodians`).
     pub custodians: Vec<String>,
-    /// Why no copy may be written now: frozen, held, faulted, or stopped at
-    /// a deferred entry ([`DEFERRED_STOP`]; ruling O3).
+    /// Why no copy may be written now: frozen, held, faulted, held at an
+    /// unknown action ([`NEEDS_UPDATE`]), or stopped at a deferred entry
+    /// ([`DEFERRED_STOP`]; ruling O3).
     pub unreconciled: Option<String>,
     /// Paired during the account's recovery (#234 item 2): this host's own
     /// `add_host` held behind it, the `Custody:` line's words for that (no
@@ -152,6 +153,10 @@ pub struct ListFacts {
 /// [`ListFacts::unreconciled`] for a list stopped at a deferred entry: no
 /// state of the list's own (its committed head is open).
 pub const DEFERRED_STOP: &str = "stopped at a deferred entry";
+
+/// [`ListFacts::unreconciled`] for a list held at an action this build
+/// doesn't know (designs/projects.md §8).
+pub const NEEDS_UPDATE: &str = "held at an action this build doesn't know (update Atem)";
 
 impl ListFacts {
     /// This host isn't in the list at its head (a `remove_host` of it,
@@ -255,10 +260,6 @@ pub struct Look {
     /// The plain `device_keys` file is on disk (custody pending, whatever
     /// the agent says or whether it runs: row 9's review, I2).
     pub plain_keys: bool,
-    /// The host was paired before custody (`custody::paired_before_custody`,
-    /// read from the files, whether the agent runs or not; the custody
-    /// plan's row 13): no rotation ever begins; it pairs again.
-    pub before_custody: bool,
     /// The Station origin the last complete rotation's copies went to, as
     /// recorded (none: never recorded).
     pub origin: Option<String>,
@@ -271,8 +272,7 @@ pub enum Seen {
     Absent,
     /// It didn't answer: why.
     Failed(String),
-    /// It answers but doesn't serve custody (no `"custody": 1`: another
-    /// atem build's agent).
+    /// Another atem build's agent answers: its custody isn't used.
     NoCustody,
     /// Its status; with a full look, its custody status (or why not).
     Status {
@@ -453,9 +453,6 @@ pub struct Driver {
     status_error: Option<Refused>,
     /// The plain `device_keys` file was on disk at the last look.
     plain_keys: bool,
-    /// The host was paired before custody, at the last look (or by the
-    /// agent's last custody status).
-    before_custody: bool,
     /// The Station origin the last complete rotation's copies went to, as
     /// recorded, and whether a look read the record yet.
     recorded_origin: Option<String>,
@@ -531,7 +528,7 @@ pub fn alarm_text(code: &str) -> String {
 
 /// The status line's words for "no custodian" (the custody plan's row 9).
 pub const NO_CUSTODIAN: &str = "no custodian at the committed head: nothing is sealed, so the next restart needs the reset (atem unpair, then atem pair)";
-/// … for an agent that doesn't serve custody.
+/// … for another build's agent.
 pub const NO_CUSTODY_AGENT: &str = "the cred agent doesn't serve custody (another atem build started it): run `atem cred lock`, then `atem cred unlock`";
 /// … for an agent that doesn't run.
 pub const NO_AGENT: &str =
@@ -860,7 +857,6 @@ impl Driver {
             return false;
         };
         !status.via_prev
-            && !self.before_custody()
             && self.alarmed(facts).is_none()
             && !list.blocks_copies()
             && !list.custodians.is_empty()
@@ -890,9 +886,6 @@ impl Driver {
     /// Station origin. The first rotation is `pairing`'s, whatever else
     /// asked for it.
     fn due(&self, facts: &Facts) -> Option<Reason> {
-        if self.before_custody() {
-            return None;
-        }
         let status = self.status.as_deref()?;
         match (due_reason(status, facts), self.owed.clone()) {
             (Some(Reason::Pairing), _) => Some(Reason::Pairing),
@@ -954,7 +947,6 @@ impl Driver {
 
     fn on_look(&mut self, look: Look, facts: &Facts, out: &mut Vec<Out>) {
         self.plain_keys = look.plain_keys;
-        self.before_custody = look.before_custody;
         self.recorded_origin = look.origin;
         self.origin_read = true;
         match look.seen {
@@ -1538,12 +1530,6 @@ impl Driver {
         self.plain_keys || self.status.as_ref().is_some_and(|s| s.pending)
     }
 
-    /// Paired before custody (the custody plan's row 13), as the last look
-    /// or the agent's last custody status says: no rotation begins.
-    fn before_custody(&self) -> bool {
-        self.before_custody || self.status.as_ref().is_some_and(|s| s.before_custody)
-    }
-
     /// Custody's progress (`atem pair`'s wait, the custody plan's row 12):
     /// pending as [`Driver::pending`] says, and the generation of the last
     /// complete rotation, from the agent's status at the last full look
@@ -1558,9 +1544,6 @@ impl Driver {
 
     /// `atem status`'s `Custody:` line (the module docs).
     pub fn status_line(&self, facts: &Facts) -> String {
-        if self.before_custody() {
-            return crate::memory::custody::BEFORE_CUSTODY_LINE.into();
-        }
         // Paired during the account's recovery (#234 item 2): nothing begins
         // until this host's own `add_host` applies.
         if let Some(waiting) = facts.list.as_ref().and_then(|l| l.waiting.as_deref()) {
@@ -1720,15 +1703,6 @@ impl Driver {
         Some("a rotation is due".into())
     }
 
-    /// Whether custody has something to do that an idle runtime's exit
-    /// would cut short (row 9's review, M1/M2): the agent unlocked, no alarm,
-    /// and a rotation running or due now.
-    pub fn wants_runtime(&self, facts: &Facts) -> bool {
-        matches!(self.agent, Agent::Seen { unlocked: true, .. })
-            && self.alarmed(facts).is_none()
-            && (self.run.is_some() || self.due(facts).is_some())
-    }
-
     /// For the state dump (debug builds).
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn dump(&self) -> serde_json::Value {
@@ -1753,7 +1727,6 @@ impl Driver {
             "associations": self.associations,
             "pending": self.pending(),
             "plain_keys": self.plain_keys,
-            "before_custody": self.before_custody(),
             "unlock_owed": self.status.as_ref().map(|s| s.unlock_owed),
             "recorded_origin": self.recorded_origin,
             "foreign": self.foreign.as_ref().map(|f| json!({"host_trust_gen": f.host_trust_gen, "epoch": f.epoch})),

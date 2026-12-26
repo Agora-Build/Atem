@@ -319,6 +319,8 @@ fn the_chains_custodians_and_standings() {
         CustodyStanding::Removed
     );
     assert_eq!(custody_read_label(), "astation-custody-read-v1");
+    assert_eq!(rows_request_label(), "astation-rows-request-v1");
+    assert_eq!(host_unlocked_label(), "astation-host-unlocked-v1");
 }
 
 // ----------------------------------------------------------------- objects
@@ -910,7 +912,6 @@ fn mode(text: &str) -> UnlockMode {
     match text {
         "prompt" => UnlockMode::Prompt,
         "stale" => UnlockMode::Stale,
-        "auto" => UnlockMode::Auto,
         other => panic!("{other}"),
     }
 }
@@ -922,7 +923,7 @@ fn mode(text: &str) -> UnlockMode {
 fn every_request_check_gives_its_outcome() {
     let rig = Rig::load();
     let cases = rig.cases("request_checks");
-    assert_eq!(cases.len(), 13);
+    assert_eq!(cases.len(), 11);
     for case in cases {
         let name = s(&case["name"]);
         let custodian = s(&case["custodian"]);
@@ -964,7 +965,7 @@ fn every_request_check_gives_its_outcome() {
                     checked.held(),
                     custody_parse(rig.json(&s(&case["held"]))).unwrap().body
                 );
-                assert_eq!(checked.mode(), mode(&s(&case["mode"])));
+                assert_eq!(checked.mode(), Some(mode(&s(&case["mode"]))));
             }
             Err(e) => {
                 let (code, detail, denied) = custody(e);
@@ -1554,7 +1555,7 @@ fn the_ops_messages() {
     let id = "aaaaaaaa-0000-4000-8000-0000000000d3";
     let unlock_id = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
     assert!(unlock_allowed(vec!["host.unlock".into()]));
-    assert!(!unlock_allowed(vec!["host.delegated".into()]));
+    assert!(!unlock_allowed(vec!["host.work".into()]));
     let get: Value =
         serde_json::from_str(&unlock_get_message(id.into(), unlock_id.into()).unwrap()).unwrap();
     assert_eq!(

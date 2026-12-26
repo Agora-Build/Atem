@@ -1,24 +1,28 @@
 //! Fixtures the `host_mail` tests share (test builds only).
 use crate::encoding::Hash32;
 use crate::host_mail::{
-    HostRef, MailFields, NativeFields, NativePlain, ResultPlain, seal_native_envelope,
+    EnvelopePlain, HostRef, ItemRequest, MailFields, MailItem, NativeFields, NativePlain,
+    SealedTarget, seal_native_envelope,
 };
-use crate::host_principal::host_principal;
 use crate::keys::{PublicKey, enc_kid};
 use crate::membership::Head;
 use crate::provider::{KeyId, KeyProvider};
 use crate::session::host_work::{
-    ContextKind, ContextSnapshot, HostTarget, ReplyState, ResultReply, digest,
+    ContextKind, ContextSnapshot, ReplyState, ResultReply, digest, result_id,
 };
-use crate::session::messages::{Destination, Message, MessageKind, Recipient};
+use crate::session::items::{Kind, Reason, Receipt, Status};
 use crate::signed::SignedObject;
 use crate::software::SoftwareKeys;
 
 /// UUID v4s.
 pub(crate) const ID: &str = "6f1c2a4e-3b7d-4e8a-9c01-2d5f7a9b3c4e";
 pub(crate) const ID2: &str = "7a2d3b5f-4c8e-4f9b-8d12-3e6a8b0c4d5f";
-/// A UUID v5 (the id of a task's reply).
-pub(crate) const REPLY_ID: &str = "9b1deb4d-3b7d-5bad-9bdd-2b0d7b3dcb6d";
+
+/// A UUID v5, where a v4 belongs.
+pub(crate) const V5: &str = "9b1deb4d-3b7d-5bad-9bdd-2b0d7b3dcb6d";
+
+/// The project an envelope names.
+pub(crate) const PROJECT: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
 
 pub(crate) const CREATED_AT: u64 = 1_793_620_800_000;
 pub(crate) const EXPIRES_AT: u64 = 1_793_707_200_000;
@@ -52,7 +56,8 @@ impl Rig {
         }
     }
 
-    /// Host A (`host-a`, generation 2) to host B (`host-b`, generation 3).
+    /// A task's envelope from host A (`host-a`, generation 2) to host B
+    /// (`host-b`, generation 3).
     pub fn fields(&self) -> MailFields {
         MailFields {
             account_id: "acct-test-1".into(),
@@ -73,6 +78,18 @@ impl Rig {
                 seq: 31,
                 hash: Hash32([0x22; 32]),
             },
+            item: Some(MailItem {
+                kind: Kind::Task,
+                project_id: PROJECT.into(),
+            }),
+        }
+    }
+
+    /// [`Rig::fields`] of a result: it names no item.
+    pub fn result_fields(&self) -> MailFields {
+        MailFields {
+            item: None,
+            ..self.fields()
         }
     }
 
@@ -118,29 +135,15 @@ impl Rig {
     }
 }
 
-/// A valid Message from host A to a host notice on host B.
-pub(crate) fn message(fields: &MailFields) -> Message {
-    Message {
-        message_id: fields.id.clone(),
+/// A task's request to any agent of the project on host B.
+pub(crate) fn request() -> ItemRequest {
+    ItemRequest {
+        target: SealedTarget::default(),
         workflow_id: ID2.into(),
-        sender: host_principal(&fields.sender.host_id),
-        kind: MessageKind::Request,
-        reply_to: None,
         from_session: None,
-        created_at: fields.created_at,
-        expires_at: fields.expires_at,
-        recipients: vec![Recipient {
-            recipient_id: ID2.into(),
-            host: HostTarget {
-                account_id: fields.account_id.clone(),
-                atem_device_id: fields.recipient.host_id.clone(),
-                host_trust_gen: fields.recipient.host_trust_gen,
-            },
-            destination: Destination::Host,
-        }],
         text: "Review the contract".into(),
         context: vec![],
-        mark: None,
+        reply_to: None,
     }
 }
 
@@ -156,71 +159,65 @@ pub(crate) fn snapshot(index: usize, len: usize) -> ContextSnapshot {
     }
 }
 
-/// A valid Message that serializes to exactly `target` bytes (three
-/// snapshots, the last one sized to fit).
-pub(crate) fn message_of_size(fields: &MailFields, target: usize) -> Message {
-    let build = |last: usize| {
-        let mut m = message(fields);
-        m.context = vec![
+/// A request whose plaintext is exactly `target` bytes (three snapshots, the
+/// last one sized to fit). (Built without encoding it, so `target` may be
+/// beyond the bound.)
+pub(crate) fn request_of_size(target: usize) -> ItemRequest {
+    let build = |last: usize| ItemRequest {
+        context: vec![
             snapshot(0, 80 * 1024),
             snapshot(1, 80 * 1024),
             snapshot(2, last),
-        ];
-        m
+        ],
+        ..request()
     };
-    let len = |m: &Message| serde_json::to_vec(m).unwrap().len();
-    let probe = 80 * 1024;
-    let last = probe + target - len(&build(probe));
-    let m = build(last);
-    assert_eq!(len(&m), target);
-    m
+    let probe = 40 * 1024;
+    let len = |r: ItemRequest| EnvelopePlain::Request(r).to_bytes().unwrap().len();
+    // The text is ASCII with no escapes: one byte per byte.
+    build(probe + target - len(build(probe)))
 }
 
-/// [`reply`] to the task `task_id`: its `result_id` is the task's
-/// (host-work-v1 §11.5, "`result_id`"), as the sending host takes it.
-pub(crate) fn reply_to(task_id: &str, contexts: usize) -> ResultReply {
-    ResultReply {
-        result_id: crate::session::host_work::result_id(task_id),
-        ..reply(contexts)
-    }
+/// The first receipt of the item `id`: Delivered, no agent running.
+pub(crate) fn delivered(id: &str) -> Receipt {
+    let reason = Some(Reason::NoAgentRunning);
+    Receipt::new(id, Status::Delivered, reason, CREATED_AT, 1, None).unwrap()
 }
 
-/// A submitted reply carrying `contexts` snapshots of 128 KiB each.
-pub(crate) fn reply(contexts: usize) -> ResultReply {
+/// The Completed receipt of the task `id`, with [`reply`]'s answer.
+pub(crate) fn completed(id: &str, context: Vec<ContextSnapshot>) -> Result<Receipt, &'static str> {
+    let answer = Some(reply(id, context));
+    Receipt::new(id, Status::Completed, None, CREATED_AT, 4, answer)
+}
+
+/// A submitted reply to the task `task_id`.
+fn reply(task_id: &str, context: Vec<ContextSnapshot>) -> ResultReply {
     let text = "Done: the contract reads well.".to_owned();
     ResultReply {
-        result_id: REPLY_ID.into(),
+        result_id: result_id(task_id),
         state: ReplyState::Submitted,
         digest: digest(text.as_bytes()),
         text,
-        context: (0..contexts).map(|i| snapshot(i, 128 * 1024)).collect(),
+        context,
         submitted_at: Some(CREATED_AT + 60_000),
         dropped: false,
     }
 }
 
-/// A `result` plaintext whose `jcs` is exactly `target` bytes: a reply with
-/// three snapshots, the last one sized to fit. (Built without encoding it,
-/// so `target` may be beyond the bound.)
-pub(crate) fn result_of_size(target: usize) -> ResultPlain {
+/// A Completed receipt whose plaintext is exactly `target` bytes: an answer
+/// with three snapshots, the last one sized to fit. An error over the bound.
+pub(crate) fn completed_of_size(target: usize) -> Result<Receipt, &'static str> {
     let build = |last: usize| {
-        let mut reply = reply(0);
-        reply.context = vec![
-            snapshot(0, 60 * 1024),
-            snapshot(1, 60 * 1024),
-            snapshot(2, last),
-        ];
-        ResultPlain::Result {
-            task_id: ID2.into(),
-            reply,
-        }
+        completed(
+            ID2,
+            vec![
+                snapshot(0, 60 * 1024),
+                snapshot(1, 60 * 1024),
+                snapshot(2, last),
+            ],
+        )
     };
     let probe = 40 * 1024;
-    let base = build(probe).to_bytes().unwrap().len();
+    let base = build(probe).unwrap().to_bytes().len();
     // The text is ASCII with no escapes: one byte per byte.
-    let plain = build(probe + target - base);
-    if target <= crate::host_mail::MAX_PLAINTEXT_BYTES {
-        assert_eq!(plain.to_bytes().unwrap().len(), target);
-    }
-    plain
+    build(probe + target - base)
 }

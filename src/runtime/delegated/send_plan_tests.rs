@@ -1,18 +1,23 @@
-// The sending host's plan (design II.6; host-work-v1 §11.5, "`select`
-// from host senders"): a list of this host `a`, hosts `b` and `c` with
-// keys, `d` without one; project `build` lists a, b, c with a task's ops
-// and launch, `docs` lists a and d, `notes` a and b with `message` only,
-// `far` b and c (not a).
+// Where an address leads from this host `a` (designs/messages-and-tasks.md
+// §3): project `build` holds a, `box-1`, `box-2` and `cli`, each with a key;
+// `docs` a and `d`, which has none; `notes` a and `cli`; `solo` a alone;
+// `quiet` a and `cli` with messaging off; `far` not a.
 use super::*;
-use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
-use atem_client::membership::{host_enc_key, project_set, sign_host_enc_key};
+use crate::session_protocol::membership::r9log::{MAC, TestLog, project_id, secret};
+use atem_client::membership::{host_enc_key, sign_host_enc_key};
+use atem_client::project_repos::ReposDocument;
+use atem_client::session::items::Address;
 use atem_client::{KeyId, KeyProvider, PublicKey, SoftwareKeys};
 
 const ME: Me<'static> = Me {
     host_id: "a",
-    atem_id: "a",
     host_trust_gen: 1,
 };
+const REPOS: [&str; 3] = [
+    "github.com/acme/api",
+    "github.com/acme/web",
+    "gitlab.com/acme/web",
+];
 
 /// `host`'s encryption key in `log` (its `enc_sig` by its host key, seeded
 /// by `host`).
@@ -40,251 +45,200 @@ pub(crate) fn add_enc(log: &mut TestLog, host: &str) -> PublicKey {
     enc_key
 }
 
-fn list() -> TestLog {
+/// The list, and the repos document of `build`.
+fn list() -> (TestLog, ProjectRepos) {
     let mut log = TestLog::genesis("acct", &secret("plan astation"));
-    for host in ["a", "b", "c", "d"] {
+    for host in ["a", "box-1", "box-2", "cli", "d"] {
         log.add_host(host, 1, &secret(host));
     }
-    for host in ["a", "b", "c"] {
+    for host in ["a", "box-1", "box-2", "cli"] {
         add_enc(&mut log, host);
     }
-    let task = [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt];
-    let launch = [task.as_slice(), &[ProjectOp::Launch]].concat();
-    for (name, hosts, ops) in [
-        ("build", &["a", "b", "c"][..], &launch[..]),
-        ("docs", &["a", "d"], &task),
-        ("notes", &["a", "b"], &[ProjectOp::Message]),
-        ("far", &["b", "c"], &task),
+    let build = ReposDocument::build(&project_id("build"), &REPOS).unwrap();
+    let hosts = ["a", "box-1", "box-2", "cli"];
+    log.set_project_repos("build", &hosts, true, Some(build.repos_hash()));
+    for (address, hosts, messaging) in [
+        ("docs", &["a", "d"][..], true),
+        ("notes", &["a", "cli"], true),
+        ("solo", &["a"], true),
+        ("quiet", &["a", "cli"], false),
+        ("far", &["box-1", "cli"], true),
     ] {
-        log.append(
-            MAC,
-            project_set(name, hosts.iter().copied(), ops.iter().copied(), 0).unwrap(),
-        );
+        log.set_project(address, hosts, messaging);
     }
-    log
+    (log, [build].into_iter().collect())
 }
 
-fn to(selectors: &[&str]) -> Vec<String> {
-    selectors.iter().map(|s| s.to_string()).collect()
-}
-
-/// (host, selectors, budget) of each planned host.
-fn remote(plan: &Plan) -> Vec<(&str, Vec<&str>, u32)> {
-    plan.remote
-        .iter()
-        .map(|t| {
-            (
-                t.host_id.as_str(),
-                t.selectors.iter().map(String::as_str).collect(),
-                t.budget,
-            )
-        })
-        .collect()
-}
-
-/// Each selector form: `atem:` of another host (and a route), `project:`
-/// fan-out with labels riding along, several `project:` terms, this
-/// host's own `atem:`, and labels alone (local only).
-#[test]
-fn each_selector_form_plans_its_hosts() {
-    let log = list();
-    let plan_of = |s: &[&str]| plan(&log.log, ME, &to(s)).unwrap();
-    let p = plan_of(&["atem:b/auth"]);
-    assert_eq!(p.local, None);
-    assert_eq!(remote(&p), [("b", vec!["atem:b/auth"], 32)]);
-    let target = &p.remote[0];
-    assert_eq!(target.host_trust_gen, 1);
-    let p = plan_of(&["project:build+tag:auth"]);
-    assert_eq!(p.local, Some(11));
-    assert_eq!(
-        remote(&p),
-        [
-            ("b", vec!["project:build+tag:auth"], 11),
-            ("c", vec!["project:build+tag:auth"], 10),
-        ]
-    );
-    // Every named project's hosts: `build` and `notes` share only b.
-    let p = plan_of(&["project:build+project:notes"]);
-    assert_eq!(remote(&p), [("b", vec!["project:build+project:notes"], 16)]);
-    let p = plan_of(&["atem:a", "tag:auth", "self:tokens"]);
-    assert_eq!(
-        p,
-        Plan {
-            local: Some(32),
-            remote: vec![],
-            skipped: vec![],
-        }
-    );
-    // A project that doesn't list this host reaches no other host.
-    assert_eq!(plan_of(&["project:far"]).remote, vec![]);
-    assert_eq!(plan_of(&["project:nothing"]).remote, vec![]);
-    // Selectors that plan the same host are its selectors, in order.
-    let p = plan_of(&["atem:b", "project:build", "atem:c/r"]);
-    assert_eq!(
-        remote(&p),
-        [
-            ("b", vec!["atem:b", "project:build"], 11),
-            ("c", vec!["project:build", "atem:c/r"], 10),
-        ]
-    );
-    assert_eq!(p.local, Some(11));
-}
-
-#[test]
-fn an_unknown_host_is_refused() {
-    let log = list();
-    assert_eq!(
-        plan(&log.log, ME, &to(&["atem:z/auth"])),
-        Err("atem:z: no current host of this account's device list has that id".into())
-    );
-}
-
-/// A host without a current key: an `atem:` selector naming it refuses
-/// the send; a `project:` fan-out skips it and says why (ruling R40), the
-/// budget split across the hosts it reaches.
-#[test]
-fn a_host_without_a_key_is_refused_by_name_and_skipped_by_a_fan_out() {
-    let mut log = list();
-    const NO_KEY: &str = "host d has no encryption key in the device list yet; it can't receive messages from other hosts";
-    assert_eq!(plan(&log.log, ME, &to(&["atem:d"])), Err(NO_KEY.into()));
-    let p = plan(&log.log, ME, &to(&["project:docs"])).unwrap();
-    assert_eq!((p.local, p.remote.len()), (Some(32), 0));
-    assert_eq!(
-        p.skipped,
-        [Skipped {
-            host_id: "d".into(),
-            host_trust_gen: 1,
-            reason: NO_KEY.into(),
-        }]
-    );
-    log.append(
-        MAC,
-        project_set(
-            "wide",
-            ["a", "b", "d"],
-            [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt],
-            0,
-        )
-        .unwrap(),
-    );
-    let p = plan(&log.log, ME, &to(&["project:wide"])).unwrap();
-    assert_eq!(remote(&p), [("b", vec!["project:wide"], 16)]);
-    assert_eq!((p.local, p.skipped.len()), (Some(16), 1));
-    // Named as well as fanned out to: the name refuses.
-    assert_eq!(
-        plan(&log.log, ME, &to(&["project:wide", "atem:d"])),
-        Err(NO_KEY.into())
-    );
-}
-
-/// A host no shared project grants a task: refused when named, skipped by
-/// a fan-out (ruling R40).
-#[test]
-fn a_host_no_project_covers_is_refused_by_name_and_skipped_by_a_fan_out() {
-    let mut log = list();
-    for host in ["e", "f"] {
-        log.add_host(host, 1, &secret(host));
-        add_enc(&mut log, host);
-    }
-    // f shares a project granting `message` only; e shares none.
-    log.append(
-        MAC,
-        project_set("memo", ["a", "f"], [ProjectOp::Message], 0).unwrap(),
-    );
-    let why = |host: &str| {
-        format!("no signed project of this host and {host} grants message, notify and prompt")
+/// Where an item of `kind` to `to` leads.
+fn planned(
+    log: &TestLog,
+    repos: &ProjectRepos,
+    me: Me,
+    to: &str,
+    kind: Kind,
+) -> Result<Plan, String> {
+    let Ok(Address::Project(address)) = Address::parse(to) else {
+        panic!("not a project's address: {to}");
     };
-    for (selector, host) in [("atem:e", "e"), ("atem:f/r", "f")] {
+    plan(&log.log, repos, me, &address, kind)
+}
+
+/// Where a task to `to` leads: (project, host, repo, session).
+type Led = (String, String, Option<String>, Option<String>);
+fn led(log: &TestLog, repos: &ProjectRepos, me: Me, to: &str) -> Result<Led, String> {
+    let plan = planned(log, repos, me, to, Kind::Task)?;
+    let [host] = plan.hosts.as_slice() else {
+        panic!("one host: {:?}", plan.hosts);
+    };
+    assert_eq!((host.host_trust_gen, plan.left_out.len()), (1, 0));
+    Ok((
+        plan.project_id,
+        host.host_id.clone(),
+        plan.repo,
+        plan.session,
+    ))
+}
+
+/// The project by its address in any case, a host by its id or by a start
+/// only one host of the project has, no host as the project's one other, this
+/// host by its name, a repo by its short name or its full key, a session by
+/// its form.
+#[test]
+fn an_address_leads_to_one_host() {
+    let (log, repos) = list();
+    let goes = |to: &str, project: &str, host: &str, repo: Option<&str>, session: Option<&str>| {
         assert_eq!(
-            plan(&log.log, ME, &to(&[selector])),
-            Err(why(host)),
-            "{selector}"
+            led(&log, &repos, ME, to),
+            Ok((
+                project_id(project),
+                host.into(),
+                repo.map(Into::into),
+                session.map(Into::into)
+            )),
+            "{to}"
         );
-    }
-    let p = plan(&log.log, ME, &to(&["project:memo"])).unwrap();
-    assert_eq!(p.remote.len(), 0);
-    assert_eq!(
-        p.skipped,
-        [Skipped {
-            host_id: "f".into(),
-            host_trust_gen: 1,
-            reason: why("f"),
-        }]
-    );
-    // b's `notes` grants only `message`, but `build` grants a task.
-    let p = plan(&log.log, ME, &to(&["project:notes"])).unwrap();
-    assert_eq!((p.remote.len(), p.skipped.len()), (1, 0));
+    };
+    goes("build/box-1", "build", "box-1", None, None);
+    goes("BUILD/c", "build", "cli", None, None);
+    goes("notes", "notes", "cli", None, None);
+    goes("solo/a", "solo", "a", None, None);
+    goes("build/cli/api", "build", "cli", Some("api"), None);
+    let full = "gitlab.com/acme/web";
+    let to = format!("build/cli/{full}");
+    goes(&to, "build", "cli", Some(full), None);
+    let session = "ses-ab23cd45ef67";
+    let to = format!("build/cli/{session}");
+    goes(&to, "build", "cli", None, Some(session));
+    let to = format!("build/cli/api/{session}");
+    goes(&to, "build", "cli", Some("api"), Some(session));
 }
 
-/// A send that reaches this host's agents and others' at once: one budget
-/// of 32 across every part, the local part first.
+/// A part that matches nothing, or several, refuses the send with the
+/// choices; so do a project with messaging off, one that doesn't hold this
+/// host, and a host with no key.
 #[test]
-fn a_mixed_send_splits_one_budget() {
-    let log = list();
-    let p = plan(&log.log, ME, &to(&["tag:auth", "atem:b", "atem:c"])).unwrap();
-    assert_eq!(p.local, Some(11));
-    assert_eq!(
-        remote(&p),
-        [("b", vec!["atem:b"], 11), ("c", vec!["atem:c"], 10),]
-    );
-    let total: u32 = p.local.unwrap() + p.remote.iter().map(|t| t.budget).sum::<u32>();
-    assert_eq!(total, 32);
-    let p = plan(&log.log, ME, &to(&["atem:b", "atem:c"])).unwrap();
-    assert_eq!(p.local, None);
-    assert_eq!(p.remote.iter().map(|t| t.budget).sum::<u32>(), 32);
-}
-
-/// More hosts than agents: each part needs one.
-#[test]
-fn more_than_32_parts_are_refused() {
-    let mut log = list();
-    let mut hosts = vec!["a".to_string()];
-    for n in 0..32 {
-        let host = format!("h{n}");
-        log.add_host(&host, 1, &secret(&host));
-        add_enc(&mut log, &host);
-        hosts.push(host);
+fn what_leads_nowhere_or_to_several_is_refused_with_the_choices() {
+    let (log, repos) = list();
+    let projects = "its projects: build, docs, notes, quiet, solo";
+    for (to, why) in [
+        ("nope", format!("no project nope of this host; {projects}")),
+        ("far/cli", format!("no project far of this host; {projects}")),
+        ("quiet/cli", "messaging is off in project quiet".into()),
+        (
+            "build",
+            "a task goes to one host; name one of project build's: box-1, box-2, cli".into(),
+        ),
+        (
+            "build/box",
+            "box is the start of several hosts of project build: box-1, box-2".into(),
+        ),
+        (
+            "build/z",
+            "no host z in project build; its hosts: a, box-1, box-2, cli".into(),
+        ),
+        (
+            "solo",
+            "project solo has no other host; name this one: solo/a".into(),
+        ),
+        (
+            "docs",
+            "host d has no encryption key in the device list yet; nothing can be sent there".into(),
+        ),
+        (
+            "build/cli/web",
+            "web names several repos of project build; use a full key: github.com/acme/web, gitlab.com/acme/web"
+                .into(),
+        ),
+        (
+            "build/cli/ops",
+            format!("no repo ops in project build; its repos: {}", REPOS.join(", ")),
+        ),
+        ("notes/cli/api", "no repo api in project notes; its repos: none".into()),
+    ] {
+        assert_eq!(led(&log, &repos, ME, to), Err(why), "{to}");
     }
-    log.append(
-        MAC,
-        project_set(
-            "wide",
-            hosts.iter().map(String::as_str),
-            [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt],
-            0,
+    // The project's document isn't here yet: which repo it is can't be said.
+    assert_eq!(
+        led(&log, &ProjectRepos::default(), ME, "build/cli/api"),
+        Err(
+            "the repos of project build aren't read on this host yet; `atem status` says why"
+                .into()
         )
-        .unwrap(),
-    );
-    assert_eq!(
-        plan(&log.log, ME, &to(&["atem:h0", "atem:h1"])).map(|p| p.remote.len()),
-        Ok(2)
-    );
-    assert_eq!(
-        plan(&log.log, ME, &to(&["project:wide"])),
-        Err("a message reaches the agents of at most 32 hosts; this one plans 33".into())
     );
 }
 
-/// This host signs only as a current host at its own generation,
-/// `authorized`; a local-only send needs neither.
+/// designs/messages-and-tasks.md §3: with no host part a message goes to
+/// every host of the project but the sender's own, one with no key left out
+/// and named; else to the one its host part names, as a task does. With no
+/// host that has a key nothing goes.
 #[test]
-fn this_host_must_be_authorized_to_send_to_others() {
-    let mut log = list();
+fn a_message_goes_to_every_other_host_that_has_a_key() {
+    let (mut log, repos) = list();
+    let goes = |log: &TestLog, to: &str| {
+        planned(log, &repos, ME, to, Kind::Message).map(|plan| {
+            let hosts: Vec<String> = plan.hosts.into_iter().map(|h| h.host_id).collect();
+            (hosts.join(" "), plan.left_out.join(" "))
+        })
+    };
+    let to = |hosts: &str, left_out: &str| Ok((hosts.to_owned(), left_out.to_owned()));
+    assert_eq!(goes(&log, "build"), to("box-1 box-2 cli", ""));
+    assert_eq!(
+        goes(&log, "build/api"),
+        Err("no host api in project build; its hosts: a, box-1, box-2, cli".into())
+    );
+    assert_eq!(goes(&log, "build/cli"), to("cli", ""));
+    assert_eq!(goes(&log, "build/a"), to("a", ""));
+    assert!(goes(&log, "build/box").is_err());
+    assert!(goes(&log, "solo").is_err());
+    log.set_project("mixed", &["a", "cli", "d"], true);
+    assert_eq!(goes(&log, "mixed"), to("cli", "d"));
+    let none = "host d has no encryption key in the device list yet; nothing can be sent there";
+    for address in ["mixed/d", "docs"] {
+        assert_eq!(goes(&log, address), Err(none.into()));
+    }
+}
+
+/// This host signs envelopes only as a current host at its own generation;
+/// an address to itself needs neither.
+#[test]
+fn this_host_must_be_a_current_host_to_send_to_others() {
+    let (mut log, repos) = list();
     let stale = Me {
         host_trust_gen: 2,
         ..ME
     };
     assert_eq!(
-        plan(&log.log, stale, &to(&["atem:b"])),
+        led(&log, &repos, stale, "build/cli"),
         Err("this host isn't a current host of its device list at trust generation 2; it can't send to other hosts".into())
     );
-    assert!(plan(&log.log, stale, &to(&["tag:auth"])).is_ok());
+    assert!(led(&log, &repos, stale, "build/a").is_ok());
+    // Removed from the list: nothing goes, wherever it leads.
     log.append(
         MAC,
-        atem_client::membership::host_sender_revoke("a", false, 0).unwrap(),
+        atem_client::membership::Action::RemoveHost {
+            host_id: "a".into(),
+        },
     );
-    assert_eq!(
-        plan(&log.log, ME, &to(&["atem:b"])),
-        Err("this host is revoked as a host sender (host_sender_revoke); a native manager readmits it".into())
-    );
+    assert!(led(&log, &repos, ME, "build/cli").is_err());
+    assert!(led(&log, &repos, ME, "build/a").is_err());
 }

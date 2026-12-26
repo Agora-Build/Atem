@@ -24,7 +24,7 @@ One kind of item, one engine that runs it, one set of statuses. An item is a
 | sender | A session on a host, the owner in a host's terminal, a member device, a service or a browser grant |
 | target | Section 3 |
 | created, expiry | Milliseconds since the epoch. The expiry is at most 24 hours after the created time. `atem message send` sets 24 hours unless `--expires` gives less (from 1 second) |
-| text | A message: at most 16 KiB. A task's request: at most 17 KiB, not blank |
+| text | A message: at most 16 KiB; a message has text that isn't blank, or at least one context snapshot. A task's request: at most 17 KiB, not blank |
 | context | 0 to 8 context snapshots (host-work-v1 §4 "Task") |
 | workflow | `workflow_id`, UUID v4: that of the task its sending agent works on, else a fresh one. Section 13 counts it |
 
@@ -61,6 +61,8 @@ addresses the people in Astation (section 4.3).
 - The address is split at `/`: first the project, then the host; a last part
   in the form of a session id is the session; what lies between is the repo
   part, so a full repo key keeps its own `/`.
+- The repo part holds no control or format character and no white space, as
+  a repo key doesn't (`projects.md` section 3).
 - A project, host or repo part that matches several things, or nothing,
   fails the send with the choices listed. No item is made.
 - The sender's own host is a target only when named; such an item skips
@@ -70,7 +72,11 @@ addresses the people in Astation (section 4.3).
 - **Which agents get it:** the live sessions on the target host that belong
   to that project, narrowed by the repo and session parts, never the sending
   session. The target host fixes the set the first time it isn't empty.
-  - A **message** goes to each of them, at most 32 on a host.
+  - A **message** goes to each of them, at most 32 on a host. One whose
+    process ends before it took the message is no longer one of them: the
+    message is Consumed once each of the others took it. With none left and
+    none that took it, the set is open again: the message waits, `no agent
+    running`, and an agent that comes gets it, as when there was none at first.
   - A **task** runs on exactly one agent. At send, its address must come down
     to one host, else the send fails with the hosts listed. On the target
     host, when several agents match, the task is Cancelled, `several agents
@@ -129,7 +135,7 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
 | Request | Fields | Answer | Rule |
 |---|---|---|---|
 | `work_enqueue` | `task` | status | The Task of host-work-v1 §4, with no `route_id` or `route_revision` beside it. `task_id` is the item's id, `prompt` its text. It may carry a `mark` (§6 "Mark") |
-| `message_publish` | `message` | status | The Message of host-work-v1 §5, with one `target` in place of `recipients` and no `mark`. `message_id` is the item's id |
+| `message_publish` | `message` | status | A message, below. `message_id` is the item's id |
 | `work_query`, `message_query` | `task_id`; `message_id` | status | The caller's own item; a message to `astation` (4.3) |
 | `reply_query` | `task_id` | `reply` | Unchanged (host-work-v1 §4 "Reply"). It reads a message's reply too (section 8) |
 | `work_cancel` | `task_id` | status | Section 10. The id of a task or of a message |
@@ -141,11 +147,35 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
   `session_id` and `process_gen` (one session, named directly) or
   `project_id` with optional `repo` and `session` (an address, resolved as
   an envelope's `project_id` and `target` are).
+- **`message`** has exactly these fields (host-work-v1 §1's formats):
+
+  | Field | Rule |
+  |---|---|
+  | `message_id`, `workflow_id` | UUID v4 |
+  | `sender` | `member:<device_id>` or `service:<id>`, equal to the channel's principal |
+  | `created_at`, `expires_at` | Ms since the epoch: `expires_at` after `created_at`, at most 24 hours later |
+  | `target` | As in a task, on this host |
+  | `text` | At most 16 KiB, no control character but a newline and a tab. Blank only when `context` has a snapshot |
+  | `context` | 0 to 8 context snapshots (host-work-v1 §4) |
+
+  Its rendered prompt is at most 32,768 bytes, checked as a task's is.
 - **Status** is one shape for both kinds, the fields of a receipt (section
   7): `{"kind":"item","item":{"id","kind","status","reason"?,"n","at"}}`.
-- The op, scope and order of checks are unchanged (host-work-v1 §2, §4
-  "Enqueue", §5 "Publish"), less every route check. An accepted request
-  answers Delivered with `n` 1; a refused one an error, and no item is made.
+  A sending host that answers for an item it sent, before the target's
+  first receipt, answers the status it has (`sent`, `relayed`, or a
+  `cancelled` it recorded itself) with `n` 0.
+- The op, scope and order of checks of a task are unchanged (host-work-v1
+  §2, §4 "Enqueue"), less every route check. An accepted request answers
+  Delivered with `n` 1; a refused one an error, and no item is made.
+- **`message_publish`** needs the `message` op and is never a browser's. The
+  host checks, in order: `sender` is the channel's principal (`forbidden`);
+  an existing `message_id` (another principal's: `forbidden`; other content:
+  `request_id_reused`; else the status it has); who may send there, as for a
+  task (`forbidden`); the expiry, and `created_at` at most 60 s ahead of the
+  host's clock (`invalid_request`); storage (`busy`).
+- `message_query` names a message, `work_query`, `work_interrupt`,
+  `work_resume` and `work_done` a task: an id of the other kind is
+  `forbidden`.
 - **Offline host.** A member device seals a task into the host's native
   mailbox ([offline-tasks.md](offline-tasks.md)), unchanged but for its
   `task` plaintext (no `route_id` or `route_revision`) and its `complete`
@@ -159,16 +189,18 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
 ### 4.3 To the people in Astation
 
 `atem message send --to astation "…"` makes a message that stays on the
-sending host: Sent when recorded, Consumed when a member device holding
-`manage` first reads it. The device finds it in the activity list (section
-12) and reads it with `message_query`, whose `item` then also carries
-`text`, `context` and `from_session`.
+sending host: Sent when recorded (`n` 0), Consumed when a member device
+holding `manage` first reads it: that read's answer already says Consumed,
+`n` 1. The device finds it in the activity list (section 12), an entry whose
+`to` is `{"astation": true}`, and reads it by its `id` with `message_query`,
+whose `item` then also carries `text`, `context` and `from_session`.
 
 **The hint.** When the message is recorded, the host sends one sealed push
 hint of kind `astation_message` to each native member holding `manage` at
 its committed head. It is built and carried as the `task_status` hint is
-(session-v1 R9.9): the same body with a fresh `hint_id`, the same seal with
-this kind in its `info`, the same window, resends and acknowledgment. Its
+(session-v1 R9.9): the same body with one fresh `hint_id` for the message,
+the same in every recipient's hint, the same seal with this kind in its
+`info`, the same window, resends and acknowledgment. Its
 sealed part is the `jcs` of `{"message_id","from_session"?,"text"}`: the
 message's id, the sending session's id, and the first 256 bytes of the
 message's text under the hint detail's rules. No hint goes for a later
@@ -188,8 +220,11 @@ own with its own rules ([credentials.md](credentials.md), "Requests").
 | 7 | **Completed** | Task only: the turn ended. The answer comes with it (section 8) | The target's Atem |
 | | **Cancelled** | Either kind: ended without finishing, with a reason (section 10) | Whoever saw it last |
 
-- A status moves forward only, except that Working and Paused alternate.
-  Completed and Cancelled are final. There is no Failed status.
+- A status moves forward only, except that Working and Paused alternate, and
+  a Resume makes a Paused task Delivered again (section 9). Completed and
+  Cancelled are final. There is no Failed status.
+- An item is **finished** when it is Completed or Cancelled, or, for a
+  message, Consumed.
 - Waiting isn't a status: an item that waits keeps its status and carries
   one reason (section 6).
 - On a host where a message reaches several agents it is Consumed once each
@@ -203,6 +238,8 @@ own with its own rules ([credentials.md](credentials.md), "Requests").
 A reason is a contract text: readers match it exactly; the parts in `<…>`
 vary. It is at most 256 bytes, under the rules of the `task_status` hint's
 detail (session-v1 R9.9). Sent, Consumed, Working and Completed carry none.
+A reader that meets another text within these rules beside a status shows
+it and refuses nothing.
 
 | Status | Reason | When |
 |---|---|---|
@@ -221,7 +258,7 @@ detail (session-v1 R9.9). Sent, Consumed, Working and Completed carry none.
 | Paused, turn over | `needs a decision` | The host can't tell how the turn ended: the agent exited, or the host restarted, during it |
 | Paused, turn over | `answer not read` | The turn ended and the host couldn't read what the agent wrote |
 | Cancelled | `by sender` | The sender cancelled it |
-| Cancelled | `by owner` | A member device that isn't its sender, or the owner's terminal on the target host, cancelled it |
+| Cancelled | `by owner` | A member device that isn't its sender, or the owner's terminal, cancelled it on the host that has it: the target, or the sender's own while it is still there |
 | Cancelled | `expired` | It reached its expiry (section 10) |
 | Cancelled | `no decision` | It stayed Paused with its turn over for 7 days |
 | Cancelled | `several agents match: <session ids>` | A task whose target matches several agents; the ids ascending, `, ` between them, as many as fit |
@@ -241,7 +278,7 @@ A receipt tells the sender an item's status on one target host.
 | `reason` | Section 6; absent when there is none |
 | `at` | The reporting host's clock, in ms. For display only: no clocks are compared across hosts |
 | `n` | The target host's counter for that item: 1 for its first receipt, one more for each later one |
-| `answer` | Only with `completed`, when the task has an answer (section 8) |
+| `answer` | Only with `completed`, when the task has an answer (section 8): the reply object, in state `submitted` and not dropped |
 
 - The target host makes a receipt at every change of the item's status or
   reason. A reader keeps the receipt with the highest `n`.
@@ -278,11 +315,24 @@ A receipt tells the sender an item's status on one target host.
   "The delivery", without its last line); when that session is gone, the
   answer is kept for `atem message status <id>`.
 - A **reply to a message** that a session on a host sent is a new message to
-  that session, linked by `reply_to`. A member device or a service reads a
-  reply to its message with `reply_query`.
+  that session, linked by `reply_to`, of the same workflow and project. A
+  member device or a service reads a reply to its message with
+  `reply_query`: the first one an agent made, the message's one reply. A
+  message from an owner's terminal takes none.
+- **A task takes one reply in each turn.** One that was refused (its context
+  can't be published) is replaced by the next; a Resume (section 9) removes
+  an earlier turn's.
+- **An agent replies once to a message.** A reply that was refused or
+  cancelled never arrived, and the agent may make another. A message that is
+  itself a reply takes none. Anything further is a new message (`atem message
+  send`), which counts (section 13).
+- A message's expiry ends its delivery only: an agent that took it may reply
+  after it.
 - An item's prompt is rendered as host-work-v1 §4 "Rendering" says. Its
   first line names no route: `Atem task <id> / workflow <workflow_id> from
   <sender>`, or `Atem message <id> / workflow <workflow_id> from <sender>`.
+  A message whose sender can read a reply ends with how to make one, `Answer
+  with: atem message reply <id> <text>`, unless it is itself a reply.
 
 ## 9. Paused
 
@@ -295,7 +345,7 @@ A task is Paused in one of two ways; its reason says which (section 6).
 
 | Decision | Request | Effect |
 |---|---|---|
-| **Resume** | `work_resume {task_id, request_id}` | One more attempt on the same agent, queued as a new task is. The agent gets Atem's line `Resume task <id>; its request follows as data` and the original request again. The task's expiry becomes 24 hours after the resume |
+| **Resume** | `work_resume {task_id, request_id}` | One more attempt on the same agent, in the place its arrival gives it (section 11). The agent gets Atem's line `Resume task <id>; its request follows as data` and the original request again. The task's expiry becomes 24 hours after the resume |
 | **Done** | `work_done {task_id, request_id}` | Completed as it stands: with the agent's reply if it made one, else with no answer |
 | **Cancel** | `work_cancel {task_id}` | Cancelled |
 
@@ -343,8 +393,9 @@ and a `hold` keeps them Delivered (`sender on hold`).
 - Tasks for the same agent run in the order they arrived, one turn at a
   time; a rollback task runs next (`task-delete.md`). Tasks for different
   agents don't wait for each other.
-- A message goes ahead of every queued task. It waits for a running turn to
-  end (Delivered, `agent working`) and never enters a task's turn.
+- A message goes ahead of every queued task but a rollback task. It waits for
+  a running turn to end (Delivered, `agent working`) and never enters a task's
+  turn.
 - A task that is Paused with its turn over holds nothing behind it.
 - An item waits, Delivered with its reason, while the agent isn't ready, a
   person is typing in its terminal, or an approval is open there.
@@ -359,24 +410,31 @@ the whole picture of an item. Station keeps nothing.
   last entry read, 0 at first; `project_id` limits it to one project.
 - Answer: `{"kind":"activity","entries":[…],"next":<seq>,"more":true|false}`,
   at most 64 entries in ascending `seq`; `next` is the next page's cursor.
+  Until a page comes with `more` false, the cursor is the last page's `next`,
+  never the `seq` of an `activity_changed`, which passes the pages not read.
 
 | Entry field | Rule |
 |---|---|
 | `seq` | The host's own sequence, 1, 2, …: each change of any entry takes the next number, and an entry carries that of its latest change, so a changed item shows again after the cursor |
 | `id`, `kind` | The item's |
-| `project_id` | Absent for an item with no project |
+| `project_id` | The project the item is sent under, or, for one sent to a session itself or to `astation`, the project of its session as the host takes it. Absent for an item with no project, and for one whose session's project can't be told then: it is in the host's whole list only |
 | `from` | `{sender, session?}`: the sender as a principal (`host:<host_id>`, `member:<device_id>`, `service:<id>`, `browser:<grant_id>`), and the sending session's id when a session sent it |
 | `to` | `{host_id, sessions?}`: the target host and, on that host, the agents the item reached; or `{"astation": true}` |
-| `status`, `reason`, `n` | The newest this host has; `n` is 0 before the target's first receipt |
+| `status`, `reason`, `n` | The newest this host has; `n` is 0 before the target's first receipt (Sent, Relayed, or a Cancelled this host recorded itself) |
 | `created_at`, `changed_at` | The item's created time and the time of its latest change on this host, in ms |
 
 - An entry holds no text, context or answer. An item sent to several hosts
-  is one entry for each.
+  is one entry for each; a message's agents are in its entry's `to`, and
+  have none of their own.
 - **While attached:** after an `activity_list`, the host sends that channel
   `activity_changed {entry}` for every later change the request's
-  `project_id` admits. A device that attaches again reads on from its
-  cursor; an `after` beyond the host's last `seq` is `stale_target` (read
-  from 0).
+  `project_id` admits. It is a `session` message
+  `{"v":1,"op":"activity_changed","id":<UUID v4>,"entry":{…}}`. The
+  channel's latest answered `activity_list` decides which changes follow. An
+  entry that changed several times in one pass of the host comes once, as it
+  is. Nothing follows once the device no longer holds `manage`. A
+  device that attaches again reads on from its cursor; an `after` beyond the
+  host's last `seq` is `stale_target` (read from 0).
 - A finished item (Completed, Cancelled, a Consumed message) stays listed
   for 30 days after its last change.
 
@@ -403,7 +461,7 @@ member device, a service or a browser grant.
 | Command | What it does |
 |---|---|
 | `atem message send [--task] --to ADDRESS TEXT` | Sends a message, or with `--task` a task. `--to astation` writes to the people in Astation |
-| `atem message list` | The items this session sent and received, with their status; from the owner's terminal, the host's |
+| `atem message list` | The activity list (section 12), the latest change last: the items this session sent and received; from the owner's terminal, the host's |
 | `atem message status ID` | One item's status and reason on each target host, and a task's answer |
 | `atem message reply ID` | From the agent that got the item: a task's answer, or a message back |
 | `atem message cancel ID` | Cancels an item |

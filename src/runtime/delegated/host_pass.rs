@@ -1,13 +1,12 @@
-//! Host senders' device-list effects in the bridge (the delegated host-work
-//! design II.2.2, II.3.1 "Crash safety", II.8): each pass, the entries of the
-//! committed device list after host-work's applied `seq` reach host senders'
-//! tasks ([`host_senders::list_effects`]) in one transaction with the new
-//! applied `seq`; what they ask after the commit (a live attempt's withdrawal,
-//! the interrupt intents) goes with the control records' followups
-//! (`effects_pass`). It runs where the control feeds' pending records are
-//! applied again when the list moved (`feeds_reverify`), just before them, so
-//! a host principal's `interrupt_running` record waiting for its revoke's
-//! effects sees them; at a start that is before the recovery of delegated
+//! The device list's effects on tasks, in the bridge (`designs/projects.md`
+//! section 6): each pass, the entries of the committed device list after
+//! host-work's applied `seq` stop the tasks of the senders they end
+//! ([`host_senders::list_effects`]), and cancel what this host sent to a
+//! host it may no longer send to under the item's project
+//! (designs/messages-and-tasks.md §10), in one transaction with the new
+//! applied `seq`; what they ask after the commit (the start check told, the
+//! interrupt intents carried out) goes with the control records' followups
+//! (`effects_pass`). At a start that is before the recovery of delegated
 //! tasks, so a crash between an entry's commit and its effects is replayed
 //! before anything is dispatched and ahead of the recovery's interrupt-intent
 //! step (design I.6.2). The applied `seq` goes into the start view once
@@ -16,36 +15,15 @@
 //! judged on the list as of that entry, and the head alone may cover a task an
 //! entry before it stopped (the owner's decision, 2026-11-22).
 //!
-//! Each `host_sender_revoke` of another host applied gets its result owed
-//! the host's own Station in the same transaction (host-work-v1 §11.4,
-//! wire rule 4's entry form, `acks::Acked::entry`; design II.3.1,
-//! "Reporting a revoke as applied"), and each `host_sender_readmit` of
-//! another host lifts the results of that host's earlier revokes (kept,
-//! never sent again): through the acknowledgments' book in a feed
-//! transaction (`FeedStore::readmitted`, `FeedStore::acknowledge`) when the
-//! feeds are loaded for this identity and list, else into the book's table
-//! (`AckBook::owe`), for the book that loads it. It goes with the next acknowledgments, after the commit; a
-//! crash before the commit loses it with the effects, and the replay writes
-//! both once. Nothing is reported before the effects are written (never
-//! `pending`: Atem's reading, for Astation's confirmation).
-//!
 //! Nothing runs while the device list doesn't serve (frozen, held, faulted,
-//! gone: the start check fails or holds every delegated task then), with a
-//! receipt-database fault, or on a store bound to another identity.
-use super::delegated_feed_pass::loaded;
+//! gone: the start check fails or holds every task then), with a
+//! receipt-database fault, or on a store bound to another identity. A list
+//! held at an action this build doesn't know still gets the effects of the
+//! entries it committed before that one.
 use super::*;
-use crate::runtime::delegated::acks::{AckBook, Acked};
 use crate::runtime::delegated::effects::Followup;
-use crate::runtime::delegated::feeds::Feeds;
-use crate::runtime::delegated::host_senders::{self, ListEffects};
-use crate::runtime::delegated::start::Event;
-use atem_client::host_principal::host_principal;
-use rusqlite::Transaction;
-
-/// What the entries' transaction wrote: their effects (what they ask after
-/// the commit), the revokes' results owed the host's own Station, and the
-/// readmits that lift earlier ones (`(host:<host_id>, seq)`).
-type Written = (ListEffects, Vec<Acked>, Vec<(String, u64)>);
+use crate::runtime::delegated::{host_senders, remote_send};
+use crate::session_protocol::membership::ListState;
 
 impl HostBridge {
     /// See the module doc. A store error is a receipt-database fault.
@@ -57,7 +35,13 @@ impl HostBridge {
         let Some(list) = self.start_view().list.clone() else {
             return;
         };
-        if !FeedStore::serves(&list) {
+        // The entries before a held unknown action are committed
+        // (`designs/projects.md` section 8): their effects apply.
+        let committed = ListState {
+            needs_update: false,
+            ..list.clone()
+        };
+        if !FeedStore::serves(&committed) {
             return;
         }
         let identity = self.work_host();
@@ -73,105 +57,43 @@ impl HostBridge {
             return;
         }
         let genesis = list.membership.genesis_hash();
-        // The revokes' results owed the host's own Station go in the
-        // effects' transaction (host-work-v1 §11.4): through the
-        // acknowledgments' book when the feeds are loaded for this identity
-        // and list, else into its table, for the book that loads it.
-        let book = loaded(&self.work, Some(&list), &identity).is_some();
-        let State {
-            feeds,
-            store: Some(store),
-            ..
-        } = &mut self.work
-        else {
-            return;
-        };
-        let done = (|| -> anyhow::Result<(u64, ListEffects)> {
+        let done = (|| -> anyhow::Result<(u64, Vec<Followup>)> {
             let after = host_senders::applied_seq(&store.db, &genesis)?;
             if after >= head.seq {
-                return Ok((after, ListEffects::default()));
+                return Ok((after, Vec::new()));
             }
-            // The entries' effects, host-work's applied `seq` and the
-            // revokes' results (those a later readmit in this catch-up lifts
-            // written lifted), in `tx`; the readmits lift the results of
-            // their hosts' earlier revokes.
-            let write = |tx: &Transaction| -> anyhow::Result<Written> {
-                let effects = host_senders::list_effects(
-                    store,
-                    tx,
-                    &list.membership,
-                    &identity.atem_device_id,
-                    after,
-                )?;
-                host_senders::set_applied_seq(tx, &genesis, head.seq)?;
-                let owed = effects
-                    .revokes
-                    .iter()
-                    .map(|r| {
-                        let mut acked =
-                            Acked::entry(&r.host_id, r.entry, r.interrupt_running, head.seq);
-                        acked.superseded = effects
-                            .readmits
-                            .iter()
-                            .find(|m| m.host_id == r.host_id && m.seq > r.entry.seq)
-                            .map(|m| m.seq);
-                        acked
-                    })
-                    .collect();
-                let readmits = effects
-                    .readmits
-                    .iter()
-                    .map(|m| (host_principal(&m.host_id), m.seq))
-                    .collect();
-                Ok((effects, owed, readmits))
-            };
-            let effects = match feeds {
-                Feeds::Loaded(feeds) if book => {
-                    let tx = feeds.begin(store)?;
-                    let (effects, owed, readmits) = write(&tx)?;
-                    feeds.readmitted(&tx, &readmits)?;
-                    feeds.acknowledge(&tx, &owed)?;
-                    feeds.commit(tx)?;
-                    effects
+            // The entries' effects and host-work's applied `seq`, in one
+            // transaction: a crash before its commit replays both.
+            let tx = store.immediate()?;
+            let followups = host_senders::list_effects(
+                store,
+                &tx,
+                &list.membership,
+                &self.start_view().projects(),
+                after,
+            )?;
+            for (sent, host) in crate::runtime::collab::unfinished(&tx)? {
+                let project = sent.project_id().and_then(|id| list.membership.project(id));
+                let me = &identity.atem_device_id;
+                if let Some(reason) = Reason::of_project(project, me, &host)
+                    && crate::runtime::collab::cancelled(&tx, &sent.task_id, &host, &reason)?
+                {
+                    remote_send::settle(&tx, &sent.task_id, &host, true)?;
                 }
-                _ => {
-                    let tx = store.immediate()?;
-                    let (effects, owed, readmits) = write(&tx)?;
-                    AckBook::owe(&tx, &owed, &readmits)?;
-                    tx.commit()?;
-                    effects
-                }
-            };
-            Ok((head.seq, effects))
+            }
+            host_senders::set_applied_seq(&tx, &genesis, head.seq)?;
+            tx.commit()?;
+            Ok((head.seq, followups))
         })();
         match done {
-            Ok((applied, effects)) => {
-                // A live attempt's stop is on its record (review H1); the
-                // view's copy of it is told too (below), so the session
-                // host's check at `executing` refuses it.
-                let stopped: Vec<(String, Event)> = effects
-                    .followups
-                    .iter()
-                    .filter_map(|followup| match followup {
-                        Followup::Withdraw {
-                            attempt_id, then, ..
-                        } => Some((attempt_id.clone(), *then)),
-                        _ => None,
-                    })
-                    .collect();
-                self.work.followups.extend(effects.followups);
+            Ok((applied, followups)) => {
+                self.follow_up(followups);
                 self.work.host_applied = Some(key);
                 let mut view = self.start_view();
-                for (attempt_id, event) in stopped {
-                    view.list_stop(&attempt_id, event);
-                }
                 // Host senders' tasks start once it reaches
                 // the head the start view shows (`StartView::host_effects_at`).
                 view.host_applied = Some((genesis, applied));
                 drop(view);
-                // Kept in memory from its commit (or its read): the sync and
-                // the re-verification read it from here.
-                self.work.applied_seq = Some((identity, genesis, applied));
             }
             Err(error) => {
                 eprintln!(

@@ -39,11 +39,7 @@
 //!   adopted worker's real chat shows what the fixture says (the state
 //!   dump's `chats`), and a `turn_complete` with `outcome: "interrupted"`
 //!   has the fake agent end its turn interrupted (`$FAKE_DIR/interrupt`);
-//! - `unpair`: the real `atem unpair --yes`;
-//! - services' `projects` scopes: the session's launch project key is the
-//!   runtime's own (`local:work-<n>`, its cwd); its keyed hash comes from a
-//!   table naming the fixture's hash (`ATEM_TEST_PROJECT_HASHES`; the
-//!   fixtures name hashes, never a `K`).
+//! - `unpair`: the real `atem unpair --yes`.
 //!
 //! What the fixtures assert of the host is read from the runtime: its state
 //! dump (`ATEM_TEST_STATE_DUMP`, written after each pass: the device list,
@@ -60,6 +56,8 @@
 //! fails the run.
 
 use super::support::astation::{Event, FakeAstation, write_verified_pairing};
+use super::support::r9log::TestLog;
+use super::support::station::Online;
 use super::{Frontend, PASTE_END, PASTE_START, find, replace_strings};
 use atem_client::canonical::StrictValue;
 use atem_client::channel::wire::{self as chwire, Frame};
@@ -125,7 +123,7 @@ pub fn not_expressible(scenario: &Value) -> Option<String> {
             "known-answer mailbox calls (exact bytes between a host and its Station) and the Station's mailbox scenarios, no host process: crates/atem-client/tests/mailbox_calls.rs (the shared builders and readers, and the reference mailbox) and scripts/check-r9-vectors.py".into()
         }
         (Some("vectors"), _) if name == "r9-vectors-required-verifier" => {
-            "unsigned device-list entry bodies and the signing gate's requirement of each (R9.2), no host process: crates/atem-client/tests/required_verifier.rs (the shared core's required_version) and crates/atem-client-ffi/tests/required_verifier.rs (the production export); scripts/check-r9-vectors.py doesn't check it".into()
+            "unsigned device-list entry bodies and the device check's requirement of each (R9.2), no host process: crates/atem-client/tests/required_verifier.rs (the shared core's required_version) and crates/atem-client-ffi/tests/required_verifier.rs (the production export) and scripts/check-r9-vectors.py".into()
         }
         (Some("vectors"), _) if name == "r9-vectors-signer-report" => {
             "a native manager's signed report of its control-record signing journal (host-work-v1 §11.1 \"The signer report\"), between a native app and the Station that minted its challenge, no host process: crates/atem-client/tests/signer_report.rs (the shared core's member_report::signer), crates/atem-client-ffi/tests/signer_report.rs (the production export) and scripts/check-r9-vectors.py".into()
@@ -359,11 +357,15 @@ struct Rt {
     name: String,
     sandbox: super::Sandbox,
     astation: FakeAstation,
+    /// The host's own Station, online with the pinned list and an empty
+    /// control feed, its clock the fixture's: a paired host reads its
+    /// control feed and admits a service only once it has (the fixtures
+    /// name no Station; a real host always has one).
+    station: Online,
     frontend: Option<Frontend>,
     host_clock: PathBuf,
     mfaults: PathBuf,
     dump: PathBuf,
-    projects: PathBuf,
     env_limit: bool,
     spec: Value,
     host_id: String,
@@ -379,8 +381,6 @@ struct Rt {
     out: HashMap<String, VecDeque<Out>>,
     /// Envelopes Atem sent, in order (close envelopes for `expect_envelope`).
     envelopes: Vec<Value>,
-    /// Link messages that aren't envelopes or relay messages (r8 replies).
-    other: VecDeque<Value>,
     /// Relay messages (§R9.9) no `expect_relay` took yet.
     relay: VecDeque<Value>,
     sessions: Vec<Sess>,
@@ -477,6 +477,41 @@ impl Rt {
             ),
         );
         replace(&self.sandbox.clock, &self.session_clock.to_string());
+        // The Station's clock is the fixture's (the delegated clock never
+        // runs below its Station's time).
+        self.station
+            .station
+            .lock()
+            .unwrap()
+            .station_time(self.now.wall_ms);
+    }
+
+    /// Waits until the host read its Station's control feed, where it
+    /// reads one (its list names it and serves): a service's `hello` is
+    /// `busy`, `revocations not yet checked`, until then.
+    fn feed_read(&mut self) {
+        if !self.in_log {
+            return;
+        }
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let state = self.state();
+            let list = &state["membership"];
+            if list["held"] == true || list["frozen"] == true || list["faulted"] == true {
+                return;
+            }
+            if state["station"]["feed"]["open"] == true {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: the host never read its Station's control feed: {}\n{}",
+                self.name,
+                state["station"]["feed"],
+                self.logs()
+            );
+            self.pump(Duration::from_millis(50));
+        }
     }
 
     fn start_runtime(&mut self) {
@@ -508,7 +543,6 @@ impl Rt {
             .env("ATEM_TEST_HOST_CLOCK", &self.host_clock)
             .env("ATEM_TEST_MEMBERSHIP_FAULTS", &self.mfaults)
             .env("ATEM_TEST_STATE_DUMP", &self.dump)
-            .env("ATEM_TEST_PROJECT_HASHES", &self.projects)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);
@@ -583,8 +617,6 @@ impl Rt {
                     let mut value = value;
                     replace_strings(&mut value, &self.ids, false);
                     self.relay.push_back(value);
-                } else {
-                    self.other.push_back(value);
                 }
             }
             Event::Message(..) => {}
@@ -1107,27 +1139,28 @@ impl Runner {
             if hold_dispatch {
                 std::fs::write(sandbox.faults.join("hold_dispatch"), "").unwrap();
             }
-            // The launch project keys (the runtime's own: `local:<cwd's
-            // name>`) and the fixture's hash of each.
-            let mut table = serde_json::Map::new();
-            for (i, s) in sessions.iter().enumerate() {
-                if let Some(hash) = s["project"].as_str()
-                    && let Some((kid, _)) = hash.strip_prefix("h1.").and_then(|r| r.split_once('.'))
-                {
-                    table.insert(format!("local:work-{i}"), json!({kid: hash}));
-                }
-            }
-            let projects = sandbox.dir.path().join("projects.json");
-            std::fs::write(&projects, Value::Object(table).to_string()).unwrap();
             let sandbox_dir = sandbox.dir.path().to_path_buf();
+            let astation = FakeAstation::start();
+            let station = Online::unproved(
+                &astation,
+                &TestLog {
+                    keys: SoftwareKeys::new(),
+                    account: account.clone(),
+                    entries: entries.clone(),
+                    log: m.clone(),
+                    now: now.clone(),
+                },
+                &host_id,
+                trust_gen,
+            );
             let mut rt = Rt {
                 name: format!("{} host {name}", self.name),
                 host_clock: sandbox.dir.path().join("host-clock"),
                 dump: sandbox.dir.path().join("state.json"),
                 mfaults,
-                projects,
                 env_limit,
-                astation: FakeAstation::start(),
+                astation,
+                station,
                 frontend: None,
                 sandbox,
                 spec: spec.clone(),
@@ -1140,7 +1173,6 @@ impl Runner {
                 authenticated: 0,
                 out: HashMap::new(),
                 envelopes: Vec::new(),
-                other: VecDeque::new(),
                 relay: VecDeque::new(),
                 sessions: Vec::new(),
                 ids: Vec::new(),
@@ -1200,11 +1232,8 @@ impl Runner {
             }
             wait_sessions_ready(&mut rt);
             rt.wait_link();
+            rt.feed_read();
             self.hosts.insert(name, rt);
-        }
-        // Wait for the project scopes' hashes (a service's first `list`).
-        if sessions.iter().any(|s| s.get("project").is_some()) {
-            std::thread::sleep(SETTLE);
         }
         let connected: Vec<String> = setup.get("connected").map(labels).unwrap_or_default();
         let leases: BTreeMap<String, u64> = setup
@@ -2178,8 +2207,6 @@ impl Runner {
             "expect_none",
             "expect_record",
             "expect_closed",
-            "expect_plain",
-            "plain_frame",
             "send_record",
             "replay",
             "advance_ms",
@@ -2346,36 +2373,6 @@ impl Runner {
                 self.pass();
             }
             "replay" => self.replay(step),
-            "plain_frame" => {
-                let json = step["json"].clone();
-                self.host().send_raw(json.to_string());
-                self.pass();
-            }
-            "expect_plain" => {
-                let want = step["match"].clone();
-                let deadline = Instant::now() + WAIT;
-                let host = self.host();
-                let found = loop {
-                    host.poll();
-                    let found = host.other.iter().position(|m| {
-                        want.as_object()
-                            .unwrap()
-                            .iter()
-                            .all(|(k, w)| get_path(&m["data"], k).as_ref() == Some(w))
-                    });
-                    if let Some(at) = found {
-                        break host.other.remove(at);
-                    }
-                    if Instant::now() > deadline {
-                        break None;
-                    }
-                    host.pump(Duration::from_millis(50));
-                };
-                let name = self.name.clone();
-                let other = self.host().other.clone();
-                assert!(found.is_some(), "{name}: expect_plain {want} in {other:?}");
-                self.pass();
-            }
             "advance_ms" => {
                 self.advance(step["advance_ms"].as_u64().unwrap(), false);
                 self.pass();

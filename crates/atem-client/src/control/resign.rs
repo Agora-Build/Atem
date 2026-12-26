@@ -18,8 +18,8 @@
 //! 2. `not_a_stop`: the original is a `cover`, `hold` or `release`. Those
 //!    are never copied: the Station signs them anew with its own key.
 //! 3. `original_invalid`: the original isn't a manager's stop that verifies.
-//!    Its signer is the principal's own key (`service_key_signed`,
-//!    `host_key_signed`), or a `member:` the list never held
+//!    Its signer is the principal's own key (`service_key_signed`), or a
+//!    `member:` the list never held
 //!    (`unknown_signer`), or one that never held `manage` at any `seq`
 //!    (`not_a_manager`: the obligation is a former or current manager's
 //!    stop), or its signature verifies under no `auth_key` that member had
@@ -33,11 +33,10 @@
 //! 6. The stop intent, field by field in the body's wire order:
 //!    `intent_mismatch` naming the first field that differs, among
 //!    `account_id`, `genesis_hash`, `origin`, `principal`, `principal_key`,
-//!    `action`, `interrupt_running`, `revoke_seq`, `about.integration_id`
-//!    and `about.by`; at `feed_id`'s place (after `origin`), a service's
-//!    copy names the original's feed or the candidate feed, else
-//!    `feed_mismatch`. `signer`, `record_id` and `issued_at` may differ;
-//!    `origin` never.
+//!    `action`, `interrupt_running`, `about.integration_id` and `about.by`;
+//!    at `feed_id`'s place (after `origin`), the copy names the original's
+//!    feed or the candidate feed, else `feed_mismatch`. `signer`,
+//!    `record_id` and `issued_at` may differ; `origin` never.
 //!
 //! The field order, the details, the frozen list's refusal,
 //! `signed_by_principal` and the original's signer (a native that held
@@ -60,7 +59,7 @@
 use crate::membership::Membership;
 use crate::session::wire::is_uuid_v4;
 
-use super::record::{ControlAction, ControlPrincipal, ControlRecord, ControlSigner};
+use super::record::{ControlAction, ControlRecord, ControlSigner};
 use super::verify::{ControlCheck, VerifiedSigner, verify_control};
 
 /// The refusal codes, in the order the checks run (`intent_mismatch` and
@@ -87,9 +86,8 @@ pub enum CopyRefusal {
     NotAStop,
     /// The original isn't a former or current manager's stop that
     /// verifies: `service_key_signed` (the service's own key: the Station's
-    /// stop, never a manager's to copy), `host_key_signed` (a host's own key
-    /// signs no control record), `unknown_signer` (the list records no key
-    /// of its `member:`), `not_a_manager` (a member that never held
+    /// stop, never a manager's to copy), `unknown_signer` (the list records
+    /// no key of its `member:`), `not_a_manager` (a member that never held
     /// `manage` at any `seq`), `bad_signature` (no key that member had in
     /// the list's history verifies it).
     OriginalInvalid(&'static str),
@@ -102,8 +100,7 @@ pub enum CopyRefusal {
     SameRecordId,
     /// The first field of the stop intent that differs (the module docs).
     IntentMismatch(&'static str),
-    /// A service's copy names neither the original's feed nor the candidate
-    /// feed.
+    /// The copy names neither the original's feed nor the candidate feed.
     FeedMismatch,
 }
 
@@ -143,7 +140,7 @@ impl std::fmt::Display for CopyRefusal {
 
 impl std::error::Error for CopyRefusal {}
 
-/// Which feed a service's copy names.
+/// Which feed a copy names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyFeed {
     /// The original's feed.
@@ -169,13 +166,12 @@ pub struct ResignedCopy {
     pub copy_record_id: String,
     /// The copy's signer, `member:<device_id>`: a current native manager.
     pub signer: String,
-    /// `service:<id>` or `host:<host_id>`.
+    /// `service:<id>`.
     pub principal: String,
     /// The stop, the original's and the copy's.
     pub action: ControlAction,
-    /// Which feed a service's copy names; `None` for a host principal's
-    /// record, which names no feed.
-    pub feed: Option<CopyFeed>,
+    /// Which feed the copy names.
+    pub feed: CopyFeed,
 }
 
 /// Judges `copy_json` as a current manager's re-signed copy of
@@ -238,7 +234,7 @@ fn judge(
 fn is_stop(action: ControlAction) -> bool {
     matches!(
         action,
-        ControlAction::Revoke { .. } | ControlAction::InterruptRunning { .. }
+        ControlAction::Revoke { .. } | ControlAction::InterruptRunning
     )
 }
 
@@ -248,12 +244,9 @@ fn is_stop(action: ControlAction) -> bool {
 /// `auth_key` as an `add` (or a `recovery_add` that took effect) recorded
 /// it. The principal's own key is no manager's (Atem's reading).
 fn original_signed(log: &Membership, rec: &ControlRecord) -> Result<(), &'static str> {
-    let id = match (rec.signer(), rec.principal()) {
-        (ControlSigner::Member(id), _) => id.as_str(),
-        (ControlSigner::Principal, ControlPrincipal::Service(_)) => {
-            return Err("service_key_signed");
-        }
-        (ControlSigner::Principal, ControlPrincipal::Host(_)) => return Err("host_key_signed"),
+    let id = match rec.signer() {
+        ControlSigner::Member(id) => id.as_str(),
+        ControlSigner::Principal => return Err("service_key_signed"),
     };
     let keys = log.keys_ever(id);
     if keys.is_empty() {
@@ -270,12 +263,12 @@ fn original_signed(log: &Membership, rec: &ControlRecord) -> Result<(), &'static
 }
 
 /// The stop intent, field by field in the body's wire order: the first
-/// that differs, or which feed a service's copy names.
+/// that differs, or which feed the copy names.
 fn same_intent(
     original: &ControlRecord,
     copy: &ControlRecord,
     candidate_feed_id: &str,
-) -> Result<Option<CopyFeed>, CopyRefusal> {
+) -> Result<CopyFeed, CopyRefusal> {
     let (o, c) = (original.body(), copy.body());
     let differs = |field| Err(CopyRefusal::IntentMismatch(field));
     if o.account_id != c.account_id {
@@ -284,16 +277,15 @@ fn same_intent(
     if o.genesis_hash != c.genesis_hash {
         return differs("genesis_hash");
     }
-    let origin = |b: &super::record::ControlBody| b.feed.as_ref().map(|f| f.origin.clone());
-    if origin(o) != origin(c) {
+    if o.feed.origin != c.feed.origin {
         return differs("origin");
     }
-    // Both name a feed, or neither (the origins are equal).
-    let feed = match (&o.feed, &c.feed) {
-        (Some(of), Some(cf)) if cf.feed_id == of.feed_id => Some(CopyFeed::Original),
-        (Some(_), Some(cf)) if cf.feed_id == candidate_feed_id => Some(CopyFeed::Candidate),
-        (Some(_), Some(_)) => return Err(CopyRefusal::FeedMismatch),
-        _ => None,
+    let feed = if c.feed.feed_id == o.feed.feed_id {
+        CopyFeed::Original
+    } else if c.feed.feed_id == candidate_feed_id {
+        CopyFeed::Candidate
+    } else {
+        return Err(CopyRefusal::FeedMismatch);
     };
     if o.principal != c.principal {
         return differs("principal");
@@ -304,20 +296,17 @@ fn same_intent(
     if o.action.name() != c.action.name() {
         return differs("action");
     }
-    match (o.action, c.action) {
-        (
-            ControlAction::Revoke {
-                interrupt_running: a,
-            },
-            ControlAction::Revoke {
-                interrupt_running: b,
-            },
-        ) if a != b => return differs("interrupt_running"),
-        (
-            ControlAction::InterruptRunning { revoke_seq: a },
-            ControlAction::InterruptRunning { revoke_seq: b },
-        ) if a != b => return differs("revoke_seq"),
-        _ => {}
+    if let (
+        ControlAction::Revoke {
+            interrupt_running: a,
+        },
+        ControlAction::Revoke {
+            interrupt_running: b,
+        },
+    ) = (o.action, c.action)
+        && a != b
+    {
+        return differs("interrupt_running");
     }
     if o.about.integration_id != c.about.integration_id {
         return differs("about.integration_id");

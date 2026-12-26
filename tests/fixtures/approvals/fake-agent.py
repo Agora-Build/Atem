@@ -25,6 +25,8 @@
 #                       arriving that the shared fixtures name (event
 #                       "transcribed <n>")
 #   run-<n>.json        {argv}: run as its own child, to its end (run-<n>.out)
+#   hold-prompt         while it exists, a prompt that reached the terminal
+#                       isn't taken: no hook, no transcript entry
 #   queue               Claude Code 2.1.302's queue (its content "tool", the
 #                       default, or "text"): a paste while a turn runs is no
 #                       new turn; its UserPromptSubmit fires at once (its
@@ -50,7 +52,8 @@
 # transcript as Claude Code writes them); a turn ends when $FAKE_DIR/complete
 # appears, its last assistant message the text "done", or, when the file holds
 # a JSON list, that list as the message's content blocks (as Claude writes
-# them: [] or tool_use blocks only for a turn without text). Signed out ($FAKE_AUTH_STATUS=signed_out) it answers each prompt at
+# them: [] or tool_use blocks only for a turn without text); a JSON string is
+# an API error's message, which ends the turn in its place. Signed out ($FAKE_AUTH_STATUS=signed_out) it answers each prompt at
 # once with Claude Code's "Not logged in · Please run /login" ("signed_out
 # <turn>"). A typed "/model <name>" line switches the model: "Set model to
 # <name>" on the screen, the name in $FAKE_DIR/model, "model <name>".
@@ -265,14 +268,17 @@ def answered(n, ask):
         tool_result(n, message, True)
 
 SIGNED_OUT = "Not logged in \u00b7 Please run /login"
-def signed_out(turn):
-    """Claude Code 2.1.x without a login: a synthetic API error message, no
-    model call."""
-    os.write(1, (SIGNED_OUT + "\r\n").encode("utf-8"))
+def api_error(turn, text):
+    """Claude Code 2.1.x's synthetic API error message, which ends the turn
+    (its hook StopFailure, in place of Stop)."""
+    os.write(1, (text + "\r\n").encode("utf-8"))
     log({"type": "assistant", "uuid": "a-" + turn, "promptId": turn, "isApiErrorMessage": True,
          "message": {"id": "msg-" + turn, "model": "<synthetic>", "role": "assistant",
-                     "content": [{"type": "text", "text": SIGNED_OUT}], "stop_reason": "stop_sequence"}})
-    fire("Stop", {})
+                     "content": [{"type": "text", "text": text}], "stop_reason": "stop_sequence"}})
+    fire("StopFailure", {"error": "unknown", "last_assistant_message": text})
+def signed_out(turn):
+    """Claude Code without a login: no model call."""
+    api_error(turn, SIGNED_OUT)
     events.write("signed_out %s\n" % turn)
 
 transcribed = 0
@@ -305,6 +311,8 @@ while True:
                 break
             text = buf[s + len(START):e].decode("utf-8", "replace")
             buf = buf[e + len(END):]
+            while os.path.exists(os.path.join(ctl, "hold-prompt")):
+                time.sleep(0.02)
             # Like a real agent's interface, show the prompt on the screen
             # (only when the test asks: `echo` in the control directory).
             if os.path.exists(os.path.join(ctl, "echo")):
@@ -373,10 +381,13 @@ while True:
     complete = os.path.join(ctl, "complete")
     if turns and os.path.exists(complete):
         content = [{"type": "text", "text": "done"}]
+        error = None
         try:
             given = json.load(open(complete))
             if isinstance(given, list):
                 content = given
+            if isinstance(given, str):
+                error = given
         except ValueError:
             pass
         os.remove(complete)
@@ -390,10 +401,13 @@ while True:
                  "attachment": {"type": "queued_command", "prompt": text, "commandMode": "prompt",
                                 "timestamp": stamp, "humanTurn": True}})
         queued = []
-        log({"type": "assistant", "uuid": "a-" + turn, "promptId": turn,
-             "message": {"id": "msg-" + turn, "role": "assistant",
-                         "content": content, "stop_reason": "end_turn"}})
-        fire("Stop", {})
+        if error is None:
+            log({"type": "assistant", "uuid": "a-" + turn, "promptId": turn,
+                 "message": {"id": "msg-" + turn, "role": "assistant",
+                             "content": content, "stop_reason": "end_turn"}})
+            fire("Stop", {})
+        else:
+            api_error(turn, error)
         events.write("completed %s\n" % turn)
         for text, _, _ in later:
             # Queued during the text: the next turn's prompt, no hook.

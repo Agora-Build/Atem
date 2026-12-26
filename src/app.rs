@@ -23,7 +23,6 @@ use std::{
 };
 use tokio::time::Duration;
 
-use crate::agora_api::{BffProject, format_projects};
 use crate::config::AtemConfig;
 use crate::runtime::protocol::SessionSummary;
 use crate::websocket_client::{AstationClient, AstationMessage};
@@ -36,27 +35,23 @@ pub const PAIRING_UNREADABLE: &str = "the pairing record can't be read; not conn
 /// device list (Astation PR #81).
 pub const REPROOF_CLOSE: u16 = 1013;
 
-/// Legacy ID-only notifications cannot authenticate a task sender or transfer files.
-pub const MARK_UPGRADE_REQUIRED: &str =
-    "Chisel/mark requires message_publish with a mark payload and uploaded screenshot; upgrade the Astation/Chisel sender";
-
 #[derive(Debug, Clone)]
 pub enum AppMode {
     MainMenu,
-    TokenGeneration,
     CommandExecution,
     AgentPanel,
+    Credentials,
 }
 
 /// Actions available in the main menu. Agent entries launch and attach
 /// sessions through `atem runtime`, which owns them and the Astation link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
-    ListProjects,
     LaunchClaude,
     LaunchCodex,
     ExecuteShell,
     AgentPanel,
+    Credentials,
     Help,
     Exit,
 }
@@ -111,9 +106,8 @@ pub struct App {
     pub r9_channel_gen: u64,
     /// Reconnect after the link drops (tests turn it off: they never reach a real Astation).
     pub astation_reconnect: bool,
-    /// Inside `atem runtime`: the broker's sessions and the session-family
-    /// messages for its session host (see `app/hosted.rs`). `None` in the TUI,
-    /// which refuses remote session, terminal and chat messages.
+    /// Inside `atem runtime`: the channel envelopes and relay messages for
+    /// the broker (see `app/hosted.rs`). `None` in the TUI.
     pub hosted: Option<hosted::Hosted>,
     /// The host route state the broker keeps current (§R9.7b): the relay
     /// link answers the relay's `host_challenge` from it.
@@ -158,8 +152,6 @@ pub struct App {
     /// at most `op_route::VERIFY_HOLD`.
     pub verify_hold: Option<op_route::VerifyHold>,
     pub force_terminal_redraw: bool,
-    pub show_certificates: bool,
-    pub cached_projects: Vec<BffProject>,
     pub config: AtemConfig,
     pub pairing_code: Option<String>,
     /// The menu: the runtime's sessions as its last `list` gave them (the
@@ -168,6 +160,8 @@ pub struct App {
     pub runtime_note: Option<String>,
     /// Cursor position in the AgentPanel list.
     pub agent_panel_selected: usize,
+    /// The Credentials page.
+    pub credentials: crate::tui::credentials::Page,
     /// Background Astation connection result channel (set up at startup).
     pub astation_connect_rx: Option<tokio::sync::oneshot::Receiver<
         Result<(crate::websocket_client::AstationClient, Option<String>)>
@@ -179,6 +173,9 @@ pub struct App {
     /// The failed connects since the last link came up, for the retry's
     /// pace (`app/retry.rs`).
     pub(crate) connect_retry: retry::ConnectRetry,
+    /// Device-list pages a Station that refused this host's route still
+    /// answered (`RouteRefusedError::removal`), for the bridge's next pass.
+    pub(crate) removal: Vec<Vec<atem_client::SignedObject>>,
     /// Deadline of a re-authentication proof sent over the open socket that
     /// Astation has not accepted yet (see `app/reauth.rs`).
     pub astation_reauth: Option<Instant>,
@@ -243,16 +240,16 @@ impl App {
             identity_reconnect: None,
             verify_hold: None,
             force_terminal_redraw: false,
-            show_certificates: false,
-            cached_projects: Vec::new(),
             config,
             pairing_code: None,
             runtime_sessions: Vec::new(),
             runtime_note: None,
             agent_panel_selected: 0,
+            credentials: Default::default(),
             astation_connect_rx: None,
             astation_reconnect_at: None,
             connect_retry: retry::ConnectRetry::default(),
+            removal: Vec::new(),
             astation_reauth: None,
             op_route: None,
             astation_connect_error: None,
@@ -287,14 +284,13 @@ impl App {
         }
     }
 
-    /// The menu: projects, the agent entries (through the runtime), the
-    /// shell, help. The agent panel lists the runtime's sessions.
+    /// The menu: the credentials, the agent entries (through the runtime), the shell, help. The agent panel lists the runtime's sessions.
     pub fn rebuild_menu(&mut self) {
         self.menu_actions.clear();
         self.main_menu_items.clear();
 
-        self.menu_actions.push(MenuAction::ListProjects);
-        self.main_menu_items.push("\u{1f4cb} List Agora Projects".to_string());
+        self.menu_actions.push(MenuAction::Credentials);
+        self.main_menu_items.push("\u{1f511} Credentials".to_string());
 
         self.menu_actions.push(MenuAction::LaunchClaude);
         self.main_menu_items.push("Launch Claude Code".into());
@@ -324,39 +320,6 @@ impl App {
         self.status_message = None;
         let action = self.menu_actions.get(self.selected_index).copied();
         match action {
-            Some(MenuAction::ListProjects) => {
-                // List Agora Projects - Always fetch directly from Agora REST API
-                self.mode = AppMode::TokenGeneration; // Reusing this mode for project listing
-                self.output_text = "\u{1f4cb} Fetching Agora Projects...\n\n".to_string();
-
-                // Fetch projects with the user's own login (`atem login`).
-                let fetch_result = async {
-                    let token = crate::sso_auth::valid_token(self.config.effective_sso_url()).await
-                        .map_err(|e| anyhow::anyhow!("{}", e))?;
-                    crate::agora_api::fetch_projects(&token, self.config.effective_bff_url()).await
-                }.await;
-
-                match fetch_result {
-                    Ok(projects) => {
-                        self.show_certificates = false;
-                        let info = format_projects(&projects, self.show_certificates);
-                        self.cached_projects = projects;
-                        self.output_text = format!(
-                            "Agora Projects\n\n{}",
-                            info
-                        );
-                    }
-                    Err(e) => {
-                        self.cached_projects.clear();
-                        self.output_text = format!(
-                            "Failed to fetch Agora projects: {}\n\n\
-                            Run `atem login` to authenticate via SSO.\n\n\
-                            Press 'b' to go back to main menu",
-                            e
-                        );
-                    }
-                }
-            }
             Some(MenuAction::LaunchClaude | MenuAction::LaunchCodex) => {
                 // The TUI loop launches through the runtime (it owns the terminal).
             }
@@ -380,6 +343,10 @@ impl App {
                 self.mode = AppMode::AgentPanel;
                 self.agent_panel_selected = 0;
             }
+            Some(MenuAction::Credentials) => {
+                self.mode = AppMode::Credentials;
+                self.credentials.open();
+            }
             Some(MenuAction::Help) => {
                 // Help
                 self.show_help_popup();
@@ -400,7 +367,7 @@ impl App {
             \u{2022} b: Go back\n\
             \u{2022} q: Quit\n\n\
             Features:\n\
-            \u{2022} \u{1f4cb} List Agora.io projects\n\
+            \u{2022} \u{1f511} Credentials: which work here; ask for one that doesn't\n\
             \u{2022} \u{1f916} Launch Claude Code or Codex (sessions run in the atem runtime)\n\
             \u{2022} \u{1f916} Agent Sessions: open a running session\n\
             \u{2022} \u{1f4bb} Execute shell commands\n\
@@ -719,6 +686,11 @@ impl App {
                     self.drop_local_link_if_relay_only();
                 }
                 Ok(Err(error)) => {
+                    // What a Station that no longer routes this host still
+                    // told of its device list: the runtime's to apply.
+                    if let Some(refused) = error.downcast_ref::<crate::websocket_client::RouteRefusedError>() {
+                        self.removal = refused.removal.clone();
+                    }
                     self.astation_connect_error = error
                         .downcast_ref::<crate::runtime::ops::SessionAdvice>()
                         .map(|advice| advice.0.clone());
@@ -838,7 +810,7 @@ impl App {
         }
         // §R9.7b: a link routed for r9 only serves channel envelopes (above)
         // and push relay messages; nothing of Astation's (operations,
-        // encryption, mark tasks, r8 session messages).
+        // encryption).
         if self.astation_routed && !self.astation_connected {
             match message {
                 AstationMessage::Relay(text, stamp) => self.relay_message(text, stamp),
@@ -864,100 +836,16 @@ impl App {
         let Some(message) = self.route_to_op(message) else {
             return;
         };
-        if self
-            .astation_client
-            .answer_project_list_request(&message)
-            .await
-        {
-            return;
-        }
         match message {
-            AstationMessage::ProjectListResponse {
-                projects,
-                timestamp: _,
-            } => {
-                let projects_info = projects
-                    .iter()
-                    .map(|p| {
-                        format!(
-                            "\u{2022} {} (ID: {}) - {} [{}]",
-                            p.name, p.id, p.description, p.status
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-
-                self.output_text = format!(
-                    "\u{1f4cb} Agora Projects List (from Astation)\n\n\
-                    {}\n\n\
-                    \u{1f4a1} To generate RTC tokens, use:\n\
-                    \u{2022} Go to '\u{1f4bb} Execute Shell Command'\n\
-                    \u{2022} Run: atem token rtc create --channel <name> --uid <id>\n\n\
-                    Press 'b' to go back to main menu",
-                    projects_info
-                );
-            }
-            AstationMessage::TokenResponse {
-                token,
-                channel,
-                uid,
-                expires_in,
-                timestamp: _,
-            } => {
-                self.output_text = format!(
-                    "\u{1f511} RTC Token Generated (from Astation):\n\n\
-                    Channel: {}\n\
-                    UID: {}\n\
-                    Token: {}\n\
-                    Expires: {}\n\n\
-                    Press 'b' to go back to main menu",
-                    channel, uid, token, expires_in
-                );
-            }
-            AstationMessage::ClaudeLaunchResponse {
-                success,
-                message,
-                timestamp: _,
-            } => {
-                if success {
-                    self.output_text = format!(
-                        "\u{2705} Claude Code launched from Astation: {}\n\nPress 'b' to go back to main menu",
-                        message
-                    );
-                } else {
-                    self.output_text = format!(
-                        "\u{274c} Failed to launch Claude Code from Astation: {}\n\nPress 'b' to go back to main menu",
-                        message
-                    );
-                }
-            }
             AstationMessage::StatusUpdate { status: _, data: _ } => {
                 // `auth_required` and auth replies were handled by
                 // `intercept_astation_reauth`; other status updates need nothing.
-            }
-            AstationMessage::MarkTaskAssignment { task_id, .. } => {
-                let _ = self.astation_client
-                    .send_mark_result(&task_id, false, MARK_UPGRADE_REQUIRED).await;
-            }
-            AstationMessage::SessionWire(text) => {
-                self.session_wire(text);
             }
             AstationMessage::Relay(text, stamp) => {
                 self.relay_message(text, stamp);
             }
             AstationMessage::RelayTooLarge(bytes) => {
                 self.relay_dropped(bytes);
-            }
-            AstationMessage::SessionOversize { id, family } => {
-                self.session_oversize(id, &family);
-            }
-            AstationMessage::RemovedOp { detail } => {
-                // r6 §0: refused, with no effect.
-                self.session_refusal(
-                    None,
-                    crate::session_protocol::wire::ErrorCode::UnsupportedVersion,
-                    Some(detail.as_str()),
-                );
             }
             _ => {
                 // Unknown/unhandled message type — ignore silently
@@ -1094,7 +982,7 @@ mod tests {
         assert_eq!(
             app.menu_actions,
             [
-                MenuAction::ListProjects,
+                MenuAction::Credentials,
                 MenuAction::LaunchClaude,
                 MenuAction::LaunchCodex,
                 MenuAction::AgentPanel,
@@ -1104,6 +992,7 @@ mod tests {
             ]
         );
         assert_eq!(app.main_menu_items.len(), 7);
+        assert_eq!(app.main_menu_items[0], "\u{1f511} Credentials");
         assert_eq!(app.main_menu_items[3], "\u{1f916} Agent Sessions (0 running)");
     }
 

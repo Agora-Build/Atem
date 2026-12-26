@@ -11,23 +11,15 @@
 //! that nothing was skipped.
 //!
 //! The harness attaches each host scenario's clients as the runtime attaches
-//! an admitted r9 channel (`connect`, then `welcome_r9`): the session host
-//! admits no r8 `hello` (session-v1 "No r8 admission"), so the scenarios of
-//! that admission itself are reported as not run (`ADMISSION_NOT_RUN`), with
-//! the reasons the real-runtime runner gives (tests/runtime_fixtures_binary.rs).
-//! The client machines have no r8 revision admission either (an r9 client
-//! reads the channel's welcome, `atem_client::connect`): a client scenario's
-//! `hello` starts a new attachment, its `welcome` is that attachment's, and
-//! the client admission scenarios are not run too.
+//! an admitted r9 channel (`connect`, then `welcome_r9`; session-v1
+//! "Channels only"). A client scenario starts on its setup's attachment, and
+//! `reconnect` moves its machines to a new one.
 //!
 //! Unknown actions, unknown assertion keys and unknown `setup` fields fail the
 //! scenario instead of being ignored.
 
 use super::client::{ChatClient, LeaseClient, LeaseRequest, RegistryClient};
-use super::revision;
-use super::wire::{
-    self, AlwaysRule, ApprovalCloseReason, ClientKind, DecodeError, Envelope, Op, Permission,
-};
+use super::wire::{self, AlwaysRule, ApprovalCloseReason, DecodeError, Envelope, Op, Permission};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -54,19 +46,25 @@ pub struct SessionSetup {
     pub chat: bool,
 }
 
+/// What a scenario names a client. The real runtime's runner compares it
+/// with the `welcome`; the core runner only reads it.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    Native,
+    Browser,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientSetup {
     pub name: String,
     pub attachment_gen: String,
     pub permissions: Vec<Permission>,
+    #[allow(dead_code)]
     pub client_kind: ClientKind,
     #[serde(default)]
     pub holds_lease_epoch: Option<u64>,
-    /// `false`: the harness connects the client and never welcomes it
-    /// (nothing it sends is a request; no `hello` welcomes it).
-    #[serde(default)]
-    pub welcome: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -92,9 +90,8 @@ pub struct Scenario {
     pub name: String,
     #[serde(default)]
     pub side: Side,
-    /// The contract revision a scenario is written for (`"r8"`). An `r8-*`
-    /// scenario runs once the host work it needs is implemented
-    /// (`revision::r8_fixture_runnable`), else it is reported as not run.
+    /// The contract revision a scenario is written for: `"r8"` on an `r8-*`
+    /// scenario, none on the others.
     #[serde(default)]
     pub requires: Option<String>,
     pub setup: Setup,
@@ -317,29 +314,10 @@ pub struct Report {
     pub failed: Vec<(String, String)>,
 }
 
-/// The scenarios of r8's admission, which neither side has any more
-/// (session-v1 "No r8 admission"): the host's link admission (a `hello`
-/// welcomed, refused or replacing an attachment; the reasons the
-/// real-runtime runner gives, tests/runtime_fixtures_binary.rs) and the
-/// client's (the retired `AdmissionClient`). Reported as not run.
-pub const ADMISSION_NOT_RUN: &[(&str, &str)] = &[
-    (
-        "r8-hello-without-revision-8-is-refused-before-any-attachment",
-        "r8 link admission; r9 revision is checked in r9-hello-needs-revision-9-inside-the-channel",
-    ),
-    (
-        "second-hello-replaces-the-attachment",
-        "r8 replaces an attachment with a second hello; r9 opens a new channel",
-    ),
-    (
-        "r8-client-refuses-a-host-without-revision-8",
-        "r8 client admission is retired; an r9 client checks the channel's revision 9 welcome (atem_client::connect)",
-    ),
-    (
-        "r8-client-enables-only-advertised-features",
-        "r8 client admission is retired; an r9 client reads the channel welcome's features (atem_client::connect)",
-    ),
-];
+/// Why this runner doesn't run an r9 fixture (`r9-*`, vectors and scenarios
+/// of appendix r9): they have their own shapes and runners.
+pub const R9_NOT_RUN: &str =
+    "r9: run by the r9 runners (atem-client's tests, tests/runtime_fixtures_binary.rs)";
 
 pub fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("designs/protocol/fixtures")
@@ -392,14 +370,11 @@ pub fn run_all(dir: &Path, host: Option<HostFactory>) -> Report {
 
 /// Runs one scenario (the parsed JSON of a fixture file).
 pub fn run_scenario(file: &Value, host: Option<HostFactory>) -> Result<Outcome, String> {
-    // r9 fixtures (vectors and scenarios of appendix r9) have their own
-    // shapes and runners (atem-client's tests, tests/r9_runner); this r8
-    // runner reports them as not run.
     let name = file["name"].as_str().unwrap_or_default();
     let r9 = file["requires"].as_str() == Some("r9");
-    if revision::is_r9_fixture(name) || r9 {
-        return if revision::is_r9_fixture(name) && r9 {
-            Ok(Outcome::NotRun(revision::R9_NOT_RUN.into()))
+    if name.starts_with("r9-") || r9 {
+        return if name.starts_with("r9-") && r9 {
+            Ok(Outcome::NotRun(R9_NOT_RUN.into()))
         } else {
             Err(format!(
                 "{name}: an r9 fixture needs an r9- name and \"requires\": \"r9\""
@@ -409,22 +384,11 @@ pub fn run_scenario(file: &Value, host: Option<HostFactory>) -> Result<Outcome, 
     let scenario: Scenario =
         serde_json::from_value(file.clone()).map_err(|e| format!("scenario: {e}"))?;
     let r8 = scenario.name.starts_with("r8-");
-    match scenario.requires.as_deref() {
-        None if !r8 => {}
-        Some("r8") if r8 => {
-            if let Err(why) = revision::r8_fixture_runnable(&scenario.name) {
-                return Ok(Outcome::NotRun(why));
-            }
-        }
-        other => {
-            return Err(format!(
-                "{}: requires {other:?} does not fit its name",
-                scenario.name
-            ));
-        }
-    }
-    if let Some((_, why)) = ADMISSION_NOT_RUN.iter().find(|(n, _)| *n == scenario.name) {
-        return Ok(Outcome::NotRun(why.to_string()));
+    if scenario.requires.as_deref() != r8.then_some("r8") {
+        return Err(format!(
+            "{}: requires {:?} does not fit its name",
+            scenario.name, scenario.requires
+        ));
     }
     let mut runner = match scenario.side {
         Side::Host => match host {
@@ -508,12 +472,7 @@ struct ClientMachines {
     leases: BTreeMap<String, LeaseClient>,
     /// `list` requests the registry machine asked for (not fixture sends).
     lists_requested: u64,
-    authorization_deadline: Option<u64>,
     attachment_gen: String,
-    /// The features of the attachment's welcome: a client scenario starts
-    /// welcomed with this host's (`revision::FEATURES`); each `welcome`
-    /// delivered names its own.
-    features: Vec<String>,
     /// Messages the client machines sent on their own (chat resyncs) since
     /// the last `sent` check.
     sent: Vec<Value>,
@@ -609,9 +568,7 @@ impl Runner {
                         registry: RegistryClient::default(),
                         leases: BTreeMap::new(),
                         lists_requested: 0,
-                        authorization_deadline: None,
                         attachment_gen: c.attachment_gen.clone(),
-                        features: revision::FEATURES.iter().map(|f| f.to_string()).collect(),
                         sent: Vec::new(),
                         chat: ChatClient::default(),
                     };
@@ -875,10 +832,19 @@ impl Runner {
                 let conversation = as_str(take(&step, "conversation")?, "conversation")?;
                 let session = as_str(take(&step, "session_id")?, "session_id")?;
                 let m = self.clients.get_mut(&client).unwrap();
-                if !m.features.iter().any(|f| f == revision::CHAT_HISTORY_END) {
-                    return Err("the client can't open a chat without chat.history_end".into());
-                }
                 m.chat.open(conversation, session);
+                Ok(())
+            }
+            // The client's side of a new attachment: its registry `seq`
+            // starts over and it holds no lease; replies to requests sent on
+            // the old one are never applied (r8 §F rule (a)).
+            ("reconnect", Side::Client) => {
+                let client = self.client(arg)?.to_string();
+                let attachment = as_str(take(&step, "attachment_gen")?, "attachment_gen")?;
+                let m = self.clients.get_mut(&client).unwrap();
+                m.registry.new_attachment();
+                m.leases.clear();
+                m.attachment_gen = attachment.to_string();
                 Ok(())
             }
             (_, Side::Host)
@@ -1306,11 +1272,6 @@ impl Runner {
         };
         let now = self.now;
         let m = self.clients.get_mut(client).unwrap();
-        if matches!(msg.op, Op::Hello { .. }) {
-            // A new attachment's handshake (on r9, a fresh channel's): the
-            // machines go on at its `welcome`.
-            return Ok(());
-        }
         let (kind, binding) = match &msg.op {
             Op::List {} => {
                 m.registry.note_list_sent();
@@ -1330,15 +1291,11 @@ impl Runner {
         if binding.attachment_gen != m.attachment_gen {
             return Err(format!("{client} sent with another attachment_gen"));
         }
-        let auth = m.authorization_deadline;
         let lease = m
             .leases
             .entry(binding.target.session_id.clone())
             .or_insert_with(|| {
-                let mut l =
-                    LeaseClient::new(binding.target.clone(), binding.attachment_gen.clone());
-                l.set_authorization_deadline(auth);
-                l
+                LeaseClient::new(binding.target.clone(), binding.attachment_gen.clone())
             });
         if lease.target() != &binding.target {
             return Err("request targets another process of a known session".into());
@@ -1402,27 +1359,6 @@ impl Runner {
                     m.lists_requested += 1;
                     m.registry.note_list_sent();
                 }
-            }
-            Op::Welcome {
-                authorization_ms_left,
-                attachment_gen,
-                features,
-                ..
-            } => {
-                // A new attachment: its registry `seq` starts over, and it
-                // holds no lease; replies to requests sent on the old one are
-                // never applied (r8 §F rule (a)).
-                m.features = features.clone().unwrap_or_default();
-                m.registry.new_attachment();
-                if *attachment_gen != m.attachment_gen {
-                    m.attachment_gen = attachment_gen.clone();
-                    m.leases.clear();
-                }
-                let deadline = now.saturating_add(*authorization_ms_left);
-                m.authorization_deadline = Some(deadline);
-                m.leases
-                    .values_mut()
-                    .for_each(|l| l.set_authorization_deadline(Some(deadline)));
             }
             other => return Err(format!("client machines don't model {other:?}")),
         }
@@ -1510,9 +1446,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The scenarios this runner runs now: every r7.x one, and the `r8-*`
-    /// ones whose host work is implemented (`revision::R8_FIXTURE_NEEDS`),
-    /// but those of r8's admission (`ADMISSION_NOT_RUN`).
+    /// The scenarios this runner runs: all but the r9 ones.
     fn scenario_files() -> Vec<(String, Value)> {
         scenario_paths(&fixtures_dir())
             .into_iter()
@@ -1520,98 +1454,13 @@ mod tests {
                 let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
                 (p.file_name().unwrap().to_string_lossy().into_owned(), v)
             })
-            .filter(|(_, v)| {
-                let name = v["name"].as_str().unwrap();
-                !revision::is_r9_fixture(name)
-                    && !admission(name)
-                    && (!name.starts_with("r8-") || revision::r8_fixture_runnable(name).is_ok())
-            })
+            .filter(|(_, v)| !v["name"].as_str().unwrap().starts_with("r9-"))
             .collect()
     }
 
-    /// The reason `name` isn't run, when it is a scenario of r8's admission.
-    fn admission_reason(name: &str) -> Option<&'static str> {
-        ADMISSION_NOT_RUN
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, why)| *why)
-    }
-
-    fn admission(name: &str) -> bool {
-        admission_reason(name).is_some()
-    }
-
-    /// Every `r8-*` fixture is listed with the work it needs; the ones whose
-    /// work is implemented run (and pass, see below), the rest are reported
-    /// as not run with what they still need.
-    #[test]
-    fn r8_fixtures_run_once_their_work_is_implemented() {
-        let mut waiting = Vec::new();
-        let mut names = Vec::new();
-        for p in scenario_paths(&fixtures_dir()) {
-            let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-            if revision::is_r9_fixture(v["name"].as_str().unwrap()) {
-                continue;
-            }
-            let s: Scenario = serde_json::from_value(v.clone()).expect("fixture parses");
-            if !s.name.starts_with("r8-") {
-                assert_eq!(s.requires, None, "{}", s.name);
-                continue;
-            }
-            assert_eq!(s.requires.as_deref(), Some("r8"), "{}", s.name);
-            names.push(s.name.clone());
-            match revision::r8_fixture_runnable(&s.name) {
-                Ok(()) if admission(&s.name) => {
-                    let why = admission_reason(&s.name).unwrap().to_string();
-                    assert_eq!(
-                        run_scenario(&v, Some(&fake_runtime)),
-                        Ok(Outcome::NotRun(why.clone()))
-                    );
-                    waiting.push((s.name, why));
-                }
-                Ok(()) => {
-                    assert_eq!(
-                        run_scenario(&v, Some(&fake_runtime)),
-                        Ok(Outcome::Passed),
-                        "{}",
-                        s.name
-                    )
-                }
-                Err(why) => {
-                    assert!(why.starts_with("needs "), "{}: {why}", s.name);
-                    assert_eq!(
-                        run_scenario(&v, Some(&fake_runtime)),
-                        Ok(Outcome::NotRun(why.clone()))
-                    );
-                    waiting.push((s.name, why));
-                }
-            }
-        }
-        let mut listed: Vec<&str> = revision::R8_FIXTURE_NEEDS.iter().map(|(n, _)| *n).collect();
-        listed.sort();
-        assert_eq!(
-            listed, names,
-            "R8_FIXTURE_NEEDS lists exactly the r8 fixtures"
-        );
-        let report = run_all(&fixtures_dir(), Some(&fake_runtime));
-        let r8_not_run: Vec<_> = report
-            .not_run
-            .iter()
-            .filter(|(n, _)| n.starts_with("r8-"))
-            .cloned()
-            .collect();
-        assert_eq!(r8_not_run, waiting);
-        for name in [
-            "r8-client-shows-truncation-and-resyncs-only-on-a-sequence-gap",
-            "r8-client-delayed-send-reply-never-restores-control",
-        ] {
-            assert!(report.passed.iter().any(|p| p == name), "{name} passes");
-        }
-    }
-
     /// r9's fixtures (vectors and scenarios) parse, carry `"requires":
-    /// "r9"` and a known kind, and both r8 runners (with and without the
-    /// fake runtime) report them as not run: r9's own runners run them.
+    /// "r9"` and a known kind, and this runner (with and without the fake
+    /// runtime) reports them as not run: r9's own runners run them.
     #[test]
     fn r9_fixtures_parse_and_are_not_run() {
         let mut names = Vec::new();
@@ -1619,7 +1468,7 @@ mod tests {
             let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap())
                 .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
             let name = v["name"].as_str().unwrap().to_string();
-            if !revision::is_r9_fixture(&name) {
+            if !name.starts_with("r9-") {
                 assert_ne!(v["requires"], "r9", "{name}");
                 continue;
             }
@@ -1646,7 +1495,7 @@ mod tests {
             for host in [Some(&fake_runtime as HostFactory), None] {
                 assert_eq!(
                     run_scenario(&v, host),
-                    Ok(Outcome::NotRun(revision::R9_NOT_RUN.into())),
+                    Ok(Outcome::NotRun(R9_NOT_RUN.into())),
                     "{name}"
                 );
             }
@@ -1657,40 +1506,10 @@ mod tests {
         let not_run: Vec<&String> = report
             .not_run
             .iter()
-            .filter(|(n, _)| revision::is_r9_fixture(n))
+            .filter(|(n, _)| n.starts_with("r9-"))
             .map(|(n, _)| n)
             .collect();
         assert_eq!(not_run.len(), names.len());
-    }
-
-    /// The scenarios of r8's link admission are not run, with or without a
-    /// host, each with the real-runtime runner's reason; no host scenario
-    /// this runner runs sends a `hello` (the session host refuses every one).
-    #[test]
-    fn admission_scenarios_are_not_run() {
-        for (name, why) in ADMISSION_NOT_RUN {
-            let f = fixture(name);
-            for host in [Some(&fake_runtime as HostFactory), None] {
-                assert_eq!(
-                    run_scenario(&f, host),
-                    Ok(Outcome::NotRun(why.to_string())),
-                    "{name}"
-                );
-            }
-        }
-        for (_, v) in scenario_files() {
-            if v.get("side").is_some_and(|s| s != "host") {
-                continue;
-            }
-            let steps = v["steps"].as_array().unwrap();
-            assert!(
-                !steps
-                    .iter()
-                    .any(|s| s.get("send").is_some() && s["json"]["data"]["op"] == "hello"),
-                "{}: sends a hello",
-                v["name"]
-            );
-        }
     }
 
     /// `recover` and `expect_live` fail when what they check changes: the
@@ -1845,7 +1664,11 @@ mod tests {
     fn host_fixtures_fail_on_a_changed_expectation() {
         let mutations: &[(&str, &str, Value)] = &[
             ("lease-expires-without-renewal", "lease_epoch", json!(3)),
-            ("removed-ops-have-no-effect", "code", json!("stale_lease")),
+            (
+                "malformed-requests-have-no-effect",
+                "code",
+                json!("stale_lease"),
+            ),
             (
                 "dispatch-failure-before-any-effect-is-rejected",
                 "detail",
@@ -2219,7 +2042,6 @@ mod tests {
                         op: Op::Error {
                             code: wire::ErrorCode::Busy,
                             detail: None,
-                            revision: None,
                             controller: None,
                         },
                     }),

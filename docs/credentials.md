@@ -1,203 +1,156 @@
-# Pairing, Device Keys and Project Suggestions
+# Credentials: give an agent what it needs
 
-Atem can run on Linux or another Mac while Astation runs on your Mac. Pairing
-provides an authenticated connection; device verification establishes trust
-for keys, encryption and encrypted project reports. Pairing signs nobody in:
-the Agora tools (`atem project list`, tokens for the active project) use your
-own `atem login` on a paired machine too. API keys saved in Astation's
-Credentials editor are a separate local Keychain store.
+You keep credentials in Astation. The agents on your paired machines find them by
+name and use them with `atem cred`. This guide says what you do and what the agent
+types. How it works inside is in the [credentials design](../designs/credentials.md).
 
-## Use a current build
+There are two kinds:
 
-Install a published release with `npm install -g @agora-build/atem`, or use the
-[installer and source build instructions](../README.md#install). The npm wrapper
-downloads the binary matching its package version. Merging code or README
-changes into GitHub `main` does not publish a new npm package or update the
-README displayed on npmjs.com; those changes ship with a subsequent release.
+- A **named value**, such as `NPM_TOKEN`.
+- A **connection** to a service, written `Service:name`, such as `Agora:prod`. It
+  holds a public part (an App ID or an address) and a secret part, which Atem never
+  gives to an agent.
 
-Check the binary you are actually running:
+Each credential belongs to one or more places: a repo, a project, a host, or every
+host. A named value has exactly one.
 
-```sh
-atem --version
-atem cred --help
-```
-
-If `cred projects` is missing, use a release that includes it or build current
-`main`. For a source build, replace `atem` in this guide with the path to that
-binary, for example `./target/release/atem`; building alone does not replace an
-older global npm installation. An older unlocked cred agent can also continue
-running after the CLI has been updated; see the upgrade steps below.
-
-## Pair from another machine
-
-1. Run a current, provisioned Astation build on your Mac, iPhone or Android
-   phone. Sign in and check that its account/relay connection is available.
-   For a remote machine use the identity relay; a configured direct LAN
-   endpoint is also supported.
-2. On the Atem machine, run `atem pair`.
-3. Approve pairing in Astation. Compare the complete safety code on both
-   devices. Type `y` in Atem if it matches, and approve on your Astation
-   device (the manager approving the pairing). Either side can finish first.
-   Keep the pairing command open until it reports device verification.
-4. If Astation asks you to save a recovery kit, save the complete kit and
-   confirm. The pairing draws fresh device keys, then waits up to a minute
-   for the runtime's first custody rotation, which seals this device's
-   storage key to its custodians (see below): it reports `Custody complete`,
-   or `Custody pending` with what it waits for. Either way the pairing
-   succeeded; run `atem status`.
-
-The status must say the device is verified. **Connected** or **Paired with
-Astation** alone confirms neither device verification nor cred-agent unlock.
-
-### Hosts paired before unlock custody
-
-Unlock custody replaced the home Astation that held each host's storage key,
-with no migration: a host paired before it must pair again. `atem status`
-says:
-
-```
-Custody:        not set up on this host (paired before custody): let running work finish, then `atem unpair`, then `atem pair`
-```
-
-`atem cred unlock` refuses with the same words. Let running work finish,
-then run `atem unpair`, then `atem pair`. The new
-pairing draws fresh device keys (the old key files are set aside as
-`<name>.retired-<stamp>`), Astation grants the account key again, so no
-memory, skill or vault data is lost, and the first custody rotation seals
-the new storage key to your custodians. It needs Astation builds with
-unlock custody on your Mac and phones.
-
-## Unlock and upgrade the cred agent
+## 1. Pair the machine
 
 ```sh
-atem status
-atem cred unlock
-```
-
-This device's storage key is held by its custodians: every current manager
-of the account's device list with a P-256 key (the Mac, iPhone and Android
-apps alike), each holding a copy sealed to it through your Station. Atem's
-runtime writes those copies after every unlock, when the custodians change,
-and once a day; the `Custody:` line of `atem status` shows who holds it, a
-rotation under way and what it waits for. Unlock approval happens on a
-custodian, not on the remote Linux machine: `atem cred unlock` asks every
-custodian at once and the first approval releases the key. Keep the unlock
-command open while you approve; the approval wait is bounded to five
-minutes. The background cred agent holds the unlocked device and account
-keys, so later CLI commands can exit normally.
-
-A status marked **started by another atem build** means the unlocked agent
-runs a different executable: an older install, or another copy such as a
-development build next to the npm one. With the atem you want to use, run:
-
-```sh
-atem cred lock
-atem cred unlock
+atem pair
 atem status
 ```
 
-Lock wipes keys from memory and stops the agent. Unlock starts the current
-agent and requests a custodian's fresh approval. An older locked agent is replaced
-automatically; an older unlocked agent is retained until you perform these
-steps. Reports from an older agent may omit original-case labels or lack
-project discovery entirely. A host paired before unlock custody doesn't do
-this: its unlock refuses, and `atem status` says only to pair again (see
-"Hosts paired before unlock custody" above).
+Approve the pairing in Astation, compare the safety code on both sides, and type
+`y` in the terminal. The `Verification:` line of `atem status` then says
+`verified`. Being connected isn't enough.
 
-## Add a Git project to Astation's picker
+## 2. Add the credential in Astation
 
-Run inside the repository with the verified device unlocked:
+Add, change and delete credentials in Astation's Credentials page. Atem can't do
+it. You choose where each one belongs, and you may give it a description. Every
+paired machine can read the names and descriptions, so put no secret in them. A
+connection reaches your machines only when you tick it there.
 
-```sh
-atem cred projects
-```
-
-An unlocked atem also reports on its own: `atem runtime`, which holds the
-Astation link, reports after each authenticated connection, when Astation asks
-and right after `atem cred unlock`. The runtime runs in your home directory, so
-those reports carry the remembered project names only; run `atem cred projects`
-inside a repository to add that repository.
-
-Open Settings > Credentials on the Mac, add a credential, select **Use project
-scope**, and choose the reported project. Refresh the list if needed. You can
-also enter another Git remote manually; no connected Atem is needed for that.
-
-For `git@github.com:Agora-Build/Atem.git`, the displayed and saved scope is
-`github.com/Agora-Build/Atem`. Its identity is `github.com/agora-build/atem`:
-case variants share one scope and are deduplicated. URL credentials, protocol
-prefixes and `.git` are removed from display labels. Previously stored
-lowercase spellings stay lowercase until a remote or manual entry supplies
-the original spelling; clients do not invent capitalization.
-
-Projects come from the current Git remote and account-specific remembered
-names. Filesystem paths and Agora App projects are not Git credential scopes.
-Reports are signed by the verified device and encrypted to Astation even
-when memory encryption is off. They can finish processing after Atem exits.
-The picker caches accepted reports until Astation quits; saved scopes survive
-relaunch. A suggestion does not grant access to a credential value.
-
-## Complete an encryption migration
-
-Astation controls the account's signed encryption state in Settings >
-Security > End-to-End Encryption. When it displays **Turning on** or
-**Turning off**, run this with a current, verified Atem build:
+## 3. The agent finds and uses it
 
 ```sh
-atem cred unlock
+atem cred list                            # every name, where it is, whether it works here
+atem cred list Agora                      # one name, or one service
+atem cred run NPM_TOKEN -- npm publish    # a command with it, for that command only
+atem cred get NPM_TOKEN                   # print the value
+atem cred get Agora:prod                  # print an Agora connection's App ID
 ```
 
-This also reconnects an already unlocked device to complete a pending
-migration. `atem sync` alone does not contact Astation to finish the
-transition. Let the command finish; if it is interrupted, run it again.
-Astation commits a verified completion durably and supports retries, so the
-CLI does not need to remain online after its completion message is accepted.
+Prefer `cred run`: the agent doesn't see the value. If the command prints it, the
+session shows `[NPM_TOKEN hidden by Atem]`.
 
-Field counts are progress information. For example, zero plaintext and zero
-obsolete fields can still appear beside **Turning on** until Astation accepts
-the authenticated completion. Confirm the final **On** or **Off** state in
-Astation rather than relying on the counts or the CLI's connection status.
+Atem looks in the repo first, then the project, then this host, then every host,
+from the folder the command runs in. In a terminal, `cred get` and `cred list`
+take `--repo <remote>`, `--project <address>` or `--global` to look from somewhere
+else.
 
-With encryption on, memory/skill/vault content is encrypted before reaching
-the relay and project identities become keyed hashes. The relay still sees
-routing identifiers and metadata, including timestamps and ciphertext sizes;
-it cannot authorize a device or choose the encryption mode. Migration cannot
-prove that a server erased old plaintext backups. Turning encryption off
-migrates shared content to plaintext. The local `knowledge.db` remains
-plaintext with mode 0600, and Astation's local credential Keychain is unchanged
-by account-data encryption. See the [encryption design](../designs/e2e-encryption.md).
+### What the command gets
 
-## Current availability
+| You name | The command gets |
+|---|---|
+| A named value | A variable of that name |
+| An Agora connection | `AGORA_APP_ID`. `atem token` and `atem serv` in the command use that connection |
+| Another connection, such as `Fish Audio:demo` | `FISH_AUDIO_BASE_URL` and `FISH_AUDIO_API_KEY`: an address on this machine and a temporary token. Atem forwards each call with the real key. Both stop working when the command ends |
 
-`atem status` and `atem cred unlock`, `lock` and `projects` are implemented.
-`atem cred get NAME` and `atem cred list` are implemented (design:
-[e2e-encryption.md](../designs/e2e-encryption.md), "Credentials", "Reading"
-and "Commands"). They read from the Station your host is paired through
-(`/api/cred/v1`, agreed with Astation), over HTTPS, with the pairing's
-session:
+You can name several: `atem cred run OPENAI_API_KEY SENTRY_DSN -- ./deploy.sh`. If
+one can't be used, the command doesn't start.
+
+An env file can name credentials too. Atem fills them in for the command and never
+writes to the file:
 
 ```sh
-atem cred get OPENAI_API_KEY                 # the current project's value, else global
-atem cred get OPENAI_API_KEY --project dialf # another project (its key, remote or short name)
-atem cred get OPENAI_API_KEY --global        # global only
-atem cred list [--all]                       # names, scopes and versions, never values
+# app.env
+API_KEY=credential:OPENAI_API_KEY
+PORT=8080
 ```
 
-`atem cred get` prints the value alone on stdout (exactly: a newline
-follows it only on a terminal, so `> file` gets its very bytes); its exit
-code says what happened: 0 found, 2 not found, 3 this device has no grant for a scope it
-reaches (it never falls back to global then), 4 the keys are locked (from a
-terminal outside an agent session it asks for the unlock first), 5 the host
-isn't paired, verified or has no usable device list, 6 an integrity failure,
-1 anything else (the Station unreachable or refusing, say). Until a manager
-has saved credentials in Astation's Credentials editor the Station holds
-none, and a read exits 3 ("no credentials grant yet"). A Station that
-refuses is exit 1 with its words: `403 forbidden (this session names no host
-yet)` until Astation binds the pairing's session to this host (when a
-manager's app next connects), a rate limit (`429`), or `503` (a read again
-clears it). **Not implemented:**
-`atem cred add` and the `credentials` launch mode. Use Astation's editor to
-add, update, copy or delete values, approving on your Astation device. Memory and skills must
-contain credential names only; the shared-notes vault is separate from this
-credential store.
+```sh
+atem cred run --env-file app.env -- npm start
+```
 
-See the [Astation credentials guide](https://github.com/Agora-Build/Astation/blob/main/docs/credentials.md).
+### One name for a service
+
+`Agora` alone means the default Agora connection. Set it in Astation, or on this
+machine:
+
+```sh
+atem cred default Agora                   # the choices, and the one in use
+atem cred default Agora:prod
+atem cred default Agora --clear
+```
+
+Typed by an agent, it counts for that session only. Typed by you, it counts for the
+folder's project on this machine, or for the whole machine when the folder has no
+project.
+
+## 4. The agent asks for one it can't use
+
+```sh
+atem cred request PROD_KEY --why "Run the release"
+```
+
+The request appears in Astation on your Mac and phones. Allow it for that session,
+its repo, its project, the host or every host, or deny it. The agent gets the answer
+as a line in its session: `PROD_KEY: approved for this session`, or
+`PROD_KEY: denied`. After a denial it can't ask for that one again in the same
+session. A request ends after 24 hours, or with its session.
+
+You can also ask from the `atem` screen: open **Credentials** and press Enter on one
+that doesn't work here.
+
+## Unlock and lock
+
+A machine uses credentials only while its keys are unlocked. The names stay
+readable while it is locked.
+
+- **After a restart**, a manager's open Astation app unlocks the machine without
+  asking, when it is on the same network as at its last unlock and proves that it is
+  the same machine. Otherwise the app asks you. You can switch this off for a host in
+  Astation.
+- **`atem cred unlock`** asks you in Astation. Any manager device can approve, a
+  phone too. Typed by an agent, it unlocks for that session only.
+- **`atem cred lock`** locks the machine. It stays locked, also after a restart,
+  until you approve an unlock. You can also lock a host from Astation.
+
+`atem status` says whether the keys are unlocked, and since when and why they are
+locked.
+
+## Agora projects
+
+An Agora project is a connection named `Agora:<name>`, with its App ID and
+certificate. `atem token`, `atem serv rtc` and `atem serv convo` sign tokens with
+it, and the agent gets the token, never the certificate. Each command prints which
+project it used.
+
+- `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE`, set together, are used as they are.
+  This works without pairing.
+- `AGORA_APP_ID` alone picks the connection with that App ID.
+- With neither, `atem token` and `atem serv rtc` use the default Agora connection.
+  `atem serv convo` uses the one `[atem] app_id` in `convo.toml` names.
+
+Other keys in `convo.toml` can be `credential:NAME` or `credential:Service:name` in
+place of the key itself. Atem reads them when it starts a voice agent and sends them
+only in the request that starts it.
+
+## When it doesn't work
+
+`atem cred get` and `atem cred run` say why, and exit with:
+
+| Exit | Meaning | What to do |
+|---|---|---|
+| 1 | Something else, such as no connection to Station | Read the message |
+| 2 | `No such credential` | Check the name with `atem cred list` |
+| 3 | `No access here`, or `Denied` | `atem cred request`, or change where it belongs in Astation |
+| 4 | `Locked` | Approve the unlock in Astation, or run `atem cred unlock` |
+| 5 | `Not paired` | `atem pair` |
+| 6 | What Station sent failed a check | Don't use it. Look at the credential in Astation |
+
+Once the command of `cred run` has started, the exit code is the command's own.
+
+Don't put a value in memory, skills or vaults. Save the credential's name there.

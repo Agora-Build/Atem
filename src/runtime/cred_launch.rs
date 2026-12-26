@@ -15,6 +15,7 @@
 use super::broker::BrokerSession;
 use super::worker_protocol::{CredentialKind, WireCredential};
 use crate::creds::read::{KeptRows, KeyFamily, KeyKind, LaunchRefusal};
+use crate::runtime::session_project::Place;
 use crate::session::{Provider, SessionId};
 use atem_client::session::agent_options::Refusal;
 use std::collections::BTreeMap;
@@ -80,14 +81,13 @@ impl From<LaunchRefusal> for CredRefused {
 /// async threads).
 pub trait CredResolver: Send + Sync + 'static {
     /// The credential for a launch, or a session, of `provider`'s agent
-    /// (Claude Code's Anthropic credential, Codex's OpenAI key) in
-    /// `project` (its launch project key; none when it couldn't be read:
-    /// `cred_unavailable`, never global alone in its place), reading again
-    /// only the rows whose manifest entry changed since `kept` kept them.
+    /// (Claude Code's Anthropic credential, Codex's OpenAI key), looked up
+    /// from `place` (its session, repo and project), reading again only the
+    /// rows whose manifest entry changed since `kept` kept them.
     fn resolve(
         &self,
         provider: Provider,
-        project: Option<&str>,
+        place: &Place,
         kept: &mut KeptRows,
     ) -> Result<WireCredential, CredRefused>;
 }
@@ -111,17 +111,10 @@ pub fn wire_kind(kind: KeyKind) -> CredentialKind {
 
 pub type Resolver = Arc<dyn CredResolver>;
 
-/// The project a credential is read for: a launch's project key; one that
-/// couldn't be read refuses (a global key in place of the project's would
-/// break the project's isolation, e2e-encryption.md "The scope is one
-/// unit").
-pub fn project_of(project: Option<&str>) -> Result<&str, CredRefused> {
-    project.ok_or_else(|| {
-        CredRefused::new(
-            Refusal::CredUnavailable,
-            "the workspace's project couldn't be read; launch again",
-        )
-    })
+/// The refusal of a session whose place can't be told (`why`): never the
+/// scopes that are known alone, which could give another key than its own.
+pub fn no_place(why: &str) -> CredRefused {
+    CredRefused::new(Refusal::CredUnavailable, why)
 }
 
 /// The host's own resolver: `creds::cmd::refresh_key_at` on this
@@ -143,10 +136,9 @@ impl CredResolver for HostResolver {
     fn resolve(
         &self,
         provider: Provider,
-        project: Option<&str>,
+        place: &Place,
         kept: &mut KeptRows,
     ) -> Result<WireCredential, CredRefused> {
-        let project = project_of(project)?;
         let src = crate::profile::Sources::current().map_err(|e| {
             CredRefused::new(
                 Refusal::CredUnavailable,
@@ -161,22 +153,29 @@ impl CredResolver for HostResolver {
             &src,
             &local,
             family_of(provider),
-            Some(project),
+            place,
             kept,
             &self.stations,
         )?;
         #[allow(unused_mut)]
         let (mut upstream, mut value) = (resolved.upstream, resolved.credential);
         #[cfg(debug_assertions)]
-        if let Some(fake) = super::test_hooks::cred_upstream() {
-            upstream = fake;
-            value = test_dummy(&value);
-        }
+        to_test_upstream(&mut upstream, &mut value);
         Ok(WireCredential {
             kind: wire_kind(resolved.kind),
             upstream,
             value,
         })
+    }
+}
+
+/// Sends `key` to the debug builds' fake upstream, when one is set
+/// (`ATEM_TEST_CRED_UPSTREAM`), as its [`test_dummy`].
+#[cfg(debug_assertions)]
+pub fn to_test_upstream(upstream: &mut String, key: &mut zeroize::Zeroizing<String>) {
+    if let Some(fake) = super::test_hooks::cred_upstream() {
+        *upstream = fake;
+        *key = test_dummy(key);
     }
 }
 
@@ -212,7 +211,7 @@ impl CredResolver for Unresolved {
     fn resolve(
         &self,
         _: Provider,
-        _: Option<&str>,
+        _: &Place,
         _: &mut KeptRows,
     ) -> Result<WireCredential, CredRefused> {
         Err(CredRefused::new(
@@ -223,12 +222,12 @@ impl CredResolver for Unresolved {
 }
 
 /// A `credentials` session as the broker knows it: its agent's provider
-/// (whose key it holds), its launch project, the rows its credential was
-/// read from, the refreshes its worker asked for and not answered yet, and
-/// whether one is being resolved.
+/// (whose key it holds), the rows its credential was read from, the
+/// refreshes its worker asked for and not answered yet, and whether one is
+/// being resolved. Where it looks up is judged at each refresh
+/// (`HostBridge::credential_place`).
 pub struct CredSession {
     pub provider: Provider,
-    pub project: Option<String>,
     /// The profile it was launched with: each refresh checks it still
     /// lists `credentials`.
     pub profile: Option<String>,
@@ -238,21 +237,15 @@ pub struct CredSession {
 }
 
 impl CredSession {
-    pub fn new(provider: Provider, project: Option<String>, profile: Option<String>) -> Self {
-        Self::with_rows(provider, project, profile, KeptRows::default())
+    pub fn new(provider: Provider, profile: Option<String>) -> Self {
+        Self::with_rows(provider, profile, KeptRows::default())
     }
 
     /// A launch's session, its refreshes starting from the rows its first
     /// credential was read from.
-    pub fn with_rows(
-        provider: Provider,
-        project: Option<String>,
-        profile: Option<String>,
-        rows: KeptRows,
-    ) -> Self {
+    pub fn with_rows(provider: Provider, profile: Option<String>, rows: KeptRows) -> Self {
         Self {
             provider,
-            project,
             profile,
             kept: Arc::new(Mutex::new(rows)),
             asked: Vec::new(),
@@ -273,22 +266,27 @@ impl CredSession {
     }
 }
 
+/// Where a session's key is looked up from now, or why that can't be told
+/// yet; none for a session no longer allowed a key.
+pub type PlaceOf<'a> = dyn Fn(&SessionId, &CredSession) -> Option<Result<Place, String>> + 'a;
+
 /// Each `credentials` session's refresh its worker asked for, resolved by
-/// `resolver` on a blocking thread and answered on the worker's socket
-/// (`credential` or `credential_refused`, the same `seq`); one at a time per
-/// session. A session `allowed` refuses (its profile no longer lists
-/// `credentials`, hosting is off, no device list is pinned) is answered
+/// `resolver` from its `place` now on a blocking thread and answered on the
+/// worker's socket (`credential` or `credential_refused`, the same `seq`);
+/// one at a time per session. A session with no `place` (its profile no
+/// longer lists `credentials`, no device list is pinned) is answered
 /// `cred_unavailable` with `drop` at once, nothing read: its credential
-/// goes. (The launcher's own later loss of authority isn't checked: the
+/// goes; one whose place can't be told yet is answered `cred_unavailable`.
+/// (The launcher's own later loss of authority isn't checked: the
 /// design's refresh re-checks the account's Credentials and the cred
 /// agent, not who launched.) Called on every pass.
 pub fn refresh_pass(
     sessions: &mut BTreeMap<SessionId, BrokerSession>,
     resolver: &Resolver,
-    allowed: &dyn Fn(&CredSession) -> bool,
+    place: &PlaceOf<'_>,
 ) {
     use std::sync::atomic::Ordering;
-    for session in sessions.values_mut() {
+    for (sid, session) in sessions.iter_mut() {
         let Some(sender) = session.worker_sender() else {
             continue;
         };
@@ -302,26 +300,28 @@ pub fn refresh_pass(
             cred.busy.store(false, Ordering::SeqCst);
             continue;
         };
-        if !allowed(cred) {
-            sender.send(&super::worker_protocol::BrokerMsg::CredentialRefused {
-                seq: Some(seq),
-                refusal: Refusal::CredUnavailable,
-                drop: true,
-            });
-            cred.busy.store(false, Ordering::SeqCst);
-            continue;
-        }
-        let (resolver, provider, project, kept, busy) = (
+        let place = match place(sid, cred) {
+            Some(Ok(place)) => place,
+            untold => {
+                sender.send(&super::worker_protocol::BrokerMsg::CredentialRefused {
+                    seq: Some(seq),
+                    refusal: Refusal::CredUnavailable,
+                    drop: untold.is_none(),
+                });
+                cred.busy.store(false, Ordering::SeqCst);
+                continue;
+            }
+        };
+        let (resolver, provider, kept, busy) = (
             resolver.clone(),
             cred.provider,
-            cred.project.clone(),
             cred.kept.clone(),
             cred.busy.clone(),
         );
         tokio::task::spawn_blocking(move || {
             let answer = {
                 let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-                resolver.resolve(provider, project.as_deref(), &mut kept)
+                resolver.resolve(provider, &place, &mut kept)
             };
             let message = match answer {
                 Ok(credential) => super::worker_protocol::BrokerMsg::Credential { seq, credential },
@@ -337,10 +337,13 @@ pub fn refresh_pass(
     }
 }
 
-/// `atem cred lock`: every worker holding a credential drops it at once
-/// (`credential_refused` `cred_locked`, unasked); the next refresh finds
-/// the cred agent locked until an unlock. How many were told.
-pub fn drop_all(sessions: &mut BTreeMap<SessionId, BrokerSession>) -> usize {
+/// Every worker holding a credential drops it at once
+/// (`credential_refused`, unasked, with `refusal`), until a refresh resolves
+/// one again. The keys were locked (`cred_locked`: a refresh finds the cred
+/// agent locked until an unlock), or this host left a project
+/// (`cred_unavailable`: a refresh looks up again from where the session is
+/// then). How many were told.
+pub fn drop_all(sessions: &mut BTreeMap<SessionId, BrokerSession>, refusal: Refusal) -> usize {
     let mut told = 0;
     for session in sessions.values_mut() {
         if session.cred.is_none() {
@@ -349,13 +352,18 @@ pub fn drop_all(sessions: &mut BTreeMap<SessionId, BrokerSession>) -> usize {
         if let Some(sender) = session.worker_sender() {
             sender.send(&super::worker_protocol::BrokerMsg::CredentialRefused {
                 seq: None,
-                refusal: Refusal::CredLocked,
+                refusal,
                 drop: true,
             });
             told += 1;
         }
     }
     told
+}
+
+/// What [`drop_all`] did, for runtime.log.
+pub fn dropped(told: usize) -> String {
+    format!("the keys were locked: {told} credentials session(s) dropped their credential")
 }
 
 /// `atem cred lock`, its keys wiped: tells a running runtime (never
@@ -384,8 +392,6 @@ pub async fn tell_runtime_locked() {
                 {
                     break;
                 }
-                // A runtime of a build before `cred_lock`.
-                super::protocol::RuntimeMsg::Error { .. } => break,
                 _ => {}
             }
         }

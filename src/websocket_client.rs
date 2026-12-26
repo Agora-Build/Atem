@@ -117,23 +117,6 @@ pub(crate) fn is_auth_required(message: &AstationMessage) -> bool {
     matches!(message, AstationMessage::StatusUpdate { status, .. } if status == "auth_required")
 }
 
-/// The family of a message the session host decodes itself (`session`,
-/// `terminal`, `agentChat`), from its `type`.
-pub(crate) fn session_family(text: &str) -> Option<&'static str> {
-    #[derive(Deserialize)]
-    struct Peek {
-        #[serde(rename = "type")]
-        kind: Option<String>,
-    }
-    let peek: Peek = serde_json::from_str(text).ok()?;
-    match peek.kind.as_deref()? {
-        "session" => Some("session"),
-        "terminal" => Some("terminal"),
-        "agentChat" => Some("agentChat"),
-        _ => None,
-    }
-}
-
 /// Whether `text` is a relay message for Atem (`{"type":"relay",…}`,
 /// atem-session-v1.md §R9.9: the relay's `push_ack`), from its `type`;
 /// `runtime_link`: this is a link of the runtime's, whose Station link
@@ -163,56 +146,6 @@ fn is_relay_message(text: &str, runtime_link: bool) -> bool {
     }
 }
 
-/// Message types removed in atem-session r6 (§0): no compatibility, but
-/// still answered, so a sender learns they are gone.
-pub(crate) const REMOVED_OPS: &[&str] = &[
-    "agentInput",
-    "agentPrompt",
-    "voiceCommand",
-    "voiceToggle",
-    "voice_toggle",
-    "voiceRequest",
-    "userCommand",
-    "codexTaskRequest",
-    "agentListRequest",
-];
-
-/// The detail a removed op is refused with, when `text` is one.
-pub(crate) fn removed_op_detail(text: &str) -> Option<&'static str> {
-    #[derive(Deserialize)]
-    struct Peek {
-        #[serde(rename = "type")]
-        kind: Option<String>,
-    }
-    let kind = serde_json::from_str::<Peek>(text).ok()?.kind?;
-    REMOVED_OPS
-        .contains(&kind.as_str())
-        .then_some(crate::app::hosted::REMOVED_OP)
-}
-
-/// The link's `K` messages of build step 2b, retired with K rotation v2 (no
-/// compatibility: a manager delivers `K` over the host's own channel,
-/// `host.keys`, e2e-encryption.md "K rotation v2 (#234)"): an incoming one
-/// is dropped unread, the first of each kind on a socket with one line (the
-/// runtime's link: runtime.log).
-pub(crate) const RETIRED_KEY_OPS: &[&str] = &[
-    "encryptionMode",
-    "keyGrant",
-    "keyRequest",
-    "encryptionMigrationComplete",
-];
-
-/// The retired `K` message `text` is, if it is one (its `type`).
-pub(crate) fn retired_key_op(text: &str) -> Option<&'static str> {
-    #[derive(Deserialize)]
-    struct Peek {
-        #[serde(rename = "type")]
-        kind: Option<String>,
-    }
-    let kind = serde_json::from_str::<Peek>(text).ok()?.kind?;
-    RETIRED_KEY_OPS.iter().copied().find(|op| *op == kind)
-}
-
 /// The link's WebSocket limits: no message (or frame) larger than the
 /// §R9.7a envelope bound plus a margin is ever buffered; a larger one
 /// ends the link (tungstenite's default would be 64 MiB).
@@ -226,24 +159,6 @@ pub(crate) fn link_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebS
         max_frame_size: Some(MAX_LINK_MESSAGE_BYTES),
         ..Default::default()
     }
-}
-
-/// The `data.id` of a `session` message, when it has one (no other check).
-fn session_message_id(text: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Data {
-        id: Option<String>,
-    }
-    #[derive(Deserialize)]
-    struct Outer {
-        #[serde(rename = "type")]
-        kind: String,
-        data: Option<Data>,
-    }
-    let outer: Outer = serde_json::from_str(text).ok()?;
-    (outer.kind == "session")
-        .then_some(outer.data?.id?)
-        .filter(|id| crate::session_protocol::wire::is_uuid_v4(id))
 }
 
 /// Resolves once the writer wrote a frame (`Ok`) or couldn't (`Err`).
@@ -260,24 +175,10 @@ pub enum AstationMessage {
     /// Strictly decoded by the selected-Station transport handoff.
     #[serde(skip)]
     StationRoute(String),
-    /// A `session`, `terminal` or `agentChat` message as its raw JSON text:
-    /// the session host decodes those strictly itself. Inbound messages of
-    /// those families always arrive as this; outbound, the text is written
-    /// as is.
+    /// A message to send as its raw JSON text, written as is (outbound
+    /// only).
     #[serde(skip)]
     SessionWire(String),
-
-    /// A `session`, `terminal` or `agentChat` message over its size bound
-    /// (not kept): answered with an `error` (`re` = its session `id`, when
-    /// it had a readable one).
-    #[serde(skip)]
-    SessionOversize { id: Option<String>, family: String },
-
-    /// An op removed in atem-session r6 (`REMOVED_OPS`): answered with an
-    /// `error` `unsupported_version` (its `detail`, `removed_op_detail`) and
-    /// no effect.
-    #[serde(skip)]
-    RemovedOp { detail: String },
 
     /// An r9 channel envelope (`{"type":"channel",…}`, atem-session-v1.md
     /// §R9.7a) as its raw JSON text: demultiplexed before every other
@@ -301,9 +202,9 @@ pub enum AstationMessage {
     #[serde(skip)]
     Relay(String, Option<crate::session_protocol::r9::route::RouteContact>),
     /// A relay message over 256 KiB (§R9.9, host-work-v1 §11.4), dropped by
-    /// the reader before anything else reads it: after the two scans every
-    /// message gets (a channel envelope? a session family?), its length,
-    /// then a scan of its `type` that builds no tree. Only its size is
+    /// the reader before anything else reads it: after the scan every
+    /// message gets (a channel envelope?), its length, then a scan of its
+    /// `type` that builds no tree. Only its size is
     /// passed on (counted while the link carries r9), never its text. One
     /// over the link's 2 MiB bound never gets here: it is dropped from its
     /// first bytes, and logged.
@@ -341,103 +242,10 @@ pub enum AstationMessage {
     #[serde(rename = "agentChat")]
     AgentChat(crate::chat::wire::ChatEnvelope),
 
-    #[serde(rename = "projectListRequest")]
-    ProjectListRequest,
-
-    #[serde(rename = "projectListResponse")]
-    ProjectListResponse {
-        projects: Vec<AgoraProject>,
-        timestamp: String,
-    },
-
-    #[serde(rename = "tokenRequest")]
-    TokenRequest {
-        channel: String,
-        uid: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        project_id: Option<String>,
-    },
-
-    #[serde(rename = "tokenResponse")]
-    TokenResponse {
-        token: String,
-        channel: String,
-        uid: String,
-        expires_in: String,
-        timestamp: String,
-    },
-
     #[serde(rename = "statusUpdate")]
     StatusUpdate {
         status: String,
         data: std::collections::HashMap<String, String>,
-    },
-
-    #[serde(rename = "systemStatusRequest")]
-    SystemStatusRequest,
-
-    #[serde(rename = "systemStatusResponse")]
-    SystemStatusResponse {
-        status: SystemStatus,
-        timestamp: String,
-    },
-
-    #[serde(rename = "claudeLaunchRequest")]
-    ClaudeLaunchRequest {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        context: Option<String>,
-    },
-
-    #[serde(rename = "claudeLaunchResponse")]
-    ClaudeLaunchResponse {
-        success: bool,
-        message: String,
-        timestamp: String,
-    },
-
-    #[serde(rename = "heartbeat")]
-    Heartbeat { timestamp: String },
-
-    #[serde(rename = "pong")]
-    Pong { timestamp: String },
-
-    #[serde(rename = "markTaskAssignment")]
-    MarkTaskAssignment {
-        #[serde(rename = "taskId")]
-        task_id: String,
-        #[serde(default, rename = "receivedAtMs")]
-        received_at_ms: u64,
-    },
-
-    #[serde(rename = "markTaskResult")]
-    MarkTaskResult {
-        #[serde(rename = "taskId")]
-        task_id: String,
-        success: bool,
-        message: String,
-    },
-
-    // ── Agent hub messages ────────────────────────────────────────────────
-
-    #[serde(rename = "credentialProjectListRequest")]
-    CredentialProjectListRequest,
-
-    #[serde(rename = "credentialProjectListResponse")]
-    CredentialProjectListResponse { report: crate::memory::credential_projects::ProjectReportWire },
-
-    /// Atem → Astation: a streaming event from an agent.
-    ///
-    /// `event_type` is one of: `"text_delta"`, `"tool_call"`,
-    /// `"tool_result"`, `"done"`, `"error"`, `"disconnected"`.
-    #[serde(rename = "agentEvent")]
-    AgentEventMsg {
-        agent_id: String,
-        session_id: String,
-        event_type: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        text: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        data: Option<serde_json::Value>,
     },
 
     /// The token-free pairing bootstrap v1 (Astation's
@@ -512,6 +320,11 @@ pub enum AstationMessage {
         /// binds it to `host_channel_pub`, which the commitment covers);
         /// required.
         host_enc_key: crate::pair_verify::RevealHostEncKey,
+        /// designs/credentials.md "The machine proof": what this host
+        /// registers of its machine, in the form of `add_host`'s
+        /// `host.machine`, which Astation copies unchanged. Outside the
+        /// commitment and the safety code; required.
+        machine: serde_json::Value,
     },
 
     /// Astation → Atem: after Touch ID, the signed device certificate and,
@@ -542,16 +355,19 @@ pub enum AstationMessage {
     /// custody (#234; Astation's answer on #234 7777373284, item 1):
     /// `unlock_id` (a UUID v4) names the unlock, so Astation shows one
     /// prompt for it and answers with `atem-unlock-grant-v2` as a custodian.
+    /// `ask` says who asks, for whom and why (the shared core's `Ask`), as
+    /// `unlock_pending` does.
     #[serde(rename = "unlockRequest")]
     UnlockRequest {
         request: String,
         signature: String,
         unlock_id: String,
+        ask: serde_json::Value,
     },
 
     /// Astation → Atem: after Touch ID, the storage key sealed to the
     /// request's `e_pub`, with a custodian's signed `atem-unlock-grant-v2`
-    /// (a v1 grant is read as no grant at all: `custody_unlock`).
+    /// (any other statement is read as no grant at all: `custody_unlock`).
     #[serde(rename = "unlockGrant")]
     UnlockGrant { grant: crate::memory::statements::SignedWire, encapped_key: String, ciphertext: String },
 
@@ -580,23 +396,6 @@ pub enum AstationMessage {
 
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgoraProject {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub created_at: String,
-    pub status: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemStatus {
-    pub connected_clients: i32,
-    pub claude_running: bool,
-    pub uptime_seconds: u64,
-    pub projects: i32,
-}
-
 /// Channel envelopes handed to the link and not yet written, at most (bytes):
 /// beyond it `try_send_channel` refuses and the r9 host's per-channel
 /// queues hold the rest (§R9.7a "Bounds").
@@ -609,7 +408,6 @@ pub struct AstationClient {
     sender: Option<mpsc::UnboundedSender<OutboundMessage>>,
     /// Bytes of channel envelopes queued on `sender` and not yet written.
     channel_inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    terminal_sender: Option<mpsc::Sender<OutboundMessage>>,
     receiver: Option<mpsc::Receiver<AstationMessage>>,
     transport_tasks: Vec<tokio::task::JoinHandle<()>>,
     atem_id_override: Option<String>,
@@ -741,7 +539,23 @@ impl std::error::Error for ServiceSuspendedError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteRefusedError {
     pub code: String,
+    /// The device-list entries after this host's head that the Station
+    /// answered before it closed the link, a page each: a removed host's
+    /// removal (designs/projects.md §10).
+    pub removal: Vec<Vec<atem_client::SignedObject>>,
 }
+
+impl RouteRefusedError {
+    fn new(code: String) -> Self {
+        Self { code, removal: Vec::new() }
+    }
+}
+
+/// How long a host that the Station refused `unknown_host` reads the device
+/// list on that link (designs/projects.md §10: the Station answers for up to
+/// 60 s). A Station that knows no key of this host's answers nothing, and
+/// the refusal itself waits for this.
+const REMOVAL_READ: Duration = Duration::from_secs(15);
 
 impl std::fmt::Display for RouteRefusedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -851,7 +665,6 @@ impl AstationClient {
             sender: None,
             channel_inflight: Default::default(),
             receiver: None,
-            terminal_sender: None,
             transport_tasks: Vec::new(),
             atem_id_override: None,
             #[cfg(test)]
@@ -976,7 +789,6 @@ impl AstationClient {
         let mut view = Self::new();
         view.sender = self.sender.clone();
         view.channel_inflight = self.channel_inflight.clone();
-        view.terminal_sender = self.terminal_sender.clone();
         view.receiver = Some(rx);
         view.atem_id_override = self.atem_id_override.clone();
         #[cfg(test)]
@@ -1332,7 +1144,6 @@ impl AstationClient {
 
     fn abort_transport(&mut self) {
         self.sender = None;
-        self.terminal_sender = None;
         self.receiver = None;
         for task in self.transport_tasks.drain(..) {
             task.abort();
@@ -1412,19 +1223,13 @@ impl AstationClient {
         let (tx, rx) = mpsc::channel::<AstationMessage>(64);
         let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<OutboundMessage>();
 
-        let (terminal_tx, mut terminal_rx) = mpsc::channel::<OutboundMessage>(32);
         // A new socket: nothing of the old one is in flight.
         self.channel_inflight = Default::default();
         let inflight = self.channel_inflight.clone();
 
         // Spawn task to handle outgoing messages
         let writer_task = tokio::spawn(async move {
-            loop {
-                let outbound = tokio::select! {
-                    outbound = msg_rx.recv() => outbound,
-                    outbound = terminal_rx.recv() => outbound,
-                };
-                let Some(outbound) = outbound else { break; };
+            while let Some(outbound) = msg_rx.recv().await {
                 if let AstationMessage::Channel(text) = &outbound.message {
                     inflight.fetch_sub(text.len(), std::sync::atomic::Ordering::Relaxed);
                 }
@@ -1446,8 +1251,6 @@ impl AstationClient {
         let runtime_link = self.runtime_link;
         let mut route_ignored = false;
         let mut unread_notices: u64 = 0;
-        // The retired `K` messages logged on this socket (one line each).
-        let mut retired_seen: std::collections::BTreeSet<&'static str> = Default::default();
         // The peer's close code, once the reader read its close frame.
         let close_code = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
         self.peer_close = Some(close_code.clone());
@@ -1491,16 +1294,8 @@ impl AstationClient {
                                     eprintln!("atem: r9: an oversize channel envelope without a readable handle was dropped ({} bytes)", text.len());
                                     continue;
                                 }
-                                // Over every bound of its family too: answered
-                                // as oversize, its id unread (never parsed).
-                                Oversize::Other(family) if matches!(family.as_str(), "session" | "terminal" | "agentChat") => {
-                                    if tx.send(AstationMessage::SessionOversize { id: None, family }).await.is_err() {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                Oversize::Other(_) | Oversize::Unreadable => {
-                                    eprintln!("atem: an oversize message whose type its first bytes don't name as a session family was dropped unread ({} bytes)", text.len());
+                                Oversize::Other => {
+                                    eprintln!("atem: an oversize message was dropped unread ({} bytes)", text.len());
                                     continue;
                                 }
                             }
@@ -1510,82 +1305,65 @@ impl AstationClient {
                             }
                             continue;
                         }
-                        let astation_msg = match session_family(&text) {
-                            Some(family) if text.len() > if family == "terminal" { 32 * 1024 } else { crate::session_protocol::wire::MAX_MESSAGE_BYTES } => {
-                                Some(AstationMessage::SessionOversize { id: session_message_id(&text), family: family.to_string() })
-                            }
-                            Some(_) => Some(AstationMessage::SessionWire(text)),
-                            // §R9.9, host-work-v1 §11.4: a relay message over
-                            // 256 KiB is dropped before anything else reads it:
-                            // the length first, then a scan of its `type` that
-                            // builds no tree; only its size is passed on.
-                            // A mailbox message keeps 512 KiB (host-work-v1
-                            // §11.5 rule 9).
-                            None if text.len() > crate::app::hosted::RELAY_MESSAGE_BYTES
-                                && is_relay_message(&text, runtime_link)
-                                && text.len() > crate::app::hosted::relay_bound(&text) => {
-                                Some(AstationMessage::RelayTooLarge(text.len()))
-                            }
-                            None if removed_op_detail(&text).is_some() => {
-                                removed_op_detail(&text).map(|detail| AstationMessage::RemovedOp { detail: detail.into() })
-                            }
-                            None if retired_key_op(&text).is_some() => {
-                                if let Some(kind) = retired_key_op(&text)
-                                    && retired_seen.insert(kind)
-                                {
-                                    eprintln!("atem: dropped a retired {kind} from Astation (K rotation v2: a manager delivers the account key over this host's channel, host.keys)");
-                                }
-                                None
-                            }
-                            // §R9.7b: answered here (one proof at a time: the
-                            // first before Astation authenticated the link, a
-                            // fresh one 30 s after its proof's verdict or
-                            // unanswered mark, none once routed); never passed
-                            // on.
-                            None if crate::session_protocol::r9::route::is_host_challenge(&text) => {
-                                match route.as_mut() {
-                                    Some(route) => {
-                                        if let Some(answer) = route.answer_when_open(&text).await {
-                                            let _ = route_tx.send(OutboundMessage { message: AstationMessage::SessionWire(answer), delivered: None });
-                                        }
-                                    }
-                                    None if !route_ignored => {
-                                        route_ignored = true;
-                                        eprintln!("atem: r9: a host_challenge on a link that isn't a relay identity link was ignored");
-                                    }
-                                    None => {}
-                                }
-                                None
-                            }
-                            // The Station's notice on the open link (the
-                            // delegated host-work design III.5), read strictly
-                            // here; one the reader refuses is dropped, counted.
-                            // Told by its top-level names with no tree
-                            // (`peek`, review L3).
-                            None if crate::session_protocol::r9::peek::relay_op(&text, |op| {
-                                op == atem_client::station_notice::OP_SERVICE_SUSPENDED
-                            }) => {
-                                match atem_client::station_notice::ServiceSuspended::parse(text.as_bytes()) {
-                                    Ok(notice) => Some(AstationMessage::ServiceSuspended(notice.text().to_owned())),
-                                    Err(error) => {
-                                        unread_notices += 1;
-                                        if unread_notices.is_power_of_two() {
-                                            eprintln!(
-                                                "atem: {unread_notices} service_suspended notice(s) the reader refused were dropped (the last: {})",
-                                                error.code()
-                                            );
-                                        }
-                                        None
+                        // §R9.9, host-work-v1 §11.4: a relay message over
+                        // 256 KiB is dropped before anything else reads it:
+                        // the length first, then a scan of its `type` that
+                        // builds no tree; only its size is passed on.
+                        // A mailbox message keeps 512 KiB (host-work-v1
+                        // §11.5 rule 9).
+                        let astation_msg = if text.len() > crate::app::hosted::RELAY_MESSAGE_BYTES
+                            && is_relay_message(&text, runtime_link)
+                            && text.len() > crate::app::hosted::relay_bound(&text)
+                        {
+                            Some(AstationMessage::RelayTooLarge(text.len()))
+                        // §R9.7b: answered here (one proof at a time: the
+                        // first before Astation authenticated the link, a
+                        // fresh one 30 s after its proof's verdict or
+                        // unanswered mark, none once routed); never passed
+                        // on.
+                        } else if crate::session_protocol::r9::route::is_host_challenge(&text) {
+                            match route.as_mut() {
+                                Some(route) => {
+                                    if let Some(answer) = route.answer_when_open(&text).await {
+                                        let _ = route_tx.send(OutboundMessage { message: AstationMessage::SessionWire(answer), delivered: None });
                                     }
                                 }
+                                None if !route_ignored => {
+                                    route_ignored = true;
+                                    eprintln!("atem: r9: a host_challenge on a link that isn't a relay identity link was ignored");
+                                }
+                                None => {}
                             }
-                            // §R9.7b: the relay's reply to this link's proof,
-                            // checked here (never passed on raw). After a
-                            // verified proof, `host_features` goes on this
-                            // socket's own queue before anything the App
-                            // sends once it hears of the verdict (#120
-                            // 7428460136).
-                            None if is_relay_message(&text, runtime_link) => match route.as_mut().map(|route| {
+                            None
+                        // The Station's notice on the open link (the
+                        // delegated host-work design III.5), read strictly
+                        // here; one the reader refuses is dropped, counted.
+                        // Told by its top-level names with no tree
+                        // (`peek`, review L3).
+                        } else if crate::session_protocol::r9::peek::relay_op(&text, |op| {
+                            op == atem_client::station_notice::OP_SERVICE_SUSPENDED
+                        }) {
+                            match atem_client::station_notice::ServiceSuspended::parse(text.as_bytes()) {
+                                Ok(notice) => Some(AstationMessage::ServiceSuspended(notice.text().to_owned())),
+                                Err(error) => {
+                                    unread_notices += 1;
+                                    if unread_notices.is_power_of_two() {
+                                        eprintln!(
+                                            "atem: {unread_notices} service_suspended notice(s) the reader refused were dropped (the last: {})",
+                                            error.code()
+                                        );
+                                    }
+                                    None
+                                }
+                            }
+                        // §R9.7b: the relay's reply to this link's proof,
+                        // checked here (never passed on raw). After a
+                        // verified proof, `host_features` goes on this
+                        // socket's own queue before anything the App
+                        // sends once it hears of the verdict (#120
+                        // 7428460136).
+                        } else if is_relay_message(&text, runtime_link) {
+                            match route.as_mut().map(|route| {
                                 let verdict = route.on_reply(&text);
                                 if let Some(features) = route.announcement(verdict.as_ref())
                                     && route_tx.send(OutboundMessage { message: AstationMessage::SessionWire(features), delivered: None }).is_ok()
@@ -1607,19 +1385,21 @@ impl AstationClient {
                                     let stamp = route.as_ref().map(|route| route.contact());
                                     Some(AstationMessage::Relay(text, stamp))
                                 }
-                            },
-                            // The pairing bootstrap: read strictly (bound,
-                            // exact shapes), never through the generic decoder.
-                            None if crate::pairing_wire::is_pairing(&text) => Some(match crate::pairing_wire::parse(&text) {
+                            }
+                        // The pairing bootstrap: read strictly (bound,
+                        // exact shapes), never through the generic decoder.
+                        } else if crate::pairing_wire::is_pairing(&text) {
+                            Some(match crate::pairing_wire::parse(&text) {
                                 Ok(message) => message,
                                 Err(reason) => AstationMessage::PairingInvalid { reason: reason.to_string() },
-                            }),
-                            None if serde_json::from_str::<serde_json::Value>(&text).ok()
-                                .is_some_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("stationRoute")) => {
-                                (text.len() <= atem_client::station_route::MAX_BYTES)
-                                    .then_some(AstationMessage::StationRoute(text))
-                            }
-                            None => serde_json::from_str::<AstationMessage>(&text).ok(),
+                            })
+                        } else if serde_json::from_str::<serde_json::Value>(&text).ok()
+                            .is_some_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("stationRoute"))
+                        {
+                            (text.len() <= atem_client::station_route::MAX_BYTES)
+                                .then_some(AstationMessage::StationRoute(text))
+                        } else {
+                            serde_json::from_str::<AstationMessage>(&text).ok()
                         };
                         if let Some(astation_msg) = astation_msg
                             && tx.send(astation_msg).await.is_err()
@@ -1643,7 +1423,6 @@ impl AstationClient {
         });
 
         self.sender = Some(msg_tx);
-        self.terminal_sender = Some(terminal_tx);
         self.receiver = Some(rx);
         self.transport_tasks = vec![writer_task, reader_task];
         self.ws_closed = false;
@@ -1692,14 +1471,12 @@ impl AstationClient {
         .map_err(|_| anyhow!("Timeout waiting for auth_required"))?
         .ok_or_else(|| anyhow!("Connection closed before auth_required"))?;
 
-        let result = tokio::time::timeout(
+        tokio::time::timeout(
             completion_timeout,
             self.authenticate_after_challenge(auth_required, allow_pairing),
         )
         .await
-        .map_err(|_| anyhow!("Authentication timed out"))?;
-        if result.is_ok() { let _ = self.report_credential_projects().await; }
-        result
+        .map_err(|_| anyhow!("Authentication timed out"))?
     }
 
     /// A relay identity link: Astation's `auth_required` (authenticated as
@@ -1754,7 +1531,7 @@ impl AstationClient {
                 Ok(())
             }
             AstationMessage::HostRouteRefused(code) => {
-                Err(anyhow::Error::new(RouteRefusedError { code }))
+                Err(anyhow::Error::new(RouteRefusedError::new(code)))
             }
             auth_required => {
                 self.route_wait = Some(RouteWait {
@@ -1775,7 +1552,6 @@ impl AstationClient {
                     }
                     (Ok(()), _) => {
                         self.mark_route_authenticated();
-                        let _ = self.report_credential_projects().await;
                         Ok(())
                     }
                     (Err(error), verdict) => {
@@ -2194,7 +1970,7 @@ impl AstationClient {
         let result = self.profile_sources().and_then(|src| {
             crate::records::PairingRecord::update_locked(&src.paths.pairing, astation_id, |record| {
                 if let Some(session) = record.session.as_mut().filter(|s| s.is_valid()) {
-                    session.last_activity = crate::credentials::now_secs();
+                    session.last_activity = crate::memory::unlock::now_secs();
                 }
             })
         });
@@ -2399,25 +2175,10 @@ impl AstationClient {
         None
     }
 
-    /// A separate bounded queue prevents a slow terminal viewer from growing
-    /// the ordinary control-message queue or blocking the TUI loop.
-    pub fn try_send_terminal(&self, envelope: crate::terminal_share::Envelope) -> Result<()> {
-        self.terminal_sender.as_ref().ok_or_else(|| anyhow!("Not connected"))?
-            .try_send(OutboundMessage { message: AstationMessage::Terminal(envelope), delivered: None })
-            .map_err(|_| anyhow!("Terminal transport queue full or closed"))
-    }
-
-    /// A session-family message as raw JSON: terminal-v1 ones on the bounded
-    /// terminal queue (in order with the frames), the rest on the control queue.
-    pub fn try_send_wire(&self, text: String, terminal: bool) -> Result<()> {
-        let outbound = OutboundMessage { message: AstationMessage::SessionWire(text), delivered: None };
-        if terminal {
-            return self.terminal_sender.as_ref().ok_or_else(|| anyhow!("Not connected"))?
-                .try_send(outbound)
-                .map_err(|_| anyhow!("Terminal transport queue full or closed"));
-        }
+    /// A message as raw JSON text ([`AstationMessage::SessionWire`]).
+    pub fn try_send_wire(&self, text: String) -> Result<()> {
         self.sender.as_ref().ok_or_else(|| anyhow!("Not connected to Astation"))?
-            .send(outbound)
+            .send(OutboundMessage { message: AstationMessage::SessionWire(text), delivered: None })
             .map_err(|e| anyhow!("Failed to send message: {}", e))
     }
 
@@ -2456,9 +2217,6 @@ impl AstationClient {
     }
 
     pub async fn send_message(&self, message: AstationMessage) -> Result<()> {
-        if let AstationMessage::Terminal(envelope) = message {
-            return self.try_send_terminal(envelope);
-        }
         if let Some(sender) = &self.sender {
             sender
                 .send(OutboundMessage { message, delivered: None })
@@ -2488,60 +2246,6 @@ impl AstationClient {
             .map_err(|_| anyhow!("WebSocket delivery timed out; retry this command"))?
             .map_err(|_| anyhow!("WebSocket writer closed before delivery"))?
             .map_err(|error| anyhow!(error))
-    }
-
-    /// Best effort metadata; failure never prevents the user's command.
-    pub async fn report_credential_projects(&self) -> Result<()> {
-        self.report_credential_projects_in(std::env::current_dir().ok()).await
-    }
-
-    /// `report_credential_projects` naming the Git project of `cwd`.
-    pub(crate) async fn report_credential_projects_in(&self, cwd: Option<std::path::PathBuf>) -> Result<()> {
-        // The binding first: nothing else is asked for a connection that has none.
-        self.capture.as_ref().ok_or_else(|| anyhow!(crate::pairing::NO_BINDING))?.bound()?;
-        crate::auth::pairing_session_in(&self.profile_sources()?)
-            .map_err(|_| anyhow!("this machine isn't paired with an Astation"))?;
-        let agent = match &self.agent {
-            Some(agent) => agent.clone(),
-            None => crate::memory::cred_agent::blocking(|| {
-                crate::memory::cred_agent::running_agent().ok_or_else(|| anyhow!("cred agent is not running"))
-            })
-            .await
-            .map(std::sync::Arc::from)?,
-        };
-        self.report_credential_projects_with(cwd, agent).await
-    }
-
-    /// The credential-project report signed by `agent` (`atem cred
-    /// projects` runs in the runtime, for the CLI's directory).
-    pub(crate) async fn report_credential_projects_with(
-        &self,
-        cwd: Option<std::path::PathBuf>,
-        agent: std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi>,
-    ) -> Result<()> {
-        use crate::memory::cred_agent::{blocking, CredAgentApi};
-        let astation_id = self.connected_astation_id.clone().ok_or_else(|| anyhow!("Astation identity is not known"))?;
-        // Signed only under the pairing this connection authenticated with.
-        let capture = self.capture.clone().ok_or_else(|| anyhow!(crate::pairing::NO_BINDING))?;
-        capture.bound()?;
-        let report = blocking(move || {
-            let agent = crate::pairing::BoundAgent::new(capture, agent)?;
-            if !agent.status()?.unlocked { return Err(anyhow!("cred agent is locked")); }
-            let project = cwd.and_then(|cwd| crate::memory::project::detect_repo(&cwd)).map(|repo| repo.label);
-            agent.credential_projects(&astation_id, project)
-        }).await?;
-        self.send_message_flushed(AstationMessage::CredentialProjectListResponse { report }).await
-    }
-
-    /// Astation's `credentialProjectListRequest`: answered with this
-    /// device's report (best effort; a locked or unverified device sends
-    /// nothing). `false` for any other message.
-    pub async fn answer_project_list_request(&self, message: &AstationMessage) -> bool {
-        if !matches!(message, AstationMessage::CredentialProjectListRequest) {
-            return false;
-        }
-        let _ = self.report_credential_projects().await;
-        true
     }
 
     /// Non-blocking: returns a message if one is already queued, None otherwise.
@@ -2591,26 +2295,6 @@ impl AstationClient {
             None
         }
     }
-
-    pub async fn send_mark_result(
-        &self,
-        task_id: &str,
-        success: bool,
-        message: &str,
-    ) -> Result<()> {
-        // A link routed for r9 only carries nothing of Astation's.
-        if self.routed() {
-            return Err(anyhow!("the link is routed for r9 only; no Astation"));
-        }
-        let msg = AstationMessage::MarkTaskResult {
-            task_id: task_id.to_string(),
-            success,
-            message: message.to_string(),
-        };
-        self.send_message(msg).await
-    }
-
-
 
     /// Connect to Astation for pairing.
     ///
@@ -2748,8 +2432,18 @@ impl AstationClient {
                 text,
                 origin: atem_client::station_route::normalize_relay(relay_url).ok(),
             })),
-            (None, Some(code), Err(_)) => Err(anyhow::Error::new(RouteRefusedError { code })),
+            (None, Some(code), Err(_)) => Err(anyhow::Error::new(RouteRefusedError::new(code))),
             (None, _, result) => result,
+        };
+        let result = match result.map_err(anyhow::Error::downcast::<RouteRefusedError>) {
+            Ok(()) => Ok(()),
+            Err(Ok(mut refused)) => {
+                if refused.code == "unknown_host" {
+                    refused.removal = self.read_removal(REMOVAL_READ).await;
+                }
+                Err(refused.into())
+            }
+            Err(Err(error)) => Err(error),
         };
         if result.is_err() {
             self.abort_transport();
@@ -2761,6 +2455,57 @@ impl AstationClient {
                 .unwrap_or_else(|_| relay_url.trim_end_matches('/').to_owned()));
         }
         result
+    }
+
+    /// The device list after this host's head, on a link the Station
+    /// refused `unknown_host` (designs/projects.md §10): the entries up to
+    /// the one that removed this host, as many pages as it answers `within`.
+    /// Nothing is judged here: the runtime applies them as any carriage.
+    async fn read_removal(&mut self, within: Duration) -> Vec<Vec<atem_client::SignedObject>> {
+        use crate::session_protocol::r9::route::RouteState;
+        use atem_client::control::{MembershipFetch, MembershipFetchResult};
+        use atem_client::membership::Entry;
+        let head = self.host_route.as_ref().and_then(|handle| {
+            match &*handle.lock().unwrap_or_else(|e| e.into_inner()) {
+                RouteState::Ready { id, .. } => Some(id.head.seq),
+                _ => None,
+            }
+        });
+        let Some(mut after) = head else {
+            return Vec::new();
+        };
+        let until = tokio::time::Instant::now() + within;
+        let mut pages = Vec::new();
+        // Each page goes further, and a list holds at most `MAX_ENTRIES`.
+        while after < atem_client::membership::MAX_ENTRIES {
+            let sent = MembershipFetch { after }
+                .to_json()
+                .is_ok_and(|fetch| self.try_send_wire(fetch.to_string()).is_ok());
+            if !sent {
+                break;
+            }
+            let answer = async {
+                while let Some(message) = self.recv_message_async().await {
+                    if let AstationMessage::Relay(text, _) = message
+                        && let Ok(result) = MembershipFetchResult::decode(text.as_bytes())
+                    {
+                        return Some(result);
+                    }
+                }
+                None
+            };
+            let Ok(Some(result)) = tokio::time::timeout_at(until, answer).await else {
+                break;
+            };
+            let last = result.entries.last().and_then(|entry| Entry::parse(entry.clone()).ok());
+            pages.push(result.entries);
+            match last.map(|entry| entry.seq) {
+                Some(seq) if seq > after && seq < result.head.seq => after = seq,
+                _ => break,
+            }
+        }
+        pages.retain(|page| !page.is_empty());
+        pages
     }
 
     /// Register with the relay service and get a pairing code.
@@ -2807,7 +2552,7 @@ pub(crate) struct SentForTest {
 
 #[cfg(test)]
 impl SentForTest {
-    /// The raw session-family texts (`try_send_wire`'s) handed to the link
+    /// The raw texts (`try_send_wire`'s) handed to the link
     /// since the last call, in order; other messages are skipped.
     pub(crate) fn texts(&mut self) -> Vec<String> {
         let mut texts = Vec::new();
@@ -2963,7 +2708,6 @@ mod tests {
         assert!(AstationClient::new().for_runtime().runtime_link);
         assert!(!AstationClient::new().runtime_link);
         assert!(!is_relay_message(&format!(r#"{{"type":"session","x":{}1{}}}"#, "[".repeat(300), "]".repeat(300)), true));
-        assert_eq!(session_family(r#"{"type":"relay","op":"push_ack"}"#), None);
     }
 
     /// A test relay that sends a `host_challenge` for `room` first, then
@@ -3037,6 +2781,7 @@ mod tests {
         route::set(
             &handle,
             RouteState::Ready {
+                held: false,
                 id: RouteIdentity {
                     account_id: "acct-1".into(),
                     genesis_hash: log.log.genesis_hash(),
@@ -3052,6 +2797,117 @@ mod tests {
         handle
     }
 
+    /// designs/projects.md §10: on the link a Station refused
+    /// `unknown_host`, the entries after this host's head come with the
+    /// refusal, page by page; none from a Station that closes it at once.
+    #[tokio::test]
+    async fn a_removed_host_reads_its_removal_on_the_refused_link() {
+        use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
+        use atem_client::control::{MembershipFetch, MembershipFetchResult};
+        use atem_client::host_route::HostChallenge;
+        use atem_client::membership::entry::Action;
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        log.add_native("dev-phone", &["view"]);
+        log.append(MAC, Action::RemoveHost { host_id: "host-1".into() });
+        let page = |after: usize| {
+            let entries = vec![log.entries[after].object().clone()];
+            let result = MembershipFetchResult { head: log.log.head(), entries };
+            (after as u64, result)
+        };
+        for pages in [vec![page(2), page(3)], vec![]] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let answers = pages.clone();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let challenge = HostChallenge::new("mac-room").to_json().to_string();
+                socket.send(Message::Text(challenge)).await.unwrap();
+                let mut answers = answers.into_iter();
+                while let Some(Ok(frame)) = socket.next().await {
+                    let Message::Text(text) = frame else { continue };
+                    let reply = if text.contains("\"host_route\"") {
+                        r#"{"type":"relay","op":"host_route_refused","v":1,"code":"unknown_host"}"#.to_string()
+                    } else if text.contains("membership_fetch") {
+                        let Some((after, result)) = answers.next() else { break };
+                        assert_eq!(MembershipFetch::decode(text.as_bytes()).unwrap().after, after);
+                        result.to_json().unwrap().to_string()
+                    } else {
+                        continue;
+                    };
+                    socket.send(Message::Text(reply)).await.unwrap();
+                }
+            });
+            let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
+            let _profile = crate::test_profile::use_dir(state.path());
+            let mut client = client.with_host_route(ready_route());
+            let error = client
+                .connect_relay_identity_without_pairing(&base, "mac-room")
+                .await
+                .expect_err("refused");
+            let refused = error.downcast_ref::<RouteRefusedError>().unwrap();
+            assert_eq!(refused.code, "unknown_host");
+            let told: Vec<_> = pages.into_iter().map(|(_, page)| page.entries).collect();
+            assert_eq!(refused.removal, told);
+            server.await.unwrap();
+        }
+    }
+
+    /// The whole read has one bound, whatever each page takes: a host that
+    /// is refused waits no longer for a slow Station than for a silent one.
+    #[tokio::test]
+    async fn a_slow_station_does_not_stretch_the_read_of_the_removal() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use atem_client::control::{MembershipFetch, MembershipFetchResult};
+        use atem_client::host_route::{HostChallenge, RelayReply};
+        const PAGES: usize = 6;
+        const EACH: Duration = Duration::from_millis(200);
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let handle = crate::session_protocol::r9::route::new_handle();
+        crate::session_protocol::r9::route::set(&handle, route_ready(&log, "ws host"));
+        let ok = RelayReply::Ok { host_id: "host-1".into(), head: log.log.head() };
+        let ok = ok.to_json().to_string();
+        for page in 0..PAGES {
+            log.add_native(&format!("dev-phone-{page}"), &["view"]);
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let challenge = HostChallenge::new("mac-room").to_json().to_string();
+            socket.send(Message::Text(challenge)).await.unwrap();
+            while let Some(Ok(frame)) = socket.next().await {
+                let Message::Text(text) = frame else { continue };
+                let reply = if text.contains("\"host_route\"") {
+                    ok.clone()
+                } else if text.contains("membership_fetch") {
+                    tokio::time::sleep(EACH).await;
+                    let after = MembershipFetch::decode(text.as_bytes()).unwrap().after as usize;
+                    let entries = vec![log.entries[after].object().clone()];
+                    let page = MembershipFetchResult { head: log.log.head(), entries };
+                    page.to_json().unwrap().to_string()
+                } else {
+                    continue;
+                };
+                if socket.send(Message::Text(reply)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut client = client.with_host_route(handle);
+        client.connect_relay_identity_without_pairing(&base, "mac-room").await.unwrap();
+        // More than one page takes, and less than all of them.
+        let pages = client.read_removal(EACH * 3).await;
+        assert!(pages.len() < PAGES, "{}", pages.len());
+        client.abort_transport();
+        server.abort();
+    }
+
     /// The delegated host-work design III.5 (Atem's proposal, #120 7207832274,
     /// agreed with Astation, #120 7212501350 and 7213560895): the Station's
     /// `service_suspended` refusal of the relay link's proof, or its notice
@@ -3059,7 +2915,6 @@ mod tests {
     /// the Station's text and origin; a verifier code's refusal and a malformed
     /// suspension (a blank text included) are no suspension: the connect fails
     /// as for any unreadable reply, with no text recorded.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_suspended_route_fails_the_relay_connect_with_its_text() {
         use atem_client::host_route::{HostRouteRefusal, RelayReply};
@@ -3161,7 +3016,6 @@ mod tests {
     /// relay verified (`host_route_ok`, the link routed) sends one
     /// `host_features` listing `host.senders` and `host.native_mail` on that
     /// socket; after a refusal or a `service_suspended` refusal nothing.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_relay_link_announces_host_features_after_its_verified_proof() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
@@ -3229,7 +3083,6 @@ mod tests {
     /// it arrives, before (and without) any Astation authentication, with a
     /// proof the shared verifier accepts; with no device list, or on a link
     /// that isn't a relay identity link, nothing is sent.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_relay_identity_link_answers_the_host_challenge_before_authentication() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
@@ -3241,6 +3094,7 @@ mod tests {
         route::set(
             &handle,
             RouteState::Ready {
+                held: false,
                 id: RouteIdentity {
                     account_id: "acct-1".into(),
                     genesis_hash: log.log.genesis_hash(),
@@ -3288,6 +3142,7 @@ mod tests {
         route::set(
             &handle,
             RouteState::Ready {
+                held: false,
                 id: RouteIdentity {
                     account_id: "acct-1".into(),
                     genesis_hash: log.log.genesis_hash(),
@@ -3315,7 +3170,6 @@ mod tests {
     /// with the route events it counts itself: a `heads` read after this
     /// host's announcement carries it, one read after a fresh challenge
     /// carries the retirement, whenever the App and the broker get to them.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_relay_links_reader_stamps_each_station_message_with_its_routes_counts() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
@@ -3474,6 +3328,7 @@ mod tests {
         use crate::session_protocol::membership::r9log::secret;
         use crate::session_protocol::r9::route::{RouteIdentity, RouteState};
         RouteState::Ready {
+            held: false,
             id: RouteIdentity {
                 account_id: "acct-1".into(),
                 genesis_hash: log.log.genesis_hash(),
@@ -3546,7 +3401,6 @@ mod tests {
     /// through the relay, owner decision 2026-12-20: the local link is for
     /// pairing, and Astation dropped its Station proxy, #234 7879564098):
     /// nothing is sent, and it never reaches the App.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_local_link_ignores_the_stations_challenge() {
         let state = tempfile::tempdir().unwrap();
@@ -3611,7 +3465,6 @@ mod tests {
     /// Astation's relay room; the error carries no session advice. Nothing
     /// is answered on that socket: no `auth`, and no route proof. A
     /// background connect and a pairing one alike.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_paired_hosts_local_step_refuses_another_astation() {
         for pairing in [false, true] {
@@ -3652,7 +3505,6 @@ mod tests {
     /// The paired Astation's loopback challenge is answered as before, and
     /// a profile with no binding (first pairing, an unfinished one) still
     /// takes any local Astation: `atem pair` needs it.
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_local_step_takes_the_paired_astation_or_any_before_pairing() {
         let (state, mut client) = isolated_client("atem-test-local-paired");
@@ -3714,7 +3566,6 @@ mod tests {
     /// §R9.7b (N1): the upgrade of a routed link saves a granted session
     /// only while the saved one is still the one its proof used, as the
     /// connect path checks; otherwise nothing is saved and the upgrade fails.
-    #[cfg(unix)]
     #[test]
     fn a_routed_upgrade_saves_a_grant_only_over_the_session_its_proof_used() {
         let granted = |id: &str| AstationMessage::StatusUpdate {
@@ -3757,7 +3608,6 @@ mod tests {
     /// A delayed success for a connection whose pairing was replaced (atem
     /// unpair, then atem pair) while the proof was out is not adopted: no
     /// session refresh, no relay code, no connection.
-    #[cfg(unix)]
     #[tokio::test]
     async fn delayed_authentication_cannot_adopt_a_later_binding() {
         use std::os::unix::fs::PermissionsExt;
@@ -3817,9 +3667,8 @@ mod tests {
     }
 
     /// N10 and the reader's cap: over the 2 MiB envelope bound nothing is
-    /// parsed (a handle from the first bytes, a session family answered
-    /// as oversize, anything else dropped), and a message over the link's
-    /// cap ends the link instead of being buffered.
+    /// parsed (a handle from the first bytes, anything else dropped), and a
+    /// message over the link's cap ends the link instead of being buffered.
     #[tokio::test]
     async fn oversize_messages_are_never_parsed_and_the_reader_is_capped() {
         use crate::session_protocol::r9::envelope::MAX_ENVELOPE_BYTES;
@@ -3836,10 +3685,8 @@ mod tests {
             socket.send(Message::Text(pad(r#"{"type":"channel","event":"frame","channel":"h1","frame":{"ct":""#, big))).await.unwrap();
             // Its first 4 KiB end inside a nested value before any type.
             socket.send(Message::Text(pad(&format!(r#"{{"x":{{"y":"{}"#, "z".repeat(5000)), big))).await.unwrap();
-            // A session message over every bound: answered, never parsed.
-            socket.send(Message::Text(pad(r#"{"type":"session","data":{"x":""#, big))).await.unwrap();
             // Another type: dropped.
-            socket.send(Message::Text(pad(r#"{"type":"heartbeat","data":{"x":""#, big))).await.unwrap();
+            socket.send(Message::Text(pad(r#"{"type":"statusUpdate","data":{"x":""#, big))).await.unwrap();
             socket.send(Message::Text(r#"{"type":"channel","event":"open","channel":"h2","transport":"relay"}"#.into())).await.unwrap();
             // Over the reader's cap: the link ends.
             let _ = socket.send(Message::Text(pad(r#"{"type":"channel","event":"frame","channel":"h3","frame":{"ct":""#, super::MAX_LINK_MESSAGE_BYTES + 1))).await;
@@ -3857,9 +3704,8 @@ mod tests {
             got.push(message);
         }
         assert!(matches!(&got[0], AstationMessage::ChannelTooLarge(h) if h == "h1"), "{got:?}");
-        assert!(matches!(&got[1], AstationMessage::SessionOversize { id: None, family } if family == "session"), "{got:?}");
-        assert!(matches!(&got[2], AstationMessage::Channel(t) if t.contains("\"h2\"")), "{got:?}");
-        assert_eq!(got.len(), 3, "nothing else was delivered: {got:?}");
+        assert!(matches!(&got[1], AstationMessage::Channel(t) if t.contains("\"h2\"")), "{got:?}");
+        assert_eq!(got.len(), 2, "nothing else was delivered: {got:?}");
         server.abort();
     }
 
@@ -4027,7 +3873,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-            socket.send(Message::Text(r#"{"type":"terminal","data":{"v":1,"op":"subscribe","terminal_id":"ses-aaaaaaaaaaaa","generation":"g"}}"#.into())).await.unwrap();
+            socket.send(Message::Text(r#"{"type":"verifyAbort","data":{"reason":"last"}}"#.into())).await.unwrap();
             socket.close(None).await.unwrap();
         });
         let mut client = AstationClient::new();
@@ -4038,7 +3884,7 @@ mod tests {
             }
         }).await.unwrap();
         assert!(!client.is_ws_closed(), "a message is still queued");
-        assert!(matches!(client.recv_message(), Some(AstationMessage::SessionWire(text)) if text.contains("subscribe")));
+        assert!(matches!(client.recv_message(), Some(AstationMessage::VerifyAbort { reason }) if reason == "last"));
         assert!(client.is_ws_closed(), "down once it was read");
         assert!(client.recv_message().is_none());
         server.await.unwrap();
@@ -4070,27 +3916,7 @@ mod tests {
         let (sender, receiver) = mpsc::unbounded_channel();
         client.sender = Some(sender);
         drop(receiver);
-        assert!(client.send_message_flushed(AstationMessage::ProjectListRequest).await.is_err());
-    }
-
-    /// K rotation v2: the link's `K` messages are retired, no
-    /// compatibility. An incoming one is read by no type (the generic
-    /// decoder refuses it) and is no removed op (no answer); the reader
-    /// names it (`retired_key_op`) to drop it with one line.
-    #[test]
-    fn the_links_k_messages_are_retired() {
-        for (wire, kind) in [
-            (r#"{"type":"encryptionMode","data":{"account_state":{"statement":"AA==","signature":"AA=="}}}"#, "encryptionMode"),
-            (r#"{"type":"keyGrant","data":{"grant":{"signed":{"statement":"AA==","signature":"AA=="},"encapped_key":"AA==","ciphertext":"AA=="}}}"#, "keyGrant"),
-            (r#"{"type":"keyRequest","data":{"public_key":"AA=="}}"#, "keyRequest"),
-            (r#"{"type":"encryptionMigrationComplete","data":{"mode":"on","kid":"0123abcd","completion":{"statement":"AA==","signature":"AA=="}}}"#, "encryptionMigrationComplete"),
-        ] {
-            assert!(serde_json::from_str::<AstationMessage>(wire).is_err(), "{wire}");
-            assert_eq!(removed_op_detail(wire), None, "{wire}");
-            assert_eq!(retired_key_op(wire), Some(kind));
-            assert!(!is_relay_message(wire, true));
-        }
-        assert_eq!(retired_key_op(r#"{"type":"unlockGrant","data":{}}"#), None);
+        assert!(client.send_message_flushed(AstationMessage::VerifyAbort { reason: "closed".into() }).await.is_err());
     }
 
     fn isolated_client(atem_id: &str) -> (tempfile::TempDir, AstationClient) {
@@ -4168,7 +3994,6 @@ mod tests {
         (format!("ws://{address}"), server)
     }
 
-    #[cfg(unix)]
     fn with_bootstrap_token(state: &std::path::Path, client: &mut AstationClient) {
         use std::os::unix::fs::PermissionsExt;
         let token_path = state.join("local-bootstrap-token");
@@ -4181,7 +4006,6 @@ mod tests {
     /// background reconnect to the local Astation authenticates with the
     /// loopback proof; the session Astation grants stays in memory: no
     /// pairing record appears, and the profile stays not paired.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_background_local_grant_never_creates_a_pairing() {
         for unpaired in [true, false] {
@@ -4198,7 +4022,7 @@ mod tests {
             assert_eq!(client.connected_astation_id(), Some("mac-local"));
             assert!(!src.paths.pairing.record.exists(), "unpaired {unpaired}: a record appeared");
             assert!(!crate::status::profile_paired(&src));
-            assert_eq!(crate::status::already_paired(&src), None);
+            assert_eq!(crate::status::pair_start(&src).unwrap(), crate::status::PairStart::Pair);
             let report = crate::status::gather_with(&src, None);
             assert_eq!(report.pairing.value, "not paired");
             // Still usable: the guard compares against no saved session.
@@ -4211,7 +4035,6 @@ mod tests {
 
     /// The background reconnect of a pairing (bound) still keeps the session
     /// Astation grants on the loopback, in the existing record.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_background_local_grant_updates_the_bound_pairings_session() {
         let (state, mut client) = isolated_client("atem-test-local-bound");
@@ -4233,9 +4056,8 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// A leftover record without a binding (from v0.7.2) is not updated by
-    /// a background grant, and is not a pairing.
-    #[cfg(unix)]
+    /// A record without a binding (a pairing that stopped before it) is not
+    /// updated by a background grant, and is not a pairing.
     #[tokio::test]
     async fn a_background_local_grant_leaves_a_record_without_a_binding_alone() {
         let (state, mut client) = isolated_client("atem-test-local-unbound");
@@ -4246,14 +4068,13 @@ mod tests {
         let (url, server) = granting_peer("mac-local", "loopback").await;
         client.connect_without_pairing(&url).await.unwrap();
         assert_eq!(crate::pairing::tests::session_id(state.path()).as_deref(), Some("stale"));
-        assert_eq!(crate::status::already_paired(&src), None);
+        assert_eq!(crate::status::pair_start(&src).unwrap(), crate::status::PairStart::Pair);
         drop(client);
         server.await.unwrap();
     }
 
     /// `atem pair`'s connections (local and relay) still start the record
     /// with the granted session; `bind_new` then binds it.
-    #[cfg(unix)]
     #[tokio::test]
     async fn pairing_connections_save_the_granted_session_and_bind() {
         for transport in ["loopback", "relay"] {
@@ -4278,7 +4099,7 @@ mod tests {
             client.adopt_binding(&before, &after).unwrap();
             client.refresh_session().unwrap();
             assert_eq!(crate::status::pairing(&src).unwrap().astation_id, "mac-pair");
-            assert!(crate::status::already_paired(&src).is_some(), "{transport}");
+            assert_ne!(crate::status::pair_start(&src).unwrap(), crate::status::PairStart::Pair, "{transport}");
             assert_eq!(
                 crate::pairing::tests::session_id(state.path()).as_deref(),
                 Some("granted-session")
@@ -4288,7 +4109,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn reauth_over_loopback_answers_with_the_local_proof() {
         use std::os::unix::fs::PermissionsExt;
@@ -4427,7 +4247,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn local_bootstrap_token_requires_private_permissions() {
         use std::os::unix::fs::PermissionsExt;
@@ -4446,7 +4265,6 @@ mod tests {
         assert_eq!(read_local_bootstrap_token_from(&path), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn local_bootstrap_token_refuses_symlink() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -4546,7 +4364,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn practical_websocket_pairing_fails_when_session_cannot_be_persisted() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -4616,7 +4433,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn practical_websocket_reconnect_fails_closed_when_the_session_cant_be_rechecked() {
         use std::os::unix::fs::symlink;
@@ -4922,163 +4738,6 @@ mod tests {
     // --- Serialization round-trip tests ---
 
     #[test]
-    fn project_list_request_serializes() {
-        let msg = AstationMessage::ProjectListRequest;
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains("\"type\":\"projectListRequest\""));
-    }
-
-    #[test]
-    fn project_list_request_roundtrip() {
-        let msg = AstationMessage::ProjectListRequest;
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        assert!(matches!(parsed, AstationMessage::ProjectListRequest));
-    }
-
-    #[test]
-    fn project_list_response_roundtrip() {
-        let msg = AstationMessage::ProjectListResponse {
-            projects: vec![AgoraProject {
-                id: "p1".into(),
-                name: "Test".into(),
-                description: "A test project".into(),
-                created_at: "2025-01-01".into(),
-                status: "active".into(),
-            }],
-            timestamp: "12345".into(),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        if let AstationMessage::ProjectListResponse {
-            projects,
-            timestamp,
-        } = parsed
-        {
-            assert_eq!(projects.len(), 1);
-            assert_eq!(projects[0].id, "p1");
-            assert_eq!(projects[0].name, "Test");
-            assert_eq!(timestamp, "12345");
-        } else {
-            panic!("expected ProjectListResponse");
-        }
-    }
-
-    #[test]
-    fn token_request_serializes_without_project_id() {
-        let msg = AstationMessage::TokenRequest {
-            channel: "ch1".into(),
-            uid: "u1".into(),
-            project_id: None,
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(!json.contains("project_id"));
-    }
-
-    #[test]
-    fn token_request_serializes_with_project_id() {
-        let msg = AstationMessage::TokenRequest {
-            channel: "ch1".into(),
-            uid: "u1".into(),
-            project_id: Some("proj_1".into()),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains("proj_1"));
-    }
-
-    #[test]
-    fn token_response_roundtrip() {
-        let msg = AstationMessage::TokenResponse {
-            token: "abc123".into(),
-            channel: "ch1".into(),
-            uid: "u1".into(),
-            expires_in: "3600".into(),
-            timestamp: "99999".into(),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        if let AstationMessage::TokenResponse { token, channel, .. } = parsed {
-            assert_eq!(token, "abc123");
-            assert_eq!(channel, "ch1");
-        } else {
-            panic!("expected TokenResponse");
-        }
-    }
-
-    #[test]
-    fn claude_launch_request_roundtrip() {
-        let msg = AstationMessage::ClaudeLaunchRequest {
-            context: Some("fix the bug".into()),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        if let AstationMessage::ClaudeLaunchRequest { context } = parsed {
-            assert_eq!(context, Some("fix the bug".into()));
-        } else {
-            panic!("expected ClaudeLaunchRequest");
-        }
-    }
-
-    #[test]
-    fn claude_launch_request_none_context() {
-        let msg = AstationMessage::ClaudeLaunchRequest { context: None };
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        if let AstationMessage::ClaudeLaunchRequest { context } = parsed {
-            assert!(context.is_none());
-        } else {
-            panic!("expected ClaudeLaunchRequest");
-        }
-    }
-
-    #[test]
-    fn heartbeat_roundtrip() {
-        let msg = AstationMessage::Heartbeat {
-            timestamp: "555".into(),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        if let AstationMessage::Heartbeat { timestamp } = parsed {
-            assert_eq!(timestamp, "555");
-        } else {
-            panic!("expected Heartbeat");
-        }
-    }
-
-    #[test]
-    fn pong_roundtrip() {
-        let msg = AstationMessage::Pong {
-            timestamp: "666".into(),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        assert!(matches!(parsed, AstationMessage::Pong { .. }));
-    }
-
-    #[test]
-    fn system_status_response_roundtrip() {
-        let msg = AstationMessage::SystemStatusResponse {
-            status: SystemStatus {
-                connected_clients: 2,
-                claude_running: true,
-                uptime_seconds: 3600,
-                projects: 5,
-            },
-            timestamp: "7777".into(),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        if let AstationMessage::SystemStatusResponse { status, .. } = parsed {
-            assert_eq!(status.connected_clients, 2);
-            assert!(status.claude_running);
-            assert_eq!(status.uptime_seconds, 3600);
-            assert_eq!(status.projects, 5);
-        } else {
-            panic!("expected SystemStatusResponse");
-        }
-    }
-
-    #[test]
     fn status_update_roundtrip() {
         let mut data = std::collections::HashMap::new();
         data.insert("client_type".to_string(), "Atem".to_string());
@@ -5108,34 +4767,6 @@ mod tests {
     // --- Deserialization from raw JSON ---
 
     #[test]
-    fn deserialize_project_list_request_from_json() {
-        let json = r#"{"type":"projectListRequest"}"#;
-        let msg: AstationMessage = serde_json::from_str(json).unwrap();
-        assert!(matches!(msg, AstationMessage::ProjectListRequest));
-    }
-
-    #[test]
-    fn deserialize_token_response_from_json() {
-        let json = r#"{
-            "type": "tokenResponse",
-            "data": {
-                "token": "tok_abc",
-                "channel": "ch",
-                "uid": "42",
-                "expires_in": "7200",
-                "timestamp": "100"
-            }
-        }"#;
-        let msg: AstationMessage = serde_json::from_str(json).unwrap();
-        if let AstationMessage::TokenResponse { token, uid, .. } = msg {
-            assert_eq!(token, "tok_abc");
-            assert_eq!(uid, "42");
-        } else {
-            panic!("expected TokenResponse");
-        }
-    }
-
-    #[test]
     fn invalid_type_fails_deserialization() {
         let json = r#"{"type":"unknownMessageType","data":{}}"#;
         let result = serde_json::from_str::<AstationMessage>(json);
@@ -5151,120 +4782,6 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<AstationMessage>(json).is_err(), "{json}");
         }
-    }
-
-    // --- MarkTaskAssignment / MarkTaskResult tests ---
-
-    #[test]
-    fn test_mark_task_assignment_deserialize() {
-        let json = r#"{"type":"markTaskAssignment","data":{"taskId":"mark_123_abc","receivedAtMs":1700000000000}}"#;
-        let msg: AstationMessage = serde_json::from_str(json).unwrap();
-        if let AstationMessage::MarkTaskAssignment { task_id, received_at_ms } = msg {
-            assert_eq!(task_id, "mark_123_abc");
-            assert_eq!(received_at_ms, 1700000000000);
-        } else {
-            panic!("expected MarkTaskAssignment");
-        }
-    }
-
-    #[test]
-    fn test_mark_task_assignment_backward_compat() {
-        // Old Astation without receivedAtMs — should default to 0
-        let json = r#"{"type":"markTaskAssignment","data":{"taskId":"mark_old"}}"#;
-        let msg: AstationMessage = serde_json::from_str(json).unwrap();
-        if let AstationMessage::MarkTaskAssignment { task_id, received_at_ms } = msg {
-            assert_eq!(task_id, "mark_old");
-            assert_eq!(received_at_ms, 0);
-        } else {
-            panic!("expected MarkTaskAssignment");
-        }
-    }
-
-    #[test]
-    fn test_mark_task_result_serialize() {
-        let msg = AstationMessage::MarkTaskResult {
-            task_id: "mark_456_def".into(),
-            success: true,
-            message: "All annotations addressed".into(),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains(r#""type":"markTaskResult""#));
-        assert!(json.contains(r#""taskId":"mark_456_def""#));
-        assert!(json.contains(r#""success":true"#));
-        assert!(json.contains("All annotations addressed"));
-    }
-
-    #[test]
-    fn test_mark_task_round_trip() {
-        let msg = AstationMessage::MarkTaskResult {
-            task_id: "mark_789_ghi".into(),
-            success: false,
-            message: "Failed to parse task".into(),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        if let AstationMessage::MarkTaskResult {
-            task_id,
-            success,
-            message,
-        } = parsed
-        {
-            assert_eq!(task_id, "mark_789_ghi");
-            assert!(!success);
-            assert_eq!(message, "Failed to parse task");
-        } else {
-            panic!("expected MarkTaskResult");
-        }
-    }
-
-    // ── Agent hub message tests ───────────────────────────────────────────
-
-    #[test]
-    fn agent_event_text_delta_roundtrip() {
-        let msg = AstationMessage::AgentEventMsg {
-            agent_id: "agent-1".into(),
-            session_id: "sess-1".into(),
-            event_type: "text_delta".into(),
-            text: Some("hello world".into()),
-            data: None,
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        // The outer "data" content key is always present (serde tagged enum).
-        // The inner optional "text" field should be present; inner "data" skipped.
-        assert!(json.contains("\"text\""));
-        assert!(json.contains("hello world"));
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        if let AstationMessage::AgentEventMsg {
-            event_type, text, data, ..
-        } = parsed
-        {
-            assert_eq!(event_type, "text_delta");
-            assert_eq!(text.as_deref(), Some("hello world"));
-            assert!(data.is_none());
-        } else {
-            panic!("expected AgentEventMsg");
-        }
-    }
-
-    #[test]
-    fn agent_event_done_roundtrip() {
-        let msg = AstationMessage::AgentEventMsg {
-            agent_id: "agent-1".into(),
-            session_id: "sess-1".into(),
-            event_type: "done".into(),
-            text: None,
-            data: None,
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        // Inner optional "text" and "data" fields should both be omitted.
-        assert!(!json.contains("\"text\""));
-        // Outer "data" content key is present but inner field should not add another "data"
-        let parsed_val: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let inner = &parsed_val["data"];
-        assert!(inner["text"].is_null());
-        assert!(inner["data"].is_null());
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        assert!(matches!(parsed, AstationMessage::AgentEventMsg { .. }));
     }
 
     #[test]
@@ -5284,8 +4801,7 @@ mod tests {
     }
 
     /// `credentialSync` is retired (owner decision 2026-12-12, #234 item
-    /// 3): an unknown message, dropped by the generic decoder, with no
-    /// special answer (never a removed op).
+    /// 3): an unknown message, dropped by the generic decoder.
     #[test]
     fn credential_sync_is_an_unknown_message() {
         let wire = r#"{"type":"credentialSync","data":{
@@ -5293,13 +4809,12 @@ mod tests {
             "login_id":"u","astation_id":"ast-1","save_credentials":true
         }}"#;
         assert!(serde_json::from_str::<AstationMessage>(wire).is_err());
-        assert_eq!(removed_op_detail(wire), None);
         assert!(!is_relay_message(wire, true));
     }
 
     /// The plaintext relay-only messages went with the host policy
     /// (session-v1 §R9.8a, removed; no compatibility): unknown messages,
-    /// read by no type and no removed op, so the reader drops them.
+    /// read by no type, so the reader drops them.
     #[test]
     fn the_plaintext_transport_policy_is_an_unknown_message() {
         for wire in [
@@ -5307,13 +4822,7 @@ mod tests {
             r#"{"type":"transportPolicyAck","data":{"relay_only":true,"stored":true}}"#,
         ] {
             assert!(serde_json::from_str::<AstationMessage>(wire).is_err(), "{wire}");
-            assert_eq!(removed_op_detail(wire), None, "{wire}");
         }
-        assert_eq!(
-            removed_op_detail(r#"{"type":"agentInput","data":{}}"#),
-            Some(crate::app::hosted::REMOVED_OP)
-        );
-        assert_eq!(removed_op_detail(r#"{"type":"heartbeat","data":{}}"#), None);
     }
 
     #[test]
@@ -5392,8 +4901,9 @@ mod tests {
             request: "r".into(),
             signature: "g".into(),
             unlock_id: "6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f".into(),
+            ask: serde_json::json!({"by": "person"}),
         };
-        let json = r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"}}"#;
+        let json = r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f","ask":{"by":"person"}}}"#;
         assert_eq!(serde_json::to_string(&request).unwrap(), json);
         let parsed: AstationMessage = serde_json::from_str(json).unwrap();
         assert!(matches!(parsed, AstationMessage::UnlockRequest { ref unlock_id, .. } if unlock_id == "6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"));
@@ -5435,8 +4945,8 @@ mod tests {
         let signed = SignedWire { statement: "s".into(), signature: "g".into() };
         let messages = vec![
             (
-                AstationMessage::UnlockRequest { request: "r".into(), signature: "g".into(), unlock_id: "u".into() },
-                r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"u"}}"#,
+                AstationMessage::UnlockRequest { request: "r".into(), signature: "g".into(), unlock_id: "u".into(), ask: serde_json::json!({"by": "session", "session_id": "s-1"}) },
+                r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"u","ask":{"by":"session","session_id":"s-1"}}}"#,
             ),
             (
                 AstationMessage::UnlockGrant { grant: signed, encapped_key: "e".into(), ciphertext: "c".into() },
@@ -5454,10 +4964,8 @@ mod tests {
         }
     }
 
-    /// v1's storage-key escrow is gone since unlock custody's cutover (#234;
-    /// the owner's decision of 2026-12-19: no compatibility): a
-    /// `storageKey*` message is an unknown message, read by no type and no
-    /// removed op, so the reader drops it.
+    /// A `storageKey*` message is an unknown message, read by no type, so
+    /// the reader drops it.
     #[test]
     fn the_storage_key_messages_are_unknown() {
         for wire in [
@@ -5468,7 +4976,6 @@ mod tests {
             r#"{"type":"storageKeyAbandon","data":{"abandon":{"statement":"s","signature":"g"}}}"#,
         ] {
             assert!(serde_json::from_str::<AstationMessage>(wire).is_err(), "{wire}");
-            assert_eq!(removed_op_detail(wire), None, "{wire}");
         }
     }
 

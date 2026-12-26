@@ -36,8 +36,11 @@ use support::host::{HostConn, HostCore, HostSession};
 use support::*;
 
 const WALL: u64 = 1_793_264_001_000;
-const ABAB: &str = "h1.b982533d.abababababababababababababababababababababababababababababababab";
-const CDCD: &str = "h1.b982533d.cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+/// The project `SES_A` belongs to: the first of the two the vector
+/// `SV7_projects` scopes svc-discord to.
+const PROJECT_A: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
+/// The project `SES_B` belongs to, which no scope of the vectors names.
+const PROJECT_C: &str = "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15";
 const SES_A: &str = "ses-aaaaaaaaaaaa";
 const SES_B: &str = "ses-bbbbbbbbbbbb";
 
@@ -122,6 +125,16 @@ fn log_of(v: &Vectors, labels: &[&str], clock: &Clock) -> Membership {
 
 const L: [&str; 6] = ["E1", "E2", "E3", "E4", "E5", "E6"];
 
+/// A service's scope narrowed to `SES_A`'s project, as a `set_roles` whose
+/// scope lists it would (the stand-in host's `authority_override`).
+fn scope_to_project_a(authority: &mut atem_client::principal::Authority) {
+    if authority.client_kind == ClientKind::Service
+        && let Some(scope) = authority.scope.as_mut()
+    {
+        scope.projects = Some(vec![PROJECT_A.into()]);
+    }
+}
+
 impl World {
     fn new(host_labels: &[&str]) -> World {
         let v = Vectors::load();
@@ -137,12 +150,12 @@ impl World {
             HostSession {
                 session_id: SES_A.into(),
                 process_gen: "22222222-2222-4222-8222-222222222222".into(),
-                project: ABAB.into(),
+                project: Some(PROJECT_A.into()),
             },
             HostSession {
                 session_id: SES_B.into(),
                 process_gen: "33333333-3333-4333-8333-333333333333".into(),
-                project: CDCD.into(),
+                project: Some(PROJECT_C.into()),
             },
         ];
         let core = HostCore::new(log, clock.now.clone(), &seed, sessions);
@@ -372,6 +385,7 @@ fn grant_vector() -> SignedObject {
 #[test]
 fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
     let world = World::new(&L);
+    world.core.lock().unwrap().authority_override = Some(scope_to_project_a);
     let log = world.log(&L);
     let now = || world.mono();
 
@@ -1597,376 +1611,6 @@ fn junk_revocations_cannot_reenable_a_revoked_grant() {
     assert!(world.core.lock().unwrap().revoked.is_empty());
 }
 
-// ------------------------------------------------------- control_records
-
-/// `control_records` (delegated host-work design II.3.1) on the client: sent
-/// only to a host that advertised `host.senders`, answered once per record.
-mod control_records {
-    use super::*;
-    use atem_client::control::ControlRecord;
-    use atem_client::encoding::b64u;
-    use atem_client::session::host_work::SENDERS_FEATURE;
-    use atem_client::session::r9::{ControlRecordsResult, MAX_CONTROL_RECORDS};
-
-    /// A host principal's `interrupt_running`, number `n`: the right shape
-    /// with a signature that is never verified here.
-    fn record(n: u64) -> ControlRecord {
-        let body = json!({
-            "type": "atem-host-work-control", "v": 1,
-            "account_id": "acct-test-1", "genesis_hash": "11".repeat(32),
-            "principal": "host:host-a", "signer": "member:dev-mac",
-            "action": "interrupt_running", "revoke_seq": 7,
-            "record_id": format!("0b9a8c7d-6e5f-4a3b-9c2d-{n:012x}"),
-            "issued_at": 1_793_620_800_000u64,
-            "about": {"by": "owner"},
-        });
-        ControlRecord::parse(
-            json!({"body": body, "sig": b64u(&[7u8; 64])})
-                .to_string()
-                .as_bytes(),
-        )
-        .unwrap()
-    }
-
-    /// A service's record: well formed, but it travels only in its
-    /// Station's feed, never on a channel.
-    fn service_record() -> ControlRecord {
-        let body = json!({
-            "type": "atem-host-work-control", "v": 1,
-            "account_id": "acct-test-1", "genesis_hash": "11".repeat(32),
-            "origin": "https://station-dev.agora.build",
-            "feed_id": "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b",
-            "principal": "service:svc-discord", "principal_key": "22".repeat(32),
-            "signer": "member:dev-mac",
-            "action": "revoke", "interrupt_running": false,
-            "record_id": "0b9a8c7d-6e5f-4a3b-9c2d-0000000000ff",
-            "issued_at": 1_793_620_800_000u64,
-            "about": {"integration_id": "i-01jc5zq9x8w7v6t5s4r3q2p1n0", "by": "owner"},
-        });
-        ControlRecord::parse(
-            json!({"body": body, "sig": b64u(&[7u8; 64])})
-                .to_string()
-                .as_bytes(),
-        )
-        .unwrap()
-    }
-
-    fn advertise_senders(world: &World) {
-        world.core.lock().unwrap().welcome_override =
-            Some(|w| w.features.push(SENDERS_FEATURE.into()));
-    }
-
-    /// The `control_records_result` a family event carries, if it is one.
-    fn result_of(events: &[Event]) -> Option<Value> {
-        events.iter().find_map(|e| match e {
-            Event::Family(f) => f
-                .data
-                .clone()
-                .filter(|d| d["op"] == "control_records_result"),
-            _ => None,
-        })
-    }
-
-    /// A host that doesn't advertise `host.senders` is never sent the op: the
-    /// request fails before anything is sealed, so the channel carries on
-    /// (its next record is the next in sequence).
-    #[test]
-    fn client_refuses_without_feature() {
-        let world = World::new(&L);
-        let log = world.log(&L);
-        let now = || world.mono();
-        let phone = Device::native(&world, "dev-phone", log);
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(
-            !attached
-                .welcome()
-                .features
-                .iter()
-                .any(|f| f == SENDERS_FEATURE)
-        );
-        assert_eq!(
-            attached.send_control_records(&[record(1)], now()).err(),
-            Some(ConnectError::Request("host feature not available"))
-        );
-        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
-        // Refused for what the op is, too: none, or too many.
-        advertise_senders(&world);
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        assert_eq!(
-            attached.send_control_records(&[], now()).err(),
-            Some(ConnectError::Request("no records"))
-        );
-        let many: Vec<_> = (1..=MAX_CONTROL_RECORDS as u64 + 1).map(record).collect();
-        assert_eq!(
-            attached.send_control_records(&many, now()).err(),
-            Some(ConnectError::Request("too many records"))
-        );
-        // A service's record isn't carried on a channel, alone or mixed.
-        for records in [vec![service_record()], vec![record(1), service_record()]] {
-            assert_eq!(
-                attached.send_control_records(&records, now()).err(),
-                Some(ConnectError::Request("not a host principal's record"))
-            );
-        }
-        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
-    }
-
-    /// With the feature, the op is answered once per record, in order, and
-    /// the result reaches the app as a session family message.
-    #[test]
-    fn control_records_are_answered_per_record() {
-        let world = World::new(&L);
-        let now = || world.mono();
-        advertise_senders(&world);
-        let phone = Device::native(&world, "dev-phone", world.log(&L));
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(
-            attached
-                .welcome()
-                .features
-                .iter()
-                .any(|f| f == SENDERS_FEATURE)
-        );
-        let records = [record(1), record(2), record(3)];
-        let (id, frame) = attached.send_control_records(&records, now()).unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            result_of(e).is_some()
-        });
-        let data = result_of(&events).unwrap();
-        assert_eq!(data["re"], id);
-        let results = data["results"].as_array().unwrap();
-        assert_eq!(results.len(), 3);
-        for (r, record) in results.iter().zip(&records) {
-            assert_eq!(r["record_id"], record.record_id());
-            assert_eq!(r["result"], "pending");
-            assert_eq!(
-                r["effects"],
-                json!([{"effect": "interrupt", "result": "pending"}])
-            );
-        }
-        // The same records again are a new request, answered again.
-        let (id2, frame) = attached.send_control_records(&records, now()).unwrap();
-        assert_ne!(id, id2);
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            result_of(e).is_some()
-        });
-        assert_eq!(result_of(&events).unwrap()["re"], id2);
-    }
-
-    /// A result that answers nothing the client asked is a malformed host
-    /// message: another request, another record order, other records,
-    /// fewer results.
-    #[test]
-    fn a_result_that_answers_nothing_asked_is_refused() {
-        type Rewrite = fn(&mut ControlRecordsResult);
-        let cases: [(Rewrite, &str); 4] = [
-            (|r| r.results.reverse(), "reversed"),
-            (
-                |r| r.results[0].record_id = record(9).record_id().to_owned(),
-                "another record",
-            ),
-            (|r| r.results.truncate(1), "fewer results"),
-            (
-                |r| r.re = "aaaaaaaa-0000-4000-8000-0000000000f1".into(),
-                "another request",
-            ),
-        ];
-        for (rewrite, why) in cases {
-            let world = World::new(&L);
-            let now = || world.mono();
-            advertise_senders(&world);
-            world.core.lock().unwrap().control_records_override = Some(rewrite);
-            let phone = Device::native(&world, "dev-phone", world.log(&L));
-            let mut wire = world.tcp();
-            let mut attached = phone.connect(&mut wire).unwrap();
-            let (_, frame) = attached
-                .send_control_records(&[record(1), record(2)], now())
-                .unwrap();
-            wire.send(&frame);
-            let reply = wire.recv().expect("a reply");
-            assert_eq!(
-                attached.on_frame(&reply, now()).err(),
-                Some(ConnectError::Malformed("unbound control records result")),
-                "{why}"
-            );
-        }
-    }
-
-    /// The generic `send` (what the bindings' `send_json` calls) holds a
-    /// `control_records` message to the same rules as the method: the
-    /// advertised feature, the host's own reading of the message, a fresh
-    /// id, and its request tracked, so its result is taken.
-    #[test]
-    fn the_generic_send_is_checked_like_the_method() {
-        use atem_client::session::r9::control_records_op;
-        const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000f2";
-        let world = World::new(&L);
-        let now = || world.mono();
-        let phone = Device::native(&world, "dev-phone", world.log(&L));
-        // No feature: nothing is sealed.
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        let message = control_records_op(MINE, &[record(1)]).unwrap();
-        assert_eq!(
-            attached.send(&message, now()).err(),
-            Some(ConnectError::Request("host feature not available"))
-        );
-        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
-        // With it: a hand-built message is read as the host reads it.
-        advertise_senders(&world);
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        let mut bad = message.clone();
-        bad["data"]["records"][0]["body"]["action"] = json!("pause");
-        assert_eq!(
-            attached.send(&bad, now()).err(),
-            Some(ConnectError::Request("not a control record"))
-        );
-        let mut bad = message.clone();
-        bad["data"]["id"] = json!("not-a-uuid");
-        assert_eq!(
-            attached.send(&bad, now()).err(),
-            Some(ConnectError::Request("not a control_records message"))
-        );
-        // A good one goes, and its result is taken (it was tracked); the id
-        // can't be used again while it waits.
-        let frame = attached.send(&message, now()).unwrap();
-        assert_eq!(
-            attached.send(&message, now()).err(),
-            Some(ConnectError::Request("duplicate control records id"))
-        );
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            result_of(e).is_some()
-        });
-        assert_eq!(result_of(&events).unwrap()["re"], MINE);
-        // Answered: the id is free again.
-        let frame = attached.send(&message, now()).unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            result_of(e).is_some()
-        });
-        assert_eq!(result_of(&events).unwrap()["re"], MINE);
-    }
-
-    /// One `id` is one pending request, across the three request maps a
-    /// channel keeps (host work, `control_records`, `host_enc_key_get`): an
-    /// id waiting in one is refused in the others, so an `error{re}` can
-    /// only ever name one request.
-    #[test]
-    fn an_id_pending_in_one_request_map_is_refused_in_the_others() {
-        use atem_client::session::host_work::WORK_FEATURE;
-        use atem_client::session::r9::{control_records_op, host_enc_key_get};
-        const SHARED: &str = "aaaaaaaa-0000-4000-8000-0000000000f4";
-        let world = World::new(&L);
-        let now = || world.mono();
-        world.core.lock().unwrap().welcome_override = Some(|w| {
-            w.features.push(SENDERS_FEATURE.into());
-            w.features.push(WORK_FEATURE.into());
-        });
-        let phone = Device::native(&world, "dev-phone", world.log(&L));
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        let w = attached.welcome().clone();
-        let work_query = json!({"type": "session", "data": {
-            "v": 1, "id": SHARED, "op": "work_query",
-            "task_id": "aaaaaaaa-0000-4000-8000-0000000000f5",
-            "host": {"account_id": w.account_id, "atem_device_id": w.atem_device_id,
-                     "host_trust_gen": w.host_trust_gen},
-        }});
-        // A host_enc_key_get holds the id: the other two families refuse it.
-        attached.send(&host_enc_key_get(SHARED), now()).unwrap();
-        assert_eq!(
-            attached
-                .send(&control_records_op(SHARED, &[record(1)]).unwrap(), now())
-                .err(),
-            Some(ConnectError::Request("duplicate control records id"))
-        );
-        assert_eq!(
-            attached.send(&work_query, now()).err(),
-            Some(ConnectError::Request("duplicate host work message id"))
-        );
-        // A control_records request holds another id: the other two refuse it.
-        let other = "aaaaaaaa-0000-4000-8000-0000000000f6";
-        attached
-            .send(&control_records_op(other, &[record(2)]).unwrap(), now())
-            .unwrap();
-        assert_eq!(
-            attached.send(&host_enc_key_get(other), now()).err(),
-            Some(ConnectError::Request("duplicate host enc key id"))
-        );
-        let mut query = work_query.clone();
-        query["data"]["id"] = json!(other);
-        assert_eq!(
-            attached.send(&query, now()).err(),
-            Some(ConnectError::Request("duplicate host work message id"))
-        );
-        // A host-work request holds a third: the other two refuse it.
-        let third = "aaaaaaaa-0000-4000-8000-0000000000f7";
-        let mut query = work_query.clone();
-        query["data"]["id"] = json!(third);
-        attached.send(&query, now()).unwrap();
-        assert_eq!(
-            attached.send(&host_enc_key_get(third), now()).err(),
-            Some(ConnectError::Request("duplicate host enc key id"))
-        );
-        assert_eq!(
-            attached
-                .send(&control_records_op(third, &[record(3)]).unwrap(), now())
-                .err(),
-            Some(ConnectError::Request("duplicate control records id"))
-        );
-    }
-
-    /// At most 64 requests wait for their answers; an answer, or an error
-    /// for the request, frees its place.
-    #[test]
-    fn outstanding_requests_are_bounded_and_answers_clear_them() {
-        let world = World::new(&L);
-        let now = || world.mono();
-        advertise_senders(&world);
-        let log = world.log(&L);
-        let drain = |attached: &mut Attached, wire: &mut Wire, n: usize| {
-            for _ in 0..n {
-                let reply = wire.recv().expect("a reply");
-                attached.on_frame(&reply, now()).unwrap();
-            }
-        };
-        // Answered.
-        let phone = Device::native(&world, "dev-phone", log.clone());
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        for n in 1..=64 {
-            let (_, frame) = attached.send_control_records(&[record(n)], now()).unwrap();
-            wire.send(&frame);
-        }
-        assert_eq!(
-            attached.send_control_records(&[record(65)], now()).err(),
-            Some(ConnectError::Request("too many control records requests"))
-        );
-        drain(&mut attached, &mut wire, 64);
-        let (_, frame) = attached.send_control_records(&[record(65)], now()).unwrap();
-        wire.send(&frame);
-        drain(&mut attached, &mut wire, 1);
-        // Refused by the host (a service is no native): an error with `re`
-        // frees the place too.
-        let bot = Device::service(&world, "svc-discord", log);
-        let mut wire = world.tcp();
-        let mut attached = bot.connect(&mut wire).unwrap();
-        for n in 1..=64 {
-            let (_, frame) = attached.send_control_records(&[record(n)], now()).unwrap();
-            wire.send(&frame);
-        }
-        drain(&mut attached, &mut wire, 64);
-        let (_, frame) = attached.send_control_records(&[record(65)], now()).unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            error_code(e).is_some()
-        });
-        assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
-    }
-}
-
 /// `host_enc_key_get` (delegated host-work design II.4.1): a native
 /// manager gets the host's `{enc_key, enc_sig}` over its channel, to draft
 /// the `host_enc_key` entry. Sent only to a host that advertised
@@ -1984,6 +1628,47 @@ mod host_enc_key_get {
     fn advertise_senders(world: &World) {
         world.core.lock().unwrap().welcome_override =
             Some(|w| w.features.push(SENDERS_FEATURE.into()));
+    }
+
+    /// One `id` is one pending request, across the two request maps a
+    /// channel keeps (host work, `host_enc_key_get`): an id waiting in one
+    /// is refused in the other, so an `error{re}` can only ever name one
+    /// request.
+    #[test]
+    fn an_id_pending_in_one_request_map_is_refused_in_the_other() {
+        use atem_client::session::host_work::WORK_FEATURE;
+        const SHARED: &str = "aaaaaaaa-0000-4000-8000-0000000000f4";
+        let world = World::new(&L);
+        let now = || world.mono();
+        world.core.lock().unwrap().welcome_override = Some(|w| {
+            w.features.push(SENDERS_FEATURE.into());
+            w.features.push(WORK_FEATURE.into());
+        });
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let w = attached.welcome().clone();
+        let work_query = json!({"type": "session", "data": {
+            "v": 1, "id": SHARED, "op": "work_query",
+            "task_id": "aaaaaaaa-0000-4000-8000-0000000000f5",
+            "host": {"account_id": w.account_id, "atem_device_id": w.atem_device_id,
+                     "host_trust_gen": w.host_trust_gen},
+        }});
+        // A host_enc_key_get holds the id: host work refuses it.
+        attached.send(&host_enc_key_get(SHARED), now()).unwrap();
+        assert_eq!(
+            attached.send(&work_query, now()).err(),
+            Some(ConnectError::Request("duplicate host work message id"))
+        );
+        // A host-work request holds another: host_enc_key_get refuses it.
+        let other = "aaaaaaaa-0000-4000-8000-0000000000f6";
+        let mut query = work_query.clone();
+        query["data"]["id"] = json!(other);
+        attached.send(&query, now()).unwrap();
+        assert_eq!(
+            attached.send(&host_enc_key_get(other), now()).err(),
+            Some(ConnectError::Request("duplicate host enc key id"))
+        );
     }
 
     /// The `host_enc_key` a family event carries, if it is one.
@@ -2423,7 +2108,7 @@ mod unlock_ops {
     use atem_client::session::unlock::{
         AnswerBody, Denied, UNLOCK_FEATURE, UnlockPending, UnlockResult, unlock_answer, unlock_get,
     };
-    use support::host::StandInUnlock;
+    use support::host::{StandInUnlock, unlock_asked};
 
     const UNLOCK: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
     const OTHER: &str = "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a";
@@ -2439,23 +2124,21 @@ mod unlock_ops {
     }
 
     fn request() -> Vec<u8> {
-        b"an atem-unlock-request-v1 statement".to_vec()
+        unlock_asked("for-epoch-2").request
     }
 
     /// The host lists `host.unlock` and asks about `UNLOCK`.
     fn serve_unlock(world: &World) {
+        serve_this(world, unlock_asked("for-epoch-2"));
+    }
+
+    /// [`serve_unlock`], with the request `unlock`.
+    fn serve_this(world: &World, unlock: StandInUnlock) {
         let mut core = world.core.lock().unwrap();
         core.welcome_override = Some(|w| w.features.push(UNLOCK_FEATURE.into()));
         core.unlock_listed = true;
         core.unlock_memo.asked(UNLOCK, EXPIRES);
-        core.unlocks.insert(
-            UNLOCK.into(),
-            StandInUnlock {
-                request: request(),
-                signature: [9; 64],
-                open: true,
-            },
-        );
+        core.unlocks.insert(UNLOCK.into(), unlock);
     }
 
     fn denied(code: DeniedCode) -> AnswerBody {
@@ -2789,6 +2472,45 @@ mod unlock_ops {
         );
     }
 
+    /// The request must be of the host the channel is to, whatever the hint
+    /// announced: a host that hands out another host's is never answered.
+    #[test]
+    fn a_request_of_another_host_is_refused() {
+        for (request, why) in [
+            (
+                unlock_asked("other-host").request,
+                "an unlock_pending of another host",
+            ),
+            (
+                b"no statement".to_vec(),
+                "an unlock_pending whose request doesn't read",
+            ),
+        ] {
+            let world = World::new(&L);
+            let now = || world.mono();
+            let hinted = UnlockPlain {
+                request_hash: atem_client::Hash32::of(&request),
+            };
+            serve_this(
+                &world,
+                StandInUnlock {
+                    request,
+                    ..unlock_asked("for-epoch-2")
+                },
+            );
+            let mac = Device::native(&world, "dev-mac", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = mac.connect(&mut wire).unwrap();
+            let (_, frame) = attached.send_unlock_get(UNLOCK, &hinted, now()).unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(why))
+            );
+        }
+    }
+
     /// I1 (row 4's review): after a grant ended the unlock and the host
     /// dropped its run, the unlock stays known until its expiry + 300 s: a
     /// resend of the grant gets `accepted`, another custodian's answer
@@ -2865,10 +2587,435 @@ mod unlock_ops {
     }
 }
 
-/// `work_interrupt` and `work_resolve` (delegated host-work design I.4.5)
-/// on the client: host-work requests of `host.delegated`, sent only to a
-/// host that advertised it, read as the host reads them, and tracked until
-/// the host answers.
+/// The `host.creds` ops on the client (designs/credentials.md "Requests",
+/// "Unlock"): a custodian reads the open access requests, answers one,
+/// sends a lock statement and begins an unlock. Sent only to a host that
+/// advertised `host.creds`; each answer taken only for its own request.
+mod creds_ops {
+    use super::*;
+    use atem_client::KeyProvider;
+    use atem_client::account_key::SignedStatement;
+    use atem_client::credentials::{CredRequest, HostLock, REQUEST_LIFETIME_MS};
+    use atem_client::session::creds::{
+        CREDS_FEATURE, CredAnswer, CredAnswerOutcome, CredAnswerResult, CredCause, CredChanged,
+        CredRequestsResult, CredState, CredsRequest, HostLockResult, LockState,
+    };
+    use atem_client::session::unlock::UnlockPending;
+    use support::host::{StandInCreds, StandInUnlock, unlock_asked};
+
+    const ASKED: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
+    const OTHER: &str = "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a";
+    const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000fa";
+
+    fn asked(request_id: &str, created_at: u64) -> CredRequest {
+        CredRequest {
+            request_id: request_id.into(),
+            reference: "FISH_AUDIO_DEMO_KEY".into(),
+            why: "Run the audio test".into(),
+            session_id: None,
+            project_id: None,
+            repo: None,
+            created_at,
+            expires_at: created_at + REQUEST_LIFETIME_MS,
+        }
+    }
+
+    /// The host lists `host.creds`, with two requests open.
+    fn serve(world: &World) {
+        let mut core = world.core.lock().unwrap();
+        core.welcome_override = Some(|w| w.features.push(CREDS_FEATURE.into()));
+        core.creds = Some(StandInCreds {
+            open: vec![asked(ASKED, WALL - 2_000), asked(OTHER, WALL - 1_000)],
+            ..StandInCreds::default()
+        });
+    }
+
+    /// A lock statement of the host's, signed by the member `signer`.
+    fn lock(world: &World, signer: &str, counter: u64) -> SignedStatement {
+        let lock = HostLock::new(HostLock {
+            account: world.core.lock().unwrap().log.account_id().into(),
+            signer: signer.into(),
+            host_id: "host-a".into(),
+            counter,
+            locked: true,
+            auto: true,
+            time: WALL,
+        })
+        .unwrap();
+        let signature = world
+            .book
+            .provider
+            .sign(&KeyId::new(format!("{signer}/auth")), &lock.signing_input())
+            .unwrap();
+        SignedStatement {
+            statement: lock.encode(),
+            signature,
+        }
+    }
+
+    /// The `data` of the host's answer, once one came.
+    fn answer(events: &[Event]) -> Option<&Value> {
+        events.iter().find_map(|e| match e {
+            Event::Family(f) if f.family == "session" => f.data.as_ref(),
+            _ => None,
+        })
+    }
+
+    /// Sends a frame; the answer's `data`, or the error's code.
+    fn ask(
+        attached: &mut Attached,
+        wire: &mut Wire,
+        frame: &[u8],
+        now: u64,
+    ) -> Result<Value, String> {
+        let events = exchange(attached, wire, frame, now, |e| {
+            answer(e).is_some() || error_code(e).is_some()
+        });
+        match answer(&events) {
+            Some(data) => Ok(data.clone()),
+            None => Err(error_code(&events).unwrap()),
+        }
+    }
+
+    /// A host that doesn't advertise `host.creds` is never sent the ops, by
+    /// the methods or by the generic `send`: nothing is sealed. Sent anyway
+    /// (an unchecked seal), the host refuses them `unsupported_version`.
+    #[test]
+    fn client_refuses_without_feature() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let none = Some(ConnectError::Request("host feature not available"));
+        assert_eq!(attached.send_cred_requests(now()).err(), none);
+        assert_eq!(
+            attached
+                .send_cred_answer(ASKED, CredAnswer::Denied, now())
+                .err(),
+            none
+        );
+        let statement = lock(&world, "dev-mac", 1);
+        assert_eq!(attached.send_host_lock(&statement, now()).err(), none);
+        assert_eq!(attached.send_unlock_begin(now()).err(), none);
+        let message = CredsRequest::Requests { id: MINE.into() }.to_json();
+        assert_eq!(attached.send(&message, now()).err(), none);
+        let frame = attached.seal_unchecked(&message, now()).unwrap();
+        assert_eq!(
+            ask(&mut attached, &mut wire, &frame, now()),
+            Err("unsupported_version".to_owned())
+        );
+    }
+
+    /// The requests, an answer to one, a second answer (`ended`), a lock
+    /// statement and the same one again, and the unlock begun.
+    #[test]
+    fn a_custodian_reads_answers_locks_and_begins() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve(&world);
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+
+        let (id, frame) = attached.send_cred_requests(now()).unwrap();
+        let data = ask(&mut attached, &mut wire, &frame, now()).unwrap();
+        let read = CredRequestsResult::from_data(&data).unwrap();
+        assert_eq!(read.re, id);
+        assert_eq!(
+            read.requests,
+            vec![asked(ASKED, WALL - 2_000), asked(OTHER, WALL - 1_000)]
+        );
+
+        for (answer, outcome) in [
+            (CredAnswer::Session, CredAnswerOutcome::Recorded),
+            (CredAnswer::Denied, CredAnswerOutcome::Ended),
+        ] {
+            let (id, frame) = attached.send_cred_answer(ASKED, answer, now()).unwrap();
+            let data = ask(&mut attached, &mut wire, &frame, now()).unwrap();
+            let read = CredAnswerResult::from_data(&data).unwrap();
+            assert_eq!(
+                (read.re.as_str(), read.request_id.as_str(), read.outcome),
+                (id.as_str(), ASKED, outcome)
+            );
+        }
+        assert_eq!(
+            world.core.lock().unwrap().creds.as_ref().unwrap().answered,
+            vec![(ASKED.to_owned(), CredAnswer::Session)]
+        );
+
+        for (counter, newest) in [(4, 4), (3, 4)] {
+            let statement = lock(&world, "dev-phone", counter);
+            let (id, frame) = attached.send_host_lock(&statement, now()).unwrap();
+            let data = ask(&mut attached, &mut wire, &frame, now()).unwrap();
+            let read = HostLockResult::from_data(&data).unwrap();
+            assert_eq!((read.re, read.counter), (id, newest));
+        }
+        // Another host's signature: refused by the host.
+        let mut forged = lock(&world, "dev-phone", 5);
+        forged.signature = lock(&world, "dev-mac", 5).signature;
+        let (_, frame) = attached.send_host_lock(&forged, now()).unwrap();
+        assert_eq!(
+            ask(&mut attached, &mut wire, &frame, now()),
+            Err("invalid_request".to_owned())
+        );
+
+        // Unlocked: nothing to begin. Locked: the host's open unlock.
+        let (_, frame) = attached.send_unlock_begin(now()).unwrap();
+        assert_eq!(
+            ask(&mut attached, &mut wire, &frame, now()),
+            Err("stale_target".to_owned())
+        );
+        world.core.lock().unwrap().creds.as_mut().unwrap().unlock =
+            Some((OTHER.into(), unlock_asked("for-epoch-2")));
+        let (id, frame) = attached.send_unlock_begin(now()).unwrap();
+        let data = ask(&mut attached, &mut wire, &frame, now()).unwrap();
+        let read = UnlockPending::from_data(&data).unwrap();
+        assert_eq!(
+            (read.re.as_str(), read.unlock_id.as_str()),
+            (id.as_str(), OTHER)
+        );
+    }
+
+    /// An `unlock_begin`'s request must be of the host the channel is to: no
+    /// hint names it, and a host that hands out another host's would have
+    /// that one's key released on its own channel.
+    #[test]
+    fn a_request_of_another_host_is_refused() {
+        for (request, why) in [
+            (
+                unlock_asked("other-host").request,
+                "an unlock_pending of another host",
+            ),
+            (
+                b"no statement".to_vec(),
+                "an unlock_pending whose request doesn't read",
+            ),
+        ] {
+            let world = World::new(&L);
+            let now = || world.mono();
+            serve(&world);
+            let unlock = StandInUnlock {
+                request,
+                ..unlock_asked("for-epoch-2")
+            };
+            world.core.lock().unwrap().creds.as_mut().unwrap().unlock =
+                Some((OTHER.into(), unlock));
+            let mac = Device::native(&world, "dev-mac", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = mac.connect(&mut wire).unwrap();
+            let (_, frame) = attached.send_unlock_begin(now()).unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(why))
+            );
+        }
+    }
+
+    /// The host's lock state: in the welcome, then in a `cred_changed` that
+    /// comes before the answer the client waits for, which stays awaited. One
+    /// that isn't a `cred` state is a malformed host message.
+    #[test]
+    fn the_hosts_lock_state_is_welcomed_and_changes() {
+        const LATER: u64 = WALL + 1_000;
+        fn changed(d: &mut Value) {
+            let cred = CredState {
+                since: LATER,
+                cause: CredCause::Command,
+                ..locked()
+            };
+            *d = CredChanged::new(cred).unwrap().to_json()["data"].clone();
+        }
+        fn locked() -> CredState {
+            CredState {
+                state: LockState::Locked,
+                since: WALL,
+                cause: CredCause::Start,
+                by: None,
+                lock: 0,
+                defaults: vec![],
+            }
+        }
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve(&world);
+        {
+            let mut core = world.core.lock().unwrap();
+            core.welcome_override = Some(|w| {
+                w.features.push(CREDS_FEATURE.into());
+                w.cred = Some(locked());
+            });
+            core.creds_answer_override = Some(changed);
+        }
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        assert_eq!(attached.welcome().cred, Some(locked()));
+        let state = |events: &[Event]| {
+            events.iter().find_map(|e| match e {
+                Event::CredChanged(cred) => Some(cred.clone()),
+                _ => None,
+            })
+        };
+        let (id, frame) = attached.send_cred_requests(now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            state(e).is_some()
+        });
+        let cred = state(&events).unwrap();
+        assert_eq!((cred.since, cred.cause), (LATER, CredCause::Command));
+        // The request still waits for its answer.
+        let again = CredsRequest::Requests { id }.to_json();
+        assert_eq!(
+            attached.send(&again, now()).err(),
+            Some(ConnectError::Request("duplicate host.creds request id"))
+        );
+
+        world.core.lock().unwrap().creds_answer_override = Some(|d| {
+            changed(d);
+            d["cred"]["state"] = json!("unlocked");
+        });
+        let (_, frame) = attached.send_cred_requests(now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("a reply");
+        assert!(matches!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed(_))
+        ));
+    }
+
+    /// Only a custodian at the host's head, as for `unlock_get`: a service
+    /// is refused by the channel's check.
+    #[test]
+    fn only_a_custodian_is_answered() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve(&world);
+        let bot = Device::service(&world, "svc-discord", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = bot.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_cred_requests(now()).unwrap();
+        assert_eq!(
+            ask(&mut attached, &mut wire, &frame, now()),
+            Err("forbidden".to_owned())
+        );
+        let (_, frame) = attached.send_unlock_begin(now()).unwrap();
+        assert_eq!(
+            ask(&mut attached, &mut wire, &frame, now()),
+            Err("forbidden".to_owned())
+        );
+    }
+
+    /// The generic `send` is checked like the methods: a hand-built request
+    /// goes and its answer is taken; its id is busy until then; a message
+    /// the host would refuse is never sealed. At most 64 wait at once.
+    #[test]
+    fn hand_built_requests_are_read_as_the_host_reads_them() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve(&world);
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let message = CredsRequest::Requests { id: MINE.into() }.to_json();
+        let mut bad = message.clone();
+        bad["data"]["project_id"] = json!(ASKED);
+        assert_eq!(
+            attached.send(&bad, now()).err(),
+            Some(ConnectError::Request("not a cred_requests message"))
+        );
+        let frame = attached.send(&message, now()).unwrap();
+        assert_eq!(
+            attached.send(&message, now()).err(),
+            Some(ConnectError::Request("duplicate host.creds request id"))
+        );
+        let data = ask(&mut attached, &mut wire, &frame, now()).unwrap();
+        assert_eq!(data["re"], MINE);
+        let mut frames = Vec::new();
+        for _ in 0..64 {
+            frames.push(attached.send_cred_requests(now()).unwrap().1);
+        }
+        assert_eq!(
+            attached.send_cred_requests(now()).err(),
+            Some(ConnectError::Request("too many host.creds requests"))
+        );
+        ask(&mut attached, &mut wire, &frames[0], now()).unwrap();
+        assert!(attached.send_cred_requests(now()).is_ok());
+    }
+
+    /// An answer to nothing the client asked (another request, another
+    /// access request, another op's answer) is a malformed host message.
+    #[test]
+    fn an_answer_that_answers_nothing_asked_is_refused() {
+        type Rewrite = fn(&mut Value);
+        let another: Rewrite = |d| d["re"] = json!(MINE);
+        let cases: [(&str, Rewrite, &str, &str); 7] = [
+            ("cred_requests", another, "another request", "host.creds"),
+            ("cred_answer", another, "another request", "host.creds"),
+            (
+                "cred_answer",
+                |d| d["request_id"] = json!(OTHER),
+                "another access request",
+                "host.creds",
+            ),
+            ("host_lock", another, "another request", "host.creds"),
+            (
+                "host_lock",
+                |d| {
+                    *d = json!({"v": 1, "op": "cred_requests_result", "id": d["id"], "re": d["re"],
+                        "requests": []})
+                },
+                "another op",
+                "host.creds",
+            ),
+            ("unlock_begin", another, "another request", "unlock"),
+            (
+                "unlock_begin",
+                |d| {
+                    *d = json!({"v": 1, "op": "host_lock_result", "id": d["id"], "re": d["re"],
+                        "counter": 1})
+                },
+                "another op",
+                "host.creds",
+            ),
+        ];
+        for (op, rewrite, why, family) in cases {
+            let world = World::new(&L);
+            let now = || world.mono();
+            serve(&world);
+            {
+                let mut core = world.core.lock().unwrap();
+                core.creds_answer_override = Some(rewrite);
+                core.creds.as_mut().unwrap().unlock =
+                    Some((OTHER.into(), unlock_asked("for-epoch-2")));
+            }
+            let mac = Device::native(&world, "dev-mac", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = mac.connect(&mut wire).unwrap();
+            let statement = lock(&world, "dev-mac", 1);
+            let (_, frame) = match op {
+                "cred_requests" => attached.send_cred_requests(now()),
+                "cred_answer" => attached.send_cred_answer(ASKED, CredAnswer::Host, now()),
+                "host_lock" => attached.send_host_lock(&statement, now()),
+                _ => attached.send_unlock_begin(now()),
+            }
+            .unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            let expected = match family {
+                "unlock" => "unbound unlock answer",
+                _ => "unbound host.creds answer",
+            };
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(expected)),
+                "{op}: {why}"
+            );
+        }
+    }
+}
+
 mod key_ops {
     use super::*;
     use atem_client::account_key::{KGrantWire, KeyMode, KeyNeed, KeySigned, SignedStatement};
@@ -3139,38 +3286,39 @@ mod key_ops {
     }
 }
 
-mod delegated_work_ops {
+/// `work_interrupt` (designs/messages-and-tasks.md §4.2) on the client: a
+/// request of `host.work`, sent only to a host that advertised it, read as
+/// the host reads it, and tracked until the host answers.
+mod work_interrupt_op {
     use super::*;
-    use atem_client::session::host_work::DELEGATED_FEATURE;
+    use atem_client::session::host_work::{INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE};
 
     const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000e1";
     const TASK: &str = "aaaaaaaa-0000-4000-8000-0000000000e2";
+    const ROLLBACK: &str = "aaaaaaaa-0000-4000-8000-0000000000f1";
 
-    /// The message an app builds for `op`, for the host `attached` is on.
-    fn message(attached: &Attached, id: &str, op: &str) -> Value {
+    /// The message an app builds, for the host `attached` is on.
+    fn message(attached: &Attached, id: &str) -> Value {
         let w = attached.welcome();
-        let mut data = json!({
-            "v": 1, "id": id, "op": op, "task_id": TASK,
+        json!({"type": "session", "data": {
+            "v": 1, "id": id, "op": "work_interrupt", "task_id": TASK,
             "host": {
                 "account_id": w.account_id,
                 "atem_device_id": w.atem_device_id,
                 "host_trust_gen": w.host_trust_gen,
             },
-        });
-        if op == "work_resolve" {
-            data["resolution"] = json!({"kind": "failed", "detail": "agent exited"});
-        }
-        json!({"type": "session", "data": data})
+        }})
     }
 
-    fn advertise_delegated(world: &World) {
-        world.core.lock().unwrap().welcome_override =
-            Some(|w| w.features.push(DELEGATED_FEATURE.into()));
+    fn with_rollback(attached: &Attached, id: &str, rollback: &str) -> Value {
+        let mut m = message(attached, id);
+        m["data"]["rollback"] = json!({"task_id": rollback});
+        m
     }
 
-    /// A host that doesn't advertise `host.delegated` is never sent either
-    /// op: the request fails before anything is sealed, so the channel
-    /// carries on (its next record is the next in sequence).
+    /// A host that doesn't advertise `host.work` is never sent it: the
+    /// request fails before anything is sealed, so the channel carries on
+    /// (its next record is the next in sequence).
     #[test]
     fn client_refuses_without_feature() {
         let world = World::new(&L);
@@ -3184,110 +3332,68 @@ mod delegated_work_ops {
                 .welcome()
                 .features
                 .iter()
-                .any(|f| f == DELEGATED_FEATURE)
+                .any(|f| f == WORK_FEATURE)
         );
-        for op in ["work_interrupt", "work_resolve"] {
-            let sent = message(&attached, MINE, op);
-            assert_eq!(
-                attached.send(&sent, now()).err(),
-                Some(ConnectError::Request("host feature not available")),
-                "{op}"
-            );
-        }
+        let sent = message(&attached, MINE);
+        assert_eq!(
+            attached.send(&sent, now()).err(),
+            Some(ConnectError::Request("host feature not available"))
+        );
         assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
 
-        // With the feature the same messages go (the host's own reading of
-        // them first), each once while it waits for its answer.
-        advertise_delegated(&world);
+        // With the feature the same message goes (the host's own reading of
+        // it first), once while it waits for its answer.
+        world.core.lock().unwrap().welcome_override =
+            Some(|w| w.features.push(WORK_FEATURE.into()));
         let mut wire = world.tcp();
         let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(
-            attached
-                .welcome()
-                .features
-                .iter()
-                .any(|f| f == DELEGATED_FEATURE)
-        );
-        let interrupt = message(&attached, MINE, "work_interrupt");
+        let interrupt = message(&attached, MINE);
         attached.send(&interrupt, now()).unwrap();
         assert_eq!(
             attached.send(&interrupt, now()).err(),
             Some(ConnectError::Request("duplicate host work message id"))
         );
-        let resolve = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000e3",
-            "work_resolve",
-        );
-        attached.send(&resolve, now()).unwrap();
         // Refused for what they are: another host's, or not what the host
         // would read.
-        let mut stale = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000e4",
-            "work_resolve",
-        );
+        let mut stale = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000e4");
         stale["data"]["host"]["host_trust_gen"] = json!(99);
         assert_eq!(
             attached.send(&stale, now()).err(),
             Some(ConnectError::Request("stale host target"))
         );
-        let mut bad = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000e5",
-            "work_resolve",
-        );
-        bad["data"]["resolution"] = json!({"kind": "done"});
-        assert_eq!(
-            attached.send(&bad, now()).err(),
-            Some(ConnectError::Request("invalid_request"))
-        );
-        let mut extra = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000e6",
-            "work_interrupt",
-        );
-        extra["data"]["resolution"] = json!({"kind": "failed", "detail": "x"});
+        let mut extra = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000e6");
+        extra["data"]["detail"] = json!("x");
         assert_eq!(
             attached.send(&extra, now()).err(),
             Some(ConnectError::Request("invalid_request"))
         );
     }
 
-    /// `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
-    /// decision 2026-12-15, for Astation's agreement): sent only to a host
-    /// whose welcome lists it beside `host.delegated`; refused before
+    /// `work_interrupt` with `rollback`: sent only to a host whose welcome
+    /// lists `host.interrupt_rollback` beside `host.work`; refused before
     /// anything is sealed otherwise, while the same interrupt without
     /// `rollback` goes. A `rollback` naming the interrupted task itself is
     /// no request the host reads.
     #[test]
     fn a_rollback_goes_only_to_a_host_listing_it() {
-        use atem_client::session::host_work::INTERRUPT_ROLLBACK_FEATURE;
-        const ROLLBACK: &str = "aaaaaaaa-0000-4000-8000-0000000000f1";
         let world = World::new(&L);
         let log = world.log(&L);
         let now = || world.mono();
         let phone = Device::native(&world, "dev-phone", log);
-        advertise_delegated(&world);
+        world.core.lock().unwrap().welcome_override =
+            Some(|w| w.features.push(WORK_FEATURE.into()));
         let mut wire = world.tcp();
         let mut attached = phone.connect(&mut wire).unwrap();
-        let with_rollback = |attached: &Attached, id: &str, rollback: &str| {
-            let mut m = message(attached, id, "work_interrupt");
-            m["data"]["rollback"] = json!({"task_id": rollback});
-            m
-        };
         let asked = with_rollback(&attached, MINE, ROLLBACK);
         assert_eq!(
             attached.send(&asked, now()).err(),
             Some(ConnectError::Request("host feature not available"))
         );
-        attached
-            .send(&message(&attached, MINE, "work_interrupt"), now())
-            .unwrap();
+        attached.send(&message(&attached, MINE), now()).unwrap();
 
         world.core.lock().unwrap().welcome_override = Some(|w| {
             w.features
-                .extend([DELEGATED_FEATURE, INTERRUPT_ROLLBACK_FEATURE].map(String::from))
+                .extend([WORK_FEATURE, INTERRUPT_ROLLBACK_FEATURE].map(String::from))
         });
         let mut wire = world.tcp();
         let mut attached = phone.connect(&mut wire).unwrap();
@@ -3302,752 +3408,6 @@ mod delegated_work_ops {
             attached.send(&asked, now()).err(),
             Some(ConnectError::Request("duplicate host work message id"))
         );
-    }
-
-    /// Host-work-v1 §11.2 (Astation's asks, #120 comments 7028723996 and
-    /// 7082465179): the owner's `work_query`, `reply_query`,
-    /// `work_interrupt` and `work_resolve` go naming a host sender's
-    /// selector task (its UUID v5, §11.5), and are tracked as any;
-    /// `work_cancel` and `work_complete` naming one, or any op naming an id
-    /// that is no lowercase UUID v4 or v5, are refused before anything is
-    /// sealed. Whose task the id is, the host decides.
-    #[test]
-    fn the_owners_ops_go_naming_a_selector_task() {
-        const SELECTOR: &str = "80160896-4fcd-5e6e-adac-98bac5497321";
-        let world = World::new(&L);
-        let log = world.log(&L);
-        let now = || world.mono();
-        // A host that serves host work, replies and `host.delegated`.
-        world.core.lock().unwrap().welcome_override = Some(|w| {
-            use atem_client::session::host_work::{REPLY_FEATURE, WORK_FEATURE};
-            w.features
-                .extend([DELEGATED_FEATURE, WORK_FEATURE, REPLY_FEATURE].map(String::from))
-        });
-        let mac = Device::native(&world, "dev-phone", log);
-        let mut wire = world.tcp();
-        let mut attached = mac.connect(&mut wire).unwrap();
-        // Sealed only: what the host makes of each is the runtime's tests'.
-        let named = |attached: &Attached, n: u8, op: &str, task: &str| {
-            let mut m = message(
-                attached,
-                &format!("aaaaaaaa-0000-4000-8000-0000000001{n:02x}"),
-                op,
-            );
-            m["data"]["task_id"] = json!(task);
-            if op == "work_complete" {
-                let text = "done";
-                m["data"]["result"] = json!({"kind": "vault", "id": "v-done:1", "version": 1,
-                    "text": text, "digest": atem_client::session::host_work::digest(text.as_bytes())});
-            }
-            m
-        };
-        for (n, op) in [
-            (1, "work_query"),
-            (2, "work_interrupt"),
-            (3, "work_resolve"),
-            (4, "reply_query"),
-        ] {
-            let sent = named(&attached, n, op, SELECTOR);
-            attached
-                .send(&sent, now())
-                .unwrap_or_else(|e| panic!("{op}: {e:?}"));
-            assert_eq!(
-                attached.send(&sent, now()).err(),
-                Some(ConnectError::Request("duplicate host work message id")),
-                "{op}: tracked until answered"
-            );
-            let upper = named(&attached, n + 0x10, op, &SELECTOR.to_uppercase());
-            assert_eq!(
-                attached.send(&upper, now()).err(),
-                Some(ConnectError::Request("invalid_request")),
-                "{op}"
-            );
-        }
-        for (n, op) in [(0x22, "work_cancel"), (0x23, "work_complete")] {
-            assert_eq!(
-                attached
-                    .send(&named(&attached, n, op, SELECTOR), now())
-                    .err(),
-                Some(ConnectError::Request("invalid_request")),
-                "{op}"
-            );
-            // The same request naming a UUID v4 goes: the id is what is
-            // refused.
-            attached
-                .send(&named(&attached, n + 0x10, op, TASK), now())
-                .unwrap_or_else(|e| panic!("{op} naming a UUID v4: {e:?}"));
-        }
-    }
-}
-
-/// `alert_list` (delegated host-work design I.4.6) on the client: a host-work
-/// request of `host.alerts`, sent only to a host that advertised it, read as
-/// the host reads it, and tracked until the host answers.
-mod alert_list_op {
-    use super::*;
-    use atem_client::session::host_work::ALERTS_FEATURE;
-
-    const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000f1";
-
-    /// The message an app builds, for the host `attached` is on.
-    fn message(attached: &Attached, id: &str, after: Option<&str>) -> Value {
-        let w = attached.welcome();
-        let mut data = json!({
-            "v": 1, "id": id, "op": "alert_list",
-            "host": {
-                "account_id": w.account_id,
-                "atem_device_id": w.atem_device_id,
-                "host_trust_gen": w.host_trust_gen,
-            },
-        });
-        if let Some(after) = after {
-            data["after"] = json!(after);
-        }
-        json!({"type": "session", "data": data})
-    }
-
-    #[test]
-    fn client_refuses_without_feature() {
-        let world = World::new(&L);
-        let log = world.log(&L);
-        let now = || world.mono();
-        let phone = Device::native(&world, "dev-phone", log);
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(
-            !attached
-                .welcome()
-                .features
-                .iter()
-                .any(|f| f == ALERTS_FEATURE)
-        );
-        let sent = message(&attached, MINE, None);
-        assert_eq!(
-            attached.send(&sent, now()).err(),
-            Some(ConnectError::Request("host feature not available"))
-        );
-        // The channel carries on: nothing was sealed.
-        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
-
-        // With the feature the same message goes, once while it waits.
-        world.core.lock().unwrap().welcome_override =
-            Some(|w| w.features.push(ALERTS_FEATURE.into()));
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(
-            attached
-                .welcome()
-                .features
-                .iter()
-                .any(|f| f == ALERTS_FEATURE)
-        );
-        let sent = message(&attached, MINE, None);
-        attached.send(&sent, now()).unwrap();
-        assert_eq!(
-            attached.send(&sent, now()).err(),
-            Some(ConnectError::Request("duplicate host work message id"))
-        );
-        // A cursor is the id of an alert (a UUID v4); another host's target
-        // or anything the host wouldn't read is refused before sealing.
-        let after = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000f2",
-            Some("aaaaaaaa-0000-4000-8000-0000000000f3"),
-        );
-        attached.send(&after, now()).unwrap();
-        let bad = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000f4",
-            Some("not-an-alert"),
-        );
-        assert_eq!(
-            attached.send(&bad, now()).err(),
-            Some(ConnectError::Request("invalid_request"))
-        );
-        let mut stale = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000f5", None);
-        stale["data"]["host"]["host_trust_gen"] = json!(99);
-        assert_eq!(
-            attached.send(&stale, now()).err(),
-            Some(ConnectError::Request("stale host target"))
-        );
-        let mut extra = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000f6", None);
-        extra["data"]["limit"] = json!(10);
-        assert_eq!(
-            attached.send(&extra, now()).err(),
-            Some(ConnectError::Request("invalid_request"))
-        );
-    }
-}
-
-/// `host_routes` (feature `host.routes`; agreed with Astation, #120 comment
-/// 7370905131) on the client: a host-work request under the `notify` op,
-/// sent only to a host that lists the feature, read as the host reads it (a
-/// session named by both of its ids or by none), tracked until the host
-/// answers, and its `routes` result taken only when it reads and answers:
-/// asked for one session, every route lists that session at the process
-/// generation asked. The host here is a stand-in (one route every session
-/// matches); which routes and sessions a caller gets is the runtime's.
-mod host_routes_op {
-    use super::*;
-    use atem_client::session::host_work::{ROUTES_FEATURE, RouteInfo};
-
-    const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000d1";
-    const GEN_A: &str = "22222222-2222-4222-8222-222222222222";
-    const GEN_B: &str = "33333333-3333-4333-8333-333333333333";
-
-    /// The message an app builds, for the host `attached` is on, naming
-    /// `session` (its id and process generation) if any.
-    fn message(attached: &Attached, id: &str, session: Option<(&str, &str)>) -> Value {
-        let w = attached.welcome();
-        let mut data = json!({
-            "v": 1, "id": id, "op": "host_routes",
-            "host": {
-                "account_id": w.account_id,
-                "atem_device_id": w.atem_device_id,
-                "host_trust_gen": w.host_trust_gen,
-            },
-        });
-        if let Some((session_id, process_gen)) = session {
-            data["session_id"] = json!(session_id);
-            data["process_gen"] = json!(process_gen);
-        }
-        json!({"type": "session", "data": data})
-    }
-
-    fn advertise_routes(world: &World) {
-        world.core.lock().unwrap().welcome_override =
-            Some(|w| w.features.push(ROUTES_FEATURE.into()));
-    }
-
-    /// The `routes` result a family event carries, if it is one.
-    fn routes_of(events: &[Event]) -> Option<Vec<RouteInfo>> {
-        events.iter().find_map(|e| match e {
-            Event::Family(f) => f
-                .data
-                .as_ref()
-                .filter(|d| d["op"] == "host_work_result" && d["result"]["kind"] == "routes")
-                .map(|d| serde_json::from_value(d["result"]["routes"].clone()).unwrap()),
-            _ => None,
-        })
-    }
-
-    fn ids(route: &RouteInfo) -> Vec<(&str, &str)> {
-        route
-            .sessions
-            .iter()
-            .map(|s| (s.session_id.as_str(), s.process_gen.as_str()))
-            .collect()
-    }
-
-    /// A host that doesn't list `host.routes` is never sent the request: it
-    /// fails before anything is sealed, so the channel carries on.
-    #[test]
-    fn client_refuses_without_feature() {
-        let world = World::new(&L);
-        let log = world.log(&L);
-        let now = || world.mono();
-        let phone = Device::native(&world, "dev-phone", log);
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(
-            !attached
-                .welcome()
-                .features
-                .iter()
-                .any(|f| f == ROUTES_FEATURE)
-        );
-        assert_eq!(
-            attached.send(&message(&attached, MINE, None), now()).err(),
-            Some(ConnectError::Request("host feature not available"))
-        );
-        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
-    }
-
-    /// A native member holding `control` reads its routes, then the routes
-    /// of one session; each request goes once while it waits, and what the
-    /// host wouldn't read is refused before sealing.
-    #[test]
-    fn a_native_with_control_reads_its_routes() {
-        let world = World::new(&L);
-        advertise_routes(&world);
-        let log = world.log(&L);
-        let now = || world.mono();
-        let phone = Device::native(&world, "dev-phone", log);
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        let all = message(&attached, MINE, None);
-        let frame = attached.send(&all, now()).unwrap();
-        assert_eq!(
-            attached.send(&all, now()).err(),
-            Some(ConnectError::Request("duplicate host work message id"))
-        );
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            routes_of(e).is_some()
-        });
-        let routes = routes_of(&events).unwrap();
-        assert_eq!(routes.len(), 1);
-        assert_eq!((routes[0].id.as_str(), routes[0].revision), ("backend", 1));
-        assert_eq!(ids(&routes[0]), vec![(SES_A, GEN_A), (SES_B, GEN_B)]);
-        // Answered: the id is free again.
-        let frame = attached.send(&all, now()).unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            routes_of(e).is_some()
-        });
-        assert_eq!(routes_of(&events).unwrap(), routes);
-
-        // One session, by both of its ids.
-        let one = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000d2",
-            Some((SES_B, GEN_B)),
-        );
-        let frame = attached.send(&one, now()).unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            routes_of(e).is_some()
-        });
-        assert!(routes_of(&events).unwrap()[0].lists(SES_B, GEN_B));
-        // Another process generation of it: the host's `forbidden`.
-        let other = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000d3",
-            Some((SES_B, GEN_A)),
-        );
-        let frame = attached.send(&other, now()).unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            error_code(e).is_some()
-        });
-        assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
-
-        // Refused before sealing: one id without the other, a `null`, an
-        // id out of its form, a field the request doesn't have, another
-        // host's target.
-        let refused = |edit: fn(&mut Value)| {
-            let mut m = message(
-                &attached,
-                "aaaaaaaa-0000-4000-8000-0000000000d4",
-                Some((SES_A, GEN_A)),
-            );
-            edit(&mut m["data"]);
-            m
-        };
-        for (what, sent) in [
-            (
-                "a session without its process generation",
-                refused(|d| {
-                    d.as_object_mut().unwrap().remove("process_gen");
-                }),
-            ),
-            (
-                "a process generation without its session",
-                refused(|d| {
-                    d.as_object_mut().unwrap().remove("session_id");
-                }),
-            ),
-            (
-                "null",
-                refused(|d| {
-                    d["session_id"] = Value::Null;
-                    d["process_gen"] = Value::Null;
-                }),
-            ),
-            (
-                "an uppercase session id",
-                refused(|d| d["session_id"] = json!("ses-AAAAAAAAAAAA")),
-            ),
-            (
-                "a process generation that is no UUID v4",
-                refused(|d| d["process_gen"] = json!("80160896-4fcd-5e6e-adac-98bac5497321")),
-            ),
-            (
-                "a route named",
-                refused(|d| d["route_id"] = json!("backend")),
-            ),
-        ] {
-            assert_eq!(
-                attached.send(&sent, now()).err(),
-                Some(ConnectError::Request("invalid_request")),
-                "{what}"
-            );
-        }
-        let mut stale = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000d5", None);
-        stale["data"]["host"]["host_trust_gen"] = json!(99);
-        assert_eq!(
-            attached.send(&stale, now()).err(),
-            Some(ConnectError::Request("stale host target"))
-        );
-    }
-
-    /// A service without `notify` in its ops gets `forbidden`, before
-    /// anything is read (the one authority check, `notify`).
-    #[test]
-    fn a_service_without_notify_is_forbidden() {
-        let world = World::new(&L);
-        advertise_routes(&world);
-        let log = world.log(&L);
-        let now = || world.mono();
-        let bot = Device::service(&world, "svc-discord", log);
-        let mut wire = world.tcp();
-        let mut attached = bot.connect(&mut wire).unwrap();
-        let frame = attached
-            .send(&message(&attached, MINE, None), now())
-            .unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            error_code(e).is_some()
-        });
-        assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
-    }
-
-    /// A scoped caller reads only the sessions its scope covers, and a
-    /// session it names outside it is the host's `forbidden`: here
-    /// `svc-discord` (a `projects` scope covering `SES_A`'s project only),
-    /// granted `notify` as an entry would, through the stand-in's scope
-    /// filter (`HostCore::in_scope`, the shared core's `session_in_scope`).
-    #[test]
-    fn a_scoped_service_reads_only_the_sessions_in_its_scope() {
-        let world = World::new(&L);
-        advertise_routes(&world);
-        world.core.lock().unwrap().authority_override = Some(|a| {
-            a.scope
-                .as_mut()
-                .expect("a service's scope")
-                .ops
-                .insert(atem_client::principal::Op::Notify);
-        });
-        let log = world.log(&L);
-        let now = || world.mono();
-        let bot = Device::service(&world, "svc-discord", log);
-        let mut wire = world.tcp();
-        let mut attached = bot.connect(&mut wire).unwrap();
-        let frame = attached
-            .send(&message(&attached, MINE, None), now())
-            .unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            routes_of(e).is_some()
-        });
-        let routes = routes_of(&events).unwrap();
-        assert_eq!(ids(&routes[0]), vec![(SES_A, GEN_A)]);
-        let mine = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000d6",
-            Some((SES_A, GEN_A)),
-        );
-        let frame = attached.send(&mine, now()).unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            routes_of(e).is_some()
-        });
-        assert!(routes_of(&events).unwrap()[0].lists(SES_A, GEN_A));
-        let other = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000d7",
-            Some((SES_B, GEN_B)),
-        );
-        let frame = attached.send(&other, now()).unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            error_code(e).is_some()
-        });
-        assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
-    }
-
-    /// Asked for one session, a result with a route that doesn't list it (or
-    /// lists it at another process generation) answers nothing: the
-    /// connection refuses it as any unbound result. So does a result the
-    /// reader refuses (routes out of order).
-    #[test]
-    fn a_result_that_answers_nothing_is_refused() {
-        // Unbound: it reads, and answers nothing asked; out of order: it
-        // doesn't read.
-        let (unbound, invalid) = ("unbound host work result", "invalid host work result");
-        for (what, rewrite, refused) in [
-            (
-                "the session left out",
-                (|routes: &mut Vec<RouteInfo>| routes[0].sessions.clear())
-                    as fn(&mut Vec<RouteInfo>),
-                unbound,
-            ),
-            (
-                "another process generation",
-                |routes| {
-                    for s in &mut routes[0].sessions {
-                        s.process_gen = "44444444-4444-4444-8444-444444444444".into();
-                    }
-                },
-                unbound,
-            ),
-            (
-                "routes out of order",
-                |routes| {
-                    let mut first = routes[0].clone();
-                    first.id = "zzz".into();
-                    routes.insert(0, first);
-                },
-                invalid,
-            ),
-        ] {
-            let world = World::new(&L);
-            advertise_routes(&world);
-            world.core.lock().unwrap().host_routes_override = Some(rewrite);
-            let log = world.log(&L);
-            let now = || world.mono();
-            let phone = Device::native(&world, "dev-phone", log);
-            let mut wire = world.tcp();
-            let mut attached = phone.connect(&mut wire).unwrap();
-            let frame = attached
-                .send(&message(&attached, MINE, Some((SES_A, GEN_A))), now())
-                .unwrap();
-            wire.send(&frame);
-            let reply = wire.recv().expect("a reply");
-            assert_eq!(
-                attached.on_frame(&reply, now()).err(),
-                Some(ConnectError::Malformed(refused)),
-                "{what}"
-            );
-        }
-    }
-
-    // The workspace form (Astation's choice, #120 comment 7476817767):
-    // `include_workspace: true`, answered by `workspace_routes`, each session
-    // with its `workspace_id`; asked only of a host listing `host.routes` and
-    // `host.workspaces`.
-
-    fn opted(attached: &Attached, id: &str, session: Option<(&str, &str)>) -> Value {
-        let mut m = message(attached, id, session);
-        m["data"]["include_workspace"] = json!(true);
-        m
-    }
-
-    fn advertise_workspace_routes(world: &World) {
-        world.core.lock().unwrap().welcome_override = Some(|w| {
-            w.features.push(ROUTES_FEATURE.into());
-            w.features
-                .push(atem_client::session::workspace::WORKSPACES_FEATURE.into());
-        });
-    }
-
-    /// The `workspace_routes` result a family event carries, if it is one.
-    fn workspace_routes_of(
-        events: &[Event],
-    ) -> Option<Vec<atem_client::session::host_work::WorkspaceRouteInfo>> {
-        events.iter().find_map(|e| match e {
-            Event::Family(f) => f
-                .data
-                .as_ref()
-                .filter(|d| {
-                    d["op"] == "host_work_result" && d["result"]["kind"] == "workspace_routes"
-                })
-                .map(|d| serde_json::from_value(d["result"]["routes"].clone()).unwrap()),
-            _ => None,
-        })
-    }
-
-    /// A host that lists `host.routes` but not `host.workspaces` (a v0.12
-    /// host), or the reverse, is never sent the workspace form: it fails
-    /// before anything is sealed, the ordinary form still goes, and its
-    /// reply is the ordinary one.
-    #[test]
-    fn the_workspace_form_is_never_sent_without_both_features() {
-        use atem_client::session::host_work::workspace_routes_allowed;
-        // `host.routes` alone.
-        let world = World::new(&L);
-        advertise_routes(&world);
-        let log = world.log(&L);
-        let now = || world.mono();
-        let phone = Device::native(&world, "dev-phone", log);
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(!workspace_routes_allowed(&attached.welcome().features));
-        for session in [None, Some((SES_A, GEN_A))] {
-            assert_eq!(
-                attached.send(&opted(&attached, MINE, session), now()).err(),
-                Some(ConnectError::Request("host feature not available"))
-            );
-        }
-        let frame = attached
-            .send(&message(&attached, MINE, None), now())
-            .unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            routes_of(e).is_some()
-        });
-        assert_eq!(
-            ids(&routes_of(&events).unwrap()[0]),
-            vec![(SES_A, GEN_A), (SES_B, GEN_B)]
-        );
-        assert!(workspace_routes_of(&events).is_none());
-
-        // `host.workspaces` alone.
-        let world = World::new(&L);
-        world.core.lock().unwrap().welcome_override = Some(|w| {
-            w.features
-                .push(atem_client::session::workspace::WORKSPACES_FEATURE.into())
-        });
-        let phone = Device::native(&world, "dev-phone", world.log(&L));
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(!workspace_routes_allowed(&attached.welcome().features));
-        assert_eq!(
-            attached
-                .send(&opted(&attached, MINE, None), world.mono())
-                .err(),
-            Some(ConnectError::Request("host feature not available"))
-        );
-    }
-
-    /// Both features listed: the workspace form round-trips (each session
-    /// with its workspace), one session's too, and is tracked as any
-    /// request; `include_workspace: false` is refused before sealing; the
-    /// ordinary form still gets the ordinary reply.
-    #[test]
-    fn the_workspace_form_round_trips_and_correlates() {
-        use atem_client::session::host_work::workspace_routes_allowed;
-        let world = World::new(&L);
-        advertise_workspace_routes(&world);
-        let log = world.log(&L);
-        let now = || world.mono();
-        let phone = Device::native(&world, "dev-phone", log);
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(workspace_routes_allowed(&attached.welcome().features));
-        let all = opted(&attached, MINE, None);
-        let frame = attached.send(&all, now()).unwrap();
-        assert_eq!(
-            attached.send(&all, now()).err(),
-            Some(ConnectError::Request("duplicate host work message id"))
-        );
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            workspace_routes_of(e).is_some()
-        });
-        let routes = workspace_routes_of(&events).unwrap();
-        assert!(routes_of(&events).is_none());
-        assert_eq!(routes.len(), 1);
-        assert_eq!(
-            routes[0]
-                .sessions
-                .iter()
-                .map(|s| (
-                    s.session_id.as_str(),
-                    s.process_gen.as_str(),
-                    s.workspace_id.as_str()
-                ))
-                .collect::<Vec<_>>(),
-            vec![
-                (SES_A, GEN_A, "ws-aaaaaaaaaaaa"),
-                (SES_B, GEN_B, "ws-bbbbbbbbbbbb")
-            ]
-        );
-        // One session, by both of its ids.
-        let one = opted(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000e1",
-            Some((SES_B, GEN_B)),
-        );
-        let frame = attached.send(&one, now()).unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            workspace_routes_of(e).is_some()
-        });
-        assert!(workspace_routes_of(&events).unwrap()[0].lists(SES_B, GEN_B));
-        // `false` is no form of the request.
-        let mut off = opted(&attached, "aaaaaaaa-0000-4000-8000-0000000000e2", None);
-        off["data"]["include_workspace"] = json!(false);
-        assert_eq!(
-            attached.send(&off, now()).err(),
-            Some(ConnectError::Request("invalid_request"))
-        );
-        // The ordinary form on the same host: the ordinary reply.
-        let plain = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000e3", None);
-        let frame = attached.send(&plain, now()).unwrap();
-        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
-            routes_of(e).is_some()
-        });
-        assert_eq!(
-            ids(&routes_of(&events).unwrap()[0]),
-            vec![(SES_A, GEN_A), (SES_B, GEN_B)]
-        );
-        assert!(workspace_routes_of(&events).is_none());
-    }
-
-    /// Each form answers only its own request: the ordinary form to a
-    /// request for the workspace form, or the workspace form to an ordinary
-    /// request, answers nothing (refused as any unbound result); a
-    /// workspace session without its `workspace_id` is no result.
-    #[test]
-    fn a_routes_form_answering_the_other_request_is_refused() {
-        let (unbound, invalid) = ("unbound host work result", "invalid host work result");
-        type Build = fn(&Attached) -> Value;
-        let workspace_request: Build = |a| opted(a, MINE, None);
-        let ordinary_request: Build = |a| message(a, MINE, None);
-        for (what, build, rewrite, refused) in [
-            (
-                "the ordinary form to the workspace request",
-                workspace_request,
-                (|b: &mut Value| {
-                    b["kind"] = json!("routes");
-                    for r in b["routes"].as_array_mut().unwrap() {
-                        for s in r["sessions"].as_array_mut().unwrap() {
-                            s.as_object_mut().unwrap().remove("workspace_id");
-                        }
-                    }
-                }) as fn(&mut Value),
-                unbound,
-            ),
-            (
-                "the workspace form to the ordinary request",
-                ordinary_request,
-                |b| {
-                    b["kind"] = json!("workspace_routes");
-                    for r in b["routes"].as_array_mut().unwrap() {
-                        for s in r["sessions"].as_array_mut().unwrap() {
-                            s["workspace_id"] = json!("ws-aaaaaaaaaaaa");
-                        }
-                    }
-                },
-                unbound,
-            ),
-            (
-                "an empty ordinary form to the workspace request",
-                workspace_request,
-                |b| *b = json!({"kind": "routes", "routes": []}),
-                unbound,
-            ),
-            (
-                "an empty workspace form to the ordinary request",
-                ordinary_request,
-                |b| *b = json!({"kind": "workspace_routes", "routes": []}),
-                unbound,
-            ),
-            (
-                "a workspace session without its workspace",
-                workspace_request,
-                |b| {
-                    b["routes"][0]["sessions"][0]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("workspace_id");
-                },
-                invalid,
-            ),
-            (
-                "a session id as the workspace",
-                workspace_request,
-                |b| b["routes"][0]["sessions"][0]["workspace_id"] = json!(SES_A),
-                invalid,
-            ),
-        ] {
-            let world = World::new(&L);
-            advertise_workspace_routes(&world);
-            world.core.lock().unwrap().host_routes_result_override = Some(rewrite);
-            let log = world.log(&L);
-            let now = || world.mono();
-            let phone = Device::native(&world, "dev-phone", log);
-            let mut wire = world.tcp();
-            let mut attached = phone.connect(&mut wire).unwrap();
-            let frame = attached.send(&build(&attached), now()).unwrap();
-            wire.send(&frame);
-            let reply = wire.recv().expect("a reply");
-            assert_eq!(
-                attached.on_frame(&reply, now()).err(),
-                Some(ConnectError::Malformed(refused)),
-                "{what}"
-            );
-        }
     }
 }
 
@@ -4735,5 +4095,733 @@ mod workspace_ops {
                 "{what}"
             );
         }
+    }
+}
+
+/// v0.20.0's item requests (designs/messages-and-tasks.md §4.2, §9, §12):
+/// `work_resume`, `work_done` and `activity_list`, and `work_cancel`,
+/// `work_query`, `message_query` and `work_interrupt` sent by their own
+/// methods, `message_publish` sent by the generic `send`, go only to a host
+/// that lists their feature, each tracked until an answer bound to it
+/// comes; `activity_changed` is read once a list was answered on the
+/// attachment. The stand-in's answers are the test's (`HostCore::items`).
+mod item_ops {
+    use super::*;
+    use atem_client::session::host_work::{HostTarget, INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE};
+    use atem_client::session::items::{
+        ACTIVITY_FEATURE, Activity, ActivityChanged, Aim, Content, Entry, EntryFrom, EntryTo, Item,
+        Kind, MESSAGES_FEATURE, Message, Reason, Request, Response, ResultBody, Status, Target,
+    };
+
+    const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000a0";
+    const TASK: &str = "aaaaaaaa-0000-4000-8000-0000000000a1";
+    const OTHER: &str = "aaaaaaaa-0000-4000-8000-0000000000a2";
+    const DECISION: &str = "aaaaaaaa-0000-4000-8000-0000000000a3";
+    const ANSWER: &str = "aaaaaaaa-0000-4000-8000-0000000000a4";
+    const PROJECT: &str = "aaaaaaaa-0000-4000-8000-0000000000a5";
+    const MESSAGE: &str = "aaaaaaaa-0000-4000-8000-0000000000a6";
+    const ROLLBACK: &str = "aaaaaaaa-0000-4000-8000-0000000000a7";
+    const AT: u64 = 1_793_264_005_000;
+
+    /// The host lists the requests' features and answers with `items`.
+    fn serve(world: &World, items: fn(&Value, &str, &str) -> Vec<Value>) {
+        let mut core = world.core.lock().unwrap();
+        core.welcome_override = Some(|w| {
+            w.features.extend(
+                [
+                    WORK_FEATURE,
+                    ACTIVITY_FEATURE,
+                    MESSAGES_FEATURE,
+                    INTERRUPT_ROLLBACK_FEATURE,
+                ]
+                .map(String::from),
+            )
+        });
+        core.items = Some(items);
+    }
+
+    fn host_of(attached: &Attached) -> HostTarget {
+        let w = attached.welcome();
+        HostTarget {
+            account_id: w.account_id.clone(),
+            atem_device_id: w.atem_device_id.clone(),
+            host_trust_gen: w.host_trust_gen,
+        }
+    }
+
+    fn answer(data: &Value, attachment_gen: &str, channel_id: &str, result: ResultBody) -> Value {
+        Response {
+            id: ANSWER.into(),
+            re: data["id"].as_str().unwrap().into(),
+            host: serde_json::from_value(data["host"].clone()).unwrap(),
+            attachment_gen: attachment_gen.into(),
+            channel_id: channel_id.into(),
+            result,
+        }
+        .to_json()
+    }
+
+    fn status(task_id: &str, status: Status) -> ResultBody {
+        ResultBody::Item(Item::new(task_id, Kind::Task, status, None, 7, AT).unwrap())
+    }
+
+    /// A task's status with its reason.
+    fn reasoned(task_id: &str, status: Status, reason: Reason) -> ResultBody {
+        ResultBody::Item(Item::new(task_id, Kind::Task, status, Some(reason), 8, AT).unwrap())
+    }
+
+    fn message(id: &str, status: Status, reason: Option<Reason>) -> Item {
+        Item::new(id, Kind::Message, status, reason, 2, AT).unwrap()
+    }
+
+    /// A message to `astation` as a member device reads it: with its
+    /// content.
+    fn message_read(id: &str) -> ResultBody {
+        let content = Content {
+            text: "The build is green; say when to tag.".into(),
+            context: Vec::new(),
+            from_session: Some(SES_A.into()),
+        };
+        ResultBody::Item(
+            message(id, Status::Consumed, None)
+                .with_content(content)
+                .unwrap(),
+        )
+    }
+
+    fn entry(seq: u64, project: Option<&str>) -> Entry {
+        Entry::new(
+            seq,
+            TASK,
+            Kind::Task,
+            project,
+            EntryFrom {
+                sender: "member:dev-phone".into(),
+                session: None,
+            },
+            EntryTo::Host {
+                host_id: "host-a".into(),
+                sessions: vec![SES_A.into()],
+            },
+            Status::Working,
+            None,
+            4,
+            AT,
+            AT,
+        )
+        .unwrap()
+    }
+
+    fn change(seq: u64, project: Option<&str>) -> Value {
+        ActivityChanged {
+            id: ANSWER.into(),
+            entry: entry(seq, project),
+        }
+        .to_json()
+    }
+
+    /// A decision's task as it then stands; the named item's status for a
+    /// cancel, a query and an interrupt; one entry after the cursor, and
+    /// the change after it.
+    fn honest(data: &Value, attachment_gen: &str, channel_id: &str) -> Vec<Value> {
+        let task = data["task_id"].as_str().unwrap_or_default();
+        let result = match data["op"].as_str() {
+            Some("work_resume") => status(task, Status::Delivered),
+            Some("work_done") => status(task, Status::Completed),
+            Some("work_query") => status(task, Status::Working),
+            Some("work_cancel") if task == MESSAGE => {
+                ResultBody::Item(message(task, Status::Cancelled, Some(Reason::BySender)))
+            }
+            Some("work_cancel") => reasoned(task, Status::Cancelled, Reason::ByOwner),
+            Some("work_interrupt") => reasoned(task, Status::Paused, Reason::Interrupted),
+            Some("message_publish") => ResultBody::Item(message(
+                data["message"]["message_id"].as_str().unwrap(),
+                Status::Delivered,
+                None,
+            )),
+            Some("message_query") => message_read(data["message_id"].as_str().unwrap()),
+            _ => {
+                let after = data["after"].as_u64().unwrap();
+                let project = data["project_id"].as_str();
+                let page = Activity::new(vec![entry(after + 1, project)], after + 1, false);
+                return vec![
+                    answer(
+                        data,
+                        attachment_gen,
+                        channel_id,
+                        ResultBody::Activity(page.unwrap()),
+                    ),
+                    change(after + 2, project),
+                ];
+            }
+        };
+        vec![answer(data, attachment_gen, channel_id, result)]
+    }
+
+    /// A message to the agents of a project.
+    fn publish(host: &HostTarget) -> Request {
+        let aim = Aim::Project {
+            project_id: PROJECT.into(),
+            repo: None,
+            session: None,
+        };
+        let message = Message {
+            message_id: MESSAGE.into(),
+            workflow_id: DECISION.into(),
+            sender: "member:dev-phone".into(),
+            created_at: AT,
+            expires_at: AT + 60_000,
+            target: Target::new(host.clone(), aim).unwrap(),
+            text: "The contract changed.".into(),
+            context: Vec::new(),
+        };
+        Request::message_publish(MINE, host, message)
+    }
+
+    /// The `session` message of `op` a family event carries, if any.
+    fn family(events: &[Event], op: &str) -> Option<Value> {
+        events.iter().find_map(|e| match e {
+            Event::Family(f) => f.data.clone().filter(|d| d["op"] == op),
+            _ => None,
+        })
+    }
+
+    /// A host that lists neither feature is never sent the requests, by the
+    /// methods or by the generic `send`: nothing is sealed, so the channel
+    /// carries on. One that lists `host.work` alone is sent a decision, not
+    /// the list.
+    #[test]
+    fn client_refuses_without_feature() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let none = Some(ConnectError::Request("host feature not available"));
+        assert_eq!(attached.send_work_resume(TASK, DECISION, now()).err(), none);
+        assert_eq!(attached.send_work_done(TASK, DECISION, now()).err(), none);
+        assert_eq!(attached.send_activity_list(None, 0, now()).err(), none);
+        assert_eq!(attached.send_work_cancel(TASK, now()).err(), none);
+        assert_eq!(attached.send_work_query(TASK, now()).err(), none);
+        assert_eq!(attached.send_message_query(MESSAGE, now()).err(), none);
+        assert_eq!(attached.send_work_interrupt(TASK, None, now()).err(), none);
+        let host = host_of(&attached);
+        for request in [
+            Request::work_resume(MINE, &host, TASK, DECISION),
+            Request::work_done(MINE, &host, TASK, DECISION),
+            Request::activity_list(MINE, &host, Some(PROJECT), 0),
+            publish(&host),
+        ] {
+            assert_eq!(attached.send(&request.to_json(), now()).err(), none);
+        }
+        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
+
+        world.core.lock().unwrap().welcome_override =
+            Some(|w| w.features.push(WORK_FEATURE.into()));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert_eq!(attached.send_activity_list(None, 0, now()).err(), none);
+        attached.send_work_done(TASK, DECISION, now()).unwrap();
+        // `host.work` alone: a cancel, a query and an interrupt go; a
+        // message's query needs `host.messages`, an interrupt's rollback
+        // `host.interrupt_rollback`.
+        assert_eq!(attached.send_message_query(MESSAGE, now()).err(), none);
+        assert_eq!(
+            attached
+                .send_work_interrupt(TASK, Some(ROLLBACK), now())
+                .err(),
+            none
+        );
+        attached.send_work_cancel(TASK, now()).unwrap();
+        attached.send_work_query(TASK, now()).unwrap();
+        attached.send_work_interrupt(TASK, None, now()).unwrap();
+    }
+
+    /// A cancel, a query, a message's query and an interrupt sent by their
+    /// own methods are checked as the host reads them and answered with the
+    /// named item's status; a message's query brings a message's content.
+    #[test]
+    fn a_cancel_a_query_and_an_interrupt_are_answered_with_the_items_status() {
+        let world = World::new(&L);
+        serve(&world, honest);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+
+        let invalid = Some(ConnectError::Request("invalid_request"));
+        assert_eq!(attached.send_work_cancel("task-1", now()).err(), invalid);
+        assert_eq!(attached.send_work_query("task-1", now()).err(), invalid);
+        assert_eq!(
+            attached.send_message_query("message-1", now()).err(),
+            invalid
+        );
+        for rollback in [TASK, "undo-1"] {
+            assert_eq!(
+                attached
+                    .send_work_interrupt(TASK, Some(rollback), now())
+                    .err(),
+                invalid,
+                "{rollback}"
+            );
+        }
+
+        let host = host_of(&attached);
+        let answered = |attached: &mut Attached,
+                        wire: &mut Wire,
+                        sent: (String, Vec<u8>),
+                        request: Request|
+         -> Item {
+            let (id, frame) = sent;
+            let events = exchange(attached, wire, &frame, world.mono(), |e| {
+                family(e, "host_work_result").is_some()
+            });
+            let response =
+                Response::from_data(&family(&events, "host_work_result").unwrap()).unwrap();
+            assert_eq!(response.re, id);
+            // The request as the method built it, under the id it drew.
+            let mut asked = request.to_json();
+            asked["data"]["id"] = json!(id);
+            let asked = Request::from_data(&asked["data"]).unwrap();
+            assert!(response.answers(&asked), "{asked:?}");
+            let ResultBody::Item(item) = response.result else {
+                panic!("an item");
+            };
+            item
+        };
+
+        let sent = attached.send_work_cancel(TASK, now()).unwrap();
+        let item = answered(
+            &mut attached,
+            &mut wire,
+            sent,
+            Request::work_cancel(MINE, &host, TASK),
+        );
+        assert_eq!(
+            (item.id(), item.kind(), item.status(), item.reason()),
+            (TASK, Kind::Task, Status::Cancelled, Some(&Reason::ByOwner))
+        );
+        // A cancel names a message by its id too.
+        let sent = attached.send_work_cancel(MESSAGE, now()).unwrap();
+        let item = answered(
+            &mut attached,
+            &mut wire,
+            sent,
+            Request::work_cancel(MINE, &host, MESSAGE),
+        );
+        assert_eq!(
+            (item.id(), item.kind(), item.status(), item.reason()),
+            (
+                MESSAGE,
+                Kind::Message,
+                Status::Cancelled,
+                Some(&Reason::BySender)
+            )
+        );
+        let sent = attached.send_work_query(TASK, now()).unwrap();
+        let item = answered(
+            &mut attached,
+            &mut wire,
+            sent,
+            Request::work_query(MINE, &host, TASK),
+        );
+        assert_eq!(
+            (item.id(), item.kind(), item.status()),
+            (TASK, Kind::Task, Status::Working)
+        );
+        let asked = publish(&host);
+        let sent = attached.send(&asked.to_json(), now()).unwrap();
+        let item = answered(&mut attached, &mut wire, (MINE.into(), sent), asked);
+        assert_eq!(
+            (item.id(), item.kind(), item.status(), item.content()),
+            (MESSAGE, Kind::Message, Status::Delivered, None)
+        );
+        let sent = attached.send_message_query(MESSAGE, now()).unwrap();
+        let item = answered(
+            &mut attached,
+            &mut wire,
+            sent,
+            Request::message_query(MINE, &host, MESSAGE),
+        );
+        assert_eq!(
+            (item.id(), item.kind(), item.status()),
+            (MESSAGE, Kind::Message, Status::Consumed)
+        );
+        let content = item.content().expect("the message's content");
+        assert_eq!(content.text, "The build is green; say when to tag.");
+        assert_eq!(content.from_session.as_deref(), Some(SES_A));
+        for rollback in [None, Some(ROLLBACK)] {
+            let sent = attached.send_work_interrupt(TASK, rollback, now()).unwrap();
+            let item = answered(
+                &mut attached,
+                &mut wire,
+                sent,
+                Request::work_interrupt(MINE, &host, TASK, rollback),
+            );
+            assert_eq!(
+                (item.id(), item.status(), item.reason()),
+                (TASK, Status::Paused, Some(&Reason::Interrupted))
+            );
+        }
+    }
+
+    /// An answer to one of the four that isn't its request's fails the
+    /// record: another item's status, the rollback task's for an
+    /// interrupt, a message's content for a cancel, a task's status for a
+    /// message's query, and host work's own `task` shape, which the typed
+    /// sends never read.
+    #[test]
+    fn an_answer_to_the_four_not_bound_to_its_request_is_refused() {
+        type Serve = fn(&Value, &str, &str) -> Vec<Value>;
+        let another_item: Serve =
+            |data, gen_, channel| vec![answer(data, gen_, channel, status(OTHER, Status::Working))];
+        let rollback_task: Serve = |data, gen_, channel| {
+            vec![answer(
+                data,
+                gen_,
+                channel,
+                status(ROLLBACK, Status::Delivered),
+            )]
+        };
+        let content: Serve =
+            |data, gen_, channel| vec![answer(data, gen_, channel, message_read(MESSAGE))];
+        let a_task: Serve = |data, gen_, channel| {
+            vec![answer(
+                data,
+                gen_,
+                channel,
+                status(MESSAGE, Status::Delivered),
+            )]
+        };
+        let host_works: Serve = |data, gen_, channel| {
+            let mut sent = answer(data, gen_, channel, status(TASK, Status::Working));
+            sent["data"]["result"] = json!({"kind": "task", "task": {"task_id": TASK}});
+            vec![sent]
+        };
+        type Send = fn(&mut Attached, u64) -> (String, Vec<u8>);
+        let cancel: Send = |a, now| a.send_work_cancel(TASK, now).unwrap();
+        let cancel_message: Send = |a, now| a.send_work_cancel(MESSAGE, now).unwrap();
+        let query: Send = |a, now| a.send_work_query(TASK, now).unwrap();
+        let message_query: Send = |a, now| a.send_message_query(MESSAGE, now).unwrap();
+        let interrupt: Send = |a, now| a.send_work_interrupt(TASK, Some(ROLLBACK), now).unwrap();
+        let unbound = "unbound host work result";
+        for (what, items, send, refused) in [
+            ("another item for a cancel", another_item, cancel, unbound),
+            ("another item for a query", another_item, query, unbound),
+            (
+                "the rollback task's status",
+                rollback_task,
+                interrupt,
+                unbound,
+            ),
+            (
+                "a message's content for a cancel",
+                content,
+                cancel_message,
+                unbound,
+            ),
+            (
+                "a task's status for a message's query",
+                a_task,
+                message_query,
+                unbound,
+            ),
+            ("host work's task shape", host_works, query, "kind"),
+        ] {
+            let world = World::new(&L);
+            serve(&world, items);
+            let phone = Device::native(&world, "dev-phone", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = phone.connect(&mut wire).unwrap();
+            let (_, frame) = send(&mut attached, world.mono());
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, world.mono()).err(),
+                Some(ConnectError::Malformed(refused)),
+                "{what}"
+            );
+        }
+    }
+
+    /// A decision is checked as the host reads it, sent once while it waits,
+    /// and answered with the task's status; the answer ends the wait.
+    #[test]
+    fn a_decision_is_answered_with_the_tasks_status() {
+        let world = World::new(&L);
+        serve(&world, honest);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+
+        let invalid = Some(ConnectError::Request("invalid_request"));
+        assert_eq!(
+            attached.send_work_resume(TASK, "again", now()).err(),
+            invalid
+        );
+        assert_eq!(
+            attached.send_work_done("task-1", DECISION, now()).err(),
+            invalid
+        );
+        let host = host_of(&attached);
+        let mut built = Request::work_resume(MINE, &host, TASK, DECISION).to_json();
+        built["data"]["detail"] = json!("try again");
+        assert_eq!(attached.send(&built, now()).err(), invalid);
+        let stale = HostTarget {
+            host_trust_gen: host.host_trust_gen + 1,
+            ..host.clone()
+        };
+        let other_gen = Request::work_resume(MINE, &stale, TASK, DECISION);
+        assert_eq!(
+            attached.send(&other_gen.to_json(), now()).err(),
+            Some(ConnectError::Request("stale host target"))
+        );
+
+        let request = Request::work_resume(MINE, &host, TASK, DECISION);
+        let frame = attached.send(&request.to_json(), now()).unwrap();
+        assert_eq!(
+            attached.send(&request.to_json(), now()).err(),
+            Some(ConnectError::Request("duplicate host work message id"))
+        );
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            family(e, "host_work_result").is_some()
+        });
+        let response = Response::from_data(&family(&events, "host_work_result").unwrap()).unwrap();
+        assert!(response.answers(&request));
+        let ResultBody::Item(item) = &response.result else {
+            panic!("an item");
+        };
+        assert_eq!(
+            (item.id(), item.status(), item.n()),
+            (TASK, Status::Delivered, 7)
+        );
+        // Answered: its id waits for nothing any more.
+        attached.send(&request.to_json(), now()).unwrap();
+
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let (id, frame) = attached.send_work_done(TASK, DECISION, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            family(e, "host_work_result").is_some()
+        });
+        let response = Response::from_data(&family(&events, "host_work_result").unwrap()).unwrap();
+        assert_eq!(response.re, id);
+        assert_eq!(response.result, status(TASK, Status::Completed));
+    }
+
+    /// An answer that isn't its request's (another task's status, another
+    /// attachment's result, a page for a decision) fails the record.
+    #[test]
+    fn an_answer_not_bound_to_its_request_is_refused() {
+        let another_task: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            vec![answer(
+                data,
+                gen_,
+                channel,
+                status(OTHER, Status::Delivered),
+            )]
+        };
+        let another_attachment: fn(&Value, &str, &str) -> Vec<Value> = |data, _, channel| {
+            vec![answer(
+                data,
+                ANSWER,
+                channel,
+                status(TASK, Status::Delivered),
+            )]
+        };
+        let a_page: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            let page = Activity::new(Vec::new(), 0, false).unwrap();
+            vec![answer(data, gen_, channel, ResultBody::Activity(page))]
+        };
+        let not_an_item: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            let mut sent = answer(data, gen_, channel, status(TASK, Status::Delivered));
+            sent["data"]["result"]["item"]["status"] = json!("failed");
+            vec![sent]
+        };
+        for (what, items, refused) in [
+            (
+                "another task's status",
+                another_task,
+                "unbound host work result",
+            ),
+            (
+                "another attachment's result",
+                another_attachment,
+                "unbound host work result",
+            ),
+            ("a page", a_page, "unbound host work result"),
+            ("a status no item has", not_an_item, "status"),
+        ] {
+            let world = World::new(&L);
+            serve(&world, items);
+            let now = || world.mono();
+            let phone = Device::native(&world, "dev-phone", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = phone.connect(&mut wire).unwrap();
+            let (_, frame) = attached.send_work_resume(TASK, DECISION, now()).unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(refused)),
+                "{what}"
+            );
+        }
+    }
+
+    /// The list's page, then the host's `activity_changed`: both `session`
+    /// family events. A page that doesn't follow the cursor asked with is
+    /// refused.
+    #[test]
+    fn the_activity_list_then_its_changes() {
+        let world = World::new(&L);
+        serve(&world, honest);
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (id, frame) = attached
+            .send_activity_list(Some(PROJECT), 41, now())
+            .unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            family(e, "activity_changed").is_some()
+        });
+        let response = Response::from_data(&family(&events, "host_work_result").unwrap()).unwrap();
+        assert_eq!(response.re, id);
+        let ResultBody::Activity(page) = &response.result else {
+            panic!("a page");
+        };
+        assert_eq!((page.next(), page.more()), (42, false));
+        assert_eq!(page.entries(), [entry(42, Some(PROJECT))]);
+        let changed =
+            ActivityChanged::from_data(&family(&events, "activity_changed").unwrap()).unwrap();
+        assert_eq!(changed.entry, entry(43, Some(PROJECT)));
+
+        let behind: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            let page = Activity::new(vec![entry(41, None)], 41, false).unwrap();
+            vec![answer(data, gen_, channel, ResultBody::Activity(page))]
+        };
+        world.core.lock().unwrap().items = Some(behind);
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_activity_list(None, 41, now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("a reply");
+        assert_eq!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed("unbound host work result"))
+        );
+    }
+
+    /// An answer and a change are known by their op as it decodes, however
+    /// the host's JSON writes it.
+    #[test]
+    fn an_op_written_with_escapes_is_the_op() {
+        let escaped: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            honest(data, gen_, channel)
+                .iter()
+                .map(|m| {
+                    let text = m.to_string();
+                    let text = text.replace("\"host_work_result\"", r#""host\u005fwork_result""#);
+                    json!(text.replace("\"activity_changed\"", r#""activity\u005fchanged""#))
+                })
+                .collect()
+        };
+        let world = World::new(&L);
+        serve(&world, escaped);
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_activity_list(None, 0, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            family(e, "activity_changed").is_some()
+        });
+        assert!(family(&events, "host_work_result").is_some());
+    }
+
+    /// Before a list was answered on the attachment no `activity_changed`
+    /// is read: it is a message the client doesn't know. After one, a
+    /// change that doesn't read fails the record with why.
+    #[test]
+    fn a_change_is_read_only_after_a_list() {
+        let early: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            vec![
+                answer(data, gen_, channel, status(TASK, Status::Delivered)),
+                change(1, None),
+            ]
+        };
+        let world = World::new(&L);
+        serve(&world, early);
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_work_resume(TASK, DECISION, now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("the answer");
+        assert!(
+            family(
+                &attached.on_frame(&reply, now()).unwrap(),
+                "host_work_result"
+            )
+            .is_some()
+        );
+        let reply = wire.recv().expect("the change");
+        assert_eq!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed("not a session-family message"))
+        );
+
+        let bad: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            let mut sent = honest(data, gen_, channel);
+            sent[1]["data"]["entry"]["seq"] = json!(0);
+            sent
+        };
+        world.core.lock().unwrap().items = Some(bad);
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_activity_list(None, 0, now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("the page");
+        assert!(
+            family(
+                &attached.on_frame(&reply, now()).unwrap(),
+                "host_work_result"
+            )
+            .is_some()
+        );
+        let reply = wire.recv().expect("the change");
+        assert_eq!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed("seq"))
+        );
+    }
+
+    /// The host's error ends the wait: the same id may go again. (The
+    /// stand-in host, like today's runtime, doesn't know the ops.)
+    #[test]
+    fn an_error_ends_the_wait() {
+        let world = World::new(&L);
+        world.core.lock().unwrap().welcome_override = Some(|w| {
+            w.features
+                .extend([WORK_FEATURE, ACTIVITY_FEATURE].map(String::from))
+        });
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let request = Request::activity_list(MINE, &host_of(&attached), None, 0);
+        let frame = attached.send(&request.to_json(), now()).unwrap();
+        assert_eq!(
+            attached.send(&request.to_json(), now()).err(),
+            Some(ConnectError::Request("duplicate host work message id"))
+        );
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            error_code(e).is_some()
+        });
+        assert_eq!(error_code(&events).as_deref(), Some("invalid_request"));
+        attached.send(&request.to_json(), now()).unwrap();
     }
 }

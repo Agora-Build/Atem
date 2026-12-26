@@ -27,14 +27,12 @@
       {
         "session_id": "ses-aaaaaaaaaaaa",
         "process_gen": "22222222-2222-4222-8222-222222222222",
-        "chat": true,
-        "project": "h1.b982533d.abababababababababababababababababababababababababababababababab"
+        "chat": true
       },
       {
         "session_id": "ses-bbbbbbbbbbbb",
         "process_gen": "33333333-3333-4333-8333-333333333333",
-        "chat": true,
-        "project": "h1.b982533d.cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        "chat": true
       }
     ],
     "clients": [

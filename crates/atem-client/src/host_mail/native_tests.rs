@@ -22,8 +22,10 @@ use crate::membership::{
     RolesChange, Scope, draft_on, host_enc_key, sign_entry, sign_host_enc_key,
 };
 use crate::provider::{KeyId, KeyProvider};
+use crate::session::attachments::Attachment;
 use crate::session::host_work::{ContextKind, ContextSnapshot, HostTarget, WorkTask, digest};
-use crate::session::wire::Target;
+use crate::session::items::{Aim, Target};
+use crate::session::mark::MarkTask;
 use crate::signed::{SealedPart, SignedObject};
 use crate::software::SoftwareKeys;
 
@@ -209,6 +211,7 @@ impl World {
                 host_id: host_id.into(),
                 host_trust_gen,
                 host_key,
+                machine: None,
             },
         });
     }
@@ -340,22 +343,23 @@ fn task(f: &NativeFields) -> NativePlain {
         task: WorkTask {
             task_id: ID2.into(),
             workflow_id: ID3.into(),
-            target: Target {
-                account_id: host.account_id.clone(),
-                atem_device_id: host.atem_device_id.clone(),
-                host_trust_gen: host.host_trust_gen,
-                session_id: SESSION.into(),
-                process_gen: PROCESS.into(),
-            },
+            target: session_target(host.clone()),
             expires_at: f.expires_at,
             prompt: "Fix the failing test".into(),
             context: vec![memory("ctx-1", "The test is in tests/orders.rs")],
             attachments: vec![],
+            mark: None,
         },
         host,
-        route_id: "direct".into(),
-        route_revision: 1,
     }
+}
+
+fn session_target(host: HostTarget) -> Target {
+    let aim = Aim::Session {
+        session_id: SESSION.into(),
+        process_gen: PROCESS.into(),
+    };
+    Target::new(host, aim).unwrap()
 }
 
 fn memory(id: &str, text: &str) -> ContextSnapshot {
@@ -382,10 +386,6 @@ fn stops() -> Vec<NativePlain> {
             rollback: Some(NativeRollback {
                 task_id: ID3.into(),
             }),
-        },
-        NativePlain::Complete {
-            task_id: ID2.into(),
-            result: memory("ctx-result", "Done"),
         },
     ]
 }
@@ -604,6 +604,7 @@ fn the_seal_binds_ten_fields_under_its_own_label() {
         created_at: f.created_at,
         expires_at: f.expires_at,
         signed_at_head: f.signed_at_head,
+        item: None,
     };
     assert_ne!(
         native_seal_info(&f),
@@ -659,7 +660,7 @@ fn plaintexts_are_read_strictly() {
     let task_text = String::from_utf8(task(&f).to_bytes().unwrap().to_vec()).unwrap();
     let v5 = "9b1deb4d-3b7d-5bad-9bdd-2b0d7b3dcb6d";
     let bad = [
-        // No longer a kind (owner decision 2026-12-15).
+        // No longer kinds.
         format!(r#"{{"kind":"delete","task_id":"{ID2}"}}"#),
         format!(r#"{{"kind":"request","task_id":"{ID2}"}}"#),
         format!(r#"{{"kind":"cancel","note":"x","task_id":"{ID2}"}}"#),
@@ -676,24 +677,17 @@ fn plaintexts_are_read_strictly() {
         // Not canonical.
         format!(r#"{{"task_id":"{ID2}","kind":"cancel"}}"#),
         format!(r#"{{"kind": "cancel","task_id":"{ID2}"}}"#),
-        // A complete takes a memory or vault snapshot, as work_complete.
         format!(
-            r#"{{"kind":"complete","result":{{"digest":"{}","id":"result:x","kind":"result","text":"x","version":1}},"task_id":"{ID2}"}}"#,
-            digest(b"x")
-        ),
-        format!(
-            r#"{{"kind":"complete","result":{{"digest":"{}","id":"m","kind":"memory","text":"y","version":1}},"task_id":"{ID2}"}}"#,
+            r#"{{"kind":"complete","result":{{"digest":"{}","id":"m","kind":"memory","text":"x","version":1}},"task_id":"{ID2}"}}"#,
             digest(b"x")
         ),
         // A task: an unknown field at each level, an empty attachments
-        // list (the canonical form omits it), another route grammar.
+        // list (the canonical form omits it), a route.
         task_text.replacen(r#""kind":"task""#, r#""kind":"task","note":"x""#, 1),
         task_text.replacen(r#""host":{"#, r#""host":{"extra":1,"#, 1),
         task_text.replacen(r#""task":{"#, r#""task":{"attachments":[],"#, 1),
         task_text.replacen(r#""target":{"#, r#""target":{"extra":1,"#, 1),
-        task_text.replacen(r#""route_id":"direct""#, r#""route_id":"no route""#, 1),
-        task_text.replacen(r#""route_revision":1"#, r#""route_revision":0"#, 1),
-        task_text.replacen(r#""route_revision":1"#, r#""route_revision":1.5"#, 1),
+        task_text.replacen(r#","task":{"#, r#","route_id":"backend","task":{"#, 1),
         task_text.replacen(r#""kind":"task","#, "", 1),
         "[]".to_owned(),
         "\"cancel\"".to_owned(),
@@ -721,31 +715,27 @@ fn plaintexts_are_read_strictly() {
 
 #[test]
 fn a_plaintext_is_at_most_240_kib() {
-    // A complete's snapshot of quotes: each one is two bytes in JSON.
-    let complete = |quotes: usize| {
+    // A task's snapshot of quotes: each one is two bytes in JSON.
+    let f = World::new().fields("dev-phone");
+    let quoted = |quotes: usize| {
         let text = format!("{}{}", "\"".repeat(quotes), "a".repeat(128 * 1024 - quotes));
-        NativePlain::Complete {
-            task_id: ID2.into(),
-            result: memory("ctx-result", &text),
+        let mut plain = task(&f);
+        if let NativePlain::Task { task, .. } = &mut plain {
+            task.context = vec![memory("ctx-1", &text)];
         }
+        plain
     };
-    let base = complete(0).to_bytes().unwrap().len();
-    let at = complete(MAX_PLAINTEXT_BYTES - base);
+    let base = quoted(0).to_bytes().unwrap().len();
+    let at = quoted(MAX_PLAINTEXT_BYTES - base);
     let bytes = at.to_bytes().unwrap();
     assert_eq!(bytes.len(), MAX_PLAINTEXT_BYTES);
     assert_eq!(NativePlain::parse(&bytes).unwrap(), at);
-    let over = complete(MAX_PLAINTEXT_BYTES - base + 1);
+    let over = quoted(MAX_PLAINTEXT_BYTES - base + 1);
     assert_eq!(over.to_bytes(), Err(Error::TooLarge));
-    let text = crate::canonical::jcs(&json!({
-        "kind": "complete",
-        "result": serde_json::to_value(match &over {
-            NativePlain::Complete { result, .. } => result,
-            _ => unreachable!(),
-        })
-        .unwrap(),
-        "task_id": ID2,
-    }))
-    .unwrap();
+    let NativePlain::Task { host, task } = &over else {
+        unreachable!()
+    };
+    let text = crate::canonical::jcs(&json!({"kind": "task", "host": host, "task": task})).unwrap();
     assert_eq!(text.len(), MAX_PLAINTEXT_BYTES + 1);
     assert_eq!(NativePlain::parse(text.as_bytes()), Err(Error::TooLarge));
 }
@@ -800,8 +790,8 @@ fn task_of(f: &NativeFields, len: usize) -> NativePlain {
 /// agreement): the builder pads every task so its object, as a put carries
 /// it, is over 4 KiB, with the fewest spaces that do it; a stop is never
 /// padded. So the reserve natives' quotas keep for objects of at most
-/// 4 KiB stays free for a cancel or an interrupt, and a complete whose
-/// result is small: the Station tells them apart by size only.
+/// 4 KiB stays free for a cancel or an interrupt: the Station tells them
+/// apart by size only.
 #[test]
 fn the_builder_pads_a_task_over_4_kib_and_never_a_stop() {
     let w = World::new();
@@ -963,7 +953,13 @@ fn the_builder_refuses_what_the_receiver_would() {
         ),
         (
             "another target",
-            edit(&|task, _| task.target.host_trust_gen = 2),
+            edit(&|task, host| {
+                let other = HostTarget {
+                    host_trust_gen: 2,
+                    ..host.clone()
+                };
+                task.target = session_target(other);
+            }),
             PLAINTEXT_MISMATCH,
         ),
         (
@@ -974,12 +970,30 @@ fn the_builder_refuses_what_the_receiver_would() {
         (
             "an attachment",
             edit(&|task, _| {
-                task.attachments = vec![crate::session::attachments::Attachment {
+                task.attachments = vec![Attachment {
                     attachment_id: ID3.into(),
                     digest: digest(b"png"),
                     size: 68,
                     media_type: "image/png".into(),
                 }]
+            }),
+            ATTACHMENTS_NOT_ALLOWED,
+        ),
+        (
+            "a mark",
+            edit(&|task, _| {
+                task.mark = Some(MarkTask {
+                    mark_id: "mark_123".into(),
+                    url: "http://localhost:3000".into(),
+                    title: "Page".into(),
+                    screenshot: Attachment {
+                        attachment_id: ID3.into(),
+                        digest: digest(b"png"),
+                        size: 68,
+                        media_type: "image/png".into(),
+                    },
+                    annotations: vec![],
+                })
             }),
             ATTACHMENTS_NOT_ALLOWED,
         ),
@@ -1104,9 +1118,7 @@ fn verified_means_the_senders_key_signed_it_intact() {
         &rig.sender,
         &rig.host_key,
         &rig.fields(),
-        &EnvelopePlain::Cancel {
-            task_id: ID2.into(),
-        },
+        &EnvelopePlain::Cancel { id: ID2.into() },
         &rig.enc_pub,
     )
     .unwrap();
@@ -1131,9 +1143,7 @@ fn check_1_strict_parse_and_pin() {
         &rig.sender,
         &rig.host_key,
         &rig.fields(),
-        &EnvelopePlain::Cancel {
-            task_id: ID2.into(),
-        },
+        &EnvelopePlain::Cancel { id: ID2.into() },
         &rig.enc_pub,
     )
     .unwrap();
@@ -1442,7 +1452,7 @@ fn check_6_the_open_and_the_plaintext() {
         ),
         (
             with(&|task, _| {
-                task.attachments = vec![crate::session::attachments::Attachment {
+                task.attachments = vec![Attachment {
                     attachment_id: ID3.into(),
                     digest: digest(b"png"),
                     size: 68,
@@ -1494,13 +1504,9 @@ fn a_refusal_never_hands_back_an_unchecked_task() {
         // Nothing writes it, nothing reads it.
         assert!(plain.to_bytes().is_err());
         let value = match &plain {
-            NativePlain::Task {
-                host,
-                route_id,
-                route_revision,
-                task,
-            } => json!({"kind": "task", "host": host, "route_id": route_id,
-                        "route_revision": route_revision, "task": task}),
+            NativePlain::Task { host, task } => {
+                json!({"kind": "task", "host": host, "task": task})
+            }
             _ => unreachable!(),
         };
         let text = crate::canonical::jcs(&value).unwrap();
@@ -1657,20 +1663,11 @@ fn debug_output_redacts_what_the_sender_wrote() {
     let w = World::new();
     let f = w.fields("dev-phone");
     let plain = task(&f);
-    let complete = NativePlain::Complete {
-        task_id: ID2.into(),
-        result: memory("ctx-result", "Secret result text"),
-    };
     for text in [
         format!("{plain:?}"),
         format!("{:?}", open("dev-phone", plain.clone())),
-        format!("{complete:?}"),
     ] {
-        for secret in [
-            "Fix the failing test",
-            "The test is in tests/orders.rs",
-            "Secret result text",
-        ] {
+        for secret in ["Fix the failing test", "The test is in tests/orders.rs"] {
             assert!(!text.contains(secret), "{text}");
         }
         assert!(text.contains("bytes"), "{text}");
@@ -1728,6 +1725,8 @@ fn every_reason_is_listed_once() {
                     NOT_A_NATIVE,
                     SENDER_NOT_ACTIVE,
                     SIGNED_AT_HEAD_BEFORE_MEMBER,
+                    PLAINTEXT_MISMATCH,
+                    ATTACHMENTS_NOT_ALLOWED,
                     INVALID_TASK
                 ]
                 .contains(&reason),
@@ -2068,9 +2067,7 @@ fn the_station_refuses_every_other_put_forbidden() {
         &rig.sender,
         &rig.host_key,
         &rig.fields(),
-        &EnvelopePlain::Cancel {
-            task_id: ID2.into(),
-        },
+        &EnvelopePlain::Cancel { id: ID2.into() },
         &rig.enc_pub,
     )
     .unwrap();

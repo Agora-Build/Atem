@@ -110,7 +110,10 @@ mod tests {
     use std::time::Instant;
 
     fn refused(code: &str) -> anyhow::Error {
-        anyhow::Error::new(RouteRefusedError { code: code.into() })
+        anyhow::Error::new(RouteRefusedError {
+            code: code.into(),
+            removal: Vec::new(),
+        })
     }
 
     /// `unknown_host` in a row: 30 s, then doubling, at most 5 minutes;

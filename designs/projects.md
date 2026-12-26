@@ -70,7 +70,7 @@ it reads the entry, the others after R9.2's own checks, in this order:
 
 | Rule | Detail |
 |---|---|
-| Every field follows the table; `address` isn't `astation` | `bad_project` (`hosts` unsorted or repeated: `array_not_canonical`) |
+| Every field follows the table; `address` isn't `astation` | `bad_project` (`hosts` unsorted or repeated: `array_not_canonical`; a member `project` doesn't have: `unknown_field`, as for an extra member of any entry's object) |
 | `project_set`: `id` isn't a removed project's | `project_removed` |
 | `project_set`: every listed host is current | `not_a_host` |
 | `project_set`: no other live project has the address | `address_taken` |
@@ -112,7 +112,12 @@ A project's repos are a document that only the account's devices can read.
   in ASCII lowercase, without credentials or port, and with no outer `/` and
   no `.git` ending, stripped until neither applies
   (`git@github.com:Agora-Build/Atem.git` gives `github.com/agora-build/atem`).
-  It holds no control or format character and no white space.
+  It holds no control or format character and no white space, and none of
+  `@`, `:`, `?` and `#`: a remote that would give a key holding one has no
+  repo key, and nothing is stripped or guessed
+  (`https://github.com/org/repo.git?x=1#frag` has none;
+  `https://user:TOKEN@github.com/org/repo.git` gives `github.com/org/repo`,
+  its credentials dropped with the rest of what stands before the host).
   A checkout with no usable `origin` has none.
 - The document is strict JSON (R9.1) with exactly these fields, at most
   65,536 bytes. Its bytes are what its writer wrote; nobody encodes it again.
@@ -131,7 +136,8 @@ A project's repos are a document that only the account's devices can read.
 | `GET /api/project-repos/<repos_hash>` | none | `200` with the `e1.` text, or `404` |
 
 - Any host or app of the account may `GET`. A host authenticates as its
-  vault calls do ([vault.md](vault.md), "Auth model"), an app as its other
+  vault calls do ([memory-and-vault-scopes.md](memory-and-vault-scopes.md),
+  "Who calls"), an app as its other
   Station calls do. Only a manager's app may `PUT`, and it does so before it
   appends the `project_set` that names the digest.
 - A host accepts a document it opened only when, in this order: the SHA-256
@@ -143,6 +149,22 @@ A project's repos are a document that only the account's devices can read.
   when it can't fetch or open the copy, the project has no repos on that
   host, `atem status` says so, and the host tries again. A host may keep a
   document it accepted: the digest fixes the plaintext.
+- **On a host** (`src/runtime/project_documents.rs`): the running cred agent
+  opens the copy (its `project_repos` request), so the account key never
+  leaves it. An accepted plaintext is kept in
+  `<config>/runtime/project-repos/<repos_hash>` (0600), checked against its
+  name when read, never fetched again, and removed once no live project
+  names it. A missing one is tried again when the committed head
+  moves, when the cred agent holds an account key it didn't (it is
+  unlocked, or the key arrived), and every 10 minutes; none is fetched
+  while the list is held at an unknown action (§8). Work whose sender's
+  `projects` scope may hold the session or launch once a missing document
+  is read waits for it, within its own deadline, instead of being refused
+  as out of scope (host-work-v1 §11.6). `atem
+  status`'s `Projects:` line lists the running runtime's projects:
+  `truck-genie (2 repos)`, `(no repos)` without a `repos_hash`, and `(no
+  repos: <why>)`, why being `locked`, `not fetched: <reason>` or `refused:
+  <code>`; `none` for a host in no project.
 - **Changing the account key.** Before a manager signs the `on` of a new
   account key (e2e-encryption.md, "K rotation v2 (#234)"), it seals every
   live project's document again under that key and `PUT`s it. The plaintext

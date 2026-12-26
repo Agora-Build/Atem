@@ -439,7 +439,7 @@ fn a_descriptor_resend_reaches_only_the_viewers_it_names() {
     assert!(!subscribers.contains(&rt.attachment("c2")));
 }
 
-// ── welcome and the refused `hello` (§3, "No r8 admission") ──
+// ── welcome (§3, "Channels only") ──
 
 #[test]
 fn nothing_works_before_the_welcome() {
@@ -451,9 +451,6 @@ fn nothing_works_before_the_welcome() {
     let m = terminal(&rt, "n", "subscribe", None, json!({}));
     rt.send("n", &m);
     assert_error(&only(&mut rt, "n"), "unsupported_version");
-    // No resume: a resume_proof is refused, never trusted.
-    rt.send("n", &session("resume_proof", json!({"proof": "x"})));
-    assert_error(&only(&mut rt, "n"), "unauthorized");
 
     rt.set_now(1000);
     let (controller_session, ms_left) = rt.host.welcome_r9(fresh, 1000).unwrap();
@@ -468,65 +465,6 @@ fn nothing_works_before_the_welcome() {
     assert_eq!(only(&mut rt, "n")["op"], "sessions");
     // Host-only ops are not requests.
     rt.send("n", &session("lease_released", json!({})));
-    assert_error(&only(&mut rt, "n"), "unsupported_version");
-}
-
-/// Session-v1 "No r8 admission": every `hello` (revision 8 or 9, none,
-/// another, with `resume`, or one that doesn't decode), on an attachment
-/// never welcomed or a welcomed one, is `unsupported_version` naming
-/// revision 9 with `R8_REMOVED`, and nothing else happens: nothing is
-/// welcomed or replaced, no lease or stream ends, nothing is dispatched.
-#[test]
-fn every_hello_is_refused_and_changes_nothing() {
-    let mut rt = setup();
-    let fresh = "88888888-8888-4888-8888-888888888888";
-    rt.connect_only("n", fresh, vec![Permission::View], AUTHORIZATION_MS);
-    subscribe(&mut rt, "c1");
-    let e = hold(&mut rt, "c1", S1);
-    for client in ["c1", "c2", "v", "n"] {
-        got(&mut rt, client);
-    }
-    rt.effects.clear();
-    let dispatched = rt.pty.dispatch_attempts;
-    for client in ["n", "c1"] {
-        for fields in [
-            json!({"revision": 8}),
-            json!({"revision": 9}),
-            json!({}),
-            json!({"revision": 7}),
-            json!({"revision": null}),
-            json!({"revision": 8,
-                   "resume": {"controller_session": "12345678-1234-4234-8234-123456789012"}}),
-            json!({"revision": "r8"}),
-            json!({"revision": 8.5}),
-        ] {
-            let hello = session("hello", fields.clone());
-            rt.send(client, &hello);
-            let e = only(&mut rt, client);
-            assert_error(&e, "unsupported_version");
-            assert_eq!(e["re"], hello["data"]["id"], "{client} {fields}");
-            assert_eq!(e["revision"], 9, "{client} {fields}");
-            assert_eq!(e["detail"], R8_REMOVED, "{client} {fields}");
-        }
-    }
-    assert_eq!(rt.effects.len(), 16, "{:?}", rt.effects);
-    assert!(
-        rt.effects.iter().all(|x| matches!(x,
-            Effect::Send { message: Envelope::Session(m), .. } if matches!(m.op, Op::Error { .. }))),
-        "{:?}",
-        rt.effects
-    );
-    assert_eq!(rt.pty.dispatch_attempts, dispatched);
-    assert!(got(&mut rt, "c2").is_empty());
-    assert!(got(&mut rt, "v").is_empty());
-    assert_eq!(rt.host.welcomed_attachments(), 3);
-    assert_eq!(rt.attachment("c1"), C1);
-    assert_eq!(rt.host.lease_holder(S1), Some(C1));
-    // The welcomed attachment goes on as it was; the other is still not.
-    let m = renew(&rt, "c1", S1, e);
-    rt.send("c1", &m);
-    assert_eq!(only(&mut rt, "c1")["op"], "lease");
-    rt.send("n", &session("list", json!({})));
     assert_error(&only(&mut rt, "n"), "unsupported_version");
 }
 
@@ -1134,7 +1072,6 @@ fn welcome_principal<J: Journal>(
         principal: principal.into(),
         attachment_gen: att.into(),
         permissions: vec![Permission::View, Permission::Control],
-        client_kind: wire::ClientKind::Native,
         authorization_ms: AUTHORIZATION_MS,
     };
     let now = host.now();
@@ -1711,7 +1648,7 @@ fn chat_submit_results_use_chat_ops() {
 }
 
 #[test]
-fn refused_terminal_requests_get_terminal_errors_and_removed_ops_session_errors() {
+fn refused_terminal_requests_get_terminal_errors_and_undecodable_ones_session_errors() {
     let mut rt = setup();
     let stream = subscribe(&mut rt, "c1");
     let m = input(&rt, "c1", &stream, 1);
@@ -1725,7 +1662,7 @@ fn refused_terminal_requests_get_terminal_errors_and_removed_ops_session_errors(
     assert_eq!(d["terminal_id"], S1);
     assert_eq!(d["stream_id"], json!(stream));
     assert!(d["message"].is_string());
-    // A removed op stays a session error without re.
+    // One that doesn't decode is a session error without re.
     let control = json!({"type": "terminal", "data": {"v": 1, "op": "control", "terminal_id": S1,
         "generation": P1, "stream_id": stream, "take": true}});
     rt.send("c1", &control);
@@ -2530,12 +2467,11 @@ fn a_force_send_starts_beside_the_executing_prompt() {
     );
 }
 
-/// Refused `busy` with its own text, nothing recorded and no lease moved:
+/// Refused `busy` with its own text, nothing recorded and no lease moved,
 /// while the runtime says something on the screen would take the Enter
-/// (`set_force_send_block`), and while a task's turn runs (`mark_task`, or
-/// a `host-work` prompt). A plain prompt then is admitted as before.
+/// (`set_force_send_block`). While a task's turn runs: `host_work_tests.rs`.
 #[test]
-fn a_force_send_is_refused_busy_while_the_screen_or_a_task_holds_it() {
+fn a_force_send_is_refused_busy_while_the_screen_holds_it() {
     let mut rt = setup();
     for block in [DETAIL_APPROVAL_WAITING, DETAIL_QUESTION_ON_SCREEN] {
         rt.host.set_force_send_block(S1, Some(block));
@@ -2549,33 +2485,6 @@ fn a_force_send_is_refused_busy_while_the_screen_or_a_task_holds_it() {
     }
     rt.host.set_force_send_block(S1, None);
     let epoch = hold(&mut rt, "c1", S1);
-    let m = submit(&rt, "c1", S1, epoch, 2, "prompt");
-    rt.send("c1", &m);
-    got(&mut rt, "c1");
-    rt.host.mark_task(&rid(2));
-    let m = force_send(&rt, Some(epoch), 3, Some("force_send"));
-    rt.send("c1", &m);
-    let reply = only(&mut rt, "c1");
-    assert_error(&reply, "busy");
-    assert_eq!(reply["detail"], DETAIL_TASK_RUNNING);
-    assert!(rt.host.receipt(&rid(3)).is_none());
-    // A plain prompt is queued behind the task's, as ever.
-    let m = submit(&rt, "c1", S1, epoch, 4, "prompt");
-    rt.send("c1", &m);
-    assert_eq!(
-        rt.host.receipt(&rid(4)).unwrap().state,
-        ReceiptState::Accepted
-    );
-    // The task's turn over: the force send goes.
-    rt.dispatch_report(
-        &rid(2),
-        DispatchReport::Completed {
-            detail: Some(DETAIL_TURN_DONE.into()),
-            turn_id: None,
-            user_message_id: None,
-        },
-    );
-    got(&mut rt, "c1");
     let m = force_send(&rt, Some(epoch), 5, Some("force_send"));
     rt.send("c1", &m);
     assert!(rt.host.receipt(&rid(5)).is_some());

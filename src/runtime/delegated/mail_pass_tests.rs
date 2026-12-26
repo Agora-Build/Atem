@@ -21,6 +21,14 @@ struct MbHost {
     mono: u64,
 }
 
+/// What B's envelopes are about: a task in project `build`.
+fn mb_item() -> atem_client::host_mail::MailItem {
+    atem_client::host_mail::MailItem {
+        kind: atem_client::session::items::Kind::Task,
+        project_id: crate::session_protocol::membership::r9log::project_id("build"),
+    }
+}
+
 fn mb_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
     use crate::runtime::delegated::station::{LinkKind, Station};
     use crate::session_protocol::membership::r9log::secret;
@@ -94,6 +102,39 @@ fn mb_enc_pub(pairing: &crate::paths::PairingPaths) -> atem_client::PublicKey {
 fn mb_pub(slot: &Value) -> atem_client::PublicKey {
     let public = atem_client::encoding::b64u_decode(slot["pub"].as_str().unwrap()).unwrap();
     atem_client::PublicKey::new(atem_client::Alg::X25519, &public).unwrap()
+}
+
+/// Host C (`host-c`, generation 1) joins the list and the project `build`
+/// with this host and B: its `add_host` and the `project_set` that lists
+/// it, to carry.
+fn mb_add_c(host: &mut MbHost) -> [Value; 2] {
+    use crate::session_protocol::membership::r9log::secret;
+    let add = host.s.log.add_host("host-c", 1, &secret("host c"));
+    host.s
+        .log
+        .set_project("build", &["host", "host-b", "host-c"], true);
+    [add, host.s.log.entries.last().unwrap().object().to_json()]
+}
+
+/// [`mb_add_c`]'s entries carried to the host.
+fn mb_carry_c(rig: &mut LocalRig, host: &MbHost, entries: [Value; 2]) {
+    let entries: Vec<StrictValue> = entries
+        .iter()
+        .map(|e| StrictValue::parse(e.to_string().as_bytes(), usize::MAX).unwrap())
+        .collect();
+    rig.bridge
+        .carry(
+            &entries,
+            &mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        rig.bridge.membership.as_ref().unwrap().head().seq,
+        host.s.log.log.head().seq
+    );
 }
 
 /// A manager's `host_enc_key` entry setting `key` as the host's (its
@@ -238,13 +279,14 @@ fn mb_cancel(
         created_at: now - 1_000,
         expires_at: now + HOUR,
         signed_at_head: head,
+        item: Some(mb_item()),
     };
     atem_client::host_mail::seal_envelope(
         keys,
         &atem_client::KeyId::new("host-b"),
         &fields,
         &atem_client::host_mail::EnvelopePlain::Cancel {
-            task_id: uuid::Uuid::new_v4().to_string(),
+            id: uuid::Uuid::new_v4().to_string(),
         },
         &host.enc_pub,
     )
@@ -282,11 +324,13 @@ fn mb_store(rig: &LocalRig) -> crate::runtime::delegated::mailbox::Observed {
 fn mb_gate(rig: &LocalRig) -> bool {
     use crate::runtime::delegated::gate::GateView;
     rig.bridge.start_view().gates.open_for(
-        &DelegatedSender::Host {
-            host_id: "host-b".into(),
-            generation: 1,
-            epoch: 1,
-        },
+        &(
+            DelegatedSender::Host {
+                host_id: "host-b".into(),
+                epoch: 1,
+            },
+            None,
+        ),
         Some(ORIGIN),
     )
 }
@@ -460,7 +504,8 @@ fn a_mailbox_page_that_cant_commit_commits_nothing() {
             &mb_page(&syncs[0], 5, std::slice::from_ref(&cancel)),
         );
         assert_eq!(mb_store_cursor(&rig), Some((MB_MAILBOX.into(), 3)));
-        crate::runtime::delegated::mailbox_store::prepare(rig.bridge.work.store.as_ref().unwrap())
+        let db = &rig.bridge.work.store.as_ref().unwrap().db;
+        db.execute_batch(crate::runtime::delegated::mailbox_store::TABLES)
             .unwrap();
         mb_tick(&mut rig, &mut host, 31_000);
         let (syncs, _) = mb_out(&mut rig);
@@ -546,7 +591,7 @@ fn a_waiting_mailbox_object_is_judged_again_when_the_list_moves() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = mb_host(&mut rig, root, &os);
-        let entry = host.s.log.add_host("host-c", 1, &secret("host c"));
+        let entries = mb_add_c(&mut host);
         let mut c = atem_client::SoftwareKeys::new();
         c.insert_ed25519(atem_client::KeyId::new("host-b"), &secret("host c"));
         let cancel = mb_cancel(&rig, &host, "host-c", &c, host.s.log.log.head());
@@ -556,7 +601,7 @@ fn a_waiting_mailbox_object_is_judged_again_when_the_list_moves() {
         assert!(mb_store(&rig).owed.is_empty(), "it waits");
         mb_tick(&mut rig, &mut host, 2_000);
         assert_eq!(mb_store(&rig).inbox, 0, "the list didn't move");
-        carry(&mut rig, &host.s.log, entry);
+        mb_carry_c(&mut rig, &host, entries);
         rig.bridge.sync_list_view();
         mb_tick(&mut rig, &mut host, 2_000);
         let observed = mb_store(&rig);
@@ -620,15 +665,15 @@ fn mb_result(rig: &LocalRig, host: &MbHost) -> Value {
         created_at: now - 1_000,
         expires_at: now + HOUR,
         signed_at_head: list.head(),
+        item: None,
     };
+    let item = uuid::Uuid::new_v4().to_string();
+    let receipt = Receipt::new(&item, Status::Delivered, None, now, 1, None).unwrap();
     atem_client::host_mail::seal_result(
         &host.sender,
         &atem_client::KeyId::new("host-b"),
         &fields,
-        &atem_client::host_mail::ResultPlain::Refusal {
-            object_id: uuid::Uuid::new_v4().to_string(),
-            refused: "invalid_request".into(),
-        },
+        &receipt,
         &host.enc_pub,
     )
     .unwrap()
@@ -771,7 +816,7 @@ fn a_waiting_object_with_no_room_is_judged_again_when_room_frees() {
         let from_b = mb_cancel(&rig, &host, "host-b", &host.sender, head);
         mb_receive(&mut rig, &mb_page(&syncs[0], 2, &[from_b]));
         // C signs at a head this host doesn't hold yet: it waits.
-        let entry = host.s.log.add_host("host-c", 1, &secret("host c"));
+        let entries = mb_add_c(&mut host);
         let mut c = atem_client::SoftwareKeys::new();
         c.insert_ed25519(atem_client::KeyId::new("host-b"), &secret("host c"));
         let from_c = mb_cancel(&rig, &host, "host-c", &c, host.s.log.log.head());
@@ -779,7 +824,7 @@ fn a_waiting_object_with_no_room_is_judged_again_when_room_frees() {
         mb_receive(&mut rig, &mb_page(&syncs[0], 2, &[from_c]));
         assert_eq!(count(&rig, "mailbox_pending"), 1);
         // The list moves: C's object would open, but the inbox is full.
-        carry(&mut rig, &host.s.log, entry);
+        mb_carry_c(&mut rig, &host, entries);
         rig.bridge.sync_list_view();
         mb_tick(&mut rig, &mut host, 2_000);
         assert_eq!(
@@ -909,8 +954,8 @@ fn a_cancel_left_again_on_a_reread_holds_the_gate_until_read_again() {
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = mb_host(&mut rig, root, &os);
         rig.bridge.work.mail_limits.inbox_per_sender = 1;
-        let entry = host.s.log.add_host("host-c", 1, &secret("host c"));
-        carry(&mut rig, &host.s.log, entry);
+        let entries = mb_add_c(&mut host);
+        mb_carry_c(&mut rig, &host, entries);
         rig.bridge.sync_list_view();
         let mut c = atem_client::SoftwareKeys::new();
         c.insert_ed25519(atem_client::KeyId::new("host-b"), &secret("host c"));
@@ -994,14 +1039,14 @@ fn a_waiting_object_with_no_room_holds_the_gate() {
         let from_b = mb_cancel(&rig, &host, "host-b", &host.sender, head);
         mb_receive(&mut rig, &mb_page(&syncs[0], 2, &[from_b]));
         // C signs at a head this host doesn't hold yet: it waits.
-        let entry = host.s.log.add_host("host-c", 1, &secret("host c"));
+        let entries = mb_add_c(&mut host);
         let mut c = atem_client::SoftwareKeys::new();
         c.insert_ed25519(atem_client::KeyId::new("host-b"), &secret("host c"));
         let from_c = mb_cancel(&rig, &host, "host-c", &c, host.s.log.log.head());
         let (syncs, _) = mb_out(&mut rig);
         mb_receive(&mut rig, &mb_page(&syncs[0], 2, &[from_c]));
         // The list moves: C's would open, but the inbox is full.
-        carry(&mut rig, &host.s.log, entry);
+        mb_carry_c(&mut rig, &host, entries);
         rig.bridge.sync_list_view();
         mb_tick(&mut rig, &mut host, 2_000);
         assert_eq!(mb_store(&rig).waiting_for_room, 1);

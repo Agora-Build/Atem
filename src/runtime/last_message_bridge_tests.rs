@@ -30,6 +30,7 @@ async fn claude(dir: &Path) -> BrokerSession {
         chat_root: dir.join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::new(),
@@ -90,7 +91,6 @@ impl Rig {
                     principal: name.into(),
                     attachment_gen: gen_.clone(),
                     permissions,
-                    client_kind: ClientKind::Native,
                     authorization_ms: 24 * 60 * 60 * 1000,
                 })
                 .unwrap();
@@ -210,6 +210,7 @@ fn message(id: &str, role: Role, parts: Vec<Part>) -> ChatMessage {
         created_at_ms: 1_765_584_000_000,
         parts,
         task: None,
+        error: false,
     }
 }
 

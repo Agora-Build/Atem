@@ -106,7 +106,7 @@
 //!   identity's (session-v1 R9.7b): the account, device and trust
 //!   generation, the device list's genesis and the host's
 //!   `host_channel_key` ([`HostIdentity`]). When the host's identity
-//!   changes while the link is up (`atem pair verify` rebinding on the
+//!   changes while the link is up (a new verification rebinding on the
 //!   live link, a new trust generation, account, genesis or key), or
 //!   while Astation authenticates it again (the link is down until
 //!   Astation answers, then back on the same socket: the socket, its
@@ -149,8 +149,6 @@
 //! - **The start view** ([`super::gate::Gates`]) gets the feed part as it
 //!   changes ([`FeedSync::take_gates`]), so the start check reads it at
 //!   once (Decision 16).
-#[cfg(test)]
-use super::DelegatedSender;
 use super::acks::Acked;
 use super::effects::{Followup, act};
 use super::feeds::{FeedStore, ListNotServing, NotOwnStation, Reapplied};
@@ -158,6 +156,8 @@ use super::fetch::{HEADS_PACE_MS, REFUSAL_BACKOFF_MS, STALL_PAUSE_MS};
 #[cfg(test)]
 use super::gate::GateView;
 use super::station::StationLink;
+#[cfg(test)]
+use super::{DelegatedSender, FeedRef};
 use crate::runtime::host_clock::{HostClock, StationTime};
 use crate::runtime::host_work::Store;
 use crate::session_protocol::membership::ListState;
@@ -468,9 +468,6 @@ pub struct PageCx<'a> {
     pub feeds: &'a mut FeedStore,
     /// The device list as it is now.
     pub list: &'a ListState,
-    /// Host-work's applied device-list `seq` (a host principal's interrupt
-    /// waits for it).
-    pub applied_seq: u64,
 }
 
 /// One kind of alert's hourly limit (Decision 12).
@@ -1129,7 +1126,6 @@ impl FeedSync {
             cx.store,
             cx.feeds,
             cx.list,
-            cx.applied_seq,
             (complete_at, first_read_at),
         )?;
         self.pages += 1;
@@ -1638,10 +1634,14 @@ impl GateView for FeedSync {
     /// The feed part (this sync's) AND the device-list part (`fetched`,
     /// the host's own fetch's): only the host's own Station's gate can
     /// open; a native's is that one.
-    fn open_for(&self, sender: &DelegatedSender, fetched: Option<&str>) -> bool {
+    fn open_for(
+        &self,
+        (sender, coverage): &(DelegatedSender, Option<FeedRef>),
+        fetched: Option<&str>,
+    ) -> bool {
         let origin = match sender {
-            DelegatedSender::Native { .. } | DelegatedSender::Host { .. } => self.own.as_deref(),
-            DelegatedSender::Service { feed, .. } => Some(feed.origin.as_str()),
+            DelegatedSender::Service { .. } => coverage.as_ref().map(|feed| feed.origin.as_str()),
+            _ => self.own.as_deref(),
         };
         origin.is_some_and(|origin| {
             self.own.as_deref() == Some(origin)
@@ -1669,7 +1669,6 @@ fn apply_page(
     store: &Store,
     feeds: &mut FeedStore,
     list: &ListState,
-    applied_seq: u64,
     (complete_at, first_read_at): (Option<u64>, Option<u64>),
 ) -> anyhow::Result<Synced> {
     let pos = |feeds: &FeedStore, seq: u64| feeds.position(&page.feed_id, seq);
@@ -1703,14 +1702,14 @@ fn apply_page(
         reached = entry.feed_seq;
         match entry.parse_record() {
             Err(e) => feeds.unparsed(&tx, &entry.raw().to_string(), e.code(), at)?,
-            Ok(record) => match feeds.apply(&tx, &record, list, at.clone(), applied_seq) {
+            Ok(record) => match feeds.apply(&tx, &record, list, at.clone()) {
                 Ok(a) => {
                     let revoked = a
                         .actions
                         .iter()
                         .any(|action| matches!(action, HostAction::Revoke(_)));
                     followups.extend(act(store, &tx, &a.actions)?);
-                    acked.push(Acked::of(&record, &a, Some(&at)));
+                    acked.push(Acked::of(&record, &a, &at));
                     applied.push((at, a));
                     // Debug builds: the runtime is killed here, the record
                     // applied in the open transaction (VII.A test 7).
@@ -1720,10 +1719,9 @@ fn apply_page(
                         "while applying a control record, before its transaction's commit",
                     );
                     if revoked {
-                        for again in feeds.reverify_pending(&tx, list, applied_seq)? {
+                        for again in feeds.reverify_pending(&tx, list)? {
                             followups.extend(act(store, &tx, &again.applied.actions)?);
-                            // A channel's record: answered there only.
-                            acked.extend(again.acked());
+                            acked.push(again.acked());
                             reapplied.push(again);
                         }
                     }

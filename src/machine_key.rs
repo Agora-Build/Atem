@@ -1,6 +1,6 @@
 //! Machine-bound encryption: AES-256-GCM under a key derived from this
 //! machine's id, so a copied file can't be opened on another machine. Used by
-//! `login.enc`, `pairing/pairing.enc` and `project_cache.enc`.
+//! `pairing/pairing.enc`.
 //!
 //! The id reads no environment variable and runs no program found through
 //! `PATH`, so every process of a user on one machine derives the same key
@@ -41,7 +41,7 @@ fn derive_key(id: &str) -> [u8; 32] {
 ///   written uppercase with hyphens: one id on one Mac whichever reads;
 /// - else, or when those don't read, [`fallback_id`] from the system's
 ///   hostname and the real uid.
-fn machine_id() -> String {
+pub fn machine_id() -> String {
     #[cfg(target_os = "linux")]
     {
         // An empty or `uninitialized` machine-id (systemd before first boot
@@ -157,9 +157,7 @@ fn fallback_id(host: Option<&str>, uid: libc::uid_t) -> String {
 
 /// The purpose of each machine-bound file, bound into its ciphertext as
 /// associated data: one file can't be swapped for another.
-pub const LOGIN: &str = "atem-login-v1";
 pub const PAIRING: &str = "atem-pairing-v1";
-pub const PROJECT_CACHE: &str = "atem-project-cache-v1";
 
 /// `plain` encrypted for `purpose`: a 12-byte nonce, then the ciphertext.
 pub fn encrypt(purpose: &str, plain: &[u8]) -> Result<Vec<u8>> {
@@ -212,10 +210,10 @@ mod tests {
 
     #[test]
     fn a_file_opens_only_for_its_own_purpose() {
-        let sealed = encrypt(LOGIN, b"secret").unwrap();
-        assert_eq!(decrypt(LOGIN, &sealed).unwrap(), b"secret");
-        assert!(decrypt(PAIRING, &sealed).is_err());
-        assert!(decrypt(LOGIN, b"short").is_err());
+        let sealed = encrypt(PAIRING, b"secret").unwrap();
+        assert_eq!(decrypt(PAIRING, &sealed).unwrap(), b"secret");
+        assert!(decrypt("another", &sealed).is_err());
+        assert!(decrypt(PAIRING, b"short").is_err());
     }
 
     /// The id the child must derive, as a digest: never the id itself in a

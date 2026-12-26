@@ -62,31 +62,8 @@
    }
   },
   {
-   "deliver_to_client": "c1",
-   "json": {
-    "type": "session",
-    "data": {
-     "v": 1,
-     "op": "welcome",
-     "id": "11111111-1111-4111-8111-000000000102",
-     "account_id": "account-a",
-     "atem_device_id": "host-a",
-     "host_trust_gen": 1,
-     "runtime_gen": "55555555-5555-4555-8555-555555555555",
-     "controller_session": "12121212-1212-4212-8212-121212121212",
-     "attachment_gen": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-     "client_kind": "native",
-     "permissions": [
-      "view"
-     ],
-     "authorization_ms_left": 86400000,
-     "server_time": 1760500000000,
-     "revision": 8,
-     "features": [
-      "approval.session_rules"
-     ]
-    }
-   }
+   "reconnect": "c1",
+   "attachment_gen": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
   },
   {
    "assert_client": {
@@ -177,5 +154,5 @@
    }
   }
  ],
- "note": "Client side: a welcome starts a new attachment, so the registry clears and the next snapshot applies at any seq (here 1 after 5), while the highest runtime epoch stays the floor."
+ "note": "Client side: on a new attachment the registry clears and the next snapshot applies at any seq (here 1 after 5), while the highest runtime epoch stays the floor."
 }

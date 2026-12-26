@@ -4,23 +4,23 @@
 //! (the Mac a custodian), its keys pinned in `cred/state.json` and a sealed
 //! file under [`OLD_KID`], the real cred agent started on its profile and
 //! unlocked with that file's key (`load_unlocked`, as a verification
-//! does), and the real runtime (custody runs in every build since the
-//! cutover, the custody plan's row 13, on a host with a pinned list),
-//! reaching a fake Station
-//! (tests/support/station.rs, the shared core's reference custody store)
-//! through the relay identity room with Astation in it (the relay route
-//! proof required) or a routed relay link. The host's state is read from the debug state dump,
-//! the agent's from its own `custody_status`; the host clock is the debug
-//! one, moved by the tests, never waited for.
+//! does), and the real runtime (custody runs on a host with a pinned list),
+//! reaching a fake Station (tests/support/station.rs, the shared core's
+//! reference custody store) through the relay identity room with Astation
+//! in it (the relay route proof required) or a routed relay link. The
+//! host's state is read from the debug state dump, the agent's from its own
+//! `custody_status`; the host clock is the debug one, moved by the tests,
+//! never waited for.
 use super::Sandbox;
 use super::astation::{
-    ASTATION, AuthReply, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing,
+    ASTATION, AuthReply, Ceremony, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing,
 };
 use super::delegated::{WAIT, hosting_toml, private, replace};
 use super::host_clock::HostClock;
 use super::r9::write_pin;
-use super::r9log::{MAC, TestLog, secret};
+use super::r9log::{TestLog, secret};
 use super::station::FakeStation;
+use atem_client::account_key::SignedStatement;
 use atem_client::custody::CustodyObject;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -76,7 +76,8 @@ pub struct Setup {
     pub via: Via,
     /// The list is pinned at the start (else the test pins it).
     pub pinned: bool,
-    /// Agent hosting on (a profile and a route for the Mac, the fake Claude).
+    /// A `runtime.toml` with a profile (the fake
+    /// Claude).
     pub hosting: bool,
     /// The cred agent started and unlocked.
     pub agent: bool,
@@ -90,9 +91,6 @@ pub struct Setup {
     /// The host trust generation the Station associates the host's links
     /// with.
     pub generation: u64,
-    /// A host paired before unlock custody (the custody plan's row 13): its
-    /// keys and pins with no custody state in `cred/state.json`.
-    pub before_custody: bool,
 }
 
 impl Setup {
@@ -106,7 +104,6 @@ impl Setup {
             managers: Vec::new(),
             pairing: false,
             generation: 1,
-            before_custody: false,
         }
     }
 
@@ -122,7 +119,6 @@ impl Setup {
             managers: Vec::new(),
             pairing: true,
             generation,
-            before_custody: false,
         }
     }
 }
@@ -143,6 +139,14 @@ pub struct Rig {
     relay_url: String,
 }
 
+/// The runtime.log lines of the reconnects of its relay link the runtime
+/// makes by itself so that the link proves its route (the App's
+/// `route_reconnect_due` and `identity_reconnect_due`).
+const RECONNECTS: [&str; 2] = [
+    "atem runtime: r9: relay link reconnecting to prove its route",
+    "atem runtime: this host's identity changed on its Astation link; reconnecting",
+];
+
 impl Rig {
     pub fn start(setup: Setup) -> Rig {
         let sandbox = Sandbox::new();
@@ -162,7 +166,7 @@ impl Rig {
             if setup.pinned {
                 write_pin(&sandbox.config(), &log, HOST, 1, &host_seed());
             }
-            write_custody_keys(&sandbox, setup.before_custody);
+            write_custody_keys(&sandbox);
         }
         if setup.hosting {
             let fake = sandbox.dir.path().join("fake");
@@ -176,7 +180,7 @@ impl Rig {
             );
             private(
                 &sandbox.config().join("runtime.toml"),
-                &hosting_toml(&sandbox.home, &env_file, &[format!("member:{MAC}")]),
+                &hosting_toml(&sandbox.home, &env_file),
             );
         }
         let head = log.log.head();
@@ -231,8 +235,17 @@ impl Rig {
             rig.unlock();
         }
         rig.runtime = Some(rig.spawn());
-        // An unpaired runtime has no link until `atem pair` makes one.
-        if !setup.pairing {
+        if setup.pairing {
+            // An unpaired runtime has no link until `atem pair` makes one,
+            // and `atem pair` must find this runtime: with none listening it
+            // starts its own, which knows no fake Astation.
+            let socket = rig.sandbox.config().join("runtime.socket");
+            let deadline = Instant::now() + WAIT;
+            while !socket.exists() {
+                assert!(Instant::now() < deadline, "the runtime never listened");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } else {
             rig.link = rig.next_link(0);
         }
         rig
@@ -245,7 +258,8 @@ impl Rig {
     }
 
     /// `atem runtime` with the rig's hooks, its output appended to
-    /// `runtime.log`.
+    /// `runtime.log`; it reads credentials from `station.json` when that is
+    /// written by then.
     fn spawn(&self) -> Child {
         let output = std::fs::OpenOptions::new()
             .create(true)
@@ -258,6 +272,10 @@ impl Rig {
             Via::Astation => self.astation.url.clone(),
             Via::Routed => "ws://127.0.0.1:1/ws".into(),
         };
+        let credentials = self.sandbox.config().join("station.json");
+        if credentials.exists() {
+            command.env("ATEM_TEST_CRED_STATION", credentials);
+        }
         command
             .arg("runtime")
             .env("PATH", "/usr/bin:/bin")
@@ -337,8 +355,33 @@ impl Rig {
 
     /// Starts the runtime (after `stop_runtime`) and waits for its link.
     pub fn start_runtime(&mut self) {
+        self.start_without_link();
+        self.until_linked();
+    }
+
+    /// Starts the runtime alone: Astation can't be reached
+    /// ([`FakeAstation::reachable`]).
+    pub fn start_without_link(&mut self) {
         self.runtime = Some(self.spawn());
+    }
+
+    /// Waits for the runtime's new link.
+    pub fn until_linked(&mut self) {
         self.link = self.next_link(self.link);
+    }
+
+    /// What the Station answers this host of itself from now on: no
+    /// credential, and `lock` as its newest lock statement. For a runtime that
+    /// starts after the first one.
+    pub fn station_has(&self, lock: Option<&SignedStatement>) {
+        let mut device = json!({"v": 1, "directory": null, "grants": []});
+        if let Some(lock) = lock {
+            device["lock"] = lock.to_json();
+        }
+        replace(
+            &self.sandbox.config().join("station.json"),
+            &json!({"device": [device]}).to_string(),
+        );
     }
 
     /// Writes a plain `device_keys` file (a fresh pairing's, before its
@@ -470,6 +513,55 @@ impl Rig {
         super::station::serve_until_verified(&self.station, self.link, announced);
     }
 
+    /// The Station serves the host's relay link until its route proof
+    /// verified (at most a minute): on the rig's link, or on a later one
+    /// the runtime reconnected to by itself, the rig's link from then on.
+    /// For a link the runtime brought up itself after a pairing. A pass
+    /// that reads the pin while the pairing still writes it (its key there,
+    /// the list not yet) takes the host as paired with a list that doesn't
+    /// open: the local link gives way at once, and the relay link that
+    /// follows can't answer its challenge. Once the list opens, the runtime
+    /// reconnects that link, once, to prove its route (session-v1 R9.7b),
+    /// and says so in runtime.log ([`RECONNECTS`], with the identity
+    /// reconnect of host-work-v1 §11.4). A proof on a later link with no
+    /// such line fails, with the log.
+    #[track_caller]
+    pub fn serve_until_proved(&mut self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let proved = {
+                let mut station = self.station();
+                station.serve(self.link);
+                let links: Vec<u64> = station.proofs().iter().map(|p| p.link).collect();
+                links
+                    .into_iter()
+                    .rev()
+                    .find(|link| *link >= self.link && station.verified(*link))
+            };
+            if let Some(link) = proved {
+                if link != self.link {
+                    let log = self.runtime_log();
+                    assert!(
+                        RECONNECTS.iter().any(|line| log.contains(line)),
+                        "the route was proved on connection {link}, not on {}, and the runtime reconnected for no reason of its own\n{}",
+                        self.link,
+                        self.log_tail()
+                    );
+                    self.link = link;
+                }
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no relay link from connection {} on proved its route: proofs {:?}\n{}",
+                self.link,
+                self.station().proofs(),
+                self.log_tail()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The Station's `heads` on the host's link now (its feed's head and its
     /// device list's).
     pub fn heads(&self) {
@@ -560,9 +652,7 @@ impl Rig {
 
     /// The host-work store, if it exists.
     pub fn db(&self) -> Option<rusqlite::Connection> {
-        let path = self.sandbox.config().join("runtime/host-work.sqlite");
-        path.exists()
-            .then(|| rusqlite::Connection::open(path).unwrap())
+        super::open_store(&self.sandbox.config().join("runtime/host-work.sqlite"))
     }
 
     // ------------------------------------------------- the cred agent
@@ -658,11 +748,15 @@ impl Rig {
         status["reply"].clone()
     }
 
-    /// Serves until the agent's last complete rotation is `epoch`.
+    /// Serves until the agent's last complete rotation is `epoch` and the
+    /// runtime said so (its line comes once it read the agent's answer).
     #[track_caller]
     pub fn until_complete(&self, epoch: u64) {
+        let of_epoch = format!("custody epoch {epoch} (");
+        let said = |l: &String| l.starts_with(&of_epoch) && l.contains(") complete");
         self.serve_until(&format!("custody epoch {epoch} complete"), |rig| {
             rig.custody_status()["last_complete"]["epoch"] == epoch
+                && rig.custody_lines().iter().any(said)
         });
     }
 
@@ -719,6 +813,89 @@ impl Rig {
     }
 }
 
+/// The next message of type `kind` the runtime sent the fake Astation, and
+/// its link; the types of the messages before it go to `seen`.
+#[track_caller]
+fn astation_saw(rig: &Rig, kind: &str, seen: &mut Vec<String>) -> (u64, Value) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rig.astation.events.recv_timeout(left) {
+            Ok(Event::Message(link, value)) if value["type"] == kind => return (link, value),
+            Ok(Event::Message(_, value)) => {
+                seen.push(value["type"].as_str().unwrap_or_default().to_owned())
+            }
+            Ok(_) => {}
+            Err(_) => panic!("Astation never got {kind} (got {seen:?})"),
+        }
+    }
+}
+
+/// `atem pair` through the real binary on the rig's unpaired profile (the
+/// custody plan's row 12): the
+/// pairing-code link Astation grants, the ceremony on it (the account's
+/// list grown with this host's `add_host` and `host_enc_key`), the codes
+/// confirmed, the certificate sent; then the Station serves the account's
+/// list and requires the relay proof, and the runtime's next link that
+/// proves its route becomes the rig's: the operation's local link is
+/// dropped once it ended (a paired host connects only through the relay:
+/// the owner's decision of 2026-12-20), and the relay link proves its route
+/// at connect. Another link Astation authenticates may come in between
+/// under load (a local one, which never proves), so the rig's link is the
+/// first relay link after the pairing's that Astation authenticated; the
+/// runtime may still reconnect it once to prove its route, and
+/// [`Rig::serve_until_proved`] then moves the rig's link to the one that
+/// proves. The CLI, the reveal, and the types of what the runtime sent
+/// Astation meanwhile.
+pub fn pair(
+    rig: &mut Rig,
+    ceremony: &mut Ceremony,
+    env: &[(&str, &str)],
+) -> (super::Frontend, Value, Vec<String>) {
+    let mut cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, env);
+    let mut seen = Vec::new();
+    let (link, commit) = astation_saw(rig, "verifyCommit", &mut seen);
+    rig.astation
+        .send(link, ceremony.verify_keys(&commit["data"]).to_string());
+    let (_, reveal) = astation_saw(rig, "verifyReveal", &mut seen);
+    let (certificate, _) = ceremony
+        .device_verified(&reveal["data"], true)
+        .unwrap_or_else(|e| panic!("Astation refuses the reveal: {e}"));
+    cli.shows("Does the code on your Astation device match? Type y or n:");
+    cli.send(b"y\r");
+    rig.astation.send(link, certificate.to_string());
+    std::mem::swap(&mut rig.log, &mut ceremony.log);
+    rig.station().set_log(&rig.log);
+    rig.station().require_relay_proof(ASTATION, HOST);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let relay_links = rig.astation.relay_nonces();
+    rig.link = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rig.astation.events.recv_timeout(left) {
+            // A relay identity room's link: the Station's challenge went
+            // there at connect, its nonce kept until the Station judged a
+            // proof answering it.
+            Ok(Event::Authenticated(n))
+                if n > link
+                    && (relay_links.lock().unwrap().contains_key(&n)
+                        || rig.station().proofs().iter().any(|p| p.link == n)) =>
+            {
+                break n;
+            }
+            Ok(Event::Message(_, value)) => {
+                seen.push(value["type"].as_str().unwrap_or_default().to_owned())
+            }
+            Ok(_) => {}
+            Err(_) => panic!(
+                "the runtime's relay link never came up after the pairing\n{}\n{}",
+                cli.written(),
+                rig.runtime_log()
+            ),
+        }
+    };
+    (cli, reveal, seen)
+}
+
 /// An earlier pairing's leftovers on an unpaired profile (the custody plan's
 /// row 12): `pairing/trust_gen` at `trust_gen` (`atem unpair` keeps it), a
 /// sealed file under [`OLD_KID`], its unlock-auth key, a `.prev`, the keys'
@@ -730,7 +907,7 @@ pub fn write_old_keys(sandbox: &Sandbox, trust_gen: u64, alarm: bool) -> Vec<(Pa
     std::fs::create_dir_all(dir).unwrap();
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     std::fs::write(&pairing.trust_gen, format!("{trust_gen}\n")).unwrap();
-    write_custody_keys(sandbox, false);
+    write_custody_keys(sandbox);
     let cred = super::profile::CredPaths::in_dir(&sandbox.config());
     if alarm {
         let mut trust: Value =
@@ -756,7 +933,7 @@ pub fn write_old_keys(sandbox: &Sandbox, trust_gen: u64, alarm: bool) -> Vec<(Pa
 /// custody state started), and the current sealed file's header under
 /// [`OLD_KID`] (custody reads only its kid; the agent is unlocked with
 /// `load_unlocked`).
-fn write_custody_keys(sandbox: &Sandbox, before_custody: bool) {
+fn write_custody_keys(sandbox: &Sandbox) {
     let cred = super::profile::CredPaths::in_dir(&sandbox.config());
     std::fs::create_dir_all(&cred.dir).unwrap();
     std::fs::set_permissions(
@@ -771,24 +948,20 @@ fn write_custody_keys(sandbox: &Sandbox, before_custody: bool) {
             .verifying_key()
             .to_bytes()
     };
-    let mut trust = json!({
+    let trust = json!({
         "version": 1,
         "astations": {ASTATION: {
             "device_id": HOST, "data_account": ACCOUNT, "sign_gen": 1,
-            "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+            "astation_sign_pub": "", "recovery_sign_pub": "",
             "device_pub": STANDARD.encode(device_pub),
             "device_sign_pub": STANDARD.encode(ed(&DEVICE_SIGN)),
             "unlock_auth_pub": STANDARD.encode(ed(&unlock_seed())),
             "safety_code": "AAAA-BBBB-CCCC", "transcript": ""
         }},
         "pending": {},
-        // As every pairing since the cutover starts it (the custody plan's
-        // row 13): the keys are custody's.
+        // As every pairing starts it: the keys are custody's.
         "custody": {"v": 1}
     });
-    if before_custody {
-        trust.as_object_mut().unwrap().remove("custody");
-    }
     private(&cred.trust, &trust.to_string());
     private(
         &cred.device_keys_sealed,

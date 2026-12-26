@@ -35,6 +35,9 @@ const WAIT: Duration = Duration::from_secs(60);
 struct Rig {
     sandbox: Sandbox,
     astation: FakeAstation,
+    /// The host's own Station, online: a paired host reads its control
+    /// feed, and admits a service only once it has.
+    _station: support::station::Online,
     runtime: Option<Child>,
     log: TestLog,
     clock: Option<HostClock>,
@@ -77,14 +80,21 @@ impl Rig {
             .unwrap();
         }
         let clock = host_clock.then(|| HostClock::start(sandbox.dir.path(), "host-clock"));
+        let astation = FakeAstation::start();
+        let station = support::station::Online::unproved(&astation, &log, HOST, 1);
         let mut rig = Rig {
             sandbox,
-            astation: FakeAstation::start(),
+            astation,
+            _station: station,
             runtime: None,
             log,
             clock,
         };
         rig.start();
+        // A held host reads no feed.
+        if !held {
+            support::station::Online::checked(&rig.sandbox);
+        }
         rig
     }
 
@@ -395,8 +405,7 @@ fn approval(
 /// genesis, host, trust generation, `created_at`/`expires_at` 600 s apart)
 /// and opens tool and summary with its `enc_key`; the Mac, another control
 /// device, opens its own part and not the phone's. The bot (no `approval`
-/// op) gets none, nothing is in clear on the wire, and no r8
-/// `push_approval` is ever sent.
+/// op) gets none, and nothing is in clear on the wire.
 #[test]
 fn an_approval_reaches_the_relay_sealed_for_the_phone_and_the_mac() {
     let rig = Rig::new(false, false);
@@ -445,7 +454,7 @@ fn an_approval_reaches_the_relay_sealed_for_the_phone_and_the_mac() {
     let mac_plain = hs[0].open(keys, &enc(MAC), MAC).unwrap();
     assert_eq!(mac_plain, phone_plain);
     assert!(hs[0].open(keys, &enc("dev-phone"), "dev-phone").is_err());
-    // The answer closes it: a resolved hint follows (and no r8 push).
+    // The answer closes it: a resolved hint follows.
     rig.answered_here(&sid, &fake, 1);
     let resolved = expect_relay(&mut router, WAIT);
     let r = rig.hints(&resolved);
@@ -858,7 +867,7 @@ fn after_a_suspend_displayed_times_follow_the_wall_clock() {
     );
 }
 
-/// Unlock custody's `unlock_requested` hints (R9.9's third kind; the custody
+/// Unlock custody's `unlock_requested` hints (R9.9; the custody
 /// plan's row 11), on a host whose first rotation
 /// completed and whose agent is then locked (tests/support/custody.rs's rig,
 /// Astation's local link playing the relay): `atem cred unlock`'s hints go
@@ -884,8 +893,8 @@ fn unlock_hints_go_to_the_custodians_and_resolve_at_the_end() {
     let mut link = Link::default();
     let mac = link.open_for(&mut router, &rig, MAC, &[]);
     let keeper = link.open_for(&mut router, &rig, KEEPER, &[]);
-    let unlock_id = mac.key().unlock_id.clone();
-    assert_eq!(keeper.key().unlock_id, unlock_id);
+    let unlock_id = mac.key().id.clone();
+    assert_eq!(keeper.key().id, unlock_id);
     link.pump(&mut router, &rig, Duration::from_millis(500));
     assert_eq!(
         link.recipients(&unlock_id),

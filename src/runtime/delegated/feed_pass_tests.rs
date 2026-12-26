@@ -36,14 +36,13 @@ fn tells_no_native(station: &mut crate::runtime::delegated::station::Station, s:
     }
 }
 
-/// [`with_bot`] with the feeds alone deciding (no control view standing in,
-/// every gate closed, the standings the feeds'), and the host's Station
-/// link to [`ORIGIN`], up.
+/// [`with_bot`] with the feeds alone deciding (every gate closed, the standings
+/// the feeds'), and the host's Station link to [`ORIGIN`], up.
 fn fed_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> Senders {
     use crate::runtime::delegated::feeds::Feeds;
     use crate::runtime::delegated::station::{LinkKind, Station};
     let s = with_bot(rig, root, os, host_now().wall_ms + 3 * HOUR);
-    rig.bridge.work.controls = None;
+    rig.bridge.work.controls_stood_in = false;
     rig.bridge.start_view().gates = Gates::default();
     if let Feeds::Loaded(feeds) = &mut rig.bridge.work.feeds {
         feeds.publish();
@@ -232,8 +231,8 @@ fn a_page_through_the_bridge_reaches_the_start_view_at_its_commit() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let s = fed_host(&mut rig, root, &os);
-        // Never read in full yet (ruling T35d, B): unchecked, never v1.
-        assert_eq!(rig.bridge.sender_class(BOT), SenderClass::Unchecked);
+        // Never read in full yet (ruling T35d, B): unchecked.
+        assert!(rig.bridge.controls_unchecked());
         let head = s.log.log.head();
         let calls = bridge_heads(&mut rig, 1, head);
         assert_eq!(
@@ -245,9 +244,12 @@ fn a_page_through_the_bridge_reaches_the_start_view_at_its_commit() {
                 after: 0
             })]
         );
-        let native = DelegatedSender::Native {
-            device_id: "dev-phone".into(),
-        };
+        let native = (
+            DelegatedSender::Native {
+                device_id: "dev-phone".into(),
+            },
+            None,
+        );
         let fetched = |rig: &LocalRig| {
             let view = rig.bridge.start_view();
             let list = view.list.clone().unwrap();
@@ -264,27 +266,17 @@ fn a_page_through_the_bridge_reaches_the_start_view_at_its_commit() {
         let cover = own_record(&s.log, "svc-bot", ControlAction::Cover, 1);
         assert_eq!(bridge_page(&mut rig, 1, &[(1, &cover)]), []);
         let coverage = rig.bridge.start_view().standings[BOT].coverage.clone();
-        assert_eq!(coverage.map(|c| c.feed_id).as_deref(), Some(OWN_FEED));
-        let SenderClass::Delegated(DelegatedSender::Service { feed, .. }) =
-            rig.bridge.sender_class(BOT)
-        else {
-            panic!("a covered bot is delegated");
-        };
-        assert_eq!(feed.origin, ORIGIN);
+        let covering = coverage.as_ref().map(|c| (&*c.origin, &*c.feed_id));
+        assert_eq!(covering, Some((ORIGIN, OWN_FEED)));
         let view = rig.bridge.start_view();
         assert!(view.gates.open_for(&native, Some(ORIGIN)));
-        assert!(view.gates.open_for(
-            &DelegatedSender::Service {
-                device_id: "svc-bot".into(),
-                feed
-            },
-            Some(ORIGIN)
-        ));
+        let bot = DelegatedSender::Service {
+            device_id: "svc-bot".into(),
+        };
+        assert!(view.gates.open_for(&(bot, coverage), Some(ORIGIN)));
         drop(view);
-        // Hosting paused (a `runtime.toml` that doesn't load): the sync
-        // goes on, and a revoke is in the start view at its commit (ledger
-        // carry: a sender revoked during a pause keeps no standing).
-        rig.bridge.work.config_problem = Some("paused by the test".into());
+        // A revoke is in the start view at its commit (ledger carry: a
+        // revoked sender keeps no standing from then on).
         // A second on: the sync's pace.
         rig.bridge.feed_advance(clocks_after(2_000));
         bridge_heads(&mut rig, 2, head);
@@ -370,7 +362,7 @@ fn pending_records_are_reverified_at_load_and_when_the_list_moves() {
         carry(&mut rig, &s.log, entry);
         rig.bridge.feeds_reverify();
         let head = s.log.log.head();
-        rig.bridge.work.reverified = Some((head.seq, head.hash, 0));
+        rig.bridge.work.reverified = Some((head.seq, head.hash));
         rig.bridge.ensure_feeds();
         assert_eq!(pending(&rig), 1, "loaded, not yet re-verified");
         rig.bridge.feeds_reverify();
@@ -399,6 +391,7 @@ fn the_control_feeds_status_line() {
     use atem_client::encoding::Hash32;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
+        rig.unpin();
         assert_eq!(rig.bridge.feeds_status(), None, "no list pinned");
         let os = ManualOs::at(host_now().wall_ms);
         let mut s = fed_host(&mut rig, root, &os);
@@ -518,20 +511,20 @@ fn the_control_feeds_status_line() {
         // A control state that doesn't read: the way out.
         rig.bridge.work.feeds = Feeds::Damaged;
         let line = rig.bridge.feeds_status().unwrap();
-        assert!(line.contains("no delegated task starts"), "{line}");
+        assert!(line.contains("no remote sender's task starts"), "{line}");
         assert!(line.contains("pair this host again"), "{line}");
         assert!(line.contains("host-work.sqlite"), "{line}");
     });
 }
 
 /// Task 33 review I1, the probe's sequence through the bridge: the link
-/// drops in an unpaused pass (the feed store's origin goes with it), hosting
-/// pauses, the link comes back and the Station rolls its feed back under
-/// the same `feed_id`. The sync's page is placed at the link's own Station
-/// (the bridge gives the store the link's origin, pause or not), so the
-/// gate never opens with the cursor anywhere but the announced head.
+/// drops (the feed store's origin goes with it), then comes back and the
+/// Station rolls its feed back under the same `feed_id`. The sync's page is
+/// placed at the link's own Station (the bridge gives the store the link's
+/// origin at each step), so the gate never opens with the cursor anywhere
+/// but the announced head.
 #[test]
-fn a_reset_read_during_a_pause_lowers_the_cursor_before_the_gate_opens() {
+fn a_reset_read_once_the_link_is_back_lowers_the_cursor_before_the_gate_opens() {
     use crate::runtime::delegated::feeds::Feeds;
     use crate::runtime::delegated::station::LinkKind;
     use crate::runtime::delegated::{DelegatedSender, gate::GateView};
@@ -545,9 +538,12 @@ fn a_reset_read_during_a_pause_lowers_the_cursor_before_the_gate_opens() {
         let cover = own_record(&s.log, "svc-bot", ControlAction::Cover, 1);
         let hold = own_record(&s.log, "svc-bot", ControlAction::Hold, 2);
         bridge_page(&mut rig, 2, &[(1, &cover), (2, &hold)]);
-        let native = DelegatedSender::Native {
-            device_id: "dev-phone".into(),
-        };
+        let native = (
+            DelegatedSender::Native {
+                device_id: "dev-phone".into(),
+            },
+            None,
+        );
         let open = |rig: &LocalRig| {
             rig.bridge
                 .start_view()
@@ -559,13 +555,12 @@ fn a_reset_read_during_a_pause_lowers_the_cursor_before_the_gate_opens() {
             _ => panic!("loaded"),
         };
         assert!(open(&rig));
-        // The link drops in an unpaused pass.
+        // The link drops.
         let station = rig.bridge.station.as_mut().unwrap();
         station.sync_link(None, 0, || LinkKind::Routed, || None);
         rig.bridge.ensure_feeds();
         rig.bridge.feed_advance(clocks_after(2_000));
-        // Hosting pauses; the link comes back (what each pass does with it).
-        rig.bridge.work.config_problem = Some("paused by the test".into());
+        // The link comes back (what each pass does with it).
         let station = rig.bridge.station.as_mut().unwrap();
         station.sync_link(Some(2), 2, || LinkKind::Routed, || Some(ORIGIN.to_string()));
         tells_no_native(station, &s);
@@ -581,7 +576,7 @@ fn a_reset_read_during_a_pause_lowers_the_cursor_before_the_gate_opens() {
 
 /// Task 33 fix round 1 (another path where the sync runs while host-work's
 /// pass doesn't): the feeds loaded for a device list that is no longer the
-/// committed one (a re-pin while hosting is paused, before the pass moves
+/// committed one (a re-pin, before the pass moves
 /// the store aside) take no page and open no gate.
 #[test]
 fn feeds_of_another_list_than_the_committed_one_take_no_page() {
@@ -613,9 +608,12 @@ fn feeds_of_another_list_than_the_committed_one_take_no_page() {
                 .get(BOT)
                 .is_none_or(|s| s.coverage.is_none())
         );
-        let native = DelegatedSender::Native {
-            device_id: "dev-phone".into(),
-        };
+        let native = (
+            DelegatedSender::Native {
+                device_id: "dev-phone".into(),
+            },
+            None,
+        );
         assert!(
             !rig.bridge
                 .start_view()
@@ -874,11 +872,11 @@ fn an_ack_goes_only_after_its_commit() {
         assert_eq!(
             ack.results,
             [
-                AckResult::Record {
+                AckResult {
                     record_id: cover.record_id().into(),
                     effects: vec![applied(EffectKind::Cover)],
                 },
-                AckResult::Record {
+                AckResult {
                     record_id: revoke.record_id().into(),
                     effects: vec![
                         applied(EffectKind::Revocation),
@@ -918,10 +916,7 @@ fn an_ack_goes_only_after_its_commit() {
         let ids: Vec<String> = acks
             .iter()
             .flat_map(|a| a.results.iter())
-            .map(|r| match r {
-                AckResult::Record { record_id, .. } => record_id.clone(),
-                AckResult::Entry { .. } => unreachable!(),
-            })
+            .map(|r| r.record_id.clone())
             .collect();
         assert_eq!(
             ids,
@@ -938,7 +933,7 @@ fn an_ack_goes_only_after_its_commit() {
 /// a kept result goes at the next connection as usual.
 #[test]
 fn a_failed_sent_mark_sends_nothing_again_on_that_connection() {
-    use atem_client::control::{AckResult, ControlAction};
+    use atem_client::control::ControlAction;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
@@ -1002,10 +997,10 @@ fn a_failed_sent_mark_sends_nothing_again_on_that_connection() {
         );
         let again = acks_in(&sent.texts());
         assert!(
-            again.iter().any(|ack| ack.results.iter().any(|r| matches!(
-                r,
-                AckResult::Record { record_id, .. } if record_id == revoke.record_id()
-            ))),
+            again.iter().any(|ack| ack
+                .results
+                .iter()
+                .any(|r| r.record_id == revoke.record_id())),
             "{again:?}"
         );
     });
@@ -1092,31 +1087,17 @@ fn a_heads_before_host_works_pass_finds_the_delegated_clock() {
     });
 }
 
-/// PR 11 (PR 7's alerts beside PR 10's control alerts): the two kinds stay
-/// apart. A control record that fails verification is kept as evidence
-/// and raises a control alert (Decision 12: `runtime.log`, at most hourly;
-/// counted on the `Control feeds:` line); a delegated task of unknown
-/// outcome raises an owner's alert (I.4.6, §11.3: the `Delegated:` count).
-/// Neither shows where the other does.
+/// A control record that fails verification is kept as evidence and raises
+/// a control alert (Decision 12: `runtime.log`, at most hourly), counted on
+/// the `Control feeds:` line.
 #[test]
-fn control_alerts_and_unknown_outcome_alerts_stay_apart() {
-    use crate::runtime::protocol::DelegatedStatus;
+fn a_record_that_fails_verification_raises_a_control_alert() {
     use crate::session_protocol::membership::r9log::{auth, secret};
     use atem_client::control::ControlAction;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut s = fed_host(&mut rig, root, &os);
-        // An unknown outcome of the phone's (its task never started: the
-        // gate is closed until the Station's heads).
-        let template = phone_task(
-            &mut rig,
-            &s.phone,
-            "AN_UNKNOWN_OUTCOME",
-            host_now().wall_ms + HOUR,
-        );
-        let template = stored_record(&rig, &template);
-        let unknown = unknown_outcomes(&rig, &template, PHONE, 1);
         // The Station's feed: a cover, then a record that fails
         // verification.
         let head = s.log.log.head();
@@ -1138,24 +1119,12 @@ fn control_alerts_and_unknown_outcome_alerts_stay_apart() {
         rig.bridge.feed_advance(clocks_after(2_000));
         bridge_heads(&mut rig, 2, head);
         bridge_page(&mut rig, 2, &[(2, &forged)]);
-        // The control alert: one, on the `Control feeds:` line only.
         let line = rig.bridge.feeds_status().unwrap();
         assert!(
             line.contains(&format!(
                 "; 1 alert(s) since the start, the latest: a control record from the feed of {ORIGIN} kept as evidence"
             )),
             "{line}"
-        );
-        // The owner's alerts: the unknown outcome only.
-        let alerts = listed(&rig);
-        assert_eq!(
-            alerts.iter().map(|a| a.task_id.clone()).collect::<Vec<_>>(),
-            unknown
-        );
-        assert_eq!(alert_rows(&rig).len(), 1, "no row for the control alert");
-        assert_eq!(
-            rig.bridge.delegated_status(),
-            Some(DelegatedStatus { unresolved: 1 })
         );
     });
 }
@@ -1266,15 +1235,11 @@ fn bridge_heads_quiet(rig: &mut LocalRig, head: u64, membership: atem_client::me
 /// The acknowledgments due now, handed to the link and marked sent: the
 /// record ids they carry.
 fn send_acks(rig: &mut LocalRig) -> Vec<String> {
-    use atem_client::control::AckResult;
     let due = rig.bridge.acks_due();
     let ids = due
         .iter()
         .flat_map(|d| d.ack.results.iter())
-        .filter_map(|r| match r {
-            AckResult::Record { record_id, .. } => Some(record_id.clone()),
-            AckResult::Entry { .. } => None,
-        })
+        .map(|r| r.record_id.clone())
         .collect();
     rig.bridge.acks_sent(&due);
     ids
@@ -1469,11 +1434,10 @@ fn acks_wait_for_the_stations_heads_on_each_link() {
         let acks = acks_in(&sent.texts());
         assert_eq!(acks.len(), 1, "{acks:?}");
         assert!(
-            acks[0].results.iter().any(|r| matches!(
-                r,
-                atem_client::control::AckResult::Record { record_id, .. }
-                    if record_id == revoke.record_id()
-            )),
+            acks[0]
+                .results
+                .iter()
+                .any(|r| r.record_id == revoke.record_id()),
             "{acks:?}"
         );
     });

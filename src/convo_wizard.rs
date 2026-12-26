@@ -1,14 +1,20 @@
-//! `atem config convo` — interactive wizard for ConvoAI agent configuration.
+//! `atem serv convo --setup` — interactive wizard for ConvoAI agent configuration.
 //!
 //! Walks the user through ASR / LLM / TTS / Avatar provider selection,
 //! collects API keys and vendor-specific params, and writes
 //! `~/.config/atem/convo.toml`. Always loads existing config as
-//! defaults so re-runs only change what's needed.
+//! defaults so re-runs only change what's needed. Where the list of
+//! credentials has one for the service asked about, it is picked in place
+//! of a typed key.
 
 use anyhow::{Context, Result};
 use dialoguer::{Confirm, Input, Select};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+use atem_client::credentials::list::Entry;
+
+use crate::creds::agora;
 
 // ── Provider registry ───────────────────────────────────────────────
 //
@@ -124,7 +130,7 @@ const LLM_PROVIDERS: &[Provider] = &[
     Provider { name: "Claude (Anthropic)", vendor_id: "anthropic", beta: false, style: "anthropic", params: &[
         Param { key: "url", label: "API URL", secret: false, default_value: "https://api.anthropic.com/v1/messages", hint: "" },
         Param { key: "api_key", label: "API Key", secret: true, default_value: "", hint: "" },
-        Param { key: "model", label: "Model", secret: false, default_value: "claude-sonnet-4-20250514", hint: "" },
+        Param { key: "model", label: "Model", secret: false, default_value: "claude-sonnet-4-6", hint: "" },
         Param { key: "max_tokens", label: "Max Tokens", secret: false, default_value: "1024", hint: "Required for Anthropic" },
     ]},
     Provider { name: "Amazon Bedrock", vendor_id: "bedrock", beta: false, style: "bedrock", params: &[
@@ -267,6 +273,7 @@ const MLLM_PROVIDERS: &[Provider] = &[
 
 #[derive(Default)]
 struct WizardAnswers {
+    app_id: String,
     use_preset: bool,
     presets: Vec<String>,
 
@@ -330,7 +337,10 @@ fn prompt_input(label: &str, default: &str, secret: bool) -> Result<String> {
         // Secret with existing value: show masked hint, DON'T pass
         // the raw value to .default() — dialoguer would print it in
         // plaintext on the terminal. Empty input = keep existing.
-        let masked = mask_secret(default);
+        let masked = match agora::reference(default) {
+            Some(_) => default.to_string(),
+            None => mask_secret(default),
+        };
         let input: String = Input::new()
             .with_prompt(format!("{} [{}] (Enter to keep)", label, masked))
             .allow_empty(true)
@@ -353,6 +363,42 @@ fn prompt_input(label: &str, default: &str, secret: bool) -> Result<String> {
     }
 }
 
+/// The references to the credentials of `known` whose service is part of
+/// `asked`, a provider's name ("OpenAI" in "OpenAI Whisper").
+fn references_for(known: &[Entry], asked: &str) -> Vec<String> {
+    let asked = asked.to_ascii_lowercase();
+    known
+        .iter()
+        .filter(|e| e.service().is_some_and(|s| asked.contains(&s.to_ascii_lowercase())))
+        .map(|e| agora::reference_to(e.reference().as_str()))
+        .collect()
+}
+
+/// One of `references`, or a typed value; with none to pick, the value is
+/// typed.
+fn pick(label: &str, current: &str, secret: bool, mut references: Vec<String>) -> Result<String> {
+    if references.is_empty() {
+        return prompt_input(label, current, secret);
+    }
+    let typed = references.len();
+    let default = match references.iter().position(|r| r == current) {
+        Some(i) => i,
+        None if current.is_empty() => 0,
+        None => typed,
+    };
+    references.push(if current.is_empty() { "Type it" } else { "Keep it or type another" }.into());
+    let chosen = Select::new()
+        .with_prompt(label)
+        .items(&references)
+        .default(default)
+        .interact()?;
+    if chosen == typed {
+        prompt_input(label, current, secret)
+    } else {
+        Ok(references.swap_remove(chosen))
+    }
+}
+
 fn select_provider(category: &str, providers: &[Provider], current_vendor: &str) -> Result<usize> {
     let items: Vec<String> = providers.iter().map(|p| p.display()).collect();
     let default = find_provider_index(providers, current_vendor).unwrap_or(0);
@@ -363,12 +409,17 @@ fn select_provider(category: &str, providers: &[Provider], current_vendor: &str)
         .interact()?)
 }
 
-fn collect_provider_params(provider: &Provider, existing: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+fn collect_provider_params(
+    provider: &Provider,
+    existing: &BTreeMap<String, String>,
+    known: &[Entry],
+) -> Result<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     for param in provider.params {
         let current = existing.get(param.key).map(|s| s.as_str()).unwrap_or(param.default_value);
         let hint = if param.hint.is_empty() { String::new() } else { format!(" ({})", param.hint) };
-        let value = prompt_input(&format!("{}{}", param.label, hint), current, param.secret)?;
+        let references = if param.secret { references_for(known, provider.name) } else { Vec::new() };
+        let value = pick(&format!("{}{}", param.label, hint), current, param.secret, references)?;
         if !value.is_empty() {
             result.insert(param.key.to_string(), value);
         }
@@ -402,18 +453,37 @@ fn flatten_toml_map(prefix: &str, map: &BTreeMap<String, toml::Value>, out: &mut
 
 // ── Wizard ──────────────────────────────────────────────────────────
 
-pub fn run_wizard(config_path: &Path) -> Result<()> {
+/// `known`: the credentials that can be used from here.
+pub fn run_wizard(config_path: &Path, known: &[Entry]) -> Result<()> {
     println!("ConvoAI Agent Configuration Wizard");
     println!("Config: {}\n", config_path.display());
 
+    // A file that can't be read is the owner's to correct: going on would
+    // offer the defaults and save them over its values.
     let existing = if config_path.exists() {
-        crate::convo_config::ConvoConfig::from_file(config_path).ok()
-    } else { None };
-    let existing = existing.unwrap_or_default();
+        crate::convo_config::ConvoConfig::from_file(config_path)?
+    } else {
+        Default::default()
+    };
 
     let mut a = WizardAnswers::default();
     let existing_atem  = existing.atem.as_ref();
     let existing_agent = existing.agent.as_ref();
+
+    println!("── Agora project ──");
+    let mut projects = references_for(known, "Agora");
+    if !projects.is_empty() {
+        projects.push(agora::DEFAULT.to_string());
+    }
+    // Required: `serv convo` refuses a file without it.
+    while a.app_id.trim().is_empty() {
+        a.app_id = pick(
+            "Agora project (an App ID, or credential:Agora:<name>)",
+            existing_atem.and_then(|x| x.app_id.as_deref()).unwrap_or(""),
+            false,
+            projects.clone(),
+        )?;
+    }
 
     // Step 1: Channel & User (writes under [atem] in convo.toml)
     println!("\n── Channel & User ──");
@@ -519,7 +589,7 @@ pub fn run_wizard(config_path: &Path) -> Result<()> {
             {
                 existing_p.entry("api_key".into()).or_insert(k.to_string());
             }
-            a.mllm_params = collect_provider_params(prov, &existing_p)?;
+            a.mllm_params = collect_provider_params(prov, &existing_p, known)?;
             if let Some(k) = a.mllm_params.remove("api_key") {
                 a.mllm_api_key = k;
             }
@@ -543,7 +613,7 @@ pub fn run_wizard(config_path: &Path) -> Result<()> {
             let prov = &ASR_PROVIDERS[idx];
             a.asr_vendor = prov.vendor_id.to_string();
             let existing_p = existing.agent.as_ref().and_then(|ag| ag.asr.as_ref()).map(service_params_flat).unwrap_or_default();
-            a.asr_params = collect_provider_params(prov, &existing_p)?;
+            a.asr_params = collect_provider_params(prov, &existing_p, known)?;
             let cur_lang = existing.agent.as_ref().and_then(|ag| ag.asr.as_ref()).and_then(|s| s.language.as_deref()).unwrap_or("en-US");
             a.asr_language = prompt_input("Language", cur_lang, false)?;
 
@@ -573,7 +643,7 @@ pub fn run_wizard(config_path: &Path) -> Result<()> {
                     if let Some(s) = v.as_str() { existing_p.insert(k.clone(), s.to_string()); }
                 }
             }
-            a.llm_params = collect_provider_params(prov, &existing_p)?;
+            a.llm_params = collect_provider_params(prov, &existing_p, known)?;
             a.llm_url = a.llm_params.remove("url").unwrap_or_default();
             a.llm_api_key = a.llm_params.remove("api_key").unwrap_or_default();
 
@@ -591,7 +661,7 @@ pub fn run_wizard(config_path: &Path) -> Result<()> {
             let prov = &TTS_PROVIDERS[idx];
             a.tts_vendor = prov.vendor_id.to_string();
             let existing_p = existing.agent.as_ref().and_then(|ag| ag.tts.as_ref()).map(service_params_flat).unwrap_or_default();
-            a.tts_params = collect_provider_params(prov, &existing_p)?;
+            a.tts_params = collect_provider_params(prov, &existing_p, known)?;
         }
     }
 
@@ -622,7 +692,7 @@ pub fn run_wizard(config_path: &Path) -> Result<()> {
             existing_p.entry("avatar_id".to_string())
                 .or_insert_with(|| cur_id.to_string());
         }
-        a.avatar_params = collect_provider_params(prov, &existing_p)?;
+        a.avatar_params = collect_provider_params(prov, &existing_p, known)?;
         a.avatar_id_value = a.avatar_params.remove("avatar_id").unwrap_or_default();
     }
 
@@ -658,10 +728,8 @@ pub fn run_wizard(config_path: &Path) -> Result<()> {
         rotate_backups(config_path, 5)
             .with_context(|| format!("Failed to back up {}", config_path.display()))?;
         std::fs::write(config_path, &toml).with_context(|| format!("Failed to write {}", config_path.display()))?;
-        #[cfg(unix)] {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o600));
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o600));
         println!("\nSaved to {}", config_path.display());
         println!("Run `atem serv convo` to launch the agent.");
     } else {
@@ -730,6 +798,9 @@ fn apply_to_doc(doc: &mut toml_edit::DocumentMut, a: &WizardAnswers) {
         doc["atem"] = Item::Table(Table::new());
     }
     let atem = doc["atem"].as_table_mut().expect("atem is table");
+    if !a.app_id.is_empty() {
+        atem["app_id"] = value(a.app_id.as_str());
+    }
     if !a.channel.is_empty() {
         atem["channel"] = value(a.channel.as_str());
     } else {
@@ -956,6 +1027,13 @@ pub fn run_validate(config_path: &Path) -> Result<()> {
         errors.push("[agent].user_id is required".into());
     }
 
+    if let Err(e) = cfg.app_id() {
+        errors.push(e.to_string());
+    }
+    if let Err(e) = cfg.check_references(false) {
+        errors.push(e.to_string());
+    }
+
     // [atem] sub-field value validation
     if let Some(atem) = &cfg.atem {
         const VALID_GEOFENCES: &[&str] = &[
@@ -992,7 +1070,7 @@ pub fn run_validate(config_path: &Path) -> Result<()> {
                          Generate one with: openssl rand -base64 32",
                         enc.mode
                     ));
-                } else {
+                } else if agora::reference(&enc.salt).is_none() {
                     use base64::Engine;
                     let decoded = base64::engine::general_purpose::STANDARD
                         .decode(enc.salt.as_bytes())
@@ -1168,6 +1246,7 @@ mod validate_tests {
     fn validate_rejects_unknown_geofence() {
         let p = write_temp(r#"
             [atem]
+            app_id = "credential:Agora"
             geofence = "MOON"
             [agent]
             user_id = "1001"
@@ -1183,6 +1262,8 @@ mod validate_tests {
     #[test]
     fn validate_rejects_gcm2_mode_without_salt() {
         let p = write_temp(r#"
+            [atem]
+            app_id = "credential:Agora"
             [atem.encryption]
             mode = 8
             key  = "k"
@@ -1201,6 +1282,8 @@ mod validate_tests {
     #[test]
     fn validate_rejects_encryption_mode_without_key() {
         let p = write_temp(r#"
+            [atem]
+            app_id = "credential:Agora"
             [atem.encryption]
             mode = 6
             # key missing
@@ -1222,6 +1305,7 @@ mod validate_tests {
         // asr/llm/tts blocks are needed.
         let p = write_temp(r#"
             [atem]
+            app_id = "credential:Agora"
             channel = "c"
             [agent]
             user_id = "1001"
@@ -1244,6 +1328,7 @@ mod validate_tests {
         // set [atem].pipeline.
         let p = write_temp(r#"
             [atem]
+            app_id = "credential:Agora"
             channel = "c"
             [agent]
             user_id = "1001"
@@ -1271,6 +1356,7 @@ mod validate_tests {
         // resolves to mllm and `validate_*` only checks for mllm.
         let p = write_temp(r#"
             [atem]
+            app_id = "credential:Agora"
             channel  = "c"
             pipeline = "mllm"
             [agent]
@@ -1287,6 +1373,19 @@ mod validate_tests {
         let res = run_validate(&p);
         assert!(res.is_ok(), "expected Ok, got: {:?}", res);
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// The wizard asks nothing over a file it can't read: its answers would
+    /// be saved over the file's values.
+    #[test]
+    fn a_file_that_cant_be_read_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("convo.toml");
+        let text = "[atem]\napp_id = \"0123456789abcdef0123456789abcdef\"\nhipaa = true\n";
+        std::fs::write(&path, text).unwrap();
+        let error = format!("{:#}", super::run_wizard(&path, &[]).unwrap_err());
+        assert!(error.contains("convo.toml") && error.contains("hipaa"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]
@@ -1339,6 +1438,7 @@ api_key = "sk-keep-me"
 "#;
         let mut doc: toml_edit::DocumentMut = starting.parse().unwrap();
         let answers = super::WizardAnswers {
+            app_id: "credential:Agora:dev".into(),
             use_preset: false,
             channel: "new-channel".into(),
             rtc_user_id: "0".into(),
@@ -1378,6 +1478,7 @@ api_key = "sk-keep-me"
         assert!(out.contains("# my custom comment"), "comment lost:\n{}", out);
         // Channel updated.
         assert!(out.contains("new-channel"), "channel not updated:\n{}", out);
+        assert!(out.contains(r#"app_id = "credential:Agora:dev""#), "no app_id:\n{}", out);
         // Parked MLLM block intact.
         assert!(out.contains("[agent.mllm]"), "MLLM block dropped:\n{}", out);
         assert!(out.contains("sk-keep-me"), "MLLM api_key dropped:\n{}", out);
@@ -1386,11 +1487,66 @@ api_key = "sk-keep-me"
     }
 
     #[test]
+    fn validate_requires_the_agora_project() {
+        let file = |app_id: &str, salt: &str| {
+            format!(
+                r#"
+                [atem]
+                {app_id}
+                [atem.encryption]
+                mode = 8
+                key  = "credential:ROOM_KEY"
+                salt = "{salt}"
+                [agent]
+                user_id = "1001"
+                preset  = "x"
+                "#
+            )
+        };
+        let check = |text: String| {
+            let p = write_temp(&text);
+            let out = run_validate(&p);
+            let _ = std::fs::remove_file(&p);
+            out
+        };
+        let app_id = r#"app_id = "credential:Agora:dev""#;
+        // A reference stands for a value nothing here reads.
+        check(file(app_id, "credential:ROOM_SALT")).unwrap();
+        assert!(check(file("", "credential:ROOM_SALT")).is_err());
+        assert!(check(file(app_id, "short")).is_err());
+        let shown = format!("{app_id}\nchannel = \"credential:ROOM\"");
+        assert!(check(file(&shown, "credential:ROOM_SALT")).is_err());
+    }
+
+    /// A key is picked among the credentials of the provider's service.
+    #[test]
+    fn the_credentials_of_the_service_asked_about_are_offered() {
+        use atem_client::credentials::{Reference, Scope};
+        let entry = |name: &str, service: Option<&str>| {
+            let reference = Reference::parse(name).unwrap();
+            Entry::new(reference, service, "", vec![Scope::Global])
+                .unwrap()
+        };
+        let known = [
+            entry("OPENAI_KEY", Some("OpenAI")),
+            entry("OpenAI:work", None),
+            entry("Agora:dev", None),
+            entry("NOTE", None),
+        ];
+        assert_eq!(
+            references_for(&known, "OpenAI Whisper"),
+            ["credential:OPENAI_KEY", "credential:OpenAI:work"]
+        );
+        assert_eq!(references_for(&known, "Agora"), ["credential:Agora:dev"]);
+        assert!(references_for(&known, "Deepgram").is_empty());
+    }
+
+    #[test]
     fn validate_accepts_well_formed_config() {
         // Minimal valid config — should pass without error.
         let p = write_temp(r#"
             [atem]
-            hipaa    = false
+            app_id   = "0123456789abcdef0123456789abcdef"
             geofence = "GLOBAL"
             [atem.encryption]
             mode = 0

@@ -119,6 +119,7 @@ impl AppKeyProvider for Prompting {
             atem_client::SignLabel::NativeEnvelope,
             atem_client::SignLabel::AccountStateV2,
             atem_client::SignLabel::GrantV2,
+            atem_client::SignLabel::HostLock,
         ]
         .into_iter()
         .find(|l| l.as_str().as_bytes() == fields[0])
@@ -188,8 +189,7 @@ fn host_core() -> HostCore {
         vec![HostSession {
             session_id: "ses-aaaaaaaaaaaa".into(),
             process_gen: "22222222-2222-4222-8222-222222222222".into(),
-            project: "h1.b982533d.abababababababababababababababababababababababababababababababab"
-                .into(),
+            project: None,
         }],
     )
 }
@@ -266,7 +266,7 @@ fn the_welcome_info_carries_the_hosts_verifier() {
         info
     };
     let ours = atem_client_ffi::log::verifier_inventory();
-    assert_eq!(ours.version, 2);
+    assert_eq!(ours.version, 3);
 
     let info = welcome(|core| {
         core.welcome_override = Some(|w| w.verifier = Some(VerifierInventory::ours()));
@@ -847,9 +847,10 @@ fn send_unlock_ops_through_the_binding() {
         unlock_denied, unlock_pending_matches, unlock_pending_read, unlock_result_read,
     };
     use atem_client_ffi::types::ClientEvent;
-    use support::host::StandInUnlock;
+    use support::host::unlock_asked;
     const UNLOCK: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
-    let request = b"an atem-unlock-request-v1 statement".to_vec();
+    let unlock = unlock_asked("for-epoch-2");
+    let request = unlock.request.clone();
     let hinted = UnlockPlain {
         request_hash: atem_client::Hash32::of(&request).to_hex(),
     };
@@ -860,14 +861,7 @@ fn send_unlock_ops_through_the_binding() {
             core.welcome_override = Some(|w| w.features.push(UNLOCK_FEATURE.into()));
             core.unlock_listed = true;
             core.unlock_memo.asked(UNLOCK, WALL + 300_000);
-            core.unlocks.insert(
-                UNLOCK.into(),
-                StandInUnlock {
-                    request: request.clone(),
-                    signature: [9; 64],
-                    open: true,
-                },
-            );
+            core.unlocks.insert(UNLOCK.into(), unlock.clone());
         }
         let mut host = HostConn::new(&mut core);
         let conn = phone();
@@ -937,7 +931,7 @@ fn send_unlock_ops_through_the_binding() {
         (out.id.as_str(), UNLOCK)
     );
     assert_eq!(pending.request, request);
-    assert_eq!(pending.signature, vec![9; 64]);
+    assert_eq!(pending.signature, unlock.signature);
     assert!(unlock_pending_matches(pending, hinted.clone()).unwrap());
     for (body, want) in [
         (denial(), UnlockOutcome::Recorded),
@@ -1127,4 +1121,564 @@ fn send_key_ops_through_the_binding() {
         refused.to_string(),
         "malformed: a key_info of another device"
     );
+}
+
+/// The four `host.creds` sends (designs/credentials.md "Requests", "Lock by
+/// hand", "Unlock") and the host's lock state through the binding, over the
+/// test host's stand-in: refused without the feature, nothing sealed; each
+/// answer read from its family event; the welcome's `cred` in `WelcomeInfo`
+/// and a `cred_changed` as `ClientEvent::CredChanged`; an answer to nothing
+/// asked refused by `on_frame` (`malformed`). It shares this file's native
+/// handshake (dev-phone, a custodian at log L).
+#[test]
+fn send_creds_ops_through_the_binding() {
+    use atem_client::credentials::{CredRequest, REQUEST_LIFETIME_MS};
+    use atem_client::session::creds::{
+        CREDS_FEATURE, CredCause, CredChanged, CredState, LockState,
+    };
+    use atem_client_ffi::cred_requests::{
+        CredAnswer, CredAnswerOutcome, CredCause as Cause, LockState as State,
+        cred_answer_result_read, cred_requests_result_read, host_lock_result_read,
+    };
+    use atem_client_ffi::credentials::CredSigned;
+    use atem_client_ffi::custody::unlock_pending_read;
+    use atem_client_ffi::host_lock::{HostLockRequest, sign_host_lock};
+    use atem_client_ffi::types::ClientEvent;
+    use support::host::{StandInCreds, unlock_asked};
+    const REQUEST: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
+    const UNLOCK: &str = "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a";
+    fn locked(since: u64) -> CredState {
+        CredState {
+            state: LockState::Locked,
+            since,
+            cause: CredCause::Start,
+            by: None,
+            lock: 0,
+            defaults: vec![],
+        }
+    }
+    let attach = |listed: bool| {
+        let log = log_l();
+        let mut core = host_core();
+        if listed {
+            core.welcome_override = Some(|w| {
+                w.features.push(CREDS_FEATURE.into());
+                w.cred = Some(locked(WALL));
+            });
+            core.creds = Some(StandInCreds {
+                open: vec![CredRequest {
+                    request_id: REQUEST.into(),
+                    reference: "FISH_AUDIO_DEMO_KEY".into(),
+                    why: "Run the audio test".into(),
+                    session_id: None,
+                    project_id: None,
+                    repo: None,
+                    created_at: WALL,
+                    expires_at: WALL + REQUEST_LIFETIME_MS,
+                }],
+                unlock: Some((UNLOCK.into(), unlock_asked("for-epoch-2"))),
+                ..StandInCreds::default()
+            });
+        }
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        let welcome = conn.on_welcome(first, log, 1_000).unwrap();
+        (core, host, conn, welcome)
+    };
+    // Lock Host, as an app makes it: the first statement for the host.
+    let request = HostLockRequest::new(
+        log_l(),
+        "dev-phone".into(),
+        "host-a".into(),
+        true,
+        false,
+        WALL,
+        None,
+        "dev-phone/auth".into(),
+    )
+    .unwrap();
+    let lock = CredSigned {
+        statement: request.statement_bytes(),
+        signature: sign_host_lock(Prompting::new(), request).unwrap(),
+    };
+
+    let (_, _, conn, welcome) = attach(false);
+    assert!(welcome.cred.is_none());
+    for refused in [
+        conn.send_cred_requests(1_000),
+        conn.send_cred_answer(REQUEST.into(), CredAnswer::Denied, 1_000),
+        conn.send_host_lock(lock.clone(), 1_000),
+        conn.send_unlock_begin(1_000),
+    ] {
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.to_string(), "request: host feature not available");
+    }
+
+    let (mut core, mut host, conn, welcome) = attach(true);
+    let cred = welcome.cred.unwrap();
+    assert!(matches!(cred.state, State::Locked) && cred.since == WALL);
+    let mut exchange = |frame: Vec<u8>| {
+        let reply = host.on_frame(&mut core, &frame).frames.remove(0);
+        conn.on_frame(reply, 1_000)
+    };
+    let mut answer = |frame: Vec<u8>, want: &str| {
+        let events = exchange(frame).unwrap();
+        let [ClientEvent::Family { family, op, json }] = events.as_slice() else {
+            panic!("one family event: {events:?}");
+        };
+        assert_eq!((family.as_str(), op.as_deref()), ("session", Some(want)));
+        json.clone()
+    };
+    let out = conn.send_cred_requests(1_000).unwrap();
+    let read = cred_requests_result_read(answer(out.frame, "cred_requests_result")).unwrap();
+    assert_eq!((read.re, read.requests.len()), (out.id, 1));
+    assert_eq!(read.requests[0].reference, "FISH_AUDIO_DEMO_KEY");
+    for (choice, outcome) in [
+        (CredAnswer::Global, CredAnswerOutcome::Recorded),
+        (CredAnswer::Denied, CredAnswerOutcome::Ended),
+    ] {
+        let out = conn
+            .send_cred_answer(REQUEST.into(), choice, 1_000)
+            .unwrap();
+        let read = cred_answer_result_read(answer(out.frame, "cred_answer_result")).unwrap();
+        assert_eq!((read.re, read.outcome), (out.id, outcome));
+    }
+    let out = conn.send_host_lock(lock.clone(), 1_000).unwrap();
+    let read = host_lock_result_read(answer(out.frame, "host_lock_result")).unwrap();
+    assert_eq!((read.re, read.counter), (out.id, 1));
+    let out = conn.send_unlock_begin(1_000).unwrap();
+    let read = unlock_pending_read(answer(out.frame, "unlock_pending")).unwrap();
+    assert_eq!((read.re, read.unlock_id), (out.id, UNLOCK.into()));
+
+    // The host's state changes: its own event.
+    let (mut core, mut host, conn, _) = attach(true);
+    core.creds_answer_override =
+        Some(|d| *d = CredChanged::new(locked(WALL + 1)).unwrap().to_json()["data"].clone());
+    let out = conn.send_cred_requests(1_000).unwrap();
+    let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+    let events = conn.on_frame(reply, 1_000).unwrap();
+    let [ClientEvent::CredChanged { cred }] = events.as_slice() else {
+        panic!("one cred_changed: {events:?}");
+    };
+    assert!(cred.since == WALL + 1 && matches!(cred.cause, Cause::Start));
+
+    // An answer to nothing asked: never handed to the app.
+    core.creds_answer_override = Some(|d| d["re"] = UNLOCK.into());
+    let out = conn.send_cred_requests(1_000).unwrap();
+    let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+    let refused = conn.on_frame(reply, 1_000).unwrap_err();
+    assert_eq!(refused.code(), "malformed");
+    assert_eq!(refused.to_string(), "malformed: unbound host.creds answer");
+}
+
+/// `ClientConnection::send_work_resume`, `send_work_done` and
+/// `send_activity_list` (items of v0.20.0, designs/messages-and-tasks.md §9
+/// and §12; `host.work`, `host.activity`) through the binding, the test
+/// host answering as a host will: refused without their feature, nothing
+/// sealed; a decision checked as the host reads it before sealing, its
+/// answer a `host_work_result` read with `item_result_read`; the list's
+/// page read the same way, and the `activity_changed` after it with
+/// `activity_changed_read`.
+#[test]
+fn send_item_ops_through_the_binding() {
+    use atem_client::session::host_work::WORK_FEATURE;
+    use atem_client::session::items::{
+        ACTIVITY_FEATURE, Activity, ActivityChanged, Entry, EntryFrom, EntryTo, Item, Kind,
+        Response, ResultBody, Status,
+    };
+    use atem_client_ffi::AtemError;
+    use atem_client_ffi::items::{
+        ActivityTo, ItemKind, ItemResult, ItemStatus, activity_changed_read, item_result_read,
+    };
+    use atem_client_ffi::types::ClientEvent;
+    use serde_json::Value;
+    const TASK: &str = "aaaaaaaa-0000-4000-8000-0000000000a1";
+    const DECISION: &str = "aaaaaaaa-0000-4000-8000-0000000000a3";
+    const ANSWER: &str = "aaaaaaaa-0000-4000-8000-0000000000a4";
+    const PROJECT: &str = "aaaaaaaa-0000-4000-8000-0000000000a5";
+    const AT: u64 = 1_793_264_005_000;
+    fn entry(seq: u64, project: Option<&str>) -> Entry {
+        Entry::new(
+            seq,
+            TASK,
+            Kind::Task,
+            project,
+            EntryFrom {
+                sender: "member:dev-phone".into(),
+                session: None,
+            },
+            EntryTo::Host {
+                host_id: "host-a".into(),
+                sessions: vec!["ses-aaaaaaaaaaaa".into()],
+            },
+            Status::Working,
+            None,
+            4,
+            AT,
+            AT,
+        )
+        .unwrap()
+    }
+    // A decision's task as it then stands; one entry after the cursor, and
+    // the change after it.
+    fn serve(data: &Value, attachment_gen: &str, channel_id: &str) -> Vec<Value> {
+        let answer = |result: ResultBody| {
+            Response {
+                id: ANSWER.into(),
+                re: data["id"].as_str().unwrap().into(),
+                host: serde_json::from_value(data["host"].clone()).unwrap(),
+                attachment_gen: attachment_gen.into(),
+                channel_id: channel_id.into(),
+                result,
+            }
+            .to_json()
+        };
+        let task = data["task_id"].as_str().unwrap_or_default();
+        let status =
+            |status| ResultBody::Item(Item::new(task, Kind::Task, status, None, 7, AT).unwrap());
+        match data["op"].as_str() {
+            Some("work_resume") => vec![answer(status(Status::Delivered))],
+            Some("work_done") => vec![answer(status(Status::Completed))],
+            _ => {
+                let after = data["after"].as_u64().unwrap();
+                let project = data["project_id"].as_str();
+                let page = Activity::new(vec![entry(after + 1, project)], after + 1, false);
+                let changed = ActivityChanged {
+                    id: ANSWER.into(),
+                    entry: entry(after + 2, project),
+                };
+                vec![
+                    answer(ResultBody::Activity(page.unwrap())),
+                    changed.to_json(),
+                ]
+            }
+        }
+    }
+    let attach = |listed: bool| {
+        let log = log_l();
+        let mut core = host_core();
+        if listed {
+            core.welcome_override = Some(|w| {
+                w.features
+                    .extend([WORK_FEATURE, ACTIVITY_FEATURE].map(String::from))
+            });
+            core.items = Some(serve);
+        }
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        conn.on_welcome(first, log, 1_000).unwrap();
+        (core, host, conn)
+    };
+    let request_refused = |e: AtemError| match e {
+        AtemError::Request { detail } => detail,
+        other => panic!("not a request refusal: {other:?}"),
+    };
+
+    let (_, _, conn) = attach(false);
+    for refused in [
+        conn.send_work_resume(TASK.into(), DECISION.into(), 1_000),
+        conn.send_work_done(TASK.into(), DECISION.into(), 1_000),
+        conn.send_activity_list(None, 0, 1_000),
+    ] {
+        assert_eq!(
+            request_refused(refused.unwrap_err()),
+            "host feature not available"
+        );
+    }
+    assert!(!conn.is_closed());
+
+    let (mut core, mut host, conn) = attach(true);
+    let mut exchange = |frame: Vec<u8>| -> Vec<ClientEvent> {
+        host.on_frame(&mut core, &frame)
+            .frames
+            .into_iter()
+            .flat_map(|reply| conn.on_frame(reply, 1_000).unwrap())
+            .collect()
+    };
+    let family = |event: &ClientEvent, want: &str| {
+        let ClientEvent::Family { family, op, json } = event else {
+            panic!("a family event: {event:?}");
+        };
+        assert_eq!((family.as_str(), op.as_deref()), ("session", Some(want)));
+        json.clone()
+    };
+    // A decision the host's reader would refuse is refused before sealing.
+    for refused in [
+        conn.send_work_resume(TASK.into(), "again".into(), 1_000),
+        conn.send_work_done("task-1".into(), DECISION.into(), 1_000),
+        conn.send_activity_list(Some("atem".into()), 0, 1_000),
+    ] {
+        assert_eq!(request_refused(refused.unwrap_err()), "invalid_request");
+    }
+    for (done, status) in [
+        (false, ItemStatus::Delivered),
+        (true, ItemStatus::Completed),
+    ] {
+        let out = match done {
+            false => conn.send_work_resume(TASK.into(), DECISION.into(), 1_000),
+            true => conn.send_work_done(TASK.into(), DECISION.into(), 1_000),
+        }
+        .unwrap();
+        let events = exchange(out.frame);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let answer = item_result_read(family(&events[0], "host_work_result")).unwrap();
+        assert_eq!((answer.id.as_str(), answer.re), (ANSWER, out.id));
+        let ItemResult::Item { item } = answer.result else {
+            panic!("a decision's answer is the task's status");
+        };
+        assert_eq!(
+            (item.id.as_str(), item.kind, item.status, item.n, item.at),
+            (TASK, ItemKind::Task, status, 7, AT)
+        );
+        assert_eq!((item.reason, item.content), (None, None));
+    }
+    // The list, and the change the host sends after its answer.
+    let out = conn
+        .send_activity_list(Some(PROJECT.into()), 41, 1_000)
+        .unwrap();
+    let events = exchange(out.frame);
+    assert_eq!(events.len(), 2, "{events:?}");
+    let answer = item_result_read(family(&events[0], "host_work_result")).unwrap();
+    assert_eq!(answer.re, out.id);
+    let ItemResult::Activity { page } = answer.result else {
+        panic!("the list's answer is a page");
+    };
+    assert_eq!((page.entries.len(), page.next, page.more), (1, 42, false));
+    let listed = &page.entries[0];
+    assert_eq!(
+        (listed.seq, listed.id.as_str(), listed.project_id.as_deref()),
+        (42, TASK, Some(PROJECT))
+    );
+    assert_eq!(
+        listed.to,
+        ActivityTo::Host {
+            host_id: "host-a".into(),
+            sessions: vec!["ses-aaaaaaaaaaaa".into()],
+        }
+    );
+    let changed = activity_changed_read(family(&events[1], "activity_changed")).unwrap();
+    assert_eq!((changed.id.as_str(), changed.entry.seq), (ANSWER, 43));
+    assert_eq!(changed.entry.status, ItemStatus::Working);
+    assert!(!conn.is_closed());
+}
+
+/// `ClientConnection::send_work_cancel`, `send_work_query`,
+/// `send_message_query` and `send_work_interrupt` (designs/messages-and-tasks.md
+/// §4.2, §9, §10; host-work-v1 §11.2) through the binding, the test host
+/// answering in the one status shape: refused without their feature
+/// (`host.work`; `host.messages` for a message's query;
+/// `host.interrupt_rollback` too for an interrupt's rollback), nothing
+/// sealed; checked as the host reads them before sealing; each answer a
+/// `host_work_result` read with `item_result_read`, a message's query's
+/// with the message's content; an answer in host work's own shape closes
+/// the channel.
+#[test]
+fn send_cancel_query_and_interrupt_through_the_binding() {
+    use atem_client::session::host_work::{INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE};
+    use atem_client::session::items::MESSAGES_FEATURE;
+    use atem_client::session::items::{Content, Item, Kind, Reason, Response, ResultBody, Status};
+    use atem_client::session::r9::Welcome;
+    use atem_client_ffi::AtemError;
+    use atem_client_ffi::items::{ItemInfo, ItemKind, ItemResult, ItemStatus, item_result_read};
+    use atem_client_ffi::types::ClientEvent;
+    use serde_json::Value;
+    const TASK: &str = "aaaaaaaa-0000-4000-8000-0000000000a1";
+    const ANSWER: &str = "aaaaaaaa-0000-4000-8000-0000000000a4";
+    const MESSAGE: &str = "aaaaaaaa-0000-4000-8000-0000000000a6";
+    const ROLLBACK: &str = "aaaaaaaa-0000-4000-8000-0000000000a7";
+    const AT: u64 = 1_793_264_005_000;
+    fn answer(data: &Value, attachment_gen: &str, channel_id: &str, item: Item) -> Value {
+        Response {
+            id: ANSWER.into(),
+            re: data["id"].as_str().unwrap().into(),
+            host: serde_json::from_value(data["host"].clone()).unwrap(),
+            attachment_gen: attachment_gen.into(),
+            channel_id: channel_id.into(),
+            result: ResultBody::Item(item),
+        }
+        .to_json()
+    }
+    // The named item's status, in the one status shape.
+    fn serve(data: &Value, attachment_gen: &str, channel_id: &str) -> Vec<Value> {
+        let task = data["task_id"].as_str().unwrap_or_default();
+        let item = |kind, status, reason| Item::new(task, kind, status, reason, 8, AT).unwrap();
+        let item = match data["op"].as_str() {
+            Some("work_cancel") if task == MESSAGE => {
+                item(Kind::Message, Status::Cancelled, Some(Reason::BySender))
+            }
+            Some("work_cancel") => item(Kind::Task, Status::Cancelled, Some(Reason::ByOwner)),
+            Some("work_query") => item(Kind::Task, Status::Working, None),
+            Some("work_interrupt") => item(Kind::Task, Status::Paused, Some(Reason::Interrupted)),
+            _ => Item::new(
+                data["message_id"].as_str().unwrap(),
+                Kind::Message,
+                Status::Consumed,
+                None,
+                1,
+                AT,
+            )
+            .unwrap()
+            .with_content(Content {
+                text: "The build is green; say when to tag.".into(),
+                context: Vec::new(),
+                from_session: Some("ses-aaaaaaaaaaaa".into()),
+            })
+            .unwrap(),
+        };
+        vec![answer(data, attachment_gen, channel_id, item)]
+    }
+    // Host work's own answer to a `work_query`: no item.
+    fn host_works(data: &Value, attachment_gen: &str, channel_id: &str) -> Vec<Value> {
+        let item = Item::new(TASK, Kind::Task, Status::Working, None, 3, AT).unwrap();
+        let mut sent = answer(data, attachment_gen, channel_id, item);
+        sent["data"]["result"] = serde_json::json!({"kind": "task", "task": {"task_id": TASK}});
+        vec![sent]
+    }
+    type Serve = fn(&Value, &str, &str) -> Vec<Value>;
+    type Features = fn(&mut Welcome);
+    let attach = |features: Option<Features>, items: Option<Serve>| {
+        let log = log_l();
+        let mut core = host_core();
+        core.welcome_override = features;
+        core.items = items;
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        conn.on_welcome(first, log, 1_000).unwrap();
+        (core, host, conn)
+    };
+    let request_refused = |e: AtemError| match e {
+        AtemError::Request { detail } => detail,
+        other => panic!("not a request refusal: {other:?}"),
+    };
+    let no_feature = "host feature not available";
+
+    let (_, _, conn) = attach(None, None);
+    for refused in [
+        conn.send_work_cancel(TASK.into(), 1_000),
+        conn.send_work_query(TASK.into(), 1_000),
+        conn.send_message_query(MESSAGE.into(), 1_000),
+        conn.send_work_interrupt(TASK.into(), None, 1_000),
+    ] {
+        assert_eq!(request_refused(refused.unwrap_err()), no_feature);
+    }
+    assert!(!conn.is_closed());
+    // `host.work` alone: no message's query, no rollback.
+    let work_only: Features = |w| w.features.push(WORK_FEATURE.into());
+    let (_, _, conn) = attach(Some(work_only), None);
+    for refused in [
+        conn.send_message_query(MESSAGE.into(), 1_000),
+        conn.send_work_interrupt(TASK.into(), Some(ROLLBACK.into()), 1_000),
+    ] {
+        assert_eq!(request_refused(refused.unwrap_err()), no_feature);
+    }
+    conn.send_work_interrupt(TASK.into(), None, 1_000).unwrap();
+
+    let all: Features = |w| {
+        w.features
+            .extend([WORK_FEATURE, MESSAGES_FEATURE, INTERRUPT_ROLLBACK_FEATURE].map(String::from))
+    };
+    let (mut core, mut host, conn) = attach(Some(all), Some(serve));
+    // A request the host's reader would refuse is refused before sealing.
+    for refused in [
+        conn.send_work_cancel("task-1".into(), 1_000),
+        conn.send_work_query("task-1".into(), 1_000),
+        conn.send_message_query("message-1".into(), 1_000),
+        conn.send_work_interrupt(TASK.into(), Some(TASK.into()), 1_000),
+        conn.send_work_interrupt(TASK.into(), Some("undo-1".into()), 1_000),
+    ] {
+        assert_eq!(request_refused(refused.unwrap_err()), "invalid_request");
+    }
+    let mut answered = |out: atem_client_ffi::types::Outgoing| -> ItemInfo {
+        let events: Vec<ClientEvent> = host
+            .on_frame(&mut core, &out.frame)
+            .frames
+            .into_iter()
+            .flat_map(|reply| conn.on_frame(reply, 1_000).unwrap())
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let ClientEvent::Family { family, op, json } = &events[0] else {
+            panic!("a family event: {events:?}");
+        };
+        assert_eq!(
+            (family.as_str(), op.as_deref()),
+            ("session", Some("host_work_result"))
+        );
+        let answer = item_result_read(json.clone()).unwrap();
+        assert_eq!((answer.id.as_str(), answer.re), (ANSWER, out.id));
+        let ItemResult::Item { item } = answer.result else {
+            panic!("the answer is the item's status");
+        };
+        item
+    };
+    let reason = |item: &ItemInfo| item.reason.as_ref().map(|r| r.text.clone());
+    let item = answered(conn.send_work_cancel(TASK.into(), 1_000).unwrap());
+    assert_eq!(
+        (item.id.as_str(), item.kind, item.status, reason(&item)),
+        (
+            TASK,
+            ItemKind::Task,
+            ItemStatus::Cancelled,
+            Some("by owner".into())
+        )
+    );
+    let item = answered(conn.send_work_cancel(MESSAGE.into(), 1_000).unwrap());
+    assert_eq!(
+        (item.id.as_str(), item.kind, item.status, reason(&item)),
+        (
+            MESSAGE,
+            ItemKind::Message,
+            ItemStatus::Cancelled,
+            Some("by sender".into())
+        )
+    );
+    let item = answered(conn.send_work_query(TASK.into(), 1_000).unwrap());
+    assert_eq!(
+        (item.id.as_str(), item.kind, item.status, item.n),
+        (TASK, ItemKind::Task, ItemStatus::Working, 8)
+    );
+    let item = answered(conn.send_message_query(MESSAGE.into(), 1_000).unwrap());
+    assert_eq!(
+        (item.id.as_str(), item.kind, item.status, item.n),
+        (MESSAGE, ItemKind::Message, ItemStatus::Consumed, 1)
+    );
+    let content = item.content.expect("the message's content");
+    assert_eq!(content.text, "The build is green; say when to tag.");
+    assert_eq!(content.from_session.as_deref(), Some("ses-aaaaaaaaaaaa"));
+    for rollback in [None, Some(ROLLBACK.to_owned())] {
+        let item = answered(
+            conn.send_work_interrupt(TASK.into(), rollback, 1_000)
+                .unwrap(),
+        );
+        assert_eq!(
+            (item.id.as_str(), item.status, reason(&item)),
+            (TASK, ItemStatus::Paused, Some("interrupted".into()))
+        );
+    }
+    assert!(!conn.is_closed());
+
+    // Host work's own shape is no answer to the typed send.
+    let (mut core, mut host, conn) = attach(Some(all), Some(host_works));
+    let out = conn.send_work_query(TASK.into(), 1_000).unwrap();
+    let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+    let refused = conn.on_frame(reply, 1_000).unwrap_err();
+    assert_eq!(refused.code(), "malformed");
+    assert!(conn.is_closed());
 }

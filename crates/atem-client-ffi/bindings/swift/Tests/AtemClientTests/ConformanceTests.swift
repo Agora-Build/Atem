@@ -1,14 +1,18 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json), the host-work request, result_id, answers, reply
-// result, routes result and workspace result vectors
-// (fixtures/host-work/requests-v1.json), the session descriptor vectors
+// result and workspace result vectors
+// (fixtures/host-work/requests-v1.json), the item vectors
+// (fixtures/host-work/items-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json), the unlock custody vectors
+// (fixtures/credentials/credentials-v1.json), the host lock vectors
+// (fixtures/credentials/host-lock-v1.json), the credential request vectors
+// (fixtures/credentials/cred-requests-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json) and the project repos document vectors
-// (fixtures/projects/project-repos-v1.json) run through the Swift binding, the
+// (fixtures/keys/keys-v1.json), the project repos document vectors
+// (fixtures/projects/project-repos-v1.json) and the memory, skill and vault
+// row vectors (fixtures/rows/rows-v1.json) run through the Swift binding, the
 // same checks as the Kotlin
 // (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
 // runs. ATEM_FIXTURES names the fixtures directory.
@@ -282,7 +286,6 @@ final class ConformanceTests: XCTestCase {
         let mhead = o(mlog["head"])
         let mlogHead = LogHead(seq: u(mhead["seq"]), hash: s(mhead["hash"]))
         func hash(_ label: String) -> String { s(byLabel[label]!["entry_hash"]) }
-        func scopeOfE5() -> [String: Any] { o(o(o(o(byLabel["E5"]!["entry"])["body"])["member"])["scope"]) }
 
         // ------------------------------------------------------------ encoding
         let enc0 = o(a(enc["enc"])[0])
@@ -336,11 +339,15 @@ final class ConformanceTests: XCTestCase {
             for v in vectors {
                 let label = s(v["label"])
                 if label == "K7_current_no_kit_sig" { continue }
-                // A set out of order: the signed-object parse itself refuses it.
-                if (v["reason"] as? String) == "array_not_canonical" {
-                    try throwsCode("array_not_canonical") { _ = try signedObjectInfo(json: js(v["entry"]!)) }
+                // A set out of order, a body over the size cap: the
+                // signed-object parse itself refuses it.
+                if let reason = v["reason"] as? String, reason == "array_not_canonical" || reason == "too_large" {
+                    try throwsCode(reason) { _ = try signedObjectInfo(json: js(v["entry"]!)) }
                     continue
                 }
+                // An entry of an action this verifier doesn't know is read
+                // by the log alone (designs/projects.md §8).
+                if v["hold"] != nil { continue }
                 let info = try signedObjectInfo(json: js(v["entry"]!))
                 if let j = v["jcs"] { try eq(info.bodyJcs, s(j), "\(label) jcs") }
                 if let i = v["signing_input_hex"] { try eq(hex(info.signingInput), s(i), "\(label) input") }
@@ -394,21 +401,25 @@ final class ConformanceTests: XCTestCase {
         // naming a recovery is a host paired during the account's recovery
         // and waiting for it, .hostWaitsForRecovery(entryHash, effectiveAt
         // on the host's clock), apart from this device's own
-        // .waitForRecovery; a record the connection wouldn't read throws
-        // malformed.
-        check("hello refusals: the next step, a waiting host's recovery among them") {
+        // .waitForRecovery; a busy carrying unknown_action is a host held at
+        // an entry of an action its verifier doesn't know
+        // (designs/projects.md §8), .hostNeedsUpdate(seq, action); a record
+        // the connection wouldn't read throws malformed.
+        check("hello refusals: the next step, a waiting host's recovery and a host that needs an update among them") {
             let refusals = a(try load("r9-vectors-held-tail")["hello_refusals"]).map(o)
-            try eq(refusals.count, 12)
+            try eq(refusals.count, 20)
             func named(_ n: NextStep) -> String {
                 switch n {
                 case let .hostWaitsForRecovery(entryHash, effectiveAt): return "host_waits_for_recovery \(entryHash) \(effectiveAt)"
                 case let .waitForRecovery(entryHash, effectiveAt): return "wait_for_recovery \(entryHash) \(effectiveAt)"
+                case let .hostNeedsUpdate(seq, action): return "host_needs_update \(seq) \(action)"
                 case let .reconnect(needBefore): return "reconnect \(needBefore.map { String($0) } ?? "null")"
                 case .retryLater: return "retry_later"
                 case .stop: return "stop"
                 }
             }
             var waits = 0
+            var updates = 0
             for c in refusals {
                 let error = js(o(c["error"]))
                 guard let next = c["next"] as? [String: Any] else {
@@ -420,6 +431,9 @@ final class ConformanceTests: XCTestCase {
                 case "host_waits_for_recovery", "wait_for_recovery":
                     want += " \(s(next["entry_hash"])) \(u(next["effective_at"]))"
                     if s(next["type"]) == "host_waits_for_recovery" { waits += 1 }
+                case "host_needs_update":
+                    want += " \(u(next["seq"])) \(s(next["action"]))"
+                    updates += 1
                 case "reconnect":
                     want += " " + ((next["need_before"] as? NSNumber).map { String($0.uint64Value) } ?? "null")
                 default: break
@@ -427,6 +441,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(named(try refusedNextStep(errorJson: error)), want, s(c["case"]))
             }
             try eq(waits, 2)
+            try eq(updates, 3)
         }
         check("the log's durable snapshot restores against the app's anchors") {
             let log = try logL()
@@ -563,13 +578,12 @@ final class ConformanceTests: XCTestCase {
             let day: UInt64 = 86_400_000
             let svcKey = PublicKeyData(alg: .ed25519, raw: unhex(s(key("svc-discord", "auth")["pub_hex"])))
             let hosts = a(scope["hosts"]).map(s)
-            let projects = a(scope["projects"]).map(s)
             let ops = a(scope["ops"]).map(s)
             // E5's member, rebuilt from its parts in another order: the vector's bytes.
-            let shuffled = ServiceScopeInfo(hosts: hosts, projects: Array(projects.reversed()), sessions: nil, ops: ["prompt", "interrupt"])
+            let shuffled = ServiceScopeInfo(hosts: hosts, projects: nil, sessions: nil, ops: ops.reversed().filter { $0 != "view" })
             try eq(try serviceAddAction(deviceId: "svc-discord", authKey: svcKey, scope: shuffled, expiresAt: exp, signedAt: at),
                    try canonicalJson(json: js(["action": "add", "member": svc] as [String: Any])))
-            try eq(log.serviceGrant(deviceId: "svc-discord"), ServiceGrantInfo(scope: ServiceScopeInfo(hosts: hosts, projects: projects, sessions: nil, ops: ops), expiresAt: exp))
+            try eq(log.serviceGrant(deviceId: "svc-discord"), ServiceGrantInfo(scope: ServiceScopeInfo(hosts: hosts, projects: nil, sessions: nil, ops: ops), expiresAt: exp))
             try eq(log.serviceGrant(deviceId: "dev-phone"), nil)
             let newSvc = try serviceAddAction(deviceId: "svc-new", authKey: svcKey,
                 scope: ServiceScopeInfo(hosts: ["host-a"], projects: nil, sessions: ["ses-bbbbbbbbbbbb", "ses-aaaaaaaaaaaa"], ops: ["prompt"]),
@@ -587,13 +601,13 @@ final class ConformanceTests: XCTestCase {
             let renew = try log.serviceRenewalAction(deviceId: "svc-discord", expiresAt: exp + day, signedAt: at + day)
             try eq(renew, try change(ops, exp + day), "renewal")
             try eq(try log.checkChange(actionJson: renew, nowMs: at + 3_600_000), .serviceChangeTooSoon(lastSignedAt: at, retryAt: at + day), "a renewal is paced")
-            let viewOnly = ServiceScopeInfo(hosts: hosts, projects: projects, sessions: nil, ops: ["view"])
+            let viewOnly = ServiceScopeInfo(hosts: hosts, projects: nil, sessions: nil, ops: ["view"])
             let narrow = try log.serviceNarrowingAction(deviceId: "svc-discord", scope: viewOnly, expiresAt: nil, signedAt: at + 3_600_000)
             try eq(narrow, try change(["view"], exp), "narrowing")
             try eq(try log.checkChange(actionJson: narrow, nowMs: at + 3_600_000), nil, "a narrowing isn't paced")
             try eq(try serviceSetRolesAction(deviceId: "svc-discord", scope: viewOnly, expiresAt: exp, signedAt: at), narrow)
-            try throwsCode("not_a_narrowing") { _ = try log.serviceNarrowingAction(deviceId: "svc-discord", scope: ServiceScopeInfo(hosts: hosts, projects: projects, sessions: nil, ops: ["stop", "view"]), expiresAt: nil, signedAt: at) }
-            try throwsCode("not_a_narrowing") { _ = try log.serviceNarrowingAction(deviceId: "svc-discord", scope: ServiceScopeInfo(hosts: hosts, projects: projects, sessions: nil, ops: ops), expiresAt: nil, signedAt: at) }
+            try throwsCode("not_a_narrowing") { _ = try log.serviceNarrowingAction(deviceId: "svc-discord", scope: ServiceScopeInfo(hosts: hosts, projects: nil, sessions: nil, ops: ["stop", "view"]), expiresAt: nil, signedAt: at) }
+            try throwsCode("not_a_narrowing") { _ = try log.serviceNarrowingAction(deviceId: "svc-discord", scope: ServiceScopeInfo(hosts: hosts, projects: nil, sessions: nil, ops: ops), expiresAt: nil, signedAt: at) }
             try throwsCode("not_a_renewal") { _ = try log.serviceRenewalAction(deviceId: "svc-discord", expiresAt: exp, signedAt: at) }
             try throwsCode("not_a_service") { _ = try log.serviceRenewalAction(deviceId: "dev-phone", expiresAt: exp + day, signedAt: at) }
             try throwsCode("bad_scope") { _ = try serviceSetRolesAction(deviceId: "svc-discord", scope: ServiceScopeInfo(hosts: [], projects: nil, sessions: nil, ops: ["view"]), expiresAt: exp, signedAt: at) }
@@ -621,36 +635,49 @@ final class ConformanceTests: XCTestCase {
         // The host's own vector (src/memory/account_keys.rs H1_VECTOR): h1. of
         // "github.com/agora/atem" under K = [7; 32], kid 0123abcd.
         let h1Vector = "h1.0123abcd.777eda018c9c9736a84728e10308571167773f209924bf052477a1283cfd7cb6"
-        check("project keys and hashes (§R9.6)") {
-            try eq(projectKeyOfRemote(url: "git@github.com:Agora-Build/Atem.git"), "github.com/agora-build/atem")
-            try eq(projectKeyOfRemote(url: "https://user:tok@github.com/Agora-Build/Atem.git/"), "github.com/agora-build/atem")
-            try eq(projectKeyOfRemote(url: "file:///srv/repo.git"), nil)
-            try eq(localProjectKey(folderName: "Scratch"), "local:Scratch")
-            try eq(hex(projectHashInput(projectKey: "github.com/agora/atem")), hex(utf8("github.com/agora/atem")))
-            try eq(try projectHash(key: AccountKey(kid: "0123abcd", k: Data(repeating: 7, count: 32)), projectKey: "github.com/agora/atem"), h1Vector)
-            let mac = Data(HMAC<SHA256>.authenticationCode(for: projectHashInput(projectKey: "github.com/agora/atem"),
+        check("repo keys and their keyed hashes") {
+            try eq(repoKeyOfRemote(url: "git@github.com:Agora-Build/Atem.git"), "github.com/agora-build/atem")
+            try eq(repoKeyOfRemote(url: "https://user:tok@github.com/Agora-Build/Atem.git/"), "github.com/agora-build/atem")
+            try eq(repoKeyOfRemote(url: "file:///srv/repo.git"), nil)
+            try eq(localFolderKey(folderName: "Scratch"), "local:Scratch")
+            try eq(hex(repoKeyHashInput(repoKey: "github.com/agora/atem")), hex(utf8("github.com/agora/atem")))
+            try eq(try repoKeyHash(key: AccountKey(kid: "0123abcd", k: Data(repeating: 7, count: 32)), repoKey: "github.com/agora/atem"), h1Vector)
+            let mac = Data(HMAC<SHA256>.authenticationCode(for: repoKeyHashInput(repoKey: "github.com/agora/atem"),
                                                            using: SymmetricKey(data: Data(repeating: 7, count: 32))))
-            try eq(try projectHashFromMac(kid: "0123abcd", mac: mac), h1Vector)
-            try throwsCode("malformed") { _ = try projectHashFromMac(kid: "01.23", mac: mac) }
-            try throwsCode("malformed") { _ = try projectHashFromMac(kid: "0123abcd", mac: Data(count: 31)) }
-            try eq(isProjectHash(text: s(a(scopeOfE5()["projects"])[0])), true)
-            try eq(isProjectHash(text: "h1.0123abcd.zz"), false)
+            try eq(try repoKeyHashFromMac(kid: "0123abcd", mac: mac), h1Vector)
+            try throwsCode("malformed") { _ = try repoKeyHashFromMac(kid: "01.23", mac: mac) }
+            try throwsCode("malformed") { _ = try repoKeyHashFromMac(kid: "0123abcd", mac: Data(count: 31)) }
+            try eq(isRepoKeyHash(text: h1Vector), true)
+            try eq(isRepoKeyHash(text: "h1.0123abcd.zz"), false)
         }
 
-        // ------------------------------- delegated host work: device-list actions
-        // The vectors of `others` that follow a `chain` on log L (P*, EK*, HS*): a
-        // valid one carries `expect`, the state a verifier derives after it (read
-        // here through the log's queries); a refused one `valid: false` and
-        // `reason` (`evaluate` stops with it at index 0; a body the signed-object
-        // parse refuses, `array_not_canonical`, never reaches the log: `evaluate`
-        // throws). The five actions are also rebuilt by their builders, byte for
-        // byte, where a builder can write the body, and a manager signs them
-        // through the foreign provider under purposes that name them.
-        let fiveActions: Set<String> = ["project_set", "project_remove", "host_sender_revoke", "host_sender_readmit", "host_enc_key"]
-        let delegated = a(mlog["others"]).map(o).filter { $0["chain"] != nil }
+        // --------------------- the device list: projects, a host's encryption key
+        // The vectors of `others` that follow a `chain` on log L (P*, F*, H*,
+        // SV*, U*, EK*; designs/projects.md): a valid one may carry `expect`,
+        // the state a verifier derives after it (read here through the log's
+        // queries: the live projects, the removed ones, the hosts that may
+        // message each other, a host's machine proof and its encryption
+        // keys); a held one `hold`, the entry of an action this verifier
+        // doesn't know that the list is held at (`evaluate` and `extend` stop
+        // there, `unknownAction` says where); a refused one `valid: false`
+        // and `reason` (`evaluate` stops with it at index 0; a body the
+        // signed-object parse refuses, `array_not_canonical` or `too_large`,
+        // never reaches the log: `evaluate` throws). `project_set`,
+        // `project_remove` and `host_enc_key` are also rebuilt by their
+        // builders, byte for byte, where a builder can write the body, and a
+        // manager signs them through the foreign provider under purposes
+        // that name them.
+        let builtActions: Set<String> = ["project_set", "project_remove", "host_enc_key"]
+        // The projects the P* vectors use.
+        let projectIds = ["3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3", "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2", "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15"]
+        let chained = a(mlog["others"]).map(o).filter { $0["chain"] != nil }
         func logAfter(_ chain: [String]) throws -> MembershipLog {
             let log = try logL()
-            try eq(try log.extend(entries: chain.map(entry), now: now).stop, nil, "chain \(chain)")
+            // A carriage holds at most 64 entries.
+            for start in stride(from: 0, to: chain.count, by: 32) {
+                let part = chain[start..<min(start + 32, chain.count)]
+                try eq(try log.extend(entries: part.map(entry), now: now).stop, nil, "chain \(chain)")
+            }
             return log
         }
         func hostKeyName(_ hostId: String, _ gen: UInt64) -> String { gen == 1 ? hostId : "\(hostId)-gen-\(gen)" }
@@ -666,24 +693,39 @@ final class ConformanceTests: XCTestCase {
             }
             return PublicKeyData(alg: alg, raw: b64u(s(o(k)["pub"])))
         }
+        func algName(_ alg: KeyAlg) -> String {
+            switch alg {
+            case .p256: return "p256"
+            case .ed25519: return "ed25519"
+            case .x25519: return "x25519"
+            }
+        }
+        func idsOf(_ projects: [ProjectInfo]) -> [String] { projects.map { $0.id } }
+        // A project as the vectors' `expect` states it.
+        func projectOut(_ p: ProjectInfo) -> [String: Any] {
+            var out: [String: Any] = ["name": p.name, "address": p.address, "hosts": p.hosts, "messaging": p.messaging]
+            if let reposHash = p.reposHash { out["repos_hash"] = reposHash }
+            return out
+        }
+        // What the vectors' `expect` writes down, read through the queries.
         func stateOf(_ log: MembershipLog) throws -> [String: Any] {
             var hosts: [String: Any] = [:]
-            var senders: [String: Any] = [:]
+            var machines: [String: Any] = [:]
             var encKeys: [String: Any] = [:]
             func keyOut(_ k: HostEncKeyInfo) -> [String: Any] {
                 ["enc_kid": k.encKid, "pub": b64uString(k.key.raw), "seq": k.seq, "host_trust_gen": k.hostTrustGen]
             }
             for id in ["host-a", "host-b"] {
-                if let h = log.host(hostId: id) { hosts[id] = h.hostTrustGen }
                 let epoch = log.hostMembershipEpoch(hostId: id)
-                if let sender = log.hostSenderState(hostId: id) {
-                    var item: [String: Any] = [:]
-                    switch sender {
-                    case let .authorized(generation): item["state"] = "authorized"; item["seq"] = generation
-                    case let .revoked(seq): item["state"] = "revoked"; item["seq"] = seq
+                if let host = log.host(hostId: id) {
+                    hosts[id] = host.hostTrustGen
+                    if epoch == nil { throw Failure(description: "\(id): a host without a membership epoch") }
+                    if let m = host.machine {
+                        var machine: [String: Any] = ["kind": m.kind]
+                        if let k = m.key { machine["key"] = ["alg": algName(k.alg), "pub": b64uString(k.raw)] as [String: Any] }
+                        if let value = m.value { machine["value"] = value }
+                        machines[id] = machine
                     }
-                    if let e = epoch { item["membership_epoch"] = e }
-                    senders[id] = item
                 } else {
                     try eq(epoch, nil, "\(id) epoch without an add_host")
                 }
@@ -699,31 +741,69 @@ final class ConformanceTests: XCTestCase {
                 }
             }
             var projects: [String: Any] = [:]
-            for p in log.projects() { projects[p.name] = ["hosts": p.hosts, "members": p.members, "ops": p.ops] as [String: Any] }
-            return ["hosts": hosts, "projects": projects, "host_senders": senders, "host_enc_keys": encKeys]
+            for p in log.projects() { projects[p.id] = projectOut(p) }
+            let granted = idsOf(log.messagingProjects(a: "host-a", b: "host-b"))
+            let messaging: [Any] = granted.isEmpty ? [] : [["hosts": ["host-a", "host-b"], "projects": granted] as [String: Any]]
+            var state: [String: Any] = [
+                "hosts": hosts,
+                "projects": projects,
+                "removed_projects": projectIds.filter { log.projectRemoved(projectId: $0) },
+                "messaging": messaging,
+                "host_enc_keys": encKeys,
+            ]
+            if !machines.isEmpty { state["machines"] = machines }
+            return state
         }
-        func opsBetween(_ expect: [String: Any], _ x: String, _ y: String) -> [String] {
-            if x == y { return [] }
-            var ops = Set<String>()
-            for (_, project) in o(expect["projects"]) {
-                let members = a(o(project)["members"]).map(s)
-                if members.contains(x) && members.contains(y) { for op in a(o(project)["ops"]) { ops.insert(s(op)) } }
-            }
-            return ops.sorted()
-        }
-        check("device-list actions: the queries read every vector's expect, refusals carry their reason") {
+        check("device list: the queries read every vector's expect, refusals carry their reason, a held list says where it is held") {
             var valid = 0
+            var stated = 0
             var refused = 0
-            for v in delegated {
+            var thrown = 0
+            var held = 0
+            for v in chained {
                 let label = s(v["label"])
-                let log = try logAfter(a(v["chain"]).map(s))
+                let chain = a(v["chain"]).map(s)
+                let log = try logAfter(chain)
+                let before = log.head()
+                if let hold = v["hold"] as? [String: Any] {
+                    held += 1
+                    let unknown = UnknownActionInfo(seq: u(hold["seq"]), action: s(hold["action"]))
+                    let stop = CarriageStop.unknownAction(index: 0, seq: unknown.seq, action: unknown.action)
+                    // A look changes nothing; an extend remembers where it stopped.
+                    let looked = try log.evaluate(entries: [entry(label)], now: now)
+                    try eq(looked.stop, stop, label)
+                    try eq(looked.appended, 0, label)
+                    try eq(log.unknownAction(), nil, label)
+                    let r = try log.extend(entries: [entry(label)], now: now)
+                    try eq(r.stop, stop, label)
+                    try eq(r.appended, 0, label)
+                    try eq(log.head(), before, "\(label): nothing committed")
+                    try eq(log.frozen(), nil, "\(label): nothing frozen")
+                    try eq(log.unknownAction(), unknown, label)
+                    try eq(log.snapshot().unknownAction(), unknown, label)
+                    // The whole chain read at once: the entries before it, and the hold.
+                    let read = try MembershipLog.verify(accountId: account, genesisHash: genesis, entries: l + chain.map(entry) + [entry(label)], now: now)
+                    try eq(read.head(), before, label)
+                    try eq(read.unknownAction(), unknown, label)
+                    continue
+                }
                 if (v["valid"] as? Bool) == false {
                     refused += 1
-                    if s(v["reason"]) == "array_not_canonical" {
-                        try throwsCode("array_not_canonical") { _ = try log.evaluate(entries: [entry(label)], now: now) }
-                    } else {
-                        try eq(try log.evaluate(entries: [entry(label)], now: now).stop, .invalid(index: 0, code: s(v["reason"])), label)
+                    let reason = s(v["reason"])
+                    do {
+                        let r = try log.evaluate(entries: [entry(label)], now: now)
+                        try eq(r.stop, .invalid(index: 0, code: reason), label)
+                        try eq(r.appended, 0, label)
+                    } catch let e as AtemError {
+                        // The parse refuses it before the log sees it:
+                        // `evaluate` throws that code, nothing is carried.
+                        let (code, detail) = codeOf(e)
+                        if code != reason || !["array_not_canonical", "too_large"].contains(reason) {
+                            throw Failure(description: "\(label): \(code)/\(detail ?? "")")
+                        }
+                        thrown += 1
                     }
+                    try eq(log.unknownAction(), nil, "\(label): no hold")
                     continue
                 }
                 valid += 1
@@ -731,30 +811,99 @@ final class ConformanceTests: XCTestCase {
                 try eq(r.stop, nil, label)
                 try eq(r.appended, 1, label)
                 try eq(r.head.hash, s(v["entry_hash"]), label)
-                let expect = o(v["expect"])
+                try eq(log.unknownAction(), nil, label)
+                guard let expect = v["expect"] as? [String: Any] else { continue }
+                stated += 1
                 try eq(canon(try stateOf(log)), canon(expect), label)
-                for (x, y) in [("host-a", "host-b"), ("host-b", "host-a"), ("host-a", "host-a")] {
-                    try eq(log.projectOpsBetween(a: x, b: y), opsBetween(expect, x, y), "\(label) \(x) \(y)")
+                let granted = a(expect["messaging"]).first.map { a(o($0)["projects"]).map(s) } ?? []
+                for (x, y) in [("host-a", "host-b"), ("host-b", "host-a")] {
+                    try eq(idsOf(log.messagingProjects(a: x, b: y)), granted, "\(label) \(x) \(y)")
+                    try eq(log.mayMessage(a: x, b: y), !granted.isEmpty, "\(label) \(x) \(y)")
                 }
+                // A host and itself are not two hosts.
+                try eq(log.mayMessage(a: "host-a", b: "host-a"), false, label)
+                try eq(log.messagingProjects(a: "host-a", b: "host-a"), [], label)
                 for id in ["host-a", "host-b"] {
-                    let inEffect = o(expect["projects"]).filter { a(o($0.value)["members"]).map(s).contains(id) }.keys.sorted()
-                    try eq(log.hostProjects(hostId: id), inEffect, "\(label) \(id)")
+                    let ofHost = o(expect["projects"]).filter { a(o($0.value)["hosts"]).map(s).contains(id) }.keys.sorted()
+                    try eq(idsOf(log.hostProjects(hostId: id)), ofHost, "\(label) \(id)")
                 }
+                for p in log.projects() {
+                    try eq(log.project(projectId: p.id), p, label)
+                    try eq(log.projectByAddress(address: p.address.uppercased()), p, "\(label): an address is compared ignoring ASCII case")
+                    try eq(log.projectRemoved(projectId: p.id), false, label)
+                }
+                for id in a(expect["removed_projects"]).map(s) { try eq(log.project(projectId: id), nil, label) }
             }
-            if !(valid >= 34 && refused >= 35) { throw Failure(description: "\(valid) valid, \(refused) refused") }
+            try eq(held, 3)
+            // The sets out of order of the actions this verifier knows, and
+            // the body over the size cap.
+            try eq(thrown, 5)
+            if !(valid >= 100 && stated >= 29 && refused >= 87) {
+                throw Failure(description: "\(valid) valid (\(stated) with expect), \(refused) refused")
+            }
+        }
+        check("device list: a carriage commits up to an unknown action and stops there; the hold ends when the head moves; one that doesn't hold is refused") {
+            let log = try logL()
+            let r = try log.extend(entries: ["P7_add_host_b", "P8_set", "U9_hold"].map(entry), now: now)
+            try eq(r.appended, 2)
+            try eq(r.stop, .unknownAction(index: 2, seq: 9, action: "project_archive"))
+            try eq(log.head().seq, 8)
+            try eq(log.unknownAction(), UnknownActionInfo(seq: 9, action: "project_archive"))
+            // The entries before it count: the project is live.
+            try eq(log.projects().count, 1)
+            // Nothing behind the held entry is read.
+            let again = try log.extend(entries: ["U9_hold", "P9_second"].map(entry), now: now)
+            try eq(again.appended, 0)
+            try eq(log.head().seq, 8)
+            // Another entry at that seq this verifier knows moves the head:
+            // the hold it remembered names no next entry any more.
+            let moved = try log.extend(entries: [entry("P9_second")], now: now)
+            try eq(moved.appended, 1)
+            try eq(moved.stop, nil)
+            try eq(log.unknownAction(), nil)
+            // An unknown action that doesn't hold (not one past the head)
+            // refuses the chain it is read in, and a carriage whole.
+            do {
+                _ = try MembershipLog.verify(accountId: account, genesisHash: genesis, entries: l + [entry("U7_wrong_seq")], now: now)
+                throw Failure(description: "a chain with an unknown action that doesn't hold verified")
+            } catch let e as AtemError {
+                guard case let .Membership(_, detail, index) = e else {
+                    throw Failure(description: "expected Membership, got \(e)")
+                }
+                try eq(detail, "malformed")
+                try eq(index, 6)
+            }
+            let fresh = try logL()
+            let refused = try fresh.extend(entries: ["P7_add_host_b", "U7_wrong_seq"].map(entry), now: now)
+            try eq(refused.appended, 0)
+            try eq(refused.stop, .invalid(index: 1, code: "malformed"))
+            try eq(fresh.head().seq, 6)
+            try eq(fresh.unknownAction(), nil)
+        }
+        // The project a `project_set` body carries, when every field has the
+        // type the builder takes (nil for a body no caller of the builder can
+        // express: a field missing or of another type).
+        func projectOf(_ project: Any?) -> ProjectInfo? {
+            guard let p = project as? [String: Any],
+                  let id = p["id"] as? String,
+                  let name = p["name"] as? String,
+                  let address = p["address"] as? String,
+                  let hosts = p["hosts"] as? [String],
+                  let messaging = p["messaging"] as? Bool else { return nil }
+            var reposHash: String? = nil
+            if let value = p["repos_hash"] {
+                guard let text = value as? String else { return nil }
+                reposHash = text
+            }
+            return ProjectInfo(id: id, name: name, address: address, hosts: hosts, messaging: messaging, reposHash: reposHash)
         }
         func buildAction(_ body: [String: Any]) throws -> String {
             let at = u(body["signed_at"])
             switch s(body["action"]) {
             case "project_set":
-                let project = o(body["project"])
-                return try projectSetAction(name: s(project["name"]), hosts: a(project["hosts"]).map(s), ops: a(project["ops"]).map(s), signedAt: at)
+                return try projectSetAction(project: projectOf(body["project"])!, signedAt: at)
             case "project_remove":
-                return try projectRemoveAction(name: s(body["name"]), signedAt: at)
-            case "host_sender_revoke":
-                return try hostSenderRevokeAction(hostId: s(body["host_id"]), interruptRunning: body["interrupt_running"] as! Bool, signedAt: at)
-            case "host_sender_readmit":
-                return try hostSenderReadmitAction(hostId: s(body["host_id"]), signedAt: at)
+                return try projectRemoveAction(projectId: s(body["project_id"]), signedAt: at)
             case "host_enc_key":
                 return try hostEncKeyAction(hostId: s(body["host_id"]), hostTrustGen: u(body["host_trust_gen"]), encKey: keyOf(body["enc_key"]),
                                             encSigB64u: s(body["enc_sig"]), retirePrevious: (body["retire_previous"] as? Bool) == true, signedAt: at)
@@ -764,26 +913,40 @@ final class ConformanceTests: XCTestCase {
         }
         // A body no builder writes: another signer's entry (a builder's action is
         // drafted for the signer that asks), or a shape outside the builders'
-        // inputs (`retire_previous: false`, a revoke without `interrupt_running`,
-        // a field the action doesn't have, a set out of order).
+        // inputs (`retire_previous: false`, a field of another type or missing, a
+        // field the action doesn't have, a set out of order).
         func unbuildable(_ v: [String: Any]) -> Bool {
             let body = o(o(v["entry"])["body"])
+            let action = body["action"] as? String
             let reason = v["reason"] as? String
-            return s(body["signer"]) != "dev-mac"
-                || (body["retire_previous"] as? Bool) == false
-                || (s(body["action"]) == "host_sender_revoke" && !(body["interrupt_running"] is Bool))
-                || reason == "unknown_field" || reason == "array_not_canonical"
+            if (body["signer"] as? String) != "dev-mac" || (body["retire_previous"] as? Bool) == false { return true }
+            if action == "project_set" && projectOf(body["project"]) == nil { return true }
+            if action == "project_remove" && !(body["project_id"] is String) { return true }
+            return reason == "unknown_field" || reason == "array_not_canonical"
         }
-        check("device-list actions: the builders reproduce the vectors; check_change advises on a redundant revoke or readmit and a reused key; change_advisories on an early second rotation") {
+        let unbuiltWant = [
+            "P9_bad_before_signer", "P11_signer_before_removed", "P8_id_missing", "P8_name_number", "P8_hosts_missing", "P8_messaging_missing",
+            "P8_messaging_string", "P8_project_string", "P8_hosts_unsorted", "P8_hosts_duplicate", "P8_unknown_field", "P9_remove_with_project",
+            "P9_set_by_service", "P9_set_by_recovery", "P9_set_by_phone", "EK8_retire_false",
+        ]
+        check("device list: the builders reproduce the vectors; check_change advises on a new project beside 64 live ones and a reused key; change_advisories on an early second rotation") {
             var built = 0
+            var refusedByBuilder = 0
+            var full = 0
             var advised = 0
-            for v in delegated.filter({ fiveActions.contains(s(o(o($0["entry"])["body"])["action"])) }) {
+            var unbuilt: [String] = []
+            for v in chained.filter({ builtActions.contains(s(o(o($0["entry"])["body"])["action"])) }) {
                 let label = s(v["label"])
                 let body = o(o(v["entry"])["body"])
-                if unbuildable(v) { continue }
+                if unbuildable(v) {
+                    unbuilt.append(label)
+                    continue
+                }
                 // A shape the verifier refuses by itself is the builder's refusal too.
-                if let reason = v["reason"] as? String, ["bad_project", "malformed", "wrong_alg"].contains(reason) {
+                let reason = v["reason"] as? String
+                if let reason = reason, ["bad_project", "malformed", "wrong_alg"].contains(reason) {
                     try throwsCode(reason) { _ = try buildAction(body) }
+                    refusedByBuilder += 1
                     continue
                 }
                 let log = try logAfter(a(v["chain"]).map(s))
@@ -791,11 +954,20 @@ final class ConformanceTests: XCTestCase {
                 built += 1
                 let signedAt = u(body["signed_at"])
                 try eq(try log.draftEntry(signer: "dev-mac", signedAt: signedAt, actionJson: action), s(v["jcs"]), label)
+                // A project that isn't live, beside 64 live ones.
+                var newAtTheLimit = false
+                if s(body["action"]) == "project_set", log.projects().count == 64 {
+                    newAtTheLimit = log.project(projectId: s(o(body["project"])["id"])) == nil
+                }
+                if newAtTheLimit { full += 1 }
                 var want: ChangeRefusalInfo? = nil
-                if (v["reason"] as? String) == "already_revoked" { want = .alreadyRevoked }
-                if (v["reason"] as? String) == "not_revoked" { want = .notRevoked }
-                if (v["reason"] as? String) == "enc_key_reused" { want = .encKeyReused }
+                if newAtTheLimit {
+                    want = .projectsFull
+                } else if reason == "enc_key_reused" {
+                    want = .encKeyReused
+                }
                 try eq(try log.checkChange(actionJson: action, nowMs: signedAt), want, "\(label) check_change")
+                if reason == "too_many_projects" { try eq(want, .projectsFull, label) }
                 // change_advisories: check_change's refusal, else
                 // previous_key_window for a host_enc_key of a host whose
                 // previous key isn't retired and was replaced by an entry
@@ -812,26 +984,121 @@ final class ConformanceTests: XCTestCase {
                 try eq(try log.changeAdvisories(actionJson: action, nowMs: signedAt), ChangeReviewInfo(refusal: want, advisories: window), "\(label) change_advisories")
                 advised += window.count
             }
-            if built < 38 { throw Failure(description: "\(built) built") }
+            // A new project beside 64: the one the verifier refuses for it,
+            // and the one it refuses for its address first; one that follows
+            // a removal is let through.
+            try eq(full, 2)
+            // Every vector of the three actions reproduces through its
+            // builder, but those no builder writes and the shapes the builder
+            // itself refuses.
+            try eq(unbuilt, unbuiltWant)
+            if !(built >= 100 && refusedByBuilder >= 20) {
+                throw Failure(description: "\(built) built, \(refusedByBuilder) refused by the builder")
+            }
             if advised < 1 { throw Failure(description: "\(advised) advised") }
         }
-        check("device-list actions: shapes the verifier refuses by itself") {
-            let two = ["host-a", "host-b"]
-            try throwsCode("bad_project") { _ = try projectSetAction(name: "astation", hosts: two, ops: ["deploy"], signedAt: 1) }
-            try throwsCode("bad_project") { _ = try projectSetAction(name: "astation", hosts: two, ops: [], signedAt: 1) }
-            try throwsCode("bad_project") { _ = try projectSetAction(name: "astation", hosts: ["host-a"], ops: ["message"], signedAt: 1) }
-            try throwsCode("bad_project") { _ = try projectSetAction(name: "Astation", hosts: two, ops: ["message"], signedAt: 1) }
-            try throwsCode("bad_project") { _ = try projectSetAction(name: "astation", hosts: two, ops: ["notify", "prompt"], signedAt: 1) }
-            try throwsCode("bad_project") { _ = try projectRemoveAction(name: "Bad Name", signedAt: 1) }
-            try throwsCode("malformed") { _ = try hostSenderRevokeAction(hostId: "Not an id", interruptRunning: false, signedAt: 1) }
-            try throwsCode("malformed") { _ = try hostSenderReadmitAction(hostId: "", signedAt: 1) }
+        check("device list: shapes the verifier refuses by itself") {
+            func good() -> ProjectInfo {
+                ProjectInfo(id: projectIds[0], name: "Atem", address: "atem", hosts: ["host-b", "host-a", "host-b"], messaging: true, reposHash: nil)
+            }
+            // A project's hosts are a set, in any order.
+            try eq(try projectSetAction(project: good(), signedAt: 1),
+                   "{\"action\":\"project_set\",\"project\":{\"address\":\"atem\",\"hosts\":[\"host-a\",\"host-b\"],\"id\":\"\(projectIds[0])\",\"messaging\":true,\"name\":\"Atem\"}}")
+            let edits: [(inout ProjectInfo) -> Void] = [
+                { $0.id = $0.id.uppercased() },
+                { $0.id = "atem" },
+                { $0.name = "" },
+                { $0.name = "a\nb" },
+                { $0.address = "astation" },
+                { $0.address = "AStation" },
+                { $0.address = "a_b" },
+                { $0.hosts = ["Not an id"] },
+                { $0.reposHash = String(repeating: "AB", count: 32) },
+                { $0.reposHash = String(repeating: "ab", count: 31) },
+            ]
+            for (i, edit) in edits.enumerated() {
+                var project = good()
+                edit(&project)
+                do {
+                    _ = try projectSetAction(project: project, signedAt: 1)
+                    throw Failure(description: "edit \(i) built")
+                } catch let e as AtemError {
+                    guard case let .Membership(code, detail, _) = e else {
+                        throw Failure(description: "edit \(i): expected Membership, got \(e)")
+                    }
+                    try eq(code, "membership_invalid", "edit \(i)")
+                    try eq(detail, "bad_project", "edit \(i)")
+                }
+            }
+            try throwsCode("bad_project") { _ = try projectRemoveAction(projectId: "atem", signedAt: 1) }
+            try throwsCode("bad_project") { _ = try projectRemoveAction(projectId: projectIds[0].uppercased(), signedAt: 1) }
+            try eq(try projectRemoveAction(projectId: projectIds[0], signedAt: 1), "{\"action\":\"project_remove\",\"project_id\":\"\(projectIds[0])\"}")
             let ek = o(o(byLabel["EK7_set"]!["entry"])["body"])
             let hostA = PublicKeyData(alg: .ed25519, raw: unhex(s(key("host-a", "host_key")["pub_hex"])))
             try throwsCode("wrong_alg") { _ = try hostEncKeyAction(hostId: "host-a", hostTrustGen: 1, encKey: hostA, encSigB64u: s(ek["enc_sig"]), retirePrevious: false, signedAt: 1) }
             try throwsCode("malformed") { _ = try hostEncKeyAction(hostId: "host-a", hostTrustGen: 1, encKey: encKeyOf(ek["enc_key"]), encSigB64u: "AAAA", retirePrevious: false, signedAt: 1) }
             try throwsCode("malformed") { _ = try hostEncKeyAction(hostId: "host-a", hostTrustGen: 1, encKey: encKeyOf(ek["enc_key"]), encSigB64u: s(ek["enc_sig"]) + "=", retirePrevious: false, signedAt: 1) }
         }
-        check("device-list actions: verifyHostEncSig binds every field of a host's enc_sig") {
+        // The address an app gives a project (designs/projects.md §2; the
+        // vectors' `addresses`): through the export, and the log's own form,
+        // which passes its live projects' addresses.
+        check("device list: an address is made from a name") {
+            let cases = a(mlog["addresses"]).map(o)
+            if cases.count < 18 { throw Failure(description: "\(cases.count) cases") }
+            for c in cases {
+                try eq(projectAddressFromName(name: s(c["name"]), taken: a(c["taken"]).map(s)), s(c["address"]), s(c["name"]))
+            }
+            // P8_set's project has the address `atem`.
+            let log = try logAfter(["P7_add_host_b", "P8_set"])
+            try eq(log.projectAddress(name: "Atem"), "Atem-2")
+            try eq(log.projectAddress(name: "Truck and Genie"), "Truck-and-Genie")
+            try eq(log.projectAddress(name: "Atem"), projectAddressFromName(name: "Atem", taken: ["atem"]))
+        }
+        // A service scope's `projects` are project ids (the SV7* vectors):
+        // the builder writes their bodies and refuses what the verifier
+        // refuses, and the log reads the grant back.
+        check("device list: a service scope lists project ids") {
+            var built = 0
+            var refused = 0
+            for v in chained.filter({ s($0["label"]).hasPrefix("SV7_") }) {
+                let label = s(v["label"])
+                let reason = v["reason"] as? String
+                // A set out of order: the builder sorts what it is given.
+                if reason == "array_not_canonical" { continue }
+                let body = o(o(v["entry"])["body"])
+                let scope = o(body["scope"])
+                let info = ServiceScopeInfo(hosts: a(scope["hosts"]).map(s), projects: scope["projects"].map { a($0).map(s) },
+                                            sessions: scope["sessions"].map { a($0).map(s) }, ops: a(scope["ops"]).map(s))
+                let signedAt = u(body["signed_at"])
+                func action() throws -> String {
+                    try serviceSetRolesAction(deviceId: s(body["device_id"]), scope: info, expiresAt: u(body["expires_at"]), signedAt: signedAt)
+                }
+                if let reason = reason {
+                    refused += 1
+                    try throwsCode(reason) { _ = try action() }
+                    continue
+                }
+                built += 1
+                let log = try logL()
+                try eq(try log.draftEntry(signer: "dev-mac", signedAt: signedAt, actionJson: action()), s(v["jcs"]), label)
+                try eq(try log.extend(entries: [entry(label)], now: now).stop, nil, label)
+                try eq(log.serviceGrant(deviceId: "svc-discord")!.scope, info, label)
+            }
+            try eq(built, 3)
+            try eq(refused, 5)
+        }
+        // What a host replays from an entry: its effects.
+        check("device list: the effects name a project set or removed and a host's key") {
+            func effects(_ label: String) throws -> [MembershipEffect] {
+                let r = try logAfter(a(byLabel[label]!["chain"]).map(s)).evaluate(entries: [entry(label)], now: now)
+                try eq(r.stop, nil, label)
+                return r.effects
+            }
+            try eq(try effects("P8_set").contains(MembershipEffect.projectSet(projectId: projectIds[0])), true, "P8_set")
+            try eq(try effects("P10_remove").contains(MembershipEffect.projectRemoved(projectId: projectIds[0])), true, "P10_remove")
+            try eq(try effects("EK9_rotate_retire").contains(MembershipEffect.hostEncKeySet(hostId: "host-a", retirePrevious: true)), true, "EK9_rotate_retire")
+        }
+        check("device list: verifyHostEncSig binds every field of a host's enc_sig") {
             let ek = o(o(byLabel["EK7_set"]!["entry"])["body"])
             let sig = s(ek["enc_sig"])
             func hostKey(_ name: String) -> PublicKeyData { PublicKeyData(alg: .ed25519, raw: unhex(s(key(name, "host_key")["pub_hex"]))) }
@@ -853,7 +1120,7 @@ final class ConformanceTests: XCTestCase {
             try eq(verify(hostKey("host-a"), account, genesis, "host-a", 1, enc, "AAAA"), false, "a short signature")
             // Every enc_sig of the vectors whose binding fields parse (they carry
             // enc_sig_input_hex) verifies under the host key of its generation, but the bad one.
-            for v in delegated.filter({ $0["enc_sig_input_hex"] != nil }) {
+            for v in chained.filter({ $0["enc_sig_input_hex"] != nil }) {
                 let b = o(o(v["entry"])["body"])
                 let gen = u(b["host_trust_gen"])
                 try eq(verify(hostKey(hostKeyName(s(b["host_id"]), gen)), account, genesis, s(b["host_id"]), gen, encKeyOf(b["enc_key"]), s(b["enc_sig"])),
@@ -863,35 +1130,37 @@ final class ConformanceTests: XCTestCase {
         // The verifier's own inventory: r9-vectors-delegated-wire's
         // `verifier`, what this binding's verifier reports about itself
         // (session-v1 R9.2 "How a verifier reports itself"; Atem's proposal,
-        // for Astation's agreement): version 2, the sixteen
+        // for Astation's agreement): version 3, the fourteen
         // actions, sorted by bytes, each once; every action the
-        // membership-log vectors sign is one of them.
+        // membership-log vectors sign is one of them, but the unknown action
+        // of the U* vectors.
         let wireShapes = try load("r9-vectors-delegated-wire")
         check("verifier inventory: version and known actions (R9.2)") {
             let ours = verifierInventory()
             let pinned = o(wireShapes["verifier"])
             try eq(UInt64(ours.version), u(pinned["version"]), "version")
             try eq(ours.actions, a(pinned["actions"]).map(s), "actions")
-            try eq(ours.version, 2)
-            try eq(ours.actions.count, 16)
+            try eq(ours.version, 3)
+            try eq(ours.actions.count, 14)
             for (x, y) in zip(ours.actions, ours.actions.dropFirst()) where !Array(x.utf8).lexicographicallyPrecedes(Array(y.utf8)) {
                 throw Failure(description: "not sorted at \(y)")
             }
+            let unknown: Set<String> = ["project_archive", "Project-Archive"]
             for v in vectors {
                 let action = s(o(o(v["entry"])["body"])["action"])
-                if !ours.actions.contains(action) { throw Failure(description: "\(s(v["label"])): \(action) isn't listed") }
+                if ours.actions.contains(action) == unknown.contains(action) { throw Failure(description: "\(s(v["label"])): \(action)") }
             }
-            for x in ["project_set", "project_remove", "host_sender_revoke", "host_sender_readmit", "host_enc_key"] where !ours.actions.contains(x) {
+            for x in builtActions where !ours.actions.contains(x) {
                 throw Failure(description: "\(x) isn't listed")
             }
         }
-        // The signing gate's requirement of each unsigned body (session-v1
-        // R9.2 "How the signing gate uses it"; Atem's proposal, for
-        // Astation's agreement): r9-vectors-required-verifier's requirement,
-        // or its refusal as Membership(membership_invalid, the case's reason).
+        // The device check's requirement of each unsigned body (session-v1
+        // R9.2 "The device check's helper"; designs/projects.md §9):
+        // r9-vectors-required-verifier's requirement, or its refusal as
+        // Membership(membership_invalid, the case's reason).
         let requirementFile = try load("r9-vectors-required-verifier")
         let requirements = a(requirementFile["cases"]).map(o)
-        check("required verifier: the cases") { try eq(requirements.count, 56) }
+        check("required verifier: the cases") { try eq(requirements.count, 58) }
         for value in requirements {
             check("required verifier: " + s(value["label"])) {
                 let body = s(value["body_json"])
@@ -1272,7 +1541,7 @@ final class ConformanceTests: XCTestCase {
                 try signSignerReport(provider: phone, log: log, challengeJson: js(o(c["challenge"])), signer: s(c["signer"]),
                     slot: s(c["slot"]), origin: s(c["station"]), journal: journalIn(c), keyId: keyId, nowMs: u(c["now_ms"]))
             }
-            let records = try ["phone_revoke", "phone_interrupt", "phone_host_interrupt"].map { label in
+            let records = try ["phone_revoke", "phone_interrupt", "phone_plain_revoke"].map { label in
                 try canonicalJson(json: js(o(a(srep["records"]).map(o).first { s($0["label"]) == label }!["record"])))
             }
             let roster = journalIn(c).processes
@@ -1491,23 +1760,21 @@ final class ConformanceTests: XCTestCase {
             try reportError("bad_signature") { _ = try sign("dev-mac/auth") }
             #endif
         }
-        check("device-list actions: a manager signs each under a purpose that names it (R9.6 rule 4)") {
+        check("device list: a manager signs each action under a purpose that names it (R9.6 rule 4)") {
             #if canImport(CryptoKit)
             let mac = CryptoKitKeys()
             try mac.addP256("dev-mac/auth", secret: unhex(s(key("dev-mac", "auth")["secret_hex"])))
-            // L plus host-b (P7_add_host_b), so a project can list two hosts.
+            // L plus host-b (P7_add_host_b), so a project can hold two hosts.
             let log = try logAfter(["P7_add_host_b"])
             let ek = o(o(byLabel["EK7_set"]!["entry"])["body"])
             let at: UInt64 = 1_793_620_800_000
-            let setAction = try projectSetAction(name: "astation", hosts: ["host-b", "host-a"], ops: ["prompt", "message"], signedAt: at + 8000)
-            let revokeAction = try hostSenderRevokeAction(hostId: "host-b", interruptRunning: true, signedAt: at + 9000)
-            let readmitAction = try hostSenderReadmitAction(hostId: "host-b", signedAt: at + 10000)
-            let encAction = try hostEncKeyAction(hostId: "host-a", hostTrustGen: 1, encKey: encKeyOf(ek["enc_key"]), encSigB64u: s(ek["enc_sig"]), retirePrevious: false, signedAt: at + 11000)
-            let removeAction = try projectRemoveAction(name: "astation", signedAt: at + 12000)
+            let project = ProjectInfo(id: projectIds[1], name: "Truck and Genie", address: log.projectAddress(name: "Truck and Genie"),
+                                      hosts: ["host-b", "host-a"], messaging: true, reposHash: nil)
+            let setAction = try projectSetAction(project: project, signedAt: at + 8000)
+            let encAction = try hostEncKeyAction(hostId: "host-a", hostTrustGen: 1, encKey: encKeyOf(ek["enc_key"]), encSigB64u: s(ek["enc_sig"]), retirePrevious: false, signedAt: at + 9000)
+            let removeAction = try projectRemoveAction(projectId: project.id, signedAt: at + 10000)
             let steps: [(String, SigningPurpose, String)] = [
                 (setAction, .project, "project_set"),
-                (revokeAction, .hostSender, "host_sender_revoke"),
-                (readmitAction, .hostSender, "host_sender_readmit"),
                 (encAction, .hostEncKey, "host_enc_key"),
                 (removeAction, .project, "project_remove"),
             ]
@@ -1523,10 +1790,18 @@ final class ConformanceTests: XCTestCase {
                 try eq(sent.bodyJson, body, "\(name): the confirmed body")
                 try eq(sent.label, "atem-membership-entry-v1", name)
                 guard case .committed = try p.replyStored(log: log, now: now) else { throw Failure(description: "\(name): not committed") }
+                if name == "project_set" {
+                    // The two hosts are in one live project whose messaging is on.
+                    try eq(log.mayMessage(a: "host-a", b: "host-b"), true, name)
+                    try eq(log.projectAddress(name: "Truck and Genie"), "Truck-and-Genie-2", name)
+                }
             }
-            try eq(log.head().seq, 12)
+            try eq(log.head().seq, 10)
+            // The project is gone for good; host-a has its key.
             try eq(log.projects().isEmpty, true)
-            try eq(log.hostSenderState(hostId: "host-b"), .authorized(generation: 10))
+            try eq(log.projectRemoved(projectId: project.id), true)
+            try eq(log.mayMessage(a: "host-a", b: "host-b"), false)
+            try eq(log.projectAddress(name: "Truck and Genie"), "Truck-and-Genie")
             let keysOf = log.hostEncKey(hostId: "host-a")!
             try eq(keysOf.current.encKid, try encKid(encKey: encKeyOf(ek["enc_key"])))
             try eq(keysOf.previous, nil)
@@ -1553,25 +1828,28 @@ final class ConformanceTests: XCTestCase {
         var ctlByLabel: [String: [String: Any]] = [:]
         for r in ctlRecords { ctlByLabel[s(r["label"])] = r }
         let controlFields: Set<String> = ["type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key",
-                                          "signer", "action", "interrupt_running", "revoke_seq", "record_id", "issued_at", "about"]
-        // The typed body of a record's body JSON (nil: a field the body doesn't have).
+                                          "signer", "action", "interrupt_running", "record_id", "issued_at", "about"]
+        // The typed body of a record's body JSON (nil for a body it can't
+        // express: a field the body doesn't have, or one it requires missing).
         func controlBodyOf(_ b: [String: Any]) -> ControlRecordBody? {
             if !Set(b.keys).isSubset(of: controlFields) { return nil }
             let about = o(b["about"])
+            guard let origin = b["origin"] as? String else { return nil }
+            guard let feedId = b["feed_id"] as? String else { return nil }
+            guard let principalKey = b["principal_key"] as? String else { return nil }
+            guard let integrationId = about["integration_id"] as? String else { return nil }
             return ControlRecordBody(
                 accountId: s(b["account_id"]), genesisHash: s(b["genesis_hash"]),
-                origin: b["origin"] as? String, feedId: b["feed_id"] as? String,
-                principal: s(b["principal"]), principalKey: b["principal_key"] as? String,
+                origin: origin, feedId: feedId,
+                principal: s(b["principal"]), principalKey: principalKey,
                 signer: s(b["signer"]), action: s(b["action"]),
                 interruptRunning: b["interrupt_running"] as? Bool,
-                revokeSeq: (b["revoke_seq"] as? NSNumber)?.uint64Value,
                 recordId: s(b["record_id"]), issuedAt: u(b["issued_at"]),
-                integrationId: about["integration_id"] as? String, by: s(about["by"]))
+                integrationId: integrationId, by: s(about["by"]))
         }
-        // A test key by name: a member's auth key, or a host's host_key.
+        // A test key by name: a member's auth key.
         func testKeyOf(_ name: String) -> (KeyAlg, Data, Data) {
-            let entry = o(keys[name])
-            let k = o(entry["auth"] ?? entry["host_key"])
+            let k = o(o(keys[name])["auth"])
             let alg: KeyAlg = s(k["alg"]) == "p256" ? .p256 : .ed25519
             return (alg, unhex(s(k["pub_hex"])), unhex(s(k["secret_hex"])))
         }
@@ -1630,10 +1908,16 @@ final class ConformanceTests: XCTestCase {
         }
         check("control records: the builders reproduce every record; a body the parse refuses is refused") {
             var built = 0
+            var unbuilt: [String] = []
             for r in ctlRecords {
                 let label = s(r["label"])
                 guard let body = controlBodyOf(o(o(r["record"])["body"])) else {
-                    try eq(r["parse_error"] as? String, "unknown_field", label)
+                    // An unknown field, or no feed or integration.
+                    let parseError = r["parse_error"] as? String
+                    if parseError != "unknown_field" && parseError != "malformed" {
+                        throw Failure(description: "\(label): \(parseError ?? "nil")")
+                    }
+                    unbuilt.append(label)
                     continue
                 }
                 let (alg, pub, secret) = testKeyOf(s(r["signed_with"]))
@@ -1657,6 +1941,7 @@ final class ConformanceTests: XCTestCase {
                 built += 1
             }
             if built < 44 { throw Failure(description: "\(built) built") }
+            try eq(unbuilt, ["P3_no_feed", "P4_unknown_field", "P6_no_integration_id"])
         }
         func controlActionOf(_ action: ControlHostAction) -> [String: Any] {
             switch action {
@@ -1721,7 +2006,7 @@ final class ConformanceTests: XCTestCase {
                     let r = ctlByLabel[s(step["record"])]!
                     let principal = s(o(o(r["record"])["body"])["principal"])
                     let record = js(r["record"]!)
-                    let t = try state.apply(recordJson: record, log: try logAfter(a(step["chain"]).map(s)), pos: ctlPos(step["pos"]), hostAppliedSeq: u(step["host_applied_seq"]))
+                    let t = try state.apply(recordJson: record, log: try logAfter(a(step["chain"]).map(s)), pos: ctlPos(step["pos"]))
                     try eq(canon(controlAppliedOf(t.applied)), canon(o(step["expect"])), "\(label) step \(i + 1)")
                     try eq(canon(controlStandingOf(t.next.standing(principal: principal))), canon(o(step["standing"])), "\(label) step \(i + 1) standing")
                     let changed = state.part(principal: principal) != t.next.part(principal: principal)
@@ -1740,33 +2025,36 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("malformed") { _ = try ControlStateHandle.fromJson(log: try logL(), stateJson: "[") }
         }
         check("control records: a state's parts per principal load in any order, only as written") {
+            // Q17 holds two services' parts.
             let q = a(ctl["sequences"]).map(o).first { s($0["label"]) == "Q17_record_ids_per_principal" }!
             let state = try ControlStateHandle.fromJson(log: try logL(), stateJson: try canonicalJson(json: js(q["state"]!)))
             let parts = controlPartsOf(state)
-            try eq(parts.map { $0.principal }, ["host:host-a", "service:svc-discord"])
+            try eq(parts.map { $0.principal }, ["service:svc-discord", "service:svc-other"])
             for part in parts {
                 try eq(part.partJson, try canonicalJson(json: js(o(o(q["state"])["principals"])[part.principal]!)), part.principal)
             }
             try eq(try controlStateFromParts(log: try logL(), parts: parts.reversed()).state.toJson(), state.toJson(), "any order")
             try eq(try controlStateFromParts(log: try logL(), parts: []).state.toJson(), ControlStateHandle(log: try logL()).toJson(), "none")
-            try eq(state.part(principal: "service:svc-other"), nil)
-            try eq(canon(controlStandingOf(state.standing(principal: "member:dev-mac"))), canon(["held": false, "interrupted": [String]()] as [String: Any]))
-            try throwsCode("stored_invalid") { _ = try controlStateFromParts(log: try logL(), parts: [parts[1], parts[1]]) }
+            try eq(state.part(principal: "service:svc-none"), nil)
+            try eq(canon(controlStandingOf(state.standing(principal: "member:dev-mac"))), canon(["held": false, "interrupted": false] as [String: Any]))
+            try throwsCode("stored_invalid") { _ = try controlStateFromParts(log: try logL(), parts: [parts[0], parts[0]]) }
             try throwsCode("malformed") { _ = try controlStateFromParts(log: try logL(), parts: [ControlStatePart(principal: "service:svc-discord", partJson: "{")]) }
-            try throwsCode("stored_invalid") { _ = try controlStateFromParts(log: try logL(), parts: [ControlStatePart(principal: "service:svc-discord", partJson: parts[0].partJson)]) }
-            try throwsCode("stored_invalid") { _ = try controlStateFromParts(log: try logL(), parts: [ControlStatePart(principal: "svc-discord", partJson: parts[1].partJson)]) }
+            // A key that names no service.
+            try throwsCode("stored_invalid") { _ = try controlStateFromParts(log: try logL(), parts: [ControlStatePart(principal: "host:host-a", partJson: parts[0].partJson)]) }
+            try throwsCode("stored_invalid") { _ = try controlStateFromParts(log: try logL(), parts: [ControlStatePart(principal: "member:dev-mac", partJson: parts[0].partJson)]) }
+            try throwsCode("stored_invalid") { _ = try controlStateFromParts(log: try logL(), parts: [ControlStatePart(principal: "svc-discord", partJson: parts[0].partJson)]) }
             // A part whose device list can't be read might be this list's: it fails.
-            try throwsCode("stored_invalid") { _ = try controlStateFromParts(log: try logL(), parts: [ControlStatePart(principal: "host:host-a", partJson: parts[0].partJson.replacingOccurrences(of: s(ctl["genesis_hash"]), with: "zz"))]) }
+            try throwsCode("stored_invalid") { _ = try controlStateFromParts(log: try logL(), parts: [ControlStatePart(principal: "service:svc-other", partJson: parts[1].partJson.replacingOccurrences(of: s(ctl["genesis_hash"]), with: "zz"))]) }
             // Each part names its device list: another list's (an earlier pairing's
             // leftovers) is skipped and reported for deletion, this list's loads.
-            let otherAccount = ControlStatePart(principal: "service:svc-discord", partJson: parts[1].partJson.replacingOccurrences(of: "\"acct-test-1\"", with: "\"acct-other\""))
-            let otherGenesis = ControlStatePart(principal: "host:host-a", partJson: parts[0].partJson.replacingOccurrences(of: s(ctl["genesis_hash"]), with: String(repeating: "11", count: 32)))
-            let mixed = try controlStateFromParts(log: try logL(), parts: [otherGenesis, parts[1]])
-            try eq(mixed.foreign, ["host:host-a"])
+            let otherAccount = ControlStatePart(principal: "service:svc-discord", partJson: parts[0].partJson.replacingOccurrences(of: "\"acct-test-1\"", with: "\"acct-other\""))
+            let otherGenesis = ControlStatePart(principal: "service:svc-other", partJson: parts[1].partJson.replacingOccurrences(of: s(ctl["genesis_hash"]), with: String(repeating: "11", count: 32)))
+            let mixed = try controlStateFromParts(log: try logL(), parts: [otherGenesis, parts[0]])
+            try eq(mixed.foreign, ["service:svc-other"])
             try eq(mixed.state.principals(), ["service:svc-discord"])
-            try eq(mixed.state.part(principal: "service:svc-discord"), parts[1].partJson)
+            try eq(mixed.state.part(principal: "service:svc-discord"), parts[0].partJson)
             let foreign = try controlStateFromParts(log: try logL(), parts: [otherAccount, otherGenesis])
-            try eq(foreign.foreign, ["host:host-a", "service:svc-discord"])
+            try eq(foreign.foreign, ["service:svc-discord", "service:svc-other"])
             try eq(foreign.state.toJson(), ControlStateHandle(log: try logL()).toJson())
         }
         check("control records: a failed commit loses no effect (apply leaves its handle as it was)") {
@@ -1775,15 +2063,15 @@ final class ConformanceTests: XCTestCase {
             let record = js(ctlByLabel["S5_revoke_interrupt"]!["record"]!)
             let station = o(o(ctl["stations"])["A"])
             let pos = ControlFeedPos(origin: s(station["origin"]), feedId: s(station["feed_id"]), feedSeq: 1)
-            let first = try state.apply(recordJson: record, log: try logL(), pos: pos, hostAppliedSeq: 6)
+            let first = try state.apply(recordJson: record, log: try logL(), pos: pos)
             try eq(first.applied.actions.count, 2)
             // The caller's transaction failed: apply again to the handle it kept.
             try eq(state.toJson(), before)
-            let again = try state.apply(recordJson: record, log: try logL(), pos: pos, hostAppliedSeq: 6)
+            let again = try state.apply(recordJson: record, log: try logL(), pos: pos)
             try eq(canon(controlAppliedOf(again.applied)), canon(controlAppliedOf(first.applied)), "the same results and actions")
             try eq(again.next.toJson(), first.next.toJson())
             // Committed: the next state goes on, and the record is a duplicate.
-            let after = try again.next.apply(recordJson: record, log: try logL(), pos: pos, hostAppliedSeq: 6)
+            let after = try again.next.apply(recordJson: record, log: try logL(), pos: pos)
             try eq(resultCode(after.applied.result), "duplicate")
         }
         check("control records: a Station's service key signs with no confirmation, a native manager's asks a fresh one") {
@@ -1795,7 +2083,7 @@ final class ConformanceTests: XCTestCase {
                 ("S1_cover", "svc-discord/auth", .serviceControl),
                 ("S4_revoke", "svc-discord/auth", .serviceControl),
                 ("M1_revoke", "dev-mac/auth", .controlRecord),
-                ("H1_interrupt_7", "dev-mac/auth", .controlRecord),
+                ("M2_interrupt", "dev-mac/auth", .controlRecord),
             ]
             for (label, keyId, purpose) in cases {
                 let r = ctlByLabel[label]!
@@ -2015,12 +2303,11 @@ final class ConformanceTests: XCTestCase {
             switch answer {
             case .consistent:
                 return ["consistent": true]
-            case let .inconsistent(index, code, principal, recordId, reason, effect, revokeSeq):
+            case let .inconsistent(index, code, principal, recordId, reason, effect):
                 var v: [String: Any] = ["consistent": false, "index": index, "code": code, "principal": principal]
                 if let id = recordId { v["record_id"] = id }
                 if let r = reason { v["reason"] = r }
                 if let e = effect { v["effect"] = e }
-                if let seq = revokeSeq { v["revoke_seq"] = seq }
                 return v
             }
         }
@@ -2100,7 +2387,7 @@ final class ConformanceTests: XCTestCase {
                     verdicts += 1
                 }
             }
-            if verdicts < 100 { throw Failure(description: "\(verdicts) verdicts") }
+            if verdicts < 84 { throw Failure(description: "\(verdicts) verdicts") }
         }
         check("resigned copy: every case through checkResignedCopy") {
             try eq(resignedCopyCodes(), a(rcopy["codes"]).map(s), "codes")
@@ -2117,9 +2404,8 @@ final class ConformanceTests: XCTestCase {
                     continue
                 }
                 let v = try judge()
-                var out: [String: Any] = ["original_record_id": v.originalRecordId, "copy_record_id": v.copyRecordId,
-                    "signer": v.signer, "principal": v.principal, "action": v.action]
-                if let feed = v.feed { out["feed"] = feed }
+                let out: [String: Any] = ["original_record_id": v.originalRecordId, "copy_record_id": v.copyRecordId,
+                    "signer": v.signer, "principal": v.principal, "action": v.action, "feed": v.feed]
                 try eq(canon(out), canon(expect), s(c["label"]))
             }
             try eq(codes.sorted(), a(rcopy["codes"]).map(s).sorted(), "every code")
@@ -2247,6 +2533,44 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("wrong_message") { _ = try relayDecodeToHost(message: relayControlSync(requestId: request, origin: origin, feedId: nil, after: 0)) }
             try throwsCode("wrong_message") { _ = try relayDecodeToStation(message: "{\"type\":\"relay\",\"op\":\"push_hint\",\"hints\":[]}") }
             try throwsCode("not_strict") { _ = try relayDecodeToStation(message: "{") }
+        }
+        // designs/protocol/fixtures/r9-vectors-host-route.json's `removed`
+        // section (designs/projects.md §10): a route proof checked as a
+        // removed host's.
+        check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (projects.md §10)") {
+            let route = try load("r9-vectors-host-route")
+            var own: [String: String] = [:]
+            for e in a(route["entries"]).map(o) { own[s(e["label"])] = js(e["entry"]!) }
+            func logOf(_ chain: Any?) throws -> MembershipLog {
+                try MembershipLog.verify(accountId: account, genesisHash: genesis, entries: l + a(chain).map { own[s($0)]! }, now: now)
+            }
+            let challenge = o(route["challenge"])
+            let nonce = unhex(s(challenge["nonce_hex"]))
+            let room = s(challenge["room"])
+            let atemId = s(challenge["atem_id"])
+            func run(_ c: [String: Any]) throws -> RemovedHostRoute {
+                try verifyRemovedHostRoute(log: logOf(c["chain"]), proofJson: js(o(c["message"])["proof"]!), nonce: nonce, room: room, atemId: atemId)
+            }
+            let removed = o(route["removed"])
+            let valid = a(removed["valid"]).map(o)
+            try eq(valid.count, 4, "valid cases")
+            for c in valid {
+                let e = o(c["expect"])
+                try eq(try run(c), RemovedHostRoute(hostId: s(e["host_id"]), hostTrustGen: u(e["host_trust_gen"]), removedAtSeq: u(e["removed_at_seq"])), s(c["label"]))
+            }
+            let invalid = a(removed["invalid"]).map(o)
+            try eq(invalid.count, 16, "invalid cases")
+            for c in invalid {
+                do {
+                    _ = try run(c)
+                    throw Failure(description: "\(s(c["label"])): nothing thrown")
+                } catch let AtemError.Invalid(code, _) {
+                    try eq(code, s(c["code"]), s(c["label"]))
+                }
+            }
+            try throwsCode("malformed") {
+                _ = try verifyRemovedHostRoute(log: logOf(valid[0]["chain"]), proofJson: js(o(valid[0]["message"])["proof"]!), nonce: Data(nonce.prefix(31)), room: room, atemId: atemId)
+            }
         }
         check("Station calls: the three refusals exactly and read strictly; a stale-association ack refused without disclosure or ledger advance") {
             let refusals: [((RelayRefusalCode) throws -> String, String, RelayToHost)] = [
@@ -2391,12 +2715,7 @@ final class ConformanceTests: XCTestCase {
                         }
                     }
                     let results: [[String: Any]] = ack.results.map { r in
-                        switch r {
-                        case let .record(recordId, effects):
-                            return ["effects": effectsOf(effects), "record_id": recordId]
-                        case let .entry(seq, entryHash, appliedSeq, effects):
-                            return ["applied_seq": appliedSeq, "effects": effectsOf(effects), "entry": ["entry_hash": entryHash, "seq": seq] as [String: Any]]
-                        }
+                        ["effects": effectsOf(r.effects), "record_id": r.recordId]
                     }
                     let decoded: [String: Any] = [
                         "account_id": ack.accountId, "cursor": ack.cursor, "feed_id": ack.feedId,
@@ -2549,7 +2868,9 @@ final class ConformanceTests: XCTestCase {
             return MailFieldsData(
                 accountId: s(b["account_id"]), genesisHash: s(b["genesis_hash"]), sender: mailHost(b["sender"]), recipient: mailHost(b["recipient"]),
                 encKid: s(o(b["recipient"])["enc_kid"]), id: s(b["id"]), createdAt: u(b["created_at"]), expiresAt: u(b["expires_at"]),
-                signedAtHead: LogHead(seq: u(head["seq"]), hash: s(head["hash"])))
+                signedAtHead: LogHead(seq: u(head["seq"]), hash: s(head["hash"])),
+                // An envelope's item; a result has none.
+                item: b["kind"].map { MailItemData(kind: s($0) == "task" ? .task : .message, projectId: s(b["project_id"])) })
         }
         // The keys it accepts, and every key it made (`generated`), by their key ids.
         func mailRecipient(_ r: Any?) throws -> MailRecipientData {
@@ -2560,7 +2881,7 @@ final class ConformanceTests: XCTestCase {
         }
         func mailOutbox(_ v: Any?) -> MailOutboxData {
             let x = o(v)
-            return MailOutboxData(recipient: mailHost(x["recipient"]), messageId: s(x["message_id"]), cancelCompleteIds: a(x["cancel_complete_ids"]).map(s), taskIds: a(x["task_ids"]).map(s))
+            return MailOutboxData(recipient: mailHost(x["recipient"]), itemId: s(x["item_id"]))
         }
         func sha256Hex(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
         // A verdict as `expect` writes it; an open's plaintext against the object's.
@@ -2625,7 +2946,7 @@ final class ConformanceTests: XCTestCase {
                 built += 1
             }
             if built < 20 { throw Failure(description: "\(built) built") }
-            let b = ["M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil"]
+            let b = ["M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil", "M11_project"]
             let toB = MailRecipientData(
                 hostId: "host-b", hostTrustGen: 1, keys: [MailKeyData(keyId: "host-b-enc-1", encKid: try encKid(encKey: encKey("host-b-enc-1")))],
                 generated: [try encKid(encKey: encKey("host-b-enc-1"))])
@@ -2641,18 +2962,18 @@ final class ConformanceTests: XCTestCase {
                 throw Failure(description: "the canonical seal doesn't open")
             }
             try eq(openedJson, try canonicalJson(json: loosePlain))
-            let status = mailObject["status"]!
-            let freshResult = try sealResult(provider: store, hostKeyId: "host-b", fields: mailFields(o(status["object"])["body"]), plainJson: s(o(status["sealed"])["plaintext"]), recipientEnc: encKey("host-a-enc-1"))
+            let receipt = mailObject["delivered"]!
+            let freshResult = try sealResult(provider: store, hostKeyId: "host-b", fields: mailFields(o(receipt["object"])["body"]), plainJson: s(o(receipt["sealed"])["plaintext"]), recipientEnc: encKey("host-a-enc-1"))
             let toA = MailRecipientData(
                 hostId: "host-a", hostTrustGen: 1, keys: [MailKeyData(keyId: "host-a-enc-1", encKid: try encKid(encKey: encKey("host-a-enc-1")))],
                 generated: [try encKid(encKey: encKey("host-a-enc-1"))])
-            let row = mailOutbox(mailChecks.first { s($0["label"]) == "status_accepted" }!["outbox"])
+            let row = mailOutbox(mailChecks.first { s($0["label"]) == "delivered_accepted" }!["outbox"])
             guard case .accepted(_, _) = try acceptResult(objectJson: freshResult, log: try mailList(b), me: toA, outbox: row, provider: store, nowMs: mailNow) else {
                 throw Failure(description: "a fresh result isn't accepted")
             }
             let nul = mailObject["plaintext_null"]!
             try throwsCode("null_value") { _ = try sealEnvelope(provider: store, hostKeyId: "host-a", fields: mailFields(o(nul["object"])["body"]), plainJson: s(o(nul["sealed"])["plaintext"]), recipientEnc: encKey("host-b-enc-1")) }
-            let dropped = mailObject["dropped_reply"]!
+            let dropped = mailObject["receipt_dropped_answer"]!
             try throwsCode("malformed") { _ = try sealResult(provider: store, hostKeyId: "host-b", fields: mailFields(o(dropped["object"])["body"]), plainJson: s(o(dropped["sealed"])["plaintext"]), recipientEnc: encKey("host-a-enc-1")) }
             // The enc_kid names the key sealed to.
             try throwsCode("malformed") { _ = try sealEnvelope(provider: store, hostKeyId: "host-a", fields: mailFields(o(req["object"])["body"]), plainJson: reqPlain, recipientEnc: encKey("host-a-enc-1")) }
@@ -2771,8 +3092,7 @@ final class ConformanceTests: XCTestCase {
             let taskId = s(v["task_id"])
             switch s(v["kind"]) {
             case "cancel": return .cancel(taskId: taskId)
-            case "interrupt": return .interrupt(taskId: taskId, rollbackTaskId: (v["rollback"] as? [String: Any]).map { s($0["task_id"]) })
-            default: return .complete(taskId: taskId, resultJson: js(v["result"]!))
+            default: return .interrupt(taskId: taskId, rollbackTaskId: (v["rollback"] as? [String: Any]).map { s($0["task_id"]) })
             }
         }
         func natSealed(_ label: String) -> String { s(o(natObject[label]!["sealed"])["plaintext"]) }
@@ -2867,11 +3187,11 @@ final class ConformanceTests: XCTestCase {
                 try eq(canon(got), canon(want), label)
             }
             let t = o(try JSONSerialization.jsonObject(with: utf8(natSealed("task"))))
-            let task = try nativeMailSealTask(provider: phone, authKeyId: "dev-phone/auth", log: try natList(natB), mail: natMail("task"), routeId: s(t["route_id"]), routeRevision: u(t["route_revision"]), taskJson: js(t["task"]!))
+            let task = try nativeMailSealTask(provider: phone, authKeyId: "dev-phone/auth", log: try natList(natB), mail: natMail("task"), taskJson: js(t["task"]!))
             try sameBody(task, "task")
             if Data(task.objectJson.utf8).count <= 4096 { throw Failure(description: "a task over 4 KiB") }
             try eq(try opened(task), .open(plainJson: try unpadded(natSealed("task")), sender: "member:dev-phone"))
-            for label in ["cancel", "interrupt", "interrupt_rollback", "complete"] {
+            for label in ["cancel", "interrupt", "interrupt_rollback"] {
                 let text = natSealed(label)
                 let stop = try nativeMailSealStop(provider: phone, authKeyId: "dev-phone/auth", log: try natList(natB), mail: natMail(label), stop: try natStop(text))
                 try sameBody(stop, label)
@@ -2879,11 +3199,11 @@ final class ConformanceTests: XCTestCase {
                 try eq(try opened(stop), .open(plainJson: text, sender: "member:dev-phone"), label)
             }
             let d = o(try JSONSerialization.jsonObject(with: utf8(natSealed("task_desk"))))
-            let desk = try nativeMailSealTask(provider: phone, authKeyId: "dev-desk/auth", log: try natList(natB), mail: natMail("task_desk"), routeId: s(d["route_id"]), routeRevision: u(d["route_revision"]), taskJson: js(d["task"]!))
+            let desk = try nativeMailSealTask(provider: phone, authKeyId: "dev-desk/auth", log: try natList(natB), mail: natMail("task_desk"), taskJson: js(d["task"]!))
             guard case let .open(_, sender) = try opened(desk) else { throw Failure(description: "dev-desk's task doesn't open") }
             try eq(sender, "member:dev-desk")
             // Every signature a routine NativeMail one, its body shown.
-            try eq(phone.requests.count, 6)
+            try eq(phone.requests.count, 5)
             for r in phone.requests {
                 try eq(r.purpose, .nativeMail)
                 try eq(r.freshConfirmation, false)
@@ -3117,13 +3437,8 @@ final class ConformanceTests: XCTestCase {
                 try eq(try hint.open(provider: provider, encKeyId: "enc", deviceId: device), .approval(tool: s(plain["tool"]), summary: s(plain["summary"])))
                 let other = device == "dev-phone" ? "dev-mac" : "dev-phone"
                 try throwsCode("malformed") { _ = try hint.open(provider: provider, encKeyId: "enc", deviceId: other) }
-                try throwsCode("malformed") { _ = try hint.alert() }
             }
         }
-        // The outcome_unknown hints (delegated host work, I.4.6).
-        let alertHints = a(push["outcome_unknown"]).map(o)
-        let alertDetails = a(push["outcome_unknown_details"]).map(o)
-        let alertAcks = a(push["outcome_unknown_acks"]).map(o)
         func providerFor(_ device: String) throws -> AppKeyProvider {
             #if canImport(CryptoKit)
             let keysCK = CryptoKitKeys()
@@ -3137,66 +3452,6 @@ final class ConformanceTests: XCTestCase {
         }
         func verified(_ h: [String: Any]) throws -> PushHint {
             try verifyPushHint(hintJson: js(h), log: logL(), nowMs: nowP, verifier: .client)
-        }
-        check("outcome_unknown hints verify and open for their device only") {
-            for (i, h) in alertHints.enumerated() {
-                let d = alertDetails[i]
-                let device = s(d["device_id"])
-                let body = o(h["body"])
-                let hint = try verified(h)
-                try eq(hint.state(), .outcomeUnknown(deviceId: device, encKid: s(d["enc_kid"]), sealedHash: s(d["sealed_hash"])))
-                try eq(hex(try signedObjectInfo(json: js(h)).signingInput), s(d["signing_input_hex"]))
-                try hint.checkSealed()
-                try eq(hint.createdAt(), u(body["created_at"]))
-                try eq(hint.expiresAt(), u(body["expires_at"]))
-                try eq(try hint.alert(), AlertRef(accountId: s(body["account_id"]), genesisHash: s(body["genesis_hash"]), hostId: s(body["host_id"]), hostTrustGen: u(body["host_trust_gen"]), alertId: s(body["alert_id"])))
-                try throwsCode("malformed") { _ = try hint.approval() }
-                try eq(canon(try JSONSerialization.jsonObject(with: utf8(hint.ackJson()))), canon(alertAcks[i]))
-                let facts = o(d["facts"])
-                try eq(try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device), .outcomeUnknown(taskId: s(facts["task_id"]), sessionId: s(facts["session_id"]), sender: s(facts["sender"]), reason: s(facts["reason"])))
-                let other = device == "dev-phone" ? "dev-mac" : "dev-phone"
-                try throwsCode("malformed") { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: other) }
-            }
-        }
-        check("outcome_unknown hints: refusals, dedup and acks") {
-            let cases = a(push["outcome_unknown_invalid"]).map(o)
-            for c in cases {
-                let code = s(c["code"])
-                if ["malformed", "binding", "invalid_times", "skew"].contains(code) {
-                    for verifier in [PushVerifier.client, PushVerifier.relay] {
-                        try throwsCode(code) { _ = try verifyPushHint(hintJson: js(c["hint"]!), log: logL(), nowMs: nowP, verifier: verifier) }
-                    }
-                }
-            }
-            let book = PushHintBook()
-            try eq(try book.offer(hint: verified(alertHints[0])), .accepted)
-            try eq(try book.offer(hint: verified(alertHints[0])), .idempotent)
-            try eq(try book.offer(hint: verified(alertHints[1])), .accepted)
-            let duplicate = cases.first { s($0["code"]) == "duplicate" }!
-            try throwsCode("duplicate") { _ = try book.offer(hint: verified(o(duplicate["hint"]))) }
-            // A swapped sealed part verifies (its body and signature are the
-            // host's) and is refused where the sealed part counts.
-            let swapped = try verified(o(cases.first { s($0["code"]) == "bad_sealed" }!["hint"]))
-            try throwsCode("bad_sealed") { try swapped.checkSealed() }
-            try throwsCode("bad_sealed") { _ = try PushHintBook().offer(hint: swapped) }
-            try throwsCode("open_failed") { _ = try swapped.open(provider: providerFor("dev-phone"), encKeyId: "enc", deviceId: "dev-phone") }
-            // Well signed and well sealed, but the sealed facts aren't a
-            // delegated sender's UUID v4 task, or the reason is blank:
-            // verified and kept, refused at open.
-            for c in a(push["outcome_unknown_invalid_facts"]).map(o) {
-                for verifier in [PushVerifier.client, PushVerifier.relay] {
-                    _ = try verifyPushHint(hintJson: js(c["hint"]!), log: logL(), nowMs: nowP, verifier: verifier)
-                }
-                let hint = try verified(o(c["hint"]))
-                try hint.checkSealed()
-                let device = s(c["device_id"])
-                try throwsCode(s(c["code"])) { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device) }
-            }
-            // The ack entries, and an approval hint is no alert.
-            let acks = try alertHints.map { try verified($0).ackJson() }
-            try eq(try parsePushAck(messageJson: pushAckMessage(acks: acks)), acks)
-            try eq(try acks.map { canon(try JSONSerialization.jsonObject(with: utf8($0))) }, alertAcks.map { canon($0) })
-            try throwsCode("malformed") { _ = try verified(opens[0]).alert() }
         }
         // The task_status hints (designs/offline-tasks.md §4.4).
         let taskHints = a(push["task_status"]).map(o)
@@ -3215,10 +3470,11 @@ final class ConformanceTests: XCTestCase {
                 try eq(hint.expiresAt(), u(body["expires_at"]))
                 try eq(try hint.task(), TaskHintRef(accountId: s(body["account_id"]), genesisHash: s(body["genesis_hash"]), hostId: s(body["host_id"]), hostTrustGen: u(body["host_trust_gen"]), hintId: s(body["hint_id"])))
                 try throwsCode("malformed") { _ = try hint.approval() }
-                try throwsCode("malformed") { _ = try hint.alert() }
                 try eq(canon(try JSONSerialization.jsonObject(with: utf8(hint.ackJson()))), canon(taskAcks[i]))
                 let facts = o(d["facts"])
-                try eq(try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device), .taskStatus(taskId: s(facts["task_id"]), state: s(facts["state"]), detail: s(facts["detail"])))
+                guard let status = itemStatusRead(name: s(facts["state"])) else { throw Failure(description: "\(s(facts["state"])): no status") }
+                let reason = s(facts["detail"]).isEmpty ? nil : itemReasonRead(status: status, text: s(facts["detail"]))
+                try eq(try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device), .taskStatus(taskId: s(facts["task_id"]), status: status, reason: reason))
                 let other = device == "dev-phone" ? "dev-mac" : "dev-phone"
                 try throwsCode("malformed") { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: other) }
             }
@@ -3274,6 +3530,122 @@ final class ConformanceTests: XCTestCase {
             try eq(try parsePushAck(messageJson: pushAckMessage(acks: acks)), acks)
             try eq(try acks.map { canon(try JSONSerialization.jsonObject(with: utf8($0))) }, taskAcks.map { canon($0) })
             for c in a(push["task_status_invalid_acks"]).map(o) {
+                try throwsCode("malformed") { _ = try pushAckMessage(acks: [js(c["ack"]!)]) }
+            }
+        }
+        // The astation_message hints (designs/messages-and-tasks.md §4.3): an
+        // agent's message to the people in Astation, one hint to each member
+        // device holding manage; its own verifier and object, as an unlock's
+        // and a key need's.
+        let messageHints = a(push["astation_message"]).map(o)
+        let messageDetails = a(push["astation_message_details"]).map(o)
+        let messageAcks = a(push["astation_message_acks"]).map(o)
+        func verifiedMessage(_ h: [String: Any]) throws -> AstationMessageHint {
+            try verifyAstationMessageHint(hintJson: js(h), log: logL(), nowMs: nowP, verifier: .client)
+        }
+        check("astation_message hints verify and open for their recipient only") {
+            try eq(messageHints.count, 4)
+            for (i, h) in messageHints.enumerated() {
+                let d = messageDetails[i]
+                let device = s(d["device_id"])
+                let body = o(h["body"])
+                let hint = try verifiedMessage(h)
+                try eq(try verifyAstationMessageHint(hintJson: js(h), log: logL(), nowMs: nowP, verifier: .relay).json(), hint.json())
+                try eq(hex(try signedObjectInfo(json: js(h)).signingInput), s(d["signing_input_hex"]))
+                try hint.checkSealed()
+                try eq(hint.createdAt(), u(body["created_at"]))
+                try eq(hint.expiresAt(), u(body["expires_at"]))
+                try eq(hint.hint(), TaskHintRef(accountId: s(body["account_id"]), genesisHash: s(body["genesis_hash"]), hostId: s(body["host_id"]), hostTrustGen: u(body["host_trust_gen"]), hintId: s(body["hint_id"])))
+                try eq(hint.deviceId(), device)
+                try eq(hint.encKid(), s(d["enc_kid"]))
+                try eq(hint.sealedHash(), s(d["sealed_hash"]))
+                try eq(canon(try JSONSerialization.jsonObject(with: utf8(hint.ackJson()))), canon(messageAcks[i]))
+                let facts = o(d["facts"])
+                try eq(try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device), AstationMessageInfo(messageId: s(facts["message_id"]), fromSession: facts["from_session"] as? String, text: s(facts["text"])))
+                let other = device == "dev-phone" ? "dev-mac" : "dev-phone"
+                try throwsCode("malformed") { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: other) }
+            }
+        }
+        check("astation_message hints: refusals, sequences, refused facts, the other kinds and acks") {
+            func verdict(_ offer: HintOffer) -> String {
+                switch offer {
+                case .accepted: return "accepted"
+                case .idempotent: return "idempotent"
+                case .ignoredAfterResolved: return "ignored_after_resolved"
+                }
+            }
+            let invalid = a(push["astation_message_invalid"]).map(o)
+            try eq(invalid.count, 29)
+            for c in invalid {
+                for field in ["client", "relay"] {
+                    let v: PushVerifier = field == "client" ? .client : .relay
+                    let at = u(c["now"])
+                    let book = PushHintBook()
+                    for i in a(c["book"]) { _ = try book.offerAstationMessage(hint: verifyAstationMessageHint(hintJson: js(messageHints[Int(u(i))]), log: logL(), nowMs: at, verifier: v)) }
+                    var got = ""
+                    do {
+                        got = verdict(try book.offerAstationMessage(hint: verifyAstationMessageHint(hintJson: js(c["hint"]!), log: logL(), nowMs: at, verifier: v)))
+                    } catch let e as AtemError {
+                        got = codeOf(e).0
+                    }
+                    try eq(got, s(c[field]), "\(s(c["name"])) (\(field))")
+                }
+            }
+            // Nothing dominates a message's hint: the same bytes again are
+            // idempotent, another hint for the same message and device a
+            // duplicate.
+            let sequences = a(push["astation_message_sequences"]).map(o)
+            try eq(sequences.count, 6)
+            for seq in sequences {
+                let book = PushHintBook()
+                var verdicts: [String] = []
+                for i in a(seq["hints"]) {
+                    do {
+                        verdicts.append(verdict(try book.offerAstationMessage(hint: verifyAstationMessageHint(hintJson: js(messageHints[Int(u(i))]), log: logL(), nowMs: nowP, verifier: .relay))))
+                    } catch let e as AtemError {
+                        verdicts.append(codeOf(e).0)
+                    }
+                }
+                try eq(verdicts, a(seq["verdicts"]).map(s), s(seq["name"]))
+            }
+            // Well signed and well sealed, but sealed facts the recipient
+            // refuses: verified and kept, refused at open.
+            let refusedFacts = a(push["astation_message_invalid_facts"]).map(o)
+            try eq(refusedFacts.count, 11)
+            for c in refusedFacts {
+                for verifier in [PushVerifier.client, PushVerifier.relay] {
+                    _ = try verifyAstationMessageHint(hintJson: js(c["hint"]!), log: logL(), nowMs: nowP, verifier: verifier)
+                }
+                let hint = try verifiedMessage(o(c["hint"]))
+                try hint.checkSealed()
+                let device = s(c["device_id"])
+                try throwsCode(s(c["code"])) { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device) }
+            }
+            // Each kind's verifier refuses the other kinds' hints (approvals
+            // and task hints share verifyPushHint).
+            let crossKind = a(push["astation_message_cross_kind"]).map(o)
+            try eq(crossKind.count, 9)
+            for c in crossKind {
+                let source = push[s(c["from"])]!
+                let hint: Any = c["index"] != nil ? a(source)[Int(u(c["index"]))] : source
+                for v in [PushVerifier.client, PushVerifier.relay] {
+                    try throwsCode(s(c["code"])) {
+                        switch s(c["verifier"]) {
+                        case "astation_message": _ = try verifyAstationMessageHint(hintJson: js(hint), log: logL(), nowMs: nowP, verifier: v)
+                        case "unlock": _ = try verifyUnlockHint(hintJson: js(hint), log: logL(), nowMs: nowP, verifier: v)
+                        case "key": _ = try verifyKeyHint(hintJson: js(hint), log: logL(), nowMs: nowP, verifier: v)
+                        default: _ = try verifyPushHint(hintJson: js(hint), log: logL(), nowMs: nowP, verifier: v)
+                        }
+                    }
+                }
+            }
+            // The ack entries, and those of the kind that don't read.
+            let acks = try messageHints.map { try verifiedMessage($0).ackJson() }
+            try eq(try parsePushAck(messageJson: pushAckMessage(acks: acks)), acks)
+            try eq(try acks.map { canon(try JSONSerialization.jsonObject(with: utf8($0))) }, messageAcks.map { canon($0) })
+            let badAcks = a(push["astation_message_invalid_acks"]).map(o)
+            try eq(badAcks.count, 9)
+            for c in badAcks {
                 try throwsCode("malformed") { _ = try pushAckMessage(acks: [js(c["ack"]!)]) }
             }
         }
@@ -3403,7 +3775,7 @@ final class ConformanceTests: XCTestCase {
         check("framing: rendered prompts byte for byte, tags from their bits (vectors only)") {
             let tag = s(framing["tag"])
             let bits = tagBitsOf(tag)
-            try eq(framingPrompts.count, 9)
+            try eq(framingPrompts.count, 12)
             for p in framingPrompts {
                 let name = s(p["name"])
                 let rendered = try framingRenderForVectors(inputJson: js(p["input"]!), tagBits: bits)
@@ -3472,9 +3844,9 @@ final class ConformanceTests: XCTestCase {
             // What is never rendered: a host result naming a session, a
             // sender that isn't a host principal, and anything but another
             // host's reply as the runtime delivers it (a context read back,
-            // another closing, a mark, a screenshot).
+            // a closing line, a mark, a screenshot).
             let refused = a(framingHost["refused"]).map(o)
-            try eq(refused.count, 14)
+            try eq(refused.count, 12)
             for r in refused {
                 try throwsCode(s(r["code"])) { _ = try framingRenderForVectors(inputJson: js(r["input"]!), tagBits: bits) }
             }
@@ -3572,7 +3944,7 @@ final class ConformanceTests: XCTestCase {
             let replies = a(requests["answers"]).map(o).filter {
                 s(o(o($0["result"])["result"])["kind"]) == "reply" && s(o(o($0["request"])["data"])["op"]) == "reply_query"
             }
-            try eq(replies.count, 9)
+            try eq(replies.count, 7)
             for c in replies {
                 let reply = o(o(c["result"])["result"])["reply"]
                 let task = s(o(o(c["request"])["data"])["task_id"])
@@ -3581,18 +3953,15 @@ final class ConformanceTests: XCTestCase {
             }
         }
         // Every request case read as the core reads it (what sendJson
-        // seals): the owner's work_query, reply_query, work_interrupt and
-        // work_resolve name a host sender's selector task (its UUID v5,
-        // host-work-v1 §11.2, §11.5), read as strictly as a UUID v4; the
-        // other task ops keep a UUID v4. And every answers case correlated
+        // seals). And every answers case correlated
         // as the connection correlates a result it reads.
-        check("host work: request vectors and result correlation (§11.2, §11.5)") {
+        check("host work: request vectors and result correlation") {
             let cases = a(requests["cases"]).map(o)
             for c in cases {
                 let text = c["raw"] != nil ? s(c["raw"]) : js(o(c["message"]))
                 try eq(hostWorkRequestValid(messageJson: text), c["valid"] as! Bool, s(c["name"]))
             }
-            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "list_workspace_routes", "list_workspace_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"] {
+            for name in ["enqueue_to_a_project", "enqueue_with_a_mark", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"] {
                 try eq(cases.contains { s($0["name"]) == name && ($0["valid"] as! Bool) }, true, name)
             }
             // A launch without its workspace isn't sealed any more
@@ -3602,7 +3971,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 90)
+            try eq(answers.count, 58)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -3613,14 +3982,12 @@ final class ConformanceTests: XCTestCase {
             try eq(hostWorkResultAnswers(requestJson: js(o(answering["request"])), resultJson: doubled), false, "a duplicate key")
         }
 
-        // The owner's reply_query of a host sender's selector task
-        // (host-work-v1 §11.2; Astation's ask, #120 comment 7082465179): the
-        // request reads and its uppercase, version 3 and variant forms
+        // A reply_query of a task (host-work-v1 §4 "Reply"): the request
+        // reads and its UUID v5, uppercase, version 3 and variant forms
         // don't; no reply yet and a reply in each state answer it, each with
-        // the selector task's own result_id; another task's reply, the same
-        // reply to a work_query and a status to the reply_query answer
-        // nothing.
-        check("host work: the owner's reply_query of a selector task (§11.2)") {
+        // the task's own result_id; another task's reply, the same reply to
+        // a work_query and a task's status to the reply_query answer nothing.
+        check("host work: a task's replies answer its reply_query (§4)") {
             func named(_ list: String, _ name: String) throws -> [String: Any] {
                 guard let c = a(requests[list]).map(o).first(where: { s($0["name"]) == name }) else {
                     throw Failure(description: "\(name) missing")
@@ -3628,8 +3995,9 @@ final class ConformanceTests: XCTestCase {
                 return c
             }
             for (name, valid) in [
-                ("reply_query_selector_task", true),
-                ("reply_query_selector_task_upper_case", false),
+                ("reply_query", true),
+                ("reply_query_task_id_version_5", false),
+                ("reply_query_task_id_upper_case", false),
                 ("reply_query_task_id_version_3", false),
                 ("reply_query_task_id_variant", false),
             ] {
@@ -3637,60 +4005,60 @@ final class ConformanceTests: XCTestCase {
                 try eq(c["valid"] as! Bool, valid, name)
                 try eq(hostWorkRequestValid(messageJson: js(o(c["message"]))), valid, name)
             }
-            let selectorCase = try named("cases", "reply_query_selector_task")
-            let selector = s(o(o(selectorCase["message"])["data"])["task_id"])
+            let asked = try named("cases", "reply_query")
+            let task = s(o(o(asked["message"])["data"])["task_id"])
             let states: [(String, String?)] = [
-                ("null_reply_answers_its_selector_task", nil),
-                ("reply_publishing_answers_its_selector_task", "publishing"),
-                ("reply_submitted_answers_its_selector_task", "submitted"),
-                ("reply_refused_answers_its_selector_task", "refused"),
-                ("reply_dropped_answers_its_selector_task", "submitted"),
+                ("null_reply_answers", nil),
+                ("reply_publishing_answers_its_task", "publishing"),
+                ("reply_submitted_answers_its_task", "submitted"),
+                ("reply_refused_answers_its_task", "refused"),
+                ("reply_dropped_answers_its_task", "submitted"),
             ]
             for (name, state) in states {
                 let c = try named("answers", name)
                 let data = o(o(c["request"])["data"])
                 try eq(s(data["op"]), "reply_query", name)
-                try eq(s(data["task_id"]), selector, name)
+                try eq(s(data["task_id"]), task, name)
                 let reply = o(o(c["result"])["result"])["reply"]
                 if let state = state {
                     try eq(s(o(reply)["state"]), state, name)
-                    try eq(s(o(reply)["result_id"]), hostWorkResultId(taskId: selector), name)
+                    try eq(s(o(reply)["result_id"]), hostWorkResultId(taskId: task), name)
                 } else {
                     try eq(reply is NSNull, true, name)
                 }
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), true, name)
             }
-            let droppedCase = try named("answers", "reply_dropped_answers_its_selector_task")
+            let droppedCase = try named("answers", "reply_dropped_answers_its_task")
             let dropped = o(o(o(droppedCase["result"])["result"])["reply"])
             try eq(dropped["dropped"] as! Bool, true)
             for name in [
-                "another_tasks_reply_does_not_answer_a_selector_task",
+                "reply_for_another_task_does_not_answer",
                 "a_reply_does_not_answer_a_work_query",
-                "a_work_status_does_not_answer_a_reply_query",
+                "an_item_does_not_answer_a_reply_query",
             ] {
                 let c = try named("answers", name)
-                try eq(s(o(o(c["request"])["data"])["task_id"]), selector, name)
+                try eq(s(o(o(c["request"])["data"])["task_id"]), task, name)
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), false, name)
             }
         }
 
         // Every reply result of the vectors (results, host-work-v1 §4
         // "Reply") through hostWorkResultAnswers, as the answer to the
-        // owner's reply_query of the selector task (reply_query_selector_task,
+        // reply_query of the task (reply_query,
         // whose id and host every result names): as written, a case answers
-        // exactly when it is valid and its result_id is the selector task's
+        // exactly when it is valid and its result_id is the task's
         // (reply_submitted's and reply_dropped's name no task, so they
-        // don't); moved to the selector task's result_id (each case whose own
+        // don't); moved to the task's result_id (each case whose own
         // is a lowercase UUID v5: not the two about the id's form), exactly
         // when it is valid.
-        check("host work: reply results read as the core reads them (§4, §11.2)") {
-            guard let selectorCase = a(requests["cases"]).map(o).first(where: { s($0["name"]) == "reply_query_selector_task" }) else {
-                throw Failure(description: "reply_query_selector_task missing")
+        check("host work: reply results read as the core reads them (§4)") {
+            guard let asked = a(requests["cases"]).map(o).first(where: { s($0["name"]) == "reply_query" }) else {
+                throw Failure(description: "reply_query missing")
             }
-            let request = js(o(selectorCase["message"]))
-            let derived = hostWorkResultId(taskId: s(o(o(selectorCase["message"])["data"])["task_id"]))
+            let request = js(o(asked["message"]))
+            let derived = hostWorkResultId(taskId: s(o(o(asked["message"])["data"])["task_id"]))
             let replies = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "reply" }
-            try eq(replies.count, 15)
+            try eq(replies.count, 13)
             let lowercaseV5 = try NSRegularExpression(pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
             var moved = 0
             for c in replies {
@@ -3705,86 +4073,34 @@ final class ConformanceTests: XCTestCase {
                     body["reply"] = reply
                     var movedResult = result
                     movedResult["result"] = body
-                    try eq(hostWorkResultAnswers(requestJson: request, resultJson: js(movedResult)), valid, "\(s(c["name"])): as the selector task's")
+                    try eq(hostWorkResultAnswers(requestJson: request, resultJson: js(movedResult)), valid, "\(s(c["name"])): as the task's")
                     moved += 1
                 }
             }
-            try eq(moved, 13)
+            try eq(moved, 11)
         }
 
-        // Every work result of the vectors (results, host-work-v1 §4
-        // "Status") through hostWorkResultAnswers, as the answer to the
-        // work_query of its own task (work_query, whose id and host every
-        // result names, with the result's task_id): it answers exactly when
-        // it is valid. Among them a completed status whose result is the
-        // snapshot naming its task's own reply, with the reply's digest and
-        // without, a selector task's too (designs/task-results.md §1.2,
-        // agreed with Astation, #120 7689758065), and every other result
-        // snapshot refused.
-        check("host work: work results read as the core reads them (task results)") {
+        // Every item result of the vectors (results,
+        // designs/messages-and-tasks.md §4.2) through hostWorkResultAnswers,
+        // as the answer to the work_query of its own task (work_query, whose
+        // id and host every result names, with the item's id): it answers
+        // exactly when it is valid.
+        check("host work: item results read as the core reads them") {
             guard let queryCase = a(requests["cases"]).map(o).first(where: { s($0["name"]) == "work_query" }) else {
                 throw Failure(description: "work_query missing")
             }
             let query = o(queryCase["message"])
             try eq(hostWorkRequestValid(messageJson: js(query)), true, "work_query")
-            let works = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "work" }
-            try eq(works.count, 48)
-            var naming = 0
-            for c in works {
-                let valid = c["valid"] as! Bool
+            let results = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "item" }
+            try eq(results.count, 12)
+            for c in results {
                 let result = o(c["result"])
-                let work = o(o(result["result"])["work"])
                 var data = o(query["data"])
-                data["task_id"] = work["task_id"]
+                data["task_id"] = o(o(result["result"])["item"])["id"]
                 var request = query
                 request["data"] = data
-                try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: js(result)), valid, s(c["name"]))
-                if valid, let named = work["result"] as? [String: Any], s(named["kind"]) == "result" {
-                    naming += 1
-                }
+                try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: js(result)), c["valid"] as! Bool, s(c["name"]))
             }
-            try eq(naming, 5)
-            for name in ["work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version"] {
-                try eq(works.contains { s($0["name"]) == name && !($0["valid"] as! Bool) }, true, name)
-            }
-        }
-
-        // Every routes result of the vectors (results; host_routes, agreed
-        // with Astation, #120 comment 7370905131) through
-        // hostWorkResultAnswers, as the answer to host_routes (list_routes,
-        // whose id and host every result names): it answers exactly when it
-        // is valid; asked for one session (list_routes_of_a_session), a valid
-        // result answers only when every route lists that session at the
-        // process generation asked.
-        check("host work: routes results read as the core reads them (host_routes)") {
-            func named(_ name: String) throws -> [String: Any] {
-                guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
-                    throw Failure(description: "\(name) missing")
-                }
-                return o(c["message"])
-            }
-            let all = try named("list_routes")
-            let one = try named("list_routes_of_a_session")
-            try eq(hostWorkRequestValid(messageJson: js(all)), true, "list_routes")
-            try eq(hostWorkRequestValid(messageJson: js(one)), true, "list_routes_of_a_session")
-            let asked = o(one["data"])
-            let routes = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "routes" }
-            try eq(routes.count, 36)
-            var listed = 0
-            for c in routes {
-                let valid = c["valid"] as! Bool
-                let result = o(c["result"])
-                try eq(hostWorkResultAnswers(requestJson: js(all), resultJson: js(result)), valid, s(c["name"]))
-                if !valid { continue }
-                let listsIt = a(o(result["result"])["routes"]).map(o).allSatisfy { route in
-                    a(route["sessions"]).map(o).contains {
-                        s($0["session_id"]) == s(asked["session_id"]) && s($0["process_gen"]) == s(asked["process_gen"])
-                    }
-                }
-                if listsIt { listed += 1 }
-                try eq(hostWorkResultAnswers(requestJson: js(one), resultJson: js(result)), listsIt, "\(s(c["name"])): asked for one session")
-            }
-            try eq(listed > 0, true, "a result listing the session")
         }
 
         // Every workspaces, browse, workspace_deleted, launch and
@@ -3800,7 +4116,7 @@ final class ConformanceTests: XCTestCase {
         // past the key proxy).
         check("host work: workspace results read as the core reads them (host.workspaces)") {
             for (kind, name, count) in [
-                ("workspaces", "workspace_list", 73),
+                ("workspaces", "workspace_list", 76),
                 ("browse", "workspace_browse_subdirectory", 44),
                 ("workspace_deleted", "workspace_delete", 6),
                 ("launch", "recover_launch", 22),
@@ -3826,81 +4142,12 @@ final class ConformanceTests: XCTestCase {
             try eq(refused, [["oauth", "refused"], ["credentials", "refused"], ["none", "refused"], ["env", "refused"]], "settings_args")
         }
 
-        // host_routes' workspace form (include_workspace: true; Astation's
-        // choice, #120 comment 7476817767): every workspace_routes result
-        // through hostWorkResultAnswers as the answer to
-        // list_workspace_routes (whose id and host every result names)
-        // answers exactly when it is valid, and one naming a session only
-        // when every route lists it; no valid result of either form answers
-        // the other form's request; hostWorkWorkspaceRoutesAllowed holds
-        // only with both host.routes and host.workspaces listed.
-        check("host work: workspace routes results read as the core reads them (include_workspace)") {
-            func named(_ name: String) throws -> [String: Any] {
-                guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
-                    throw Failure(description: "\(name) missing")
-                }
-                return o(c["message"])
-            }
-            let opted = try named("list_workspace_routes")
-            let plain = try named("list_routes")
-            let one = try named("list_workspace_routes_of_a_session")
-            try eq(hostWorkRequestValid(messageJson: js(opted)), true, "list_workspace_routes")
-            try eq(hostWorkRequestValid(messageJson: js(one)), true, "list_workspace_routes_of_a_session")
-            let off = try named("host_routes_include_workspace_false")
-            try eq(hostWorkRequestValid(messageJson: js(off)), false, "include_workspace false")
-            let asked = o(one["data"])
-            let routes = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "workspace_routes" }
-            try eq(routes.count, 46)
-            var listed = 0
-            for c in routes {
-                let valid = c["valid"] as! Bool
-                let result = o(c["result"])
-                try eq(hostWorkResultAnswers(requestJson: js(opted), resultJson: js(result)), valid, s(c["name"]))
-                try eq(hostWorkResultAnswers(requestJson: js(plain), resultJson: js(result)), false, "\(s(c["name"])): the ordinary request")
-                if !valid { continue }
-                let listsIt = a(o(result["result"])["routes"]).map(o).allSatisfy { route in
-                    a(route["sessions"]).map(o).contains {
-                        s($0["session_id"]) == s(asked["session_id"]) && s($0["process_gen"]) == s(asked["process_gen"])
-                    }
-                }
-                if listsIt { listed += 1 }
-                try eq(hostWorkResultAnswers(requestJson: js(one), resultJson: js(result)), listsIt, "\(s(c["name"])): asked for one session")
-            }
-            try eq(listed > 0, true, "a result listing the session")
-            // One session runs in one workspace: in two workspaces across
-            // routes, the whole list is refused, for every request; in one,
-            // it answers both.
-            func resultText(_ name: String) throws -> String {
-                guard let c = routes.first(where: { s($0["name"]) == name }) else {
-                    throw Failure(description: "\(name) missing")
-                }
-                return js(o(c["result"]))
-            }
-            for name in ["workspace_routes_one_session_in_two_workspaces", "workspace_routes_named_session_in_two_workspaces"] {
-                let split = try resultText(name)
-                for request in [opted, one] {
-                    try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: split), false, name)
-                }
-            }
-            let same = try resultText("workspace_routes_one_session_in_two_routes_one_workspace")
-            for request in [opted, one] {
-                try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: same), true, "one workspace")
-            }
-            for c in a(requests["results"]).map(o) where s(o(o(c["result"])["result"])["kind"]) == "routes" && (c["valid"] as! Bool) {
-                try eq(hostWorkResultAnswers(requestJson: js(opted), resultJson: js(o(c["result"]))), false, "\(s(c["name"])): the workspace request")
-            }
-            try eq(hostWorkWorkspaceRoutesAllowed(features: ["host.routes", "host.workspaces"]), true, "both features")
-            try eq(hostWorkWorkspaceRoutesAllowed(features: ["host.routes"]), false, "host.routes alone")
-            try eq(hostWorkWorkspaceRoutesAllowed(features: ["host.workspaces"]), false, "host.workspaces alone")
-            try eq(hostWorkWorkspaceRoutesAllowed(features: []), false, "none")
-        }
-
         // work_interrupt's rollback (host.interrupt_rollback; owner decision
         // 2026-12-15, for Astation's agreement) and every gate case: whether
         // a host whose welcome lists `features` takes the named request, as
         // sendJson checks it before sealing (its op's feature, and each
         // gated form's own: rollback needs host.interrupt_rollback beside
-        // host.delegated). hostWorkInterruptRollbackAllowed holds only with
+        // host.work). hostWorkInterruptRollbackAllowed holds only with
         // both listed.
         check("host work: the gates, work_interrupt's rollback among them") {
             let cases = a(requests["cases"]).map(o)
@@ -3915,15 +4162,15 @@ final class ConformanceTests: XCTestCase {
                 try eq(try named(name)["valid"] as! Bool, false, name)
             }
             let gates = a(requests["gates"]).map(o)
-            try eq(gates.count, 14)
+            try eq(gates.count, 8)
             for g in gates {
                 let features = a(g["features"]).map { s($0) }
                 let message = o(try named(s(g["request"]))["message"])
                 try eq(hostWorkRequestAvailable(messageJson: js(message), features: features), g["available"] as! Bool, s(g["name"]))
             }
-            try eq(hostWorkRequestAvailable(messageJson: "not json", features: ["host.delegated"]), false, "not json")
-            try eq(hostWorkInterruptRollbackAllowed(features: ["host.delegated", "host.interrupt_rollback"]), true, "both features")
-            try eq(hostWorkInterruptRollbackAllowed(features: ["host.delegated"]), false, "host.delegated alone")
+            try eq(hostWorkRequestAvailable(messageJson: "not json", features: ["host.work"]), false, "not json")
+            try eq(hostWorkInterruptRollbackAllowed(features: ["host.work", "host.interrupt_rollback"]), true, "both features")
+            try eq(hostWorkInterruptRollbackAllowed(features: ["host.work"]), false, "host.work alone")
             try eq(hostWorkInterruptRollbackAllowed(features: ["host.interrupt_rollback"]), false, "host.interrupt_rollback alone")
             try eq(hostWorkInterruptRollbackAllowed(features: []), false, "none")
         }
@@ -3935,7 +4182,7 @@ final class ConformanceTests: XCTestCase {
         // hostWorkRollbackRefusalTexts' after its prefix.
         check("host work: rollback refusals") {
             let refusals = a(requests["rollback_refusals"]).map(o)
-            try eq(refusals.count, 11)
+            try eq(refusals.count, 9)
             for c in refusals {
                 try eq(hostWorkRollbackRefused(detail: s(c["detail"])), c["rollback_refused"] as! Bool, s(c["name"]))
             }
@@ -3945,7 +4192,331 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback")
             try eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back")
-            try eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused")
+        }
+
+        // Items of v0.20.0 (designs/messages-and-tasks.md) over
+        // designs/protocol/fixtures/host-work/items-v1.json: a message or a
+        // task, its eight statuses and their reasons, an item's status and
+        // an activity entry as an app reads them, addresses, a channel
+        // request's target, and the eight requests (work_resume, work_done,
+        // work_cancel, work_query, message_publish, message_query,
+        // work_interrupt and activity_list) with their results and
+        // activity_changed. A refused value is `malformed` with the core's
+        // reason (the vectors' `why`) as its detail.
+        let items = try loadWork("items-v1")
+        func refusedFor(_ why: String, _ what: String, _ f: () throws -> Void) throws {
+            do {
+                try f()
+            } catch let e as AtemError {
+                let (code, detail) = codeOf(e)
+                if code == "malformed" && detail == why { return }
+                throw Failure(description: "\(what): expected malformed/\(why), got \(code)/\(detail ?? "")")
+            }
+            throw Failure(description: "\(what): expected malformed/\(why), nothing thrown")
+        }
+        // A case's name as the vectors write it (`needsADecision` is
+        // `needs_a_decision`).
+        func snake(_ name: String) -> String {
+            var out = ""
+            for c in name {
+                if c.isUppercase { out += "_" + c.lowercased() } else { out.append(c) }
+            }
+            return out
+        }
+        // What was read, written again as the vectors write it.
+        func reasonObject(_ r: ItemReason) -> [String: Any] {
+            var out: [String: Any] = ["name": snake(String(describing: r.kind))]
+            if let host = r.host { out["host"] = host }
+            if let k = r.k, let n = r.n {
+                out["k"] = NSNumber(value: k)
+                out["n"] = NSNumber(value: n)
+            }
+            if !r.sessions.isEmpty { out["sessions"] = r.sessions }
+            if let turnOver = r.turnOver { out["turn_over"] = turnOver }
+            return out
+        }
+        func itemObject(_ i: ItemInfo) throws -> [String: Any] {
+            var out: [String: Any] = [
+                "id": i.id, "kind": String(describing: i.kind), "status": itemStatusInfo(status: i.status).name,
+                "n": NSNumber(value: i.n), "at": NSNumber(value: i.at),
+            ]
+            if let reason = i.reason { out["reason"] = reason.text }
+            if let content = i.content {
+                out["text"] = content.text
+                out["context"] = try content.context.map { try JSONSerialization.jsonObject(with: utf8($0)) }
+                if let from = content.fromSession { out["from_session"] = from }
+            }
+            return out
+        }
+        func entryObject(_ e: ActivityEntry) -> [String: Any] {
+            var out: [String: Any] = [
+                "seq": NSNumber(value: e.seq), "id": e.id, "kind": String(describing: e.kind),
+                "status": itemStatusInfo(status: e.status).name, "n": NSNumber(value: e.n),
+                "created_at": NSNumber(value: e.createdAt), "changed_at": NSNumber(value: e.changedAt),
+            ]
+            if let project = e.projectId { out["project_id"] = project }
+            var from: [String: Any] = ["sender": e.from.sender]
+            if let session = e.from.session { from["session"] = session }
+            out["from"] = from
+            switch e.to {
+            case .astation:
+                out["to"] = ["astation": true]
+            case let .host(hostId, sessions):
+                var to: [String: Any] = ["host_id": hostId]
+                if !sessions.isEmpty { to["sessions"] = sessions }
+                out["to"] = to
+            }
+            if let reason = e.reason { out["reason"] = reason.text }
+            return out
+        }
+        // The builder call for a `target` object's members; nil for one the
+        // builders' arguments can't express (a member of another type or one
+        // they don't have, both forms or neither).
+        func targetBuilder(_ target: Any?) -> (() throws -> String)? {
+            guard let t = target as? [String: Any] else { return nil }
+            let known = ["account_id", "atem_device_id", "host_trust_gen", "session_id", "process_gen", "project_id", "repo", "session"]
+            if t.keys.contains(where: { !known.contains($0) }) { return nil }
+            func text(_ k: String) -> String? { t[k] as? String }
+            guard let account = text("account_id"), let device = text("atem_device_id"),
+                  let generation = (t["host_trust_gen"] as? NSNumber)?.uint64Value else { return nil }
+            let aimed = ["session_id", "process_gen", "project_id", "repo", "session"].filter { t[$0] != nil }
+            if t["session_id"] != nil || t["process_gen"] != nil {
+                guard aimed.count == 2, let sessionId = text("session_id"), let processGen = text("process_gen") else { return nil }
+                return { try itemTargetSession(accountId: account, atemDeviceId: device, hostTrustGen: generation, sessionId: sessionId, processGen: processGen) }
+            }
+            guard let project = text("project_id"), !aimed.contains(where: { text($0) == nil }) else { return nil }
+            return { try itemTargetProject(accountId: account, atemDeviceId: device, hostTrustGen: generation, projectId: project, repo: text("repo"), session: text("session")) }
+        }
+        check("items: every status and reason reads as the vectors say (§5, §6)") {
+            let statuses = a(items["statuses"]).map(o)
+            try eq(statuses.count, 8)
+            func status(_ name: Any?) throws -> ItemStatus {
+                guard let status = itemStatusRead(name: s(name)) else { throw Failure(description: "\(s(name)): no status") }
+                return status
+            }
+            for c in statuses {
+                let st = try status(c["status"])
+                let info = itemStatusInfo(status: st)
+                let read: [String: Any] = ["status": info.name, "finished_message": itemFinished(kind: .message, status: st), "finished_task": itemFinished(kind: .task, status: st), "receipt": info.inReceipt, "message": info.message, "task": info.task]
+                try eq(canon(read), canon(c), s(c["status"]))
+            }
+            for name in ["", "Sent", "done", "failed"] { try eq(itemStatusRead(name: name), nil as ItemStatus?, name) }
+            let reasons = a(items["reasons"]).map(o)
+            try eq(reasons.count, 28)
+            for c in reasons {
+                guard let reason = itemReasonRead(status: try status(c["status"]), text: s(c["text"])) else { throw Failure(description: "\(s(c["text"])): refused") }
+                try eq(Array(reason.text.utf8), Array(s(c["text"]).utf8))
+                try eq(canon(reasonObject(reason)), canon(c["reason"]!), s(c["text"]))
+            }
+            // A text the table doesn't hold beside that status keeps its
+            // text.
+            let unknown = a(items["reasons_unknown"]).map(o)
+            try eq(unknown.count, 30)
+            for c in unknown {
+                guard let reason = itemReasonRead(status: try status(c["status"]), text: s(c["text"])) else { throw Failure(description: "\(s(c["text"])): refused") }
+                try eq(Array(reason.text.utf8), Array(s(c["text"]).utf8))
+                try eq(canon(reasonObject(reason)), canon(["name": "unknown"]), s(c["text"]))
+            }
+            let refused = a(items["reasons_refused"]).map(o)
+            try eq(refused.count, 10)
+            for c in refused {
+                for st in statuses {
+                    try eq(itemReasonRead(status: try status(st["status"]), text: s(c["text"])), nil as ItemReason?, "\(s(c["name"])) beside \(s(st["status"]))")
+                }
+            }
+        }
+        check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)") {
+            let read = a(items["items"]).map(o)
+            try eq(read.count, 26)
+            for c in read {
+                let item = o(c["result"])["item"]!
+                try eq(canon(try itemObject(try itemRead(itemJson: js(item)))), canon(item), s(c["name"]))
+            }
+            // A sending host's own status of an item it sent, before the
+            // target's first receipt: sent, relayed, or a cancelled it
+            // recorded, with n 0.
+            let own = try read.map { try itemRead(itemJson: js(o($0["result"])["item"]!)) }.filter { $0.n == 0 }
+            try eq(own.count, 7)
+            try eq(Set(own.map { itemStatusInfo(status: $0.status).name }).sorted(), ["cancelled", "relayed", "sent"])
+            let refused = a(items["items_refused"]).map(o)
+            try eq(refused.count, 47)
+            for c in refused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try itemRead(itemJson: js(o(c["result"])["item"]!)) } }
+            try throwsCode("not_strict_json") { _ = try itemRead(itemJson: "{\"n\":1,\"n\":2}") }
+            // Of two statuses of one item on one host, the higher counter is
+            // kept.
+            try eq(itemReplaces(n: 2, heldN: 1), true)
+            try eq(itemReplaces(n: 1, heldN: 1), false)
+            try eq(itemReplaces(n: 1, heldN: 2), false)
+            let entries = a(items["entries"]).map(o)
+            try eq(entries.count, 11)
+            for c in entries { try eq(canon(entryObject(try activityEntryRead(entryJson: js(c["entry"]!)))), canon(c["entry"]!), s(c["name"])) }
+            let entriesRefused = a(items["entries_refused"]).map(o)
+            try eq(entriesRefused.count, 40)
+            for c in entriesRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try activityEntryRead(entryJson: js(c["entry"]!)) } }
+            let addresses = a(items["addresses"]).map(o)
+            try eq(addresses.count, 15)
+            for c in addresses {
+                let text = s(c["text"])
+                let address = try itemAddressParse(text: text)
+                if c["astation"] as? Bool == true {
+                    try eq(address, .astation, text)
+                    continue
+                }
+                let host = c["host"] as? String
+                let repo = c["repo"] as? String
+                let session = c["session"] as? String
+                try eq(address, .project(project: s(c["project"]), host: host, repo: repo, session: session), text)
+                try eq(try itemAddressFormat(project: s(c["project"]), host: host, repo: repo, session: session), text, "\(text): formatted")
+            }
+            try eq(try itemAddressParse(text: "Astation"), .astation, "the word in any case")
+            let addressesRefused = a(items["addresses_refused"]).map(o)
+            try eq(addressesRefused.count, 27)
+            for c in addressesRefused { try refusedFor(s(c["why"]), s(c["text"])) { _ = try itemAddressParse(text: s(c["text"])) } }
+            try refusedFor("host", "a repo part with no host part") { _ = try itemAddressFormat(project: "atem", host: nil, repo: "atem", session: nil) }
+            try refusedFor("project", "the word is no project") { _ = try itemAddressFormat(project: "astation", host: nil, repo: nil, session: nil) }
+            let targets = a(items["targets"]).map(o)
+            try eq(targets.count, 6)
+            for c in targets {
+                guard let build = targetBuilder(c["target"]) else { throw Failure(description: "\(s(c["name"])): no builder") }
+                try eq(try build(), try canonicalJson(json: js(c["target"]!)), s(c["name"]))
+            }
+            // The refused targets the builders' arguments can express, each
+            // with its reason; the others can't be asked of a builder at all.
+            let targetsRefused = a(items["targets_refused"]).map(o)
+            try eq(targetsRefused.count, 22)
+            var built: [String] = []
+            for c in targetsRefused {
+                guard let build = targetBuilder(c["target"]) else { continue }
+                try refusedFor(s(c["why"]), s(c["name"])) { _ = try build() }
+                built.append(s(c["name"]))
+            }
+            try eq(built.count, 10, "the refused targets a builder is asked for: \(built)")
+        }
+        // A `work_interrupt` that carries a `rollback`: it needs
+        // `host.interrupt_rollback` beside its feature, and a gate names it
+        // with `rollback: true`.
+        func asksRollback(_ c: [String: Any]) -> Bool { o(o(c["message"])["data"])["rollback"] != nil }
+        check("items: the eight requests, their results and activity_changed (§4.2, §9, §12)") {
+            func session(_ data: Any) -> String { js(["type": "session", "data": data] as [String: Any]) }
+            func dataOf(_ c: [String: Any]) -> [String: Any] { o(o(c["message"])["data"]) }
+            let asked = a(items["requests"]).map(o)
+            try eq(asked.count, 13)
+            for c in asked {
+                let message = js(c["message"]!)
+                try itemRequestCheck(messageJson: message)
+                try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"])]), !asksRollback(c), "\(s(c["name"])): its feature")
+                try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"]), "host.interrupt_rollback"]), true, "\(s(c["name"])): its feature and a rollback's")
+                try eq(itemRequestAvailable(messageJson: message, features: []), false, "\(s(c["name"])): no feature")
+            }
+            let askedRefused = a(items["requests_refused"]).map(o)
+            try eq(askedRefused.count, 47)
+            for c in askedRefused {
+                let message = js(c["message"]!)
+                try refusedFor(s(c["why"]), s(c["name"])) { try itemRequestCheck(messageJson: message) }
+                try eq(itemRequestAvailable(messageJson: message, features: ["host.work", "host.activity"]), false, s(c["name"]))
+            }
+            let gates = a(items["gates"]).map(o)
+            try eq(gates.count, 20)
+            for g in gates {
+                let rollback = (g["rollback"] as? Bool) == true
+                guard let request = asked.first(where: { s(dataOf($0)["op"]) == s(g["request"]) && asksRollback($0) == rollback }) else { throw Failure(description: "\(s(g["request"])): no request") }
+                try eq(itemRequestAvailable(messageJson: js(request["message"]!), features: a(g["features"]).map(s)), g["available"] as! Bool, js(g))
+            }
+            try throwsCode("not_strict_json") { try itemRequestCheck(messageJson: "not json") }
+            try refusedFor("not a session message", "a request's data alone") { try itemRequestCheck(messageJson: js(dataOf(asked[0]))) }
+            // A result as the Family event carries it: the whole session
+            // message.
+            let results = a(items["results"]).map(o)
+            try eq(results.count, 18)
+            for c in results {
+                let result = o(c["result"])
+                let read = try itemResultRead(messageJson: session(result))
+                try eq(read.id, s(result["id"]), s(c["name"]))
+                try eq(read.re, s(result["re"]), s(c["name"]))
+                var body: [String: Any] = [:]
+                switch read.result {
+                case let .item(item):
+                    let object = try itemObject(item)
+                    body = ["kind": "item", "item": object]
+                case let .activity(page):
+                    body = ["kind": "activity", "entries": page.entries.map { entryObject($0) }, "next": NSNumber(value: page.next), "more": page.more]
+                }
+                try eq(canon(body), canon(result["result"]!), s(c["name"]))
+                try refusedFor("not a session message", s(c["name"])) { _ = try itemResultRead(messageJson: js(result)) }
+            }
+            let resultsRefused = a(items["results_refused"]).map(o)
+            try eq(resultsRefused.count, 19)
+            for c in resultsRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try itemResultRead(messageJson: session(c["result"]!)) } }
+            let answers = a(items["answers"]).map(o)
+            try eq(answers.count, 48)
+            for c in answers { try eq(itemResultAnswers(requestJson: js(c["request"]!), resultJson: session(c["result"]!)), c["answers"] as! Bool, s(c["name"])) }
+            let changes = a(items["activity_changed"]).map(o)
+            try eq(changes.count, 3)
+            for c in changes {
+                let changed = try activityChangedRead(messageJson: js(c["message"]!))
+                try eq(changed.id, s(dataOf(c)["id"]), s(c["name"]))
+                try eq(canon(entryObject(changed.entry)), canon(dataOf(c)["entry"]!), s(c["name"]))
+            }
+            let changesRefused = a(items["activity_changed_refused"]).map(o)
+            try eq(changesRefused.count, 8)
+            for c in changesRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try activityChangedRead(messageJson: js(c["message"]!)) } }
+            // The typed sends: a connection that isn't attached refuses each
+            // (`request`); the bindings' Rust tests send them to a host.
+            let conn = try ClientConnection(hostId: "host-a", identity: ClientIdentity(kind: .native, deviceId: "dev-phone", keyId: "dev-phone/auth", grantJson: nil), needBefore: nil)
+            let task = s(dataOf(asked[0])["task_id"])
+            let decision = s(dataOf(asked[0])["request_id"])
+            try throwsCode("request") { _ = try conn.sendWorkResume(taskId: task, requestId: decision, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendWorkDone(taskId: task, requestId: decision, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendActivityList(projectId: nil, after: 0, nowMs: 1000) }
+        }
+        check("items: work_cancel, work_query, message_query and work_interrupt, answered with the one status shape (§4.2, §10)") {
+            func session(_ data: Any) -> String { js(["type": "session", "data": data] as [String: Any]) }
+            func dataOf(_ c: [String: Any]) -> [String: Any] { o(o(c["message"])["data"]) }
+            func asks(_ c: [String: Any]) -> [String: Any] { o(o(c["request"])["data"]) }
+            func answered(_ c: [String: Any]) -> [String: Any] { (o(o(c["result"])["result"])["item"] as? [String: Any]) ?? [:] }
+            // Each of the four with the feature a host lists to serve it.
+            let features = ["work_cancel": "host.work", "work_query": "host.work", "message_query": "host.messages", "work_interrupt": "host.work"]
+            let four = a(items["requests"]).map(o).filter { features[s(dataOf($0)["op"])] != nil }
+            try eq(four.count, 6)
+            for c in four { try eq(s(c["feature"]), features[s(dataOf(c)["op"])]!, s(c["name"])) }
+            try eq(four.filter { s(dataOf($0)["op"]) == "work_cancel" }.count, 2, "a cancel of a task, and one of a message")
+            // An interrupt's rollback goes only to a host listing
+            // host.interrupt_rollback too.
+            let rollback = four.filter(asksRollback)
+            try eq(rollback.count, 1)
+            try eq(s(dataOf(rollback[0])["op"]), "work_interrupt")
+            let asked = js(rollback[0]["message"]!)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.work", "host.interrupt_rollback"]), true)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.work"]), false)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.interrupt_rollback"]), false)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.reply", "host.interrupt_rollback"]), false)
+            // The answers: the status of the item the request names.
+            let answers = a(items["answers"]).map(o).filter { features[s(asks($0)["op"])] != nil }
+            try eq(answers.count, 22)
+            try eq(answers.filter { $0["answers"] as! Bool }.count, 12)
+            for c in answers {
+                try eq(itemResultAnswers(requestJson: js(c["request"]!), resultJson: session(c["result"]!)), c["answers"] as! Bool, s(c["name"]))
+                if !(c["answers"] as! Bool) { continue }
+                guard case let .item(item) = try itemResultRead(messageJson: session(c["result"]!)).result else { throw Failure(description: "\(s(c["name"])): no item") }
+                let d = asks(c)
+                try eq(item.id, s(d["op"]) == "message_query" ? s(d["message_id"]) : s(d["task_id"]), s(c["name"]))
+            }
+            // A cancel names a task or a message; only a message's query
+            // brings a message's content.
+            let content = answers.filter { answered($0)["text"] != nil }
+            try eq(content.map { "\(s(asks($0)["op"])) \($0["answers"] as! Bool)" }, ["message_query true", "work_cancel false"])
+            try eq(answers.contains { ($0["answers"] as! Bool) && s(asks($0)["op"]) == "work_cancel" && s(answered($0)["kind"]) == "message" }, true)
+            // The typed sends: a connection that isn't attached refuses each
+            // (`request`); the bindings' Rust tests send them to a host.
+            let conn = try ClientConnection(hostId: "host-a", identity: ClientIdentity(kind: .native, deviceId: "dev-phone", keyId: "dev-phone/auth", grantJson: nil), needBefore: nil)
+            let task = s(dataOf(rollback[0])["task_id"])
+            let message = s(dataOf(four.first { s(dataOf($0)["op"]) == "message_query" }!)["message_id"])
+            let rollbackTask = s(o(dataOf(rollback[0])["rollback"])["task_id"])
+            try throwsCode("request") { _ = try conn.sendWorkCancel(itemId: task, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendWorkQuery(taskId: task, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendMessageQuery(messageId: message, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendWorkInterrupt(taskId: task, rollbackTaskId: nil, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendWorkInterrupt(taskId: task, rollbackTaskId: rollbackTask, nowMs: 1000) }
         }
 
         // Session descriptors (session-v1 §4) over
@@ -3953,11 +4524,12 @@ final class ConformanceTests: XCTestCase {
         // descriptor refused (nil), or read with its optional fields as the
         // case says (model, models, signIn and lastMessage,
         // session.last_message): a value the core doesn't know reads as
-        // absent, never a refused descriptor.
+        // absent, never a refused descriptor; projectId (projects.md §4) in
+        // another form than a UUID v4 refuses it.
         let descriptors = o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("session").appendingPathComponent("descriptors-v1.json"))))
         check("session descriptors: each read as the vectors say") {
             let cases = a(descriptors["cases"]).map(o)
-            try eq(cases.count, 49)
+            try eq(cases.count, 56)
             for c in cases {
                 let name = s(c["name"])
                 let text: String
@@ -3985,6 +4557,7 @@ final class ConformanceTests: XCTestCase {
                 } else {
                     try eq(info.lastMessage, nil as LastMessageInfo?, "\(name): last_message")
                 }
+                try eq(info.projectId, read["project_id"] as? String, "\(name): project_id")
             }
         }
 
@@ -4019,14 +4592,18 @@ final class ConformanceTests: XCTestCase {
         }
 
         // Account Credentials over designs/protocol/fixtures/credentials/
-        // credentials-v1.json (e2e-encryption "Test vectors (build step 5)"),
-        // with credentials/device-list-v1.json, its inputs.device_list
-        // signed: the derivations, the c1. seals, the four statements built
-        // and verified against that log, the grants' seals, every refusal
-        // (class and reason), the cap, the whole reads, the floor, the
-        // base-URL and key rules, and a manager's CredStatementRequest and
-        // synchronous signer. CryptoKit's signatures are randomized, so
-        // they are checked to verify (the RFC 6979 ones are the vectors').
+        // credentials-v1.json (designs/credentials.md; e2e-encryption "Test
+        // vectors (build step 5)"), with credentials/device-list-v1.json, its
+        // inputs.device_list signed: the four scopes and the references, a
+        // sealed value of each kind and the list of names, the c1. seals,
+        // the four statements built and verified against that log, the
+        // grants' seals, every refusal (class and reason), the cap, the
+        // whole reads, the floor, the base-URL and key rules, a manager's
+        // CredStatementRequest and synchronous signer, a whole commit
+        // through CredCommit (byte for byte, and which confirmation it
+        // asks), a commit's keys granted to hosts, and who holds which key.
+        // CryptoKit's signatures are randomized, so they are checked to
+        // verify (the RFC 6979 ones are the vectors').
         let credDir = dir.appendingPathComponent("credentials")
         let cred = o(try decodeVectors(Data(contentsOf: credDir.appendingPathComponent("credentials-v1.json"))))
         let credList = o(try decodeVectors(Data(contentsOf: credDir.appendingPathComponent("device-list-v1.json"))))
@@ -4061,48 +4638,285 @@ final class ConformanceTests: XCTestCase {
             }
             throw Failure(description: "expected a credential refusal")
         }
+        // The vectors' shapes as the records an app passes: a scope
+        // `{scope, id?}`, a content `{kind, …}`, a names list, a key
+        // `{kid, key}`.
+        let credGlobal = CredScope(kind: .global, id: nil)
+        func credScopeKind(_ k: String) -> CredScopeKind? {
+            switch k {
+            case "global": return .global
+            case "host": return .host
+            case "project": return .project
+            case "repo": return .repo
+            default: return nil
+            }
+        }
+        func credScopeOf(_ v: Any?) -> CredScope { CredScope(kind: credScopeKind(s(o(v)["scope"]))!, id: o(v)["id"] as? String) }
+        func credScopesOf(_ v: Any?) -> [CredScope] { a(v).map { credScopeOf($0) } }
+        func credScopeNamed(_ kind: String) -> CredScope {
+            let ids = ["host": "host_id", "project": "project_id", "repo": "repo_key"]
+            return CredScope(kind: credScopeKind(kind)!, id: ids[kind].map { s(credInputs[$0]) })
+        }
+        func credStrings(_ v: Any?) -> [String] { (v as? [Any] ?? []).map { s($0) } }
+        func credListOf(_ v: Any?) -> CredNamesList {
+            let j = o(v)
+            let entries: [CredListEntry] = a(j["entries"]).map(o).map {
+                CredListEntry(reference: s($0["ref"]), service: $0["service"] as? String, description: s($0["description"]), scopes: credScopesOf($0["scopes"]))
+            }
+            let defaults: [CredListDefault] = a(j["defaults"]).map(o).map {
+                CredListDefault(service: s($0["service"]), reference: s($0["ref"]), projectId: $0["project_id"] as? String)
+            }
+            return CredNamesList(entries: entries, defaults: defaults)
+        }
+        func credFieldsOf(_ v: Any?) -> [CredField] {
+            let fields: [CredField] = o(v).map { CredField(name: $0.key, value: s($0.value)) }
+            return fields.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
+        }
+        func credContentOf(_ v: Any?) -> CredContent {
+            let j = o(v)
+            let sessions = credStrings(j["sessions"])
+            switch s(j["kind"]) {
+            case "value": return .value(value: s(j["value"]), sessions: sessions)
+            case "connection": return .connection(publicFields: credFieldsOf(j["public"]), secretFields: credFieldsOf(j["secret"]), sessions: sessions)
+            default: return .names(list: credListOf(j))
+            }
+        }
+        func credKeyOf(_ v: Any?) -> CredKey { CredKey(kid: s(o(v)["kid"]), key: unhex(s(o(v)["key"]))) }
+        let credStartFloor = CredFloor(counter: 0, hash: nil)
+        // The binding a sealed row of the vectors is under.
+        func credRowBinding(_ r: [String: Any]) throws -> CredTextBinding {
+            let scopeHmac = try credScopeHmac(indexKey: credIndex, scope: credScopeOf(r["scope"]))
+            let nameHmac = try credNameHmac(indexKey: credIndex, scopeHmac: scopeHmac, reference: s(r["ref"]))
+            try eq(nameHmac, s(r["name_hmac"]), s(r["ref"]))
+            return CredTextBinding(account: credAccount, scopeHmac: scopeHmac, kid: s(r["kid"]), nameHmac: nameHmac, version: u(r["version"]))
+        }
+        #if canImport(CryptoKit)
+        // The device list's keys as the app's provider.
+        func credManagers() throws -> CryptoKitKeys {
+            let managers = CryptoKitKeys()
+            for mem in a(credInputs["device_list"]).map(o) {
+                if s(mem["alg"]) == "p256" { try managers.addP256(s(mem["device_id"]), secret: unhex(s(mem["secret"]))) }
+                else { try managers.addEd25519(s(mem["device_id"]), seed: unhex(s(mem["secret"]))) }
+            }
+            return managers
+        }
+        #endif
         check("credentials: derivations, remotes and names") {
-            try eq(try credScopeHmac(indexKey: credIndex, projectKey: nil), credScope("global"))
-            try eq(try credScopeHmac(indexKey: credIndex, projectKey: s(credInputs["project_key"])), credScope("project"))
+            for kind in ["global", "host", "project", "repo"] {
+                try eq(try credScopeHmac(indexKey: credIndex, scope: credScopeNamed(kind)), credScope(kind), kind)
+            }
+            func repo(_ id: String) -> CredScope { CredScope(kind: .repo, id: id) }
             let remotes = o(cred["remotes"])
             for c in a(remotes["same_scope"]).map(o) {
-                try eq(try credScopeHmac(indexKey: credIndex, projectKey: projectKeyOfRemote(url: s(c["remote"]))), s(c["scope_hmac"]), s(c["remote"]))
+                try eq(repoKeyOfRemote(url: s(c["remote"])), s(c["repo_key"]), s(c["remote"]))
+                try eq(try credScopeHmac(indexKey: credIndex, scope: repo(s(c["repo_key"]))), s(c["scope_hmac"]), s(c["remote"]))
             }
-            try eq(try credRefusal { _ = try credScopeHmac(indexKey: credIndex, projectKey: s(o(remotes["label_is_never_hashed"])["label"])) }.0, "malformed")
+            let label = s(o(remotes["label_is_never_hashed"])["label"])
+            try eq(try credRefusal { _ = try credScopeHmac(indexKey: credIndex, scope: repo(label)) }.0, "malformed")
             for k in a(remotes["no_scope"]) {
-                try eq(try credRefusal { _ = try credScopeHmac(indexKey: credIndex, projectKey: s(k)) }.0, "malformed", s(k))
+                try eq(try credRefusal { _ = try credScopeHmac(indexKey: credIndex, scope: repo(s(k))) }.0, "malformed", s(k))
+                // A `local:` key is no repo: the lookup has no repo scope.
+                try eq(try credReadOrder(repoKey: s(k), projectId: nil, hostId: nil), [credGlobal], s(k))
             }
             let names = o(cred["names"])
             for n in a(names["valid"]) { try eq(credNameValid(name: s(n)), true, s(n)) }
             for n in a(names["invalid"]) { try eq(credNameValid(name: s(n)), false, s(n)) }
             let same = o(names["same_hmac"])
+            try eq(s(same["scope"]), "repo")
             for sp in a(same["spellings"]) {
-                try eq(try credNameHmac(indexKey: credIndex, scopeHmac: credScope("project"), name: s(sp)), s(same["name_hmac"]))
+                try eq(try credNameHmac(indexKey: credIndex, scopeHmac: credScope("repo"), reference: s(sp)), s(same["name_hmac"]))
             }
             let per = o(names["per_scope"])
-            try eq(try credNameHmac(indexKey: credIndex, scopeHmac: credScope("global"), name: s(per["name"])), s(per["global"]))
-            try eq(try credNameHmac(indexKey: credIndex, scopeHmac: credScope("project"), name: s(per["name"])), s(per["project"]))
+            for scope in ["global", "repo"] {
+                try eq(try credNameHmac(indexKey: credIndex, scopeHmac: credScope(scope), reference: s(per["name"])), s(per[scope]), scope)
+            }
+            let services: [(String, Bool)] = [("Agora", true), ("Fish Audio", true), ("", false), (" Agora", false), ("Agora:", false)]
+            for (service, valid) in services { try eq(credServiceValid(service: service), valid, service) }
+        }
+        check("credentials: the four scopes, the lookup's order and the references") {
+            // A scope takes its own id. The two kinds this typed binding
+            // can't write are no scope at all.
+            let scopes = o(cred["scopes"])
+            let invalid = a(scopes["invalid"]).map(o)
+            try eq(invalid.count, 21)
+            var typed = 0
+            for c in invalid {
+                guard let kind = credScopeKind(s(c["scope"])) else { continue }
+                typed += 1
+                let scope = CredScope(kind: kind, id: c["id"] as? String)
+                try eq(try credRefusal { _ = try credScopeHmac(indexKey: credIndex, scope: scope) }.0, "malformed", js(c))
+            }
+            try eq(typed, 19)
+            let order = a(scopes["order"]).map(o)
+            try eq(order.count, 6)
+            for c in order {
+                try eq(try credReadOrder(repoKey: c["repo"] as? String, projectId: c["project"] as? String, hostId: c["host"] as? String),
+                    credScopesOf(c["order"]), js(c))
+            }
+            try eq(try credRefusal { _ = try credReadOrder(repoKey: nil, projectId: "not-a-uuid", hostId: nil) }.0, "malformed")
+            let repo = credScope("repo")
+            let r = o(cred["references"])
+            let valid = a(r["valid"]).map(o)
+            try eq(valid.count, 14)
+            for c in valid {
+                let kind: CredRefKind
+                switch s(c["kind"]) {
+                case "value": kind = .value
+                case "connection": kind = .connection
+                default: kind = .names
+                }
+                try eq(try credReference(reference: s(c["ref"])), CredReference(kind: kind, service: c["service"] as? String, key: s(c["lower"])), s(c["ref"]))
+                try eq(try credNameHmac(indexKey: credIndex, scopeHmac: repo, reference: s(c["ref"])), s(c["name_hmac"]), s(c["ref"]))
+            }
+            let bad = a(r["invalid"]).map(o)
+            try eq(bad.count, 17)
+            for c in bad {
+                let parsed = try credRefusal { _ = try credReference(reference: s(c["ref"])) }
+                try eq(parsed.0, "malformed", js(c))
+                try eq(parsed.1, s(c["reason"]), js(c))
+                let hashed = try credRefusal { _ = try credNameHmac(indexKey: credIndex, scopeHmac: repo, reference: s(c["ref"])) }
+                try eq(hashed.0, "malformed", js(c))
+                try eq(hashed.1, s(c["reason"]), js(c))
+            }
+            let same = o(r["same_hmac"])
+            for sp in a(same["spellings"]) {
+                try eq(try credNameHmac(indexKey: credIndex, scopeHmac: repo, reference: s(sp)), s(same["name_hmac"]), s(sp))
+            }
+            let apart = o(r["not_the_same"])
+            let apartHmacs = a(apart["name_hmacs"])
+            for (i, ref) in a(apart["refs"]).enumerated() {
+                try eq(try credNameHmac(indexKey: credIndex, scopeHmac: repo, reference: s(ref)), s(apartHmacs[i]), s(ref))
+            }
+        }
+        check("credentials: a sealed value of each kind, written and read strictly") {
+            let sv = o(cred["sealed_values"])
+            let valid = a(sv["valid"]).map(o)
+            try eq(valid.count, 12)
+            for c in valid {
+                let content = credContentOf(c["content"])
+                try eq(try credContentJson(reference: s(c["ref"]), scope: credScopeOf(c["scope"]), content: content), s(c["json"]), s(c["ref"]))
+                try eq(try credContentParse(json: s(c["json"])), content, s(c["json"]))
+            }
+            let readsAs = a(sv["reads_as"]).map(o)
+            try eq(readsAs.count, 4)
+            for c in readsAs { try eq(try credContentParse(json: s(c["json"])), credContentOf(c["content"]), s(c["json"])) }
+            let invalid = a(sv["invalid"]).map(o)
+            try eq(invalid.count, 54)
+            for c in invalid {
+                let refused = try credRefusal { _ = try credContentParse(json: s(c["json"])) }
+                try eq(refused.0, "malformed", s(c["json"]))
+                try eq(refused.1, s(c["reason"]), s(c["json"]))
+            }
+            let refusedFor = a(sv["refused_for"]).map(o)
+            try eq(refusedFor.count, 14)
+            for c in refusedFor {
+                let content = try credContentParse(json: s(c["json"]))
+                let refused = try credRefusal { _ = try credContentJson(reference: s(c["ref"]), scope: credScopeOf(c["scope"]), content: content) }
+                try eq(refused.0, "malformed", s(c["json"]))
+                try eq(refused.1, s(c["reason"]), s(c["json"]))
+            }
+            // The bound is on the JSON as written.
+            let bound = o(sv["bound"])
+            let fit = Int(u(bound["value_bytes_that_fit"]))
+            func value(_ bytes: Int) -> CredContent { .value(value: String(repeating: "x", count: bytes), sessions: []) }
+            let atBound = try credContentJson(reference: "NAME", scope: credGlobal, content: value(fit))
+            try eq(UInt64(atBound.utf8.count), u(bound["bytes"]))
+            let over = try credRefusal { _ = try credContentJson(reference: "NAME", scope: credGlobal, content: value(fit + 1)) }
+            try eq(over.0, "malformed")
+            try eq(over.1, "a sealed value is at most 65,536 bytes")
+        }
+        check("credentials: the list of names") {
+            let nl = o(cred["names_list"])
+            func listJson(_ content: CredContent) throws -> String { try credContentJson(reference: "atem.names", scope: credGlobal, content: content) }
+            let valid = a(nl["valid"]).map(o)
+            try eq(valid.count, 2)
+            for c in valid {
+                let content = credContentOf(c["content"])
+                try eq(try listJson(content), s(c["json"]))
+                try eq(try credContentParse(json: s(c["json"])), content)
+            }
+            let invalid = a(nl["invalid"]).map(o)
+            try eq(invalid.count, 44)
+            for c in invalid {
+                let refused = try credRefusal { _ = try credContentParse(json: s(c["json"])) }
+                try eq(refused.0, "malformed", s(c["json"]))
+                try eq(refused.1, s(c["reason"]), s(c["json"]))
+            }
+            // The counts' bounds.
+            let bounds = a(nl["bounds"]).map(o)
+            try eq(bounds.count, 4)
+            func entry(_ reference: String) -> CredListEntry { CredListEntry(reference: reference, service: nil, description: "", scopes: [credGlobal]) }
+            for c in bounds {
+                let count = Int(u(c["count"]))
+                let bounded: CredNamesList
+                if s(c["what"]) == "entries" {
+                    let entries: [CredListEntry] = (0..<count).map { entry(String(format: "N%04d", Int32($0))) }
+                    bounded = CredNamesList(entries: entries, defaults: [])
+                } else {
+                    let defaults: [CredListDefault] = (0..<count).map {
+                        CredListDefault(service: "Agora", reference: "Agora:dev", projectId: String(format: "%08x-0000-4000-8000-000000000000", UInt32($0)))
+                    }
+                    bounded = CredNamesList(entries: [entry("Agora:dev")], defaults: defaults)
+                }
+                let what = "\(s(c["what"])) \(count)"
+                if let reason = c["reason"] as? String {
+                    let refused = try credRefusal { _ = try credNamesHasName(list: bounded, word: "N0000") }
+                    try eq(refused.0, "malformed", what)
+                    try eq(refused.1, reason, what)
+                } else {
+                    let text = utf8(try listJson(.names(list: bounded)))
+                    try eq(UInt64(text.count), u(c["bytes"]), what)
+                    try eq(credStatementHash(statement: text), s(c["sha256"]), what)
+                }
+            }
+            // What a service alone means, and which word is a named value.
+            let lookup = o(nl["lookup"])
+            guard case let .names(list) = try credContentParse(json: s(lookup["json"])) else { throw Failure(description: "a names list") }
+            let alone = a(lookup["service_alone"]).map(o)
+            try eq(alone.count, 9)
+            for c in alone {
+                let expect = CredServiceAlone(projectDefault: c["project_default"] as? String, defaultEverywhere: c["default"] as? String,
+                    credentials: credStrings(c["credentials"]), only: c["only"] as? String)
+                try eq(try credNamesServiceAlone(list: list, service: s(c["service"]), projectId: c["project_id"] as? String), expect, js(c))
+            }
+            let words = a(lookup["has_name"]).map(o)
+            try eq(words.count, 9)
+            for c in words { try eq(try credNamesHasName(list: list, word: s(c["word"])), (c["named_value"] as? Bool) == true, s(c["word"])) }
+            // An entry is found by its reference in a scope it lists, and in no other.
+            for e in list.entries {
+                for scope in e.scopes { try eq(try credNamesEntry(list: list, reference: e.reference, scope: scope), e, e.reference) }
+            }
+            let elsewhere = CredScope(kind: .host, id: "host-elsewhere")
+            try eq(try credNamesEntry(list: list, reference: list.entries[0].reference, scope: elsewhere), nil as CredListEntry?)
         }
         check("credentials: rows, c1. texts and their statements") {
             let log = try credLog()
             for r in a(cred["rows"]).map(o) {
-                let scope = s(r["scope"])
-                let sk = o(o(credInputs["scope_keys"])[scope])
-                let binding = CredTextBinding(account: credAccount, scopeHmac: credScope(scope), kid: s(sk["kid"]),
+                let scopeName = s(r["scope"])
+                let sk = o(o(credInputs["scope_keys"])[scopeName])
+                let binding = CredTextBinding(account: credAccount, scopeHmac: credScope(scopeName), kid: s(sk["kid"]),
                     nameHmac: s(r["name_hmac"]), version: u(r["version"]))
                 let key = unhex(s(sk["key"]))
+                let scope = credScopeNamed(scopeName)
+                let name = s(r["name"])
+                // The row's value is the sealed JSON of a named value.
+                let content = CredContent.value(value: s(r["value"]), sessions: [])
+                try eq(try credContentJson(reference: name, scope: scope, content: content), s(r["sealed"]))
                 try eq(hex(try credAssociatedData(kind: .value, binding: binding)), s(r["value_aad"]))
                 try eq(hex(try credAssociatedData(kind: .displayName, binding: binding)), s(r["name_aad"]))
-                try eq(try credSealWithNonce(kind: .value, scopeKey: key, binding: binding, plaintext: s(r["value"]), nonce: unhex(s(r["value_nonce"]))), s(r["value_c1"]))
-                try eq(try credSealWithNonce(kind: .displayName, scopeKey: key, binding: binding, plaintext: s(r["name"]), nonce: unhex(s(r["name_nonce"]))), s(r["name_c1"]))
+                try eq(try credSealValueWithNonce(scopeKey: key, binding: binding, reference: name, scope: scope, content: content,
+                    nonce: unhex(s(r["value_nonce"]))), s(r["value_c1"]))
+                try eq(try credSealNameWithNonce(scopeKey: key, binding: binding, reference: name, nonce: unhex(s(r["name_nonce"]))), s(r["name_c1"]))
                 try eq(credCtHash(text: s(r["value_c1"])), s(r["ct_hash"]))
                 try eq(credCtHash(text: s(r["name_c1"])), s(r["name_ct_hash"]))
-                try eq(try credOpen(kind: .value, scopeKey: key, binding: binding, text: s(r["value_c1"])), s(r["value"]))
-                try eq(try credOpen(kind: .displayName, scopeKey: key, binding: binding, text: s(r["name_c1"])), s(r["name"]))
-                try eq(try credRefusal { _ = try credOpen(kind: .displayName, scopeKey: key, binding: binding, text: s(r["value_c1"])) }.0, "mismatch")
-                let fresh = try credSeal(kind: .value, scopeKey: key, binding: binding, plaintext: s(r["value"]))
-                try eq(try credOpen(kind: .value, scopeKey: key, binding: binding, text: fresh), s(r["value"]))
-                let row = CredStatement.row(row: CredRow(account: credAccount, signer: credSigner, scopeHmac: credScope(scope), kid: s(sk["kid"]),
+                try eq(try credOpenValue(scopeKey: key, binding: binding, reference: name, scope: scope, text: s(r["value_c1"])), content)
+                try eq(try credOpenName(scopeKey: key, binding: binding, text: s(r["name_c1"])), name)
+                try eq(try credRefusal { _ = try credOpenName(scopeKey: key, binding: binding, text: s(r["value_c1"])) }.0, "mismatch")
+                let fresh = try credSealValue(scopeKey: key, binding: binding, reference: name, scope: scope, content: content)
+                try eq(try credOpenValue(scopeKey: key, binding: binding, reference: name, scope: scope, text: fresh), content)
+                let freshName = try credSealName(scopeKey: key, binding: binding, reference: name)
+                try eq(try credOpenName(scopeKey: key, binding: binding, text: freshName), name)
+                let row = CredStatement.row(row: CredRow(account: credAccount, signer: credSigner, scopeHmac: credScope(scopeName), kid: s(sk["kid"]),
                     nameHmac: s(r["name_hmac"]), version: u(r["version"]), ctHash: s(r["ct_hash"]), nameCtHash: s(r["name_ct_hash"])))
                 let bytes = try credStatementEncode(statement: row)
                 try eq(hex(bytes), s(r["statement"]))
@@ -4110,6 +4924,32 @@ final class ConformanceTests: XCTestCase {
                 try eq(try verifyCredStatement(log: log, kind: .row, statement: bytes, signature: unhex(s(r["signature"])), device: nil,
                     valueC1: s(r["value_c1"])), row)
             }
+            // A connection, one for a session, and the list of names.
+            let sealedRows = a(o(cred["sealed_values"])["rows"]).map(o)
+            try eq(sealedRows.count, 3)
+            for r in sealedRows {
+                let key = unhex(s(r["key"]))
+                let scope = credScopeOf(r["scope"])
+                let binding = try credRowBinding(r)
+                let content = credContentOf(r["content"])
+                let reference = s(r["ref"])
+                try eq(try credSealValueWithNonce(scopeKey: key, binding: binding, reference: reference, scope: scope, content: content,
+                    nonce: unhex(s(r["value_nonce"]))), s(r["value_c1"]), reference)
+                try eq(try credSealNameWithNonce(scopeKey: key, binding: binding, reference: reference, nonce: unhex(s(r["name_nonce"]))),
+                    s(r["name_c1"]), reference)
+                try eq(try credOpenValue(scopeKey: key, binding: binding, reference: reference, scope: scope, text: s(r["value_c1"])), content, reference)
+                try eq(try credOpenName(scopeKey: key, binding: binding, text: s(r["name_c1"])), reference)
+            }
+            // A row whose value isn't a sealed value's JSON: an integrity failure.
+            let bare = o(o(cred["sealed_values"])["not_sealed_json"])
+            let bareBinding = try credRowBinding(bare)
+            let refused = try credRefusal {
+                _ = try credOpenValue(scopeKey: unhex(s(bare["key"])), binding: bareBinding, reference: s(bare["ref"]),
+                    scope: credScopeOf(bare["scope"]), text: s(bare["value_c1"]))
+            }
+            try eq(refused.0, s(bare["class"]))
+            try eq(refused.1, s(bare["reason"]))
+            try eq(credRefusalExit(code: s(bare["class"])), UInt8(6))
         }
         check("credentials: manifests, the directory and grants") {
             let log = try credLog()
@@ -4204,7 +5044,7 @@ final class ConformanceTests: XCTestCase {
             let log = try credLog()
             let grants = a(cred["grants"]).map { credSigned($0) }
             let reads = a(cred["reads"]).map(o)
-            try eq(reads.count, 13)
+            try eq(reads.count, 15)
             for c in reads {
                 let outcome = try credCheckRead(log: log, input: CredReadInput(device: credDevice, floor: credFloor(c["floor"]),
                     grants: a(c["grant_refs"]).map { grants[Int(u($0))] }, directory: credSigned(c["directory"]),
@@ -4295,11 +5135,7 @@ final class ConformanceTests: XCTestCase {
         check("credentials: a manager's request and synchronous signer (a fresh confirmation)") {
             #if canImport(CryptoKit)
             let log = try credLog()
-            let managers = CryptoKitKeys()
-            for mem in a(credInputs["device_list"]).map(o) {
-                if s(mem["alg"]) == "p256" { try managers.addP256(s(mem["device_id"]), secret: unhex(s(mem["secret"]))) }
-                else { try managers.addEd25519(s(mem["device_id"]), seed: unhex(s(mem["secret"]))) }
-            }
+            let managers = try credManagers()
             let rows = a(cred["rows"]).map(o)
             let cases: [(CredStatementKind, [String: Any])] = [
                 (.row, rows[2]), (.manifest, o(a(cred["manifests"])[1])), (.directory, o(cred["directory"])), (.grant, o(a(cred["grants"])[0])),
@@ -4339,6 +5175,605 @@ final class ConformanceTests: XCTestCase {
             try eq(try credTakeoverCounter(highestRead: 7), UInt64(7) + (UInt64(1) << 32))
             try eq(try credRefusal { try credCheckCounter(highestVerified: 7, counter: 7) }.0, "counter_refused")
             #endif
+        }
+        // A commit case's input (the directory and each scope's state as the
+        // Station gave them, the app's floor at its start) and its changes.
+        func credCommitInput(_ c: [String: Any]) -> CredCommitInput {
+            let scopes: [CredScopeState] = a(c["scopes"]).map(o).map { state in
+                let rows: [CredStoredRow] = a(state["rows"]).map(o).map {
+                    CredStoredRow(row: credSigned($0), valueC1: s($0["value_c1"]), nameC1: s($0["name_c1"]))
+                }
+                return CredScopeState(scope: credScopeOf(state["scope"]), key: credKeyOf(state), manifest: credSigned(state["manifest"]), rows: rows)
+            }
+            let directory: CredSigned? = (c["directory"] as? [String: Any]).map { credSigned($0) }
+            return CredCommitInput(signer: s(c["signer"]), index: credKeyOf(o(cred["commits"])["index"]), floor: credStartFloor,
+                directory: directory, scopes: scopes)
+        }
+        func credChangeOf(_ v: Any) -> CredChange {
+            let j = o(v)
+            let scope: CredScope? = (j["scope"] as? [String: Any]).map { credScopeOf($0) }
+            switch s(j["change"]) {
+            case "put": return .put(scope: scope!, reference: s(j["ref"]), content: credContentOf(j["content"]))
+            case "delete": return .delete(scope: scope!, reference: s(j["ref"]))
+            case "add_scope": return .addScope(scope: scope!, key: credKeyOf(j))
+            case "delete_scope": return .deleteScope(scope: scope!)
+            case "new_key": return .newKey(scope: scope!, key: credKeyOf(j))
+            case "new_index_key": return .newIndexKey(key: credKeyOf(j))
+            case "names": return .names(list: credListOf(j["content"]))
+            default: return .removeSessions(scope: scope!, reference: s(j["ref"]), sessions: credStrings(j["sessions"]))
+            }
+        }
+        func credChangesOf(_ c: [String: Any]) -> [CredChange] { a(c["changes"]).map { credChangeOf($0) } }
+        func credKeyToGrantOf(_ v: Any?) -> CredKeyToGrant {
+            let j = o(v)
+            let scope: CredScope? = (j["scope"] as? [String: Any]).map { credScopeOf($0) }
+            return CredKeyToGrant(grantType: s(j["type"]) == "index" ? .index : .scope, scope: scope, scopeHmac: j["scope_hmac"] as? String,
+                kid: s(j["kid"]), dirCounter: u(j["dir_counter"]))
+        }
+        check("credentials: a commit, byte for byte, says which confirmation it asks") {
+            #if canImport(CryptoKit)
+            let log = try credLog()
+            let managers = try credManagers()
+            let cases = a(o(cred["commits"])["cases"]).map(o)
+            try eq(cases.count, 21)
+            var routine: [String] = []
+            for c in cases {
+                let name = s(c["name"])
+                let e = o(c["expect"])
+                let isRoutine = s(e["confirmation"]) == "routine"
+                let nonces: [Data] = a(c["nonces"]).map { unhex(s($0)) }
+                let commit = try CredCommit.withNonces(log: log, input: credCommitInput(c), changes: credChangesOf(c), keyId: "mgr-1", nonces: nonces)
+                let confirmation: CredConfirmation = isRoutine ? .routine : .fresh
+                try eq(commit.confirmation(), confirmation, name)
+                if commit.confirmation() == .routine { routine.append(name) }
+                let rows = commit.rows()
+                let expectRows = a(e["rows"]).map(o)
+                try eq(rows.count, expectRows.count, name)
+                for (i, row) in rows.enumerated() {
+                    let x = expectRows[i]
+                    let expect = CredCommitRow(scope: credScopeOf(x["scope"]), scopeHmac: s(x["scope_hmac"]), nameHmac: s(x["name_hmac"]),
+                        valueC1: s(x["value_c1"]), nameC1: s(x["name_c1"]), statement: unhex(s(x["statement"])))
+                    try eq(row, expect, name)
+                    guard case let .row(fields) = try credStatementParse(kind: .row, statement: row.statement) else { throw Failure(description: "a row") }
+                    try eq(fields.version, u(x["version"]), name)
+                }
+                let deleted: [CredDeletedRow] = a(e["deleted_rows"]).map(o).map { CredDeletedRow(scopeHmac: s($0["scope_hmac"]), nameHmac: s($0["name_hmac"])) }
+                try eq(commit.deletedRows(), deleted, name)
+                let expectManifests = a(e["manifests"]).map(o)
+                try eq(commit.manifests().map { hex($0) }, expectManifests.map { s($0["statement"]) }, name)
+                try eq(commit.deletedScopes(), credStrings(e["deleted_scopes"]), name)
+                try eq(hex(commit.directory()), s(o(e["directory"])["statement"]), name)
+                let expectGrants: [CredKeyToGrant] = a(e["grants"]).map { credKeyToGrantOf($0) }
+                try eq(commit.grants(), expectGrants, name)
+                try eq(UInt64(commit.size()), u(e["size"]), name)
+                // What the signer's key is asked: one request per statement,
+                // in the commit's order, its purpose the commit's
+                // confirmation.
+                let signed: [[String: Any]] = expectRows + expectManifests + [o(e["directory"])]
+                let statements: [String] = signed.map { s($0["statement"]) }
+                try eq(commit.statements().map { hex($0) }, statements, name)
+                let purpose: SigningPurpose = isRoutine ? .credentialsRoutine : .credentials
+                let requests = commit.signRequests()
+                try eq(requests.count, signed.count, name)
+                for (i, sr) in requests.enumerated() {
+                    try eq(sr.purpose, purpose, name)
+                    try eq(sr.freshConfirmation, !isRoutine, name)
+                    try eq(sr.keyId, "mgr-1")
+                    try eq(sr.bodyJson, nil as String?, "no body")
+                    try eq(hex(sr.input), statements[i], name)
+                }
+                // The vectors' signatures (RFC 6979) through finish; a
+                // signature of another statement, or another number of
+                // them, is refused.
+                let signatures: [Data] = signed.map { unhex(s($0["signature"])) }
+                let finished = try commit.finish(signatures: signatures)
+                try eq(finished.map { hex($0.statement) }, statements, name)
+                try eq(finished.map { hex($0.signature) }, signed.map { s($0["signature"]) }, name)
+                let fewer = Array(signatures.dropFirst())
+                let short = try credRefusal { _ = try commit.finish(signatures: fewer) }
+                try eq(short.0, "malformed", name)
+                try eq(short.1, "a commit takes one signature for each of its statements", name)
+                let rotated = fewer + [signatures[0]]
+                try eq(try credRefusal { _ = try commit.finish(signatures: rotated) }.0, "bad_signature", name)
+                // Through the provider: it is asked the commit's purpose for
+                // every statement, and its signatures verify.
+                let asked = managers.requests.count
+                try eq(try signCredCommit(provider: managers, commit: commit).map { hex($0.statement) }, statements, name)
+                let purposes: [SigningPurpose] = managers.requests.dropFirst(asked).map { $0.purpose }
+                try eq(purposes, signed.map { _ in purpose }, name)
+                // Two nonces for every row it seals.
+                let extra = try credRefusal {
+                    _ = try CredCommit.withNonces(log: log, input: credCommitInput(c), changes: credChangesOf(c), keyId: "mgr-1",
+                        nonces: nonces + [Data(count: 24)])
+                }
+                try eq(extra.0, "malformed", name)
+                try eq(extra.1, "a commit takes two nonces for every row it seals", name)
+                // With nonces of its own: the same confirmation, other
+                // seals, and a reader takes it (the directory above the one
+                // before, each manifest its pin, each row its manifest's
+                // entry).
+                let fresh = try CredCommit(log: log, input: credCommitInput(c), changes: credChangesOf(c), keyId: "mgr-1")
+                try eq(fresh.confirmation(), confirmation, name)
+                let freshRows = fresh.rows()
+                for (i, row) in freshRows.enumerated() { try eq(row.valueC1 != s(expectRows[i]["value_c1"]), true, name) }
+                let all = try signCredCommit(provider: managers, commit: fresh)
+                var floor = credStartFloor
+                if let before = c["directory"] as? [String: Any] {
+                    floor = try credCheckDirectory(log: log, floor: credStartFloor, directory: credSigned(before)).floor
+                }
+                let directory = all[all.count - 1]
+                let checked = try credCheckDirectory(log: log, floor: floor, directory: directory)
+                try eq(checked.floor.counter, floor.counter + 1, name)
+                for manifest in all[freshRows.count..<(all.count - 1)] {
+                    guard case let .manifest(fields) = try credStatementParse(kind: .manifest, statement: manifest.statement) else {
+                        throw Failure(description: "a manifest")
+                    }
+                    let pin = try credCheckManifest(log: log, floor: checked.floor, directory: directory, scopeHmac: fields.scopeHmac, manifest: manifest)
+                    guard case .pinned = pin else { throw Failure(description: "\(name): a manifest that isn't its directory's pin") }
+                    for (i, row) in freshRows.enumerated() where row.scopeHmac == fields.scopeHmac {
+                        _ = try credCheckRow(log: log, floor: checked.floor, directory: directory, scopeHmac: fields.scopeHmac, manifest: manifest,
+                            nameHmac: row.nameHmac, row: all[i], valueC1: row.valueC1, nameC1: row.nameC1)
+                    }
+                }
+            }
+            try eq(routine, ["a_new_key_from_the_service", "a_session_ended", "a_new_key_with_its_sessions_row",
+                "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
+                "only_the_secret_changed"])
+            #endif
+        }
+        check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused") {
+            let log = try credLog()
+            let commits = o(cred["commits"])
+            let refused = a(commits["refused"]).map(o)
+            try eq(refused.count, 42)
+            // A manifest that isn't the directory's pin, or isn't its
+            // scope's, is refused by the binding's own check of the state,
+            // in the reader's words.
+            let bindingsWords: [String: String] = [
+                "a_stale_manifest": "the manifest counter isn't the directory's pin",
+                "a_manifest_of_another_scope": "the manifest's scope_hmac isn't the scope asked for (not in the directory)",
+            ]
+            for c in refused {
+                let name = s(c["name"])
+                let (code, detail) = try credRefusal {
+                    _ = try CredCommit(log: log, input: credCommitInput(c), changes: credChangesOf(c), keyId: s(c["signer"]))
+                }
+                try eq(code, s(c["class"]), name)
+                try eq(detail, bindingsWords[name] ?? s(c["reason"]), name)
+            }
+            // What the binding checks itself before the core builds: the
+            // directory against the app's floor, each manifest as the
+            // directory's pin, and a first commit only on a floor that saw
+            // no directory.
+            let cases = a(commits["cases"]).map(o)
+            guard let c = cases.first(where: { s($0["name"]) == "a_new_key_from_the_service" }) else { throw Failure(description: "the case") }
+            func build(_ of: [String: Any], _ edit: (inout CredCommitInput) -> Void) throws -> CredCommit {
+                var input = credCommitInput(of)
+                edit(&input)
+                return try CredCommit(log: log, input: input, changes: credChangesOf(of), keyId: "mgr-1")
+            }
+            _ = try build(c) { _ in }
+            try eq(try credRefusal { _ = try build(c) { $0.directory!.signature[7] ^= 1 } }.0, "bad_signature", "a forged directory")
+            try eq(try credRefusal { _ = try build(c) { $0.floor = CredFloor(counter: UInt64(1) << 40, hash: nil) } }.0, "mismatch", "below the floor")
+            try eq(try credRefusal { _ = try build(c) { $0.scopes[0].manifest.signature[7] ^= 1 } }.0, "bad_signature", "a forged manifest")
+            let unpinned = try credRefusal { _ = try build(c) { $0.directory = nil } }
+            try eq(unpinned.0, "mismatch")
+            try eq(unpinned.1, "a scope's manifest isn't the directory's pin")
+            let first = cases[0]
+            try eq((first["directory"] as? [String: Any]) == nil, true, "the account's first commit")
+            try eq(try credRefusal { _ = try build(first) { $0.floor = CredFloor(counter: 3, hash: nil) } }.0, "counter_refused")
+            try eq(try credRefusal { _ = try build(first) { $0.index.key = Data($0.index.key.dropFirst()) } }.0, "malformed", "a short index key")
+        }
+        check("credentials: a commit at its size is taken, one over it refused") {
+            let z = o(o(cred["commits"])["size"])
+            let scope = credScopeOf(z["scope"])
+            let rows = Int(u(z["rows"]))
+            func put(_ i: Int, _ length: UInt64) -> CredChange {
+                let number = String(repeating: "0", count: 3 - String(i).count) + String(i)
+                let value = String(repeating: "x", count: Int(length))
+                return .put(scope: scope, reference: "LARGE_" + number, content: .value(value: value, sessions: [s(z["session"])]))
+            }
+            func build(_ last: UInt64) throws -> CredCommit {
+                let input = CredCommitInput(signer: "mgr-1", index: credKeyOf(o(cred["commits"])["index"]), floor: credStartFloor,
+                    directory: nil, scopes: [])
+                var changes: [CredChange] = [.addScope(scope: scope, key: credKeyOf(z))]
+                for i in 0..<rows { changes.append(put(i, i == rows - 1 ? last : u(z["largest"]))) }
+                return try CredCommit(log: try credLog(), input: input, changes: changes, keyId: "mgr-1")
+            }
+            let cases = a(z["cases"]).map(o)
+            try eq(u(cases[0]["size"]), u(z["max"]))
+            try eq(UInt64(try build(u(cases[0]["last"])).size()), u(cases[0]["size"]))
+            let over = try credRefusal { _ = try build(u(cases[1]["last"])) }
+            try eq(over.0, s(cases[1]["class"]))
+            try eq(over.1, s(cases[1]["reason"]))
+        }
+        check("credentials: a commit's keys, granted to current hosts") {
+            #if canImport(CryptoKit)
+            let log = try credLog()
+            let managers = try credManagers()
+            let commits = o(cred["commits"])
+            let grants = a(commits["grants"]).map(o)
+            try eq(grants.count, 4)
+            for g in grants {
+                try eq(s(g["device_id"]), credDevice.deviceId)
+                let toGrant = credKeyToGrantOf(g["grant"])
+                // The vector's ephemeral: its seal and its statement byte
+                // for byte; signed as any one statement, with a fresh
+                // confirmation.
+                let made = try credGrantRequestWithIkm(log: log, signer: "mgr-1", grant: toGrant, key: credKeyOf(g), device: credDevice,
+                    ikmE: unhex(s(g["ikm_e"])))
+                try eq(hex(made.sealed.encappedKey), s(g["encapped_key"]))
+                try eq(hex(made.sealed.ciphertext), s(g["ciphertext"]))
+                try eq(hex(made.statement), s(g["statement"]))
+                let request = try CredStatementRequest(log: log, kind: .grant, statement: made.statement, signer: "mgr-1", keyId: "mgr-1")
+                let sr = request.signRequest()
+                try eq(sr.purpose, .credentials, "purpose")
+                try eq(sr.freshConfirmation, true, "a fresh confirmation")
+                try eq(hex(try request.finish(signature: unhex(s(g["signature"])))), s(g["signature"]))
+                // A fresh ephemeral: another seal, which its statement
+                // names; the host takes it.
+                let fresh = try credGrantRequest(log: log, signer: "mgr-1", grant: toGrant, key: credKeyOf(g), device: credDevice)
+                try eq(hex(fresh.sealed.encappedKey) != s(g["encapped_key"]), true)
+                guard case let .grant(parsed) = try credStatementParse(kind: .grant, statement: fresh.statement) else {
+                    throw Failure(description: "a grant")
+                }
+                try eq(parsed.sealedHash, fresh.sealed.sealedHash)
+                try eq(parsed.kid, toGrant.kid)
+                try eq(parsed.scopeHmac, toGrant.scopeHmac)
+                try eq(parsed.dirCounter, toGrant.dirCounter)
+                try eq(parsed.grantType, toGrant.grantType)
+                try eq(parsed.deviceId, credDevice.deviceId)
+                try eq(hex(parsed.devicePub), s(credDerived["device_pub"]))
+                let signature = try signCredStatement(provider: managers, log: log, kind: .grant, statement: fresh.statement, signer: "mgr-1", keyId: "mgr-1")
+                _ = try verifyCredStatement(log: log, kind: .grant, statement: fresh.statement, signature: signature, device: credDevice, valueC1: nil)
+            }
+            let refused = a(commits["grants_refused"]).map(o)
+            try eq(refused.count, 4)
+            for g in refused {
+                let to = CredDevice(deviceId: s(g["device_id"]), devicePub: unhex(s(g["device_pub"])))
+                let got = try credRefusal {
+                    _ = try credGrantRequest(log: log, signer: "mgr-1", grant: credKeyToGrantOf(g["grant"]), key: credKeyOf(g), device: to)
+                }
+                try eq(got.0, s(g["class"]), s(g["about"]))
+                try eq(got.1, s(g["reason"]), s(g["about"]))
+            }
+            // A signer a reader refuses signs no grant.
+            let g0 = grants[0]
+            try eq(try credRefusal {
+                _ = try credGrantRequest(log: log, signer: "viewer-1", grant: credKeyToGrantOf(g0["grant"]), key: credKeyOf(g0), device: credDevice)
+            }.0, "signer_not_manager")
+            // The keys a committed directory pins; never from one the app
+            // didn't verify.
+            let held = o(commits["held"])
+            let heldKeys = a(held["keys"]).map(o)
+            try eq(heldKeys.count, 5)
+            for k in heldKeys {
+                func get() throws -> CredKeyToGrant {
+                    if let scope = k["scope"] as? [String: Any] {
+                        return try credKeyToGrantScope(log: log, floor: credStartFloor, directory: credSigned(held["directory"]),
+                            index: credKeyOf(commits["index"]), scope: credScopeOf(scope))
+                    }
+                    return try credKeyToGrantIndex(log: log, floor: credStartFloor, directory: credSigned(held["directory"]))
+                }
+                if let expect = k["expect"] as? [String: Any] {
+                    try eq(try get(), credKeyToGrantOf(expect), js(k))
+                } else {
+                    let got = try credRefusal { _ = try get() }
+                    try eq(got.0, s(k["class"]), js(k))
+                    try eq(got.1, s(k["reason"]), js(k))
+                }
+            }
+            var forged = credSigned(held["directory"])
+            forged.signature[9] ^= 1
+            try eq(try credRefusal { _ = try credKeyToGrantIndex(log: log, floor: credStartFloor, directory: forged) }.0, "bad_signature")
+            #endif
+        }
+        check("credentials: who holds which key, and what a list's change calls for") {
+            let h = o(cred["holders"])
+            func view(_ v: Any?) -> CredListView {
+                let j = o(v)
+                let projects: [CredLiveProject] = a(j["projects"]).map(o).map {
+                    CredLiveProject(projectId: s($0["project_id"]), hosts: credStrings($0["hosts"]), repos: credStrings($0["repos"]))
+                }
+                return CredListView(hosts: credStrings(j["hosts"]), projects: projects)
+            }
+            let calledFor = a(h["called_for"]).map(o)
+            let good = view(calledFor[0]["view"])
+            let invalid = a(h["invalid"]).map(o)
+            try eq(invalid.count, 10)
+            for c in invalid {
+                let reason = s(c["reason"])
+                let alone = try credRefusal { _ = try credKeysCalledFor(view: view(c), scopes: []) }
+                try eq(alone.0, "malformed", js(c))
+                try eq(alone.1, reason, js(c))
+                // As either side of a change, too.
+                let after = try credRefusal { _ = try credChangeCallsFor(before: good, after: view(c), scopes: []) }
+                try eq(after.0, "malformed", js(c))
+                try eq(after.1, reason, js(c))
+                let before = try credRefusal { _ = try credChangeCallsFor(before: view(c), after: good, scopes: []) }
+                try eq(before.0, "malformed", js(c))
+                try eq(before.1, reason, js(c))
+            }
+            try eq(calledFor.count, 4)
+            for c in calledFor {
+                let expect: [CredHostKeys] = a(c["expect"]).map(o).map { CredHostKeys(hostId: s($0["host_id"]), scopes: credScopesOf($0["scopes"])) }
+                try eq(try credKeysCalledFor(view: view(c["view"]), scopes: credScopesOf(c["scopes"])), expect, s(c["about"]))
+            }
+            let changes = a(h["changes"]).map(o)
+            try eq(changes.count, 6)
+            for c in changes {
+                let e = o(c["expect"])
+                let expect = CredKeyChanges(indexKey: (e["index_key"] as? Bool) == true, newKeys: credScopesOf(e["new_keys"]), deleted: credScopesOf(e["deleted"]))
+                try eq(try credChangeCallsFor(before: view(c["before"]), after: view(c["after"]), scopes: credScopesOf(c["scopes"])), expect, s(c["name"]))
+            }
+        }
+
+        // The host lock statement over designs/protocol/fixtures/credentials/
+        // host-lock-v1.json (designs/credentials.md, "Lock by hand, and the
+        // off switch"), against the credentials vectors' device list: the
+        // statement read strictly, a manager's HostLockRequest (the host's
+        // previous statement passed as a Station gave it, a CredSigned or
+        // nil; its counter, the confirmation the core says it asks and the
+        // purpose its signRequest() carries), the synchronous signer, and
+        // the three verifiers (a Station's, a custodian's, the host's own),
+        // every refusal by class and reason. CryptoKit's signatures are
+        // randomized, so they are checked to verify (the RFC 6979 ones are
+        // the vectors').
+        let hl = o(try decodeVectors(Data(contentsOf: credDir.appendingPathComponent("host-lock-v1.json"))))
+        let hlInputs = o(hl["inputs"])
+        func hlFrozen() throws -> MembershipLog {
+            let frozen = try credLog()
+            let n = o(credList["now"])
+            _ = try frozen.extend(entries: [js(credList["fork"]!)], now: HostClock(wallMs: u(n["wall_ms"]), monoMs: u(n["mono_ms"]), bootId: s(n["boot_id"])))
+            try eq(frozen.frozen() != nil, true, "the fork freezes the list")
+            return frozen
+        }
+        // A counter or a time: a decimal string.
+        func hlNumber(_ v: Any?) throws -> UInt64 {
+            guard let n = UInt64(s(v)) else { throw Failure(description: "not a u64: \(s(v))") }
+            return n
+        }
+        func hlFlag(_ v: Any?) -> Bool { (v as? Bool) == true }
+        func hlRefused(_ expect: [String: Any], _ what: String, _ f: () throws -> Void) throws {
+            let got = try credRefusal(f)
+            try eq(got.0, s(expect["class"]), what)
+            try eq(got.1, s(expect["reason"]), what)
+        }
+        check("host lock: statements read strictly, and refused by every function that takes one") {
+            let log = try credLog()
+            let statements = a(hl["statements"]).map(o)
+            try eq(statements.count, 10)
+            for c in statements {
+                let counter = try hlNumber(c["counter"])
+                let time = try hlNumber(c["time"])
+                let expect = HostLock(account: s(c["account"]), signer: s(c["signer"]), hostId: s(c["host_id"]), counter: counter,
+                    locked: hlFlag(c["locked"]), auto: hlFlag(c["auto"]), time: time)
+                try eq(try hostLockParse(statement: unhex(s(c["statement"]))), expect, s(c["name"]))
+            }
+            let refused = a(hl["parse_refused"]).map(o)
+            try eq(refused.count, 28)
+            for c in refused {
+                let statement = unhex(s(c["statement"]))
+                let name = s(c["name"])
+                try hlRefused(c, name) { _ = try hostLockParse(statement: statement) }
+                try hlRefused(c, name) { _ = try verifyHostLock(log: log, statement: statement, signature: Data(count: 64), heldCounter: 0) }
+                try hlRefused(c, name) {
+                    _ = try verifyHostLockForCustodian(log: log, statement: statement, signature: Data(count: 64), highestSeen: 0)
+                }
+                try hlRefused(c, name) {
+                    _ = try verifyHostLockForHost(log: log, statement: statement, signature: Data(count: 64), hostId: "dev-1", appliedCounter: 0)
+                }
+                let previous = CredSigned(statement: statement, signature: Data(count: 64))
+                try hlRefused(c, name) {
+                    _ = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: true, autoUnlock: true, time: 1, previous: previous,
+                        keyId: "mgr-1")
+                }
+            }
+        }
+        check("host lock: a manager's request sets the counter and says its confirmation (routine, or fresh toward access)") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let requests = a(hl["requests"]).map(o)
+            try eq(requests.count, 89)
+            #if canImport(CryptoKit)
+            // The vectors' signers as the app's provider.
+            let managers = CryptoKitKeys()
+            for mem in a(hlInputs["signers"]).map(o) {
+                if s(mem["alg"]) == "p256" { try managers.addP256(s(mem["device_id"]), secret: unhex(s(mem["secret"]))) }
+                else { try managers.addEd25519(s(mem["device_id"]), seed: unhex(s(mem["secret"]))) }
+            }
+            #endif
+            var routine = 0
+            var fresh = 0
+            var refused = 0
+            // After a previous statement that can't be checked (its signer
+            // isn't a current manager): how many asked the fresh
+            // confirmation, how many none.
+            var unchecked = [0, 0]
+            for c in requests {
+                let name = s(c["name"])
+                let list = hlFlag(c["frozen"]) ? frozen : log
+                let signer = s(c["signer"])
+                let hostId = s(c["host_id"])
+                let locked = hlFlag(c["locked"])
+                let auto = hlFlag(c["auto"])
+                let time = try hlNumber(c["time"])
+                // The previous statement, passed through as a Station gave it.
+                let previous: CredSigned? = (c["previous"] as? [String: Any]).map { credSigned($0) }
+                func build() throws -> HostLockRequest {
+                    try HostLockRequest(log: list, signer: signer, hostId: hostId, locked: locked, autoUnlock: auto, time: time, previous: previous,
+                        keyId: signer)
+                }
+                let e = o(c["expect"])
+                if e["class"] != nil {
+                    try hlRefused(e, name) { _ = try build() }
+                    refused += 1
+                    continue
+                }
+                let request = try build()
+                // The confirmation, and the purpose the key is asked with.
+                let isFresh = s(e["confirmation"]) == "fresh"
+                let confirmation: CredConfirmation = isFresh ? .fresh : .routine
+                let purpose: SigningPurpose = isFresh ? .hostLock : .hostLockRoutine
+                try eq(request.confirmation(), confirmation, name)
+                if isFresh { fresh += 1 } else { routine += 1 }
+                let sr = request.signRequest()
+                try eq(sr.purpose, purpose, name)
+                try eq(sr.freshConfirmation, isFresh, name)
+                try eq(sr.keyId, signer, name)
+                try eq(sr.label, "atem-host-lock-v1")
+                try eq(sr.bodyJson, nil as String?, "no body")
+                try eq(hex(sr.input), s(e["statement"]), "the statement is the input")
+                // The statement: the counter set, the fields as asked.
+                try eq(hex(request.statementBytes()), s(e["statement"]), name)
+                let lock = request.statement()
+                let counter = try hlNumber(e["counter"])
+                try eq(lock, HostLock(account: s(hlInputs["account"]), signer: signer, hostId: hostId, counter: counter, locked: locked, auto: auto,
+                    time: time), name)
+                try eq(try hostLockParse(statement: request.statementBytes()), lock, name)
+                // The vectors' signature, which a Station takes.
+                let signature = unhex(s(e["signature"]))
+                try eq(hex(try request.finish(signature: signature)), s(e["signature"]), name)
+                try eq(try verifyHostLock(log: list, statement: request.statementBytes(), signature: signature, heldCounter: lock.counter - 1), lock,
+                    name)
+                // A custodian that saw the previous statement takes it, and
+                // again once seen.
+                for seen in [lock.counter - 1, lock.counter] {
+                    try eq(try verifyHostLockForCustodian(log: list, statement: request.statementBytes(), signature: signature, highestSeen: seen),
+                        lock, name)
+                }
+                if let before = previous {
+                    let beforeCounter = try hostLockParse(statement: before.statement).counter
+                    try eq(lock.counter, beforeCounter + 1, name)
+                    // One a custodian can't check leaves only `locked` set
+                    // with `auto` clear routine.
+                    var cantBeChecked: String? = nil
+                    do {
+                        _ = try verifyHostLockForCustodian(log: list, statement: before.statement, signature: before.signature,
+                            highestSeen: beforeCounter)
+                    } catch let err as AtemError {
+                        guard case let .Credential(code, _) = err else { throw err }
+                        cantBeChecked = code
+                    }
+                    if let code = cantBeChecked {
+                        try eq(code, "signer_not_manager", name)
+                        try eq(!isFresh, locked && !auto, name)
+                        unchecked[isFresh ? 0 : 1] += 1
+                    }
+                } else {
+                    try eq(lock.counter, 1, name)
+                    try eq(isFresh, false, name)
+                }
+                #if canImport(CryptoKit)
+                // Signed at once: the provider is asked exactly that request.
+                let asked = managers.requests.count
+                let synced = try signHostLock(provider: managers, request: request)
+                try eq(managers.requests.count, asked + 1, name)
+                try eq(managers.requests[asked].purpose, purpose, name)
+                try eq(managers.requests[asked].freshConfirmation, isFresh, name)
+                try eq(hex(managers.requests[asked].input), s(e["statement"]), name)
+                try eq(try verifyHostLock(log: list, statement: request.statementBytes(), signature: synced, heldCounter: lock.counter - 1), lock,
+                    name)
+                #endif
+            }
+            try eq([routine, fresh, refused], [25, 23, 41])
+            try eq(unchecked, [14, 7])
+            // finish takes only the signer's signature over the held statement.
+            let request = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: false, autoUnlock: true, time: 7, previous: nil,
+                keyId: "mgr-1")
+            let short = try credRefusal { _ = try request.finish(signature: Data(count: 63)) }
+            try eq(short.0, "bad_signature")
+            try eq(short.1, "a signature is 64 bytes")
+            #if canImport(CryptoKit)
+            let other = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: false, autoUnlock: true, time: 7, previous: nil,
+                keyId: "mgr-old")
+            try eq(try credRefusal { _ = try signHostLock(provider: managers, request: other) }.0, "bad_signature")
+            #endif
+        }
+        check("host lock: a Station verifies, each refusal by its class and reason") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let cases = a(hl["verify"]).map(o)
+            try eq(cases.count, 40)
+            var accepted = 0
+            for c in cases {
+                let name = s(c["name"])
+                let statement = unhex(s(c["statement"]))
+                let held = try hlNumber(c["held_counter"])
+                func verify() throws -> HostLock {
+                    try verifyHostLock(log: hlFlag(c["frozen"]) ? frozen : log, statement: statement, signature: unhex(s(c["signature"])),
+                        heldCounter: held)
+                }
+                let e = o(c["expect"])
+                if hlFlag(e["accepted"]) {
+                    try eq(try verify(), try hostLockParse(statement: statement), name)
+                    accepted += 1
+                } else {
+                    try hlRefused(e, name) { _ = try verify() }
+                }
+            }
+            try eq(accepted, 8)
+        }
+        check("host lock: a custodian verifies the statement it read, its counter not below the highest it has seen") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let cases = a(hl["verify_for_custodian"]).map(o)
+            try eq(cases.count, 42)
+            var accepted = 0
+            var again = 0
+            for c in cases {
+                let name = s(c["name"])
+                let statement = unhex(s(c["statement"]))
+                let seen = try hlNumber(c["highest_seen"])
+                func verify() throws -> HostLock {
+                    try verifyHostLockForCustodian(log: hlFlag(c["frozen"]) ? frozen : log, statement: statement,
+                        signature: unhex(s(c["signature"])), highestSeen: seen)
+                }
+                let e = o(c["expect"])
+                if hlFlag(e["accepted"]) {
+                    let lock = try verify()
+                    try eq(lock, try hostLockParse(statement: statement), name)
+                    try eq(lock.counter >= seen, true, name)
+                    if lock.counter == seen { again += 1 }
+                    accepted += 1
+                } else {
+                    try hlRefused(e, name) { _ = try verify() }
+                }
+            }
+            // Two of them the statement the custodian saw already, read again.
+            try eq([accepted, again], [11, 2])
+        }
+        check("host lock: the host verifies its own, a past manager's only when it takes access away, on a frozen list too") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let cases = a(hl["verify_for_host"]).map(o)
+            try eq(cases.count, 48)
+            var accepted = 0
+            // On a frozen list: accepted, and refused by another code than
+            // list_frozen.
+            var onFrozen = [0, 0]
+            for c in cases {
+                let name = s(c["name"])
+                let statement = unhex(s(c["statement"]))
+                let applied = try hlNumber(c["applied_counter"])
+                let isFrozen = hlFlag(c["frozen"])
+                func verify() throws -> HostLock {
+                    try verifyHostLockForHost(log: isFrozen ? frozen : log, statement: statement, signature: unhex(s(c["signature"])),
+                        hostId: s(c["host_id"]), appliedCounter: applied)
+                }
+                let e = o(c["expect"])
+                if hlFlag(e["accepted"]) {
+                    try eq(try verify(), try hostLockParse(statement: statement), name)
+                    accepted += 1
+                    if isFrozen { onFrozen[0] += 1 }
+                } else {
+                    try hlRefused(e, name) { _ = try verify() }
+                    try eq(s(e["class"]) != "list_frozen", true, name)
+                    if isFrozen { onFrozen[1] += 1 }
+                }
+            }
+            try eq(accepted, 13)
+            try eq(onFrozen, [3, 8])
         }
 
         // Unlock custody (#234) over designs/protocol/fixtures/custody/
@@ -4419,6 +5854,8 @@ final class ConformanceTests: XCTestCase {
             try eq(custodyStanding(log: custLogs[13]!, deviceId: "dev-desk"), .notP256)
             try eq(custodyStanding(log: custLogs[13]!, deviceId: "dev-newmac"), .custodian)
             try eq(custodyReadLabel(), "astation-custody-read-v1")
+            try eq(rowsRequestLabel(), "astation-rows-request-v1")
+            try eq(hostUnlockedLabel(), "astation-host-unlocked-v1")
         }
         check("custody: every object reads with its derived values") {
             var read = 0
@@ -4572,7 +6009,7 @@ final class ConformanceTests: XCTestCase {
             for c in a(cust["request_checks"]).map(o) {
                 let name = s(c["name"])
                 let r = custRequest(s(c["request"]))
-                let mode: UnlockMode = s(c["mode"]) == "prompt" ? .prompt : (s(c["mode"]) == "stale" ? .stale : .auto)
+                let mode: UnlockMode = s(c["mode"]) == "prompt" ? .prompt : .stale
                 let now = custodianNow(wallMs: u(c["custodian_wall"]), highWaterMs: u(c["custodian_high_water"]))
                 let expect = o(c["expect"])
                 do {
@@ -5014,6 +6451,268 @@ final class ConformanceTests: XCTestCase {
             try eq(try book.offerKey(hint: verifyKeyHint(hintJson: js(hints[1]), log: logL(), nowMs: nowK, verifier: .client)), .ignoredAfterResolved)
         }
 
+        // Credential requests, lock states and automatic unlock over
+        // designs/protocol/fixtures/credentials/cred-requests-v1.json
+        // (designs/credentials.md "Requests", "Lock states", "Unlock"),
+        // against the credentials vectors' device list with the file's own
+        // hosts, and r9-vectors-push-hint's cred part.
+        let cq = o(try decodeVectors(Data(contentsOf: credDir.appendingPathComponent("cred-requests-v1.json"))))
+        let cqInputs = o(cq["inputs"])
+        let cqNow = o(credList["now"])
+        let cqLog = try MembershipLog.verify(accountId: s(credList["account_id"]), genesisHash: s(credList["genesis_hash"]),
+            entries: (a(credList["entries"]) + a(cqInputs["entries"])).map { js($0) },
+            now: HostClock(wallMs: u(cqNow["wall_ms"]), monoMs: u(cqNow["mono_ms"]), bootId: s(cqNow["boot_id"])))
+        // What `read` makes of the case's JSON: its value, or nil once the
+        // refusal's reason is the case's.
+        func cqRead<T>(_ c: [String: Any], _ read: (String) throws -> T) throws -> T? {
+            let expect = o(c["expect"])
+            let got: T
+            do {
+                got = try read(s(c["json"]))
+            } catch let e as AtemError {
+                guard case let .Invalid(code, detail) = e else { throw e }
+                try eq(code, "malformed", s(c["name"]))
+                try eq(detail, expect["refused"] as? String, s(c["name"]))
+                return nil
+            }
+            try eq(hlFlag(expect["accepted"]), true, s(c["name"]))
+            return got
+        }
+        // The host's message is the case's but for its fresh id.
+        func cqSame(_ c: [String: Any], _ message: String) throws {
+            func parts(_ json: String) throws -> (String, String) {
+                var m = o(try parsed(json))
+                var data = o(m["data"])
+                let id = s(data.removeValue(forKey: "id"))
+                m["data"] = data
+                return (canon(m), id)
+            }
+            let (got, want) = (try parts(message), try parts(s(c["json"])))
+            try eq(got.0, want.0, s(c["name"]))
+            try eq(got.1 != want.1, true, "a fresh id")
+        }
+        func cqProof(_ v: Any?) -> MachineProof {
+            let p = o(v)
+            switch s(p["kind"]) {
+            case "secure_enclave": return .secureEnclave(sig: Data(base64Encoded: s(p["sig"]))!)
+            case "tpm2": return .tpm2(sig: Data(base64Encoded: s(p["sig"]))!)
+            default: return .fingerprint(value: s(p["value"]))
+            }
+        }
+        check("credential requests: the access requests, read and written") {
+            for c in a(cq["requests"]).map(o) {
+                guard let request = try cqRead(c, { try credRequestRead(json: $0) }) else { continue }
+                try eq(request.expiresAt - request.createdAt, 86400000, s(c["name"]))
+                try eq(try credRequestJson(request: request), s(c["json"]), s(c["name"]))
+            }
+        }
+        check("credential requests: the host.creds messages both ways") {
+            let answers: [String: CredAnswer] = ["session": .session, "repo": .repo, "project": .project, "host": .host, "global": .global, "denied": .denied]
+            for c in a(cq["messages"]).map(o) {
+                if s(c["to"]) == "client" {
+                    switch s(c["op"]) {
+                    case "cred_requests_result":
+                        guard let result = try cqRead(c, { try credRequestsResultRead(messageJson: $0) }) else { continue }
+                        try cqSame(c, try credRequestsResultMessage(re: result.re, requests: result.requests))
+                    case "cred_answer_result":
+                        guard let result = try cqRead(c, { try credAnswerResultRead(messageJson: $0) }) else { continue }
+                        try cqSame(c, try credAnswerResultMessage(re: result.re, requestId: result.requestId, outcome: result.outcome))
+                    default:
+                        guard let result = try cqRead(c, { try hostLockResultRead(messageJson: $0) }) else { continue }
+                        try cqSame(c, try hostLockResultMessage(re: result.re, counter: result.counter))
+                    }
+                    continue
+                }
+                guard let request = try cqRead(c, { try credsRequestRead(messageJson: $0) }) else { continue }
+                let data = o(o(try parsed(s(c["json"])))["data"])
+                let id = s(data["id"])
+                let want: CredsRequest
+                switch s(data["op"]) {
+                case "cred_requests": want = .credRequests(id: id)
+                case "cred_answer": want = .credAnswer(id: id, requestId: s(data["request_id"]), answer: answers[s(data["answer"])]!)
+                case "host_lock":
+                    let lock = o(data["lock"])
+                    want = .hostLock(id: id, lock: CredSigned(statement: Data(base64Encoded: s(lock["statement"]))!, signature: Data(base64Encoded: s(lock["signature"]))!))
+                default: want = .unlockBegin(id: id)
+                }
+                try eq(request, want, s(c["name"]))
+            }
+        }
+        check("unlock: what an unlock_pending says of itself") {
+            for c in a(cq["asks"]).map(o) {
+                guard let pending = try cqRead(c, { try unlockPendingRead(messageJson: $0) }) else { continue }
+                let ask = o(o(o(try parsed(s(c["json"])))["data"])["ask"])
+                let by: UnlockAskedBy
+                switch s(ask["by"]) {
+                case "auto": by = .auto
+                case "person": by = .person
+                default: by = .session(sessionId: s(ask["session_id"]))
+                }
+                let want = UnlockAsk(by: by, why: ask["why"] as? String, machine: ask["machine"].map { cqProof($0) })
+                try eq(pending.ask, want, s(c["name"]))
+                try cqSame(c, try unlockPendingMessage(re: pending.re, unlockId: pending.unlockId, request: pending.request, signature: pending.signature,
+                    ask: pending.ask))
+            }
+        }
+        check("unlock: the machine proofs") {
+            for c in a(cq["machine_proofs"]).map(o) {
+                let (host, requestHash) = (s(c["host_id"]), s(c["request_hash"]))
+                let proof = cqProof(c["proof"])
+                if let refused = o(c["expect"])["refused"] as? String {
+                    try eq(try custodyRefusal { try verifyMachineProof(log: cqLog, hostId: host, requestHash: requestHash, proof: proof) }.0, refused,
+                        s(c["name"]))
+                } else {
+                    try verifyMachineProof(log: cqLog, hostId: host, requestHash: requestHash, proof: proof)
+                }
+                guard let raw = c["key_signature"] as? String else { continue }
+                try eq(hex(try machineProofInput(account: s(cqInputs["account"]), hostId: host, requestHash: requestHash)), s(c["input"]), s(c["name"]))
+                // The hardware key's own signature has a high S; the proof's
+                // is low.
+                try eq(try machineProofSigned(kind: s(o(c["proof"])["kind"]), signature: unhex(raw)), proof, s(c["name"]))
+            }
+            try throwsCode("malformed") {
+                try verifyMachineProof(log: cqLog, hostId: "host-tpm", requestHash: String(repeating: "ab", count: 32), proof: .tpm2(sig: Data(count: 63)))
+            }
+        }
+        check("unlock: automatic unlock, and its grant that asks nobody") {
+            let store = SoftwareKeyStore()
+            let manager = a(hlInputs["signers"]).map(o).first { s($0["device_id"]) == "mgr-1" }!
+            try store.insertP256(keyId: "mgr-1/auth", secret: unhex(s(manager["secret"])))
+            let auto = o(cq["auto"])
+            var released = 0
+            for c in a(auto["cases"]).map(o) {
+                let name = s(c["name"])
+                let pending = try unlockPendingRead(messageJson: s(c["pending"]))
+                let evidence = o(c["evidence"])
+                let at = u(c["now"])
+                let expect = o(c["expect"])
+                let held = (c["held"] as? String).map { s(o(auto["copies"])[$0]) }
+                let given = AutoUnlockEvidence(ownChannel: hlFlag(evidence["own_channel"]),
+                    lock: (evidence["lock"] as? [String: Any]).map { StationLock.statement(signed: credSigned($0)) } ?? .hasNone,
+                    highestSeen: try hlNumber(evidence["highest_seen"]),
+                    sameNetwork: hlFlag(evidence["same_network"]), onlyLink: hlFlag(evidence["only_link"]))
+                func run() throws -> AutoUnlock {
+                    try unlockCheckRequestAuto(log: cqLog, custodian: s(c["custodian"]), heldJson: held, statement: pending.request,
+                        signature: pending.signature, nowMs: at, ask: pending.ask, evidence: given)
+                }
+                if let refused = expect["refused"] as? String {
+                    let refusal = try custodyRefusal { _ = try run() }
+                    try eq(refusal.0, refused, name)
+                    try eq(refusal.2 != nil, true, "\(name): the denial to send")
+                    continue
+                }
+                switch try run() {
+                case let .askPerson(condition, reason):
+                    try eq(UInt64(condition), u(expect["condition"]), name)
+                    try eq(reason, s(expect["reason"]), name)
+                case let .release(checked):
+                    try eq(hlFlag(expect["released"]), true, name)
+                    guard case .autoRelease = checked.verdict() else { throw Failure(description: "\(name): not auto_release") }
+                    try eq(checked.mode(), nil as UnlockMode?, name)
+                    let request = try UnlockGrantRequest(log: cqLog, checked: checked, storageKey: unhex(s(auto["storage_key"])), nowMs: at,
+                        keyId: "mgr-1/auth")
+                    let sr = request.signRequest()
+                    try eq(sr.purpose, .unlockGrantRoutine, name)
+                    try eq(sr.freshConfirmation, false, name)
+                    try eq(request.confirmations(), [], name)
+                    let grant = try signUnlockGrant(provider: store.provider(), request: request, confirmed: [], log: cqLog, clock: FixedCustodianClock(at))
+                    try eq(try unlockCheckGrant(log: cqLog, grant: grant, request: pending.request, accountId: s(cqInputs["account"]),
+                        deviceId: "host-tpm").signer(), "mgr-1", name)
+                    released += 1
+                }
+            }
+            try eq(released, 4)
+        }
+        check("lock states: read and written") {
+            let causes: [String: CredCause] = ["start": .start, "command": .command, "manager": .manager, "session_end": .sessionEnd,
+                "removed": .removed, "grant": .grant]
+            for c in a(cq["states"]).map(o) {
+                guard let state = try cqRead(c, { try credStateRead(json: $0) }) else { continue }
+                let wire = o(try parsed(s(c["json"])))
+                let lock: LockState
+                switch s(wire["state"]) {
+                case "locked": lock = .locked
+                case "unlocked": lock = .unlocked
+                default: lock = .session(sessions: a(wire["sessions"]).map(s))
+                }
+                let defaults = a(wire["defaults"]).map(o).map { d -> HostDefault in
+                    let scope: DefaultScope
+                    if let projectId = d["project_id"] as? String { scope = .project(projectId: projectId) }
+                    else if let sessionId = d["session_id"] as? String { scope = .session(sessionId: sessionId) }
+                    else { scope = .host }
+                    return HostDefault(service: s(d["service"]), reference: s(d["ref"]), scope: scope)
+                }
+                let want = CredState(state: lock, since: u(wire["since"]), cause: causes[s(wire["cause"])]!, by: wire["by"] as? String,
+                    lock: u(wire["lock"]), defaults: defaults)
+                try eq(state, want, s(c["name"]))
+                try eq(try credStateJson(state: state), s(c["json"]), s(c["name"]))
+            }
+        }
+        check("cred_requested hints: verify, open, acks, refusals and the other kinds") {
+            let hints = a(push["cred_requested"]).map(o)
+            let details = a(push["cred_requested_details"]).map(o)
+            let at = u(push["verifier_now"])
+            let reasons: [String: CredRequestReason] = ["approved": .approved, "denied": .denied, "ended": .ended]
+            let secrets = o(push["recipient_secrets"])
+            let store = SoftwareKeyStore()
+            for device in ["dev-mac", "dev-phone"] { try store.insertX25519(keyId: "\(device)/enc", secret: unhex(s(secrets[device]))) }
+            let provider = store.provider()
+            func read(_ h: Any, _ now: UInt64, _ verifier: PushVerifier) throws -> CredRequestHint {
+                try verifyCredRequestHint(hintJson: js(h), log: logL(), nowMs: now, verifier: verifier)
+            }
+            for (i, h) in hints.enumerated() {
+                _ = try read(h, at, .relay)
+                let hint = try read(h, at, .client)
+                let body = o(h["body"])
+                try hint.checkSealed()
+                try eq(canon(try parsed(hint.ackJson())), canon(a(push["cred_requested_acks"])[i]))
+                try eq(hint.expiresAt() - hint.createdAt(), 900000)
+                try eq(hint.request().requestId, s(body["request_id"]))
+                switch hint.state() {
+                case let .open(deviceId, _, _):
+                    let request = try hint.open(provider: provider, encKeyId: "\(deviceId)/enc", deviceId: deviceId)
+                    try eq(try credRequestJson(request: request), s(details[i]["plain_jcs"]))
+                    let other = deviceId == "dev-mac" ? "dev-phone" : "dev-mac"
+                    try throwsCode("malformed") { _ = try hint.open(provider: provider, encKeyId: "\(other)/enc", deviceId: other) }
+                case let .resolved(reason, resolvedAt):
+                    try eq(reason, reasons[s(body["reason"])]!)
+                    try eq(resolvedAt, u(body["resolved_at"]))
+                }
+                try throwsCode("malformed") { _ = try verifyPushHint(hintJson: js(h), log: logL(), nowMs: at, verifier: .client) }
+                try throwsCode("malformed") { _ = try verifyUnlockHint(hintJson: js(h), log: logL(), nowMs: at, verifier: .client) }
+                try throwsCode("malformed") { _ = try verifyKeyHint(hintJson: js(h), log: logL(), nowMs: at, verifier: .client) }
+            }
+            for c in a(push["cred_requested_invalid"]).map(o) {
+                for field in ["client", "relay"] {
+                    let v: PushVerifier = field == "client" ? .client : .relay
+                    let then = u(c["now"])
+                    let book = PushHintBook()
+                    for i in a(c["book"]) { _ = try book.offerCredRequest(hint: read(hints[Int(u(i))], then, v)) }
+                    var got = "accepted"
+                    do {
+                        _ = try book.offerCredRequest(hint: read(c["hint"]!, then, v))
+                    } catch let e as AtemError {
+                        got = codeOf(e).0
+                    }
+                    try eq(got, s(c[field]), "\(s(c["name"])) (\(field))")
+                }
+            }
+            for c in a(push["cred_cross_kind"]).map(o) where s(c["verifier"]) == "cred" {
+                try throwsCode(s(c["code"])) { _ = try read(a(push[s(c["from"])])[Int(u(c["index"]))], at, .client) }
+            }
+            for c in a(push["cred_requested_invalid_acks"]).map(o) {
+                try throwsCode("malformed") { _ = try pushAckMessage(acks: [js(c["ack"]!)]) }
+            }
+            let book = PushHintBook()
+            let about = try read(hints[0], at, .client).request()
+            try eq(try book.offerCredRequest(hint: read(hints[0], at, .client)), .accepted)
+            try eq(try book.offerCredRequest(hint: read(hints[0], at, .client)), .idempotent)
+            try eq(try book.isCredRequestResolved(request: about), false)
+            try eq(try book.offerCredRequest(hint: read(hints[3], at, .client)), .accepted)
+            try eq(try book.isCredRequestResolved(request: about), true)
+            try eq(try book.offerCredRequest(hint: read(hints[1], at, .client)), .ignoredAfterResolved)
+        }
+
         // ----------------------- the field seal and a project's repos document
         let pr = try load("projects/project-repos-v1")
         let prKeys = o(o(pr["inputs"])["k"])
@@ -5080,7 +6779,7 @@ final class ConformanceTests: XCTestCase {
                 }
             }
             for c in a(pr["remotes"]).map(o) {
-                let key = projectKeyOfRemote(url: s(c["remote"]))
+                let key = repoKeyOfRemote(url: s(c["remote"]))
                 try eq(key ?? "", c["key"] as? String ?? "", s(c["remote"]))
                 if let key {
                     let id = s(o(a(pr["documents"])[0])["project_id"])
@@ -5135,10 +6834,224 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("malformed") { _ = try projectReposAccept(document: utf8("{}"), reposHash: "AB", projectId: "") }
         }
 
+        // session_projects of host-work/requests-v1.json (projects.md §4):
+        // which projects match a session, and which one it belongs to.
+        check("session projects: the matches and the session's project") {
+            let group = o(requests["session_projects"])
+            let projects = a(group["projects"]).map(o).map { p in
+                ProjectInfo(id: s(p["id"]), name: s(p["name"]), address: s(p["address"]), hosts: prStrings(p["hosts"]),
+                    messaging: p["messaging"] as? Bool == true, reposHash: p["repos_hash"] as? String)
+            }
+            let documents = prStrings(group["documents"]).map { utf8($0) }
+            let cases = a(group["cases"]).map(o)
+            try eq(cases.count, 17)
+            for c in cases {
+                let matches = try matchingProjects(projects: projects, documents: documents, hostId: s(c["host_id"]), repoKey: c["repo_key"] as? String)
+                try eq(matches.map { $0.id }, prStrings(c["matches"]), s(c["name"]))
+                let project = try sessionProject(matches: matches, named: c["named"] as? String)
+                try eq(project?.id, c["project_id"] as? String, s(c["name"]))
+            }
+            try eq(try reposRefusal { _ = try matchingProjects(projects: projects, documents: [utf8("{}")], hostId: "h", repoKey: nil) }[0], "malformed")
+        }
+
+        // -------------------------------------- memory, skill and vault rows
+        let rw = try load("rows/rows-v1")
+        let rwKeys = o(o(rw["inputs"])["k"])
+        let rwKid = s(o(rw["inputs"])["kid"])
+        func rwK(_ kid: String) -> Data { unhex(s(o(rwKeys[kid])["secret"])) }
+        let rwKey = rwK(rwKid)
+        func rowScope(_ v: Any?) -> RowScopeData {
+            let f = o(v)
+            return RowScopeData(scope: s(f["scope"]), host: s(f["host"]), project: s(f["project"]), repo: s(f["repo"]))
+        }
+        func sealedText(_ v: Any?) -> String { s(o(v)["text"]) }
+        // A freshly sealed text, opened as the record and field of a listed one.
+        func boundAs(_ text: String, _ v: Any?) throws {
+            let listed = o(v)
+            let plain = try fieldOpen(kid: rwKid, accountKey: rwKey, record: s(listed["record"]), field: s(listed["field"]), text: text)
+            try eq(hex(plain), s(listed["plain_hex"]))
+        }
+        check("rows: the four scope fields, built, read and refused") {
+            for c in a(rw["scopes"]).map(o) {
+                let want = rowScope(c["scope"])
+                let built: RowScopeData
+                switch want.scope {
+                case "global": built = rowScopeGlobal()
+                case "host": built = try rowScopeHost(atemId: want.host)
+                case "project": built = try rowScopeProject(projectId: want.project)
+                default: built = try rowScopeRepo(kid: rwKid, accountKey: rwKey, repoKey: s(c["repo_key"]))
+                }
+                try eq(built, want, s(c["name"]))
+                try rowScopeCheck(scope: want)
+            }
+            for c in a(rw["scopes_refused"]).map(o) {
+                let scope = rowScope(c["scope"])
+                try eq(try fieldCode { try rowScopeCheck(scope: scope) }, "bad_row", s(c["name"]))
+                let sealed = try fieldCode { _ = try factSeal(kid: rwKid, accountKey: rwKey, id: "mem-1", scope: scope, content: "text") }
+                try eq(sealed, "bad_row", s(c["name"]))
+            }
+            for key in a(rw["repo_keys_refused"]).map({ s($0) }) {
+                try eq(try fieldCode { _ = try rowScopeRepo(kid: rwKid, accountKey: rwKey, repoKey: key) }, "bad_row", key)
+            }
+            try eq(try fieldCode { _ = try rowScopeRepo(kid: rwKid, accountKey: Data(count: 31), repoKey: "github.com/a/b") }, "bad_key")
+        }
+        check("rows: a fact, sealed, hashed and opened") {
+            let c = o(rw["fact"])
+            let (id, content) = (s(c["id"]), s(c["content"]))
+            let scope = rowScope(c["scope"])
+            try eq(try factOpen(kid: rwKid, accountKey: rwKey, id: id, content: sealedText(c["sealed"])), content)
+            let sealed = try factSeal(kid: rwKid, accountKey: rwKey, id: id, scope: scope, content: content)
+            try eq(sealed.scope, scope)
+            try eq(sealed.contentHash, s(c["content_hash"]))
+            try boundAs(sealed.content, c["sealed"])
+            try eq(try fieldCode { _ = try factSeal(kid: rwKid, accountKey: rwKey, id: id, scope: scope, content: "") }, "bad_row")
+        }
+        check("rows: a skill version, sealed, hashed and opened") {
+            let c = o(rw["skill"])
+            let (scope, name, version) = (rowScope(c["scope"]), s(c["skill"]), u(c["version"]))
+            let files = a(c["files"]).map(o)
+            let plain = files.map { SkillFileData(path: s($0["path"]), bytes: unhex(s($0["bytes_hex"]))) }
+            func seal(_ files: [SkillFileData]) throws -> SealedSkillData {
+                try skillSeal(kid: rwKid, accountKey: rwKey, scope: scope, name: name, version: version, files: files)
+            }
+            let sealed = try seal(plain)
+            try eq(sealed.contentHash, s(c["content_hash"]))
+            var listed: [String: String] = [:]
+            for f in files { listed[sealedText(f["sealed_path"])] = sealedText(f["sealed_file"]) }
+            for row in [listed, sealed.files] {
+                try eq(row.values.filter { $0.isEmpty }.count, 1, "the empty file")
+                let opened = try skillOpen(kid: rwKid, accountKey: rwKey, scope: scope, name: name, version: version, files: row)
+                try eq(opened, plain)
+            }
+            for r in a(rw["skills_refused"]).map(o) {
+                let kid = s(r["kid"])
+                let (other, row) = (rowScope(r["scope"]), r["files"] as! [String: String])
+                let got = try fieldCode {
+                    _ = try skillOpen(kid: kid, accountKey: rwK(kid), scope: other, name: s(r["skill"]), version: u(r["version"]), files: row)
+                }
+                try eq(got, s(r["code"]), s(r["name"]))
+            }
+            for r in a(rw["skill_seals_refused"]).map(o) {
+                let files = a(r["paths"]).map { SkillFileData(path: s($0), bytes: utf8("text")) }
+                try eq(try fieldCode { _ = try seal(files) }, "bad_row", s(r["name"]))
+            }
+        }
+        check("rows: a vault and the directory of repo names") {
+            for name in ["vault", "directory"] {
+                let c = o(rw[name])
+                let directory = name == "directory"
+                let id = s(c["id"])
+                let listed = o(c["summary"])
+                let summary = s(listed["plain"])
+                try eq(summary == repoDirectorySummary(), directory)
+                try eq(try vaultSummaryOpen(kid: rwKid, accountKey: rwKey, id: id, text: sealedText(listed["sealed"])), summary)
+                try boundAs(try vaultSummarySeal(kid: rwKid, accountKey: rwKey, id: id, summary: summary), listed["sealed"])
+                for entry in a(c["entries"]).map(o) {
+                    let plain = s(entry["plain"])
+                    try eq(try vaultEntryOpen(kid: rwKid, accountKey: rwKey, id: id, text: sealedText(entry["sealed"])), plain)
+                    let fresh = try directory
+                        ? repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, repoKey: plain)
+                        : vaultEntrySeal(kid: rwKid, accountKey: rwKey, id: id, content: plain)
+                    try boundAs(fresh, entry["sealed"])
+                }
+            }
+            let id = s(o(rw["directory"])["id"])
+            let read = o(o(rw["directory"])["read"])
+            let got = try repoDirectoryRead(kid: rwKid, accountKey: rwKey, id: id, entries: a(read["entries"]).map { s($0) })
+            var names: [String: String] = [:]
+            for n in a(read["names"]).map(o) { names[s(n["repo"])] = s(n["name"]) }
+            try eq(got.names, names)
+            try eq(UInt64(got.skipped), u(read["skipped"]))
+            for key in a(rw["repo_keys_refused"]).map({ s($0) }) {
+                try eq(try fieldCode { _ = try repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, repoKey: key) }, "bad_row", key)
+            }
+            for c in a(rw["texts_refused"]).map(o) {
+                let (kid, record, text) = (s(c["kid"]), s(c["id"]), s(c["text"]))
+                let code = try fieldCode {
+                    switch s(c["row"]) {
+                    case "fact": _ = try factOpen(kid: kid, accountKey: rwK(kid), id: record, content: text)
+                    case "summary": _ = try vaultSummaryOpen(kid: kid, accountKey: rwK(kid), id: record, text: text)
+                    default: _ = try vaultEntryOpen(kid: kid, accountKey: rwK(kid), id: record, text: text)
+                    }
+                }
+                try eq(code, s(c["code"]), s(c["name"]))
+            }
+        }
+        check("rows: a stored row, sealed again under a new account key") {
+            let cases = o(rw["reseal"])
+            let held = a(cases["kids"]).map { AccountKey(kid: s($0), k: rwK(s($0))) }
+            let repoKeys = a(cases["repo_keys"]).map { s($0) }
+            func reseal(_ kind: String, _ row: [String: Any], _ keys: [AccountKey]) throws -> ResealedRowData {
+                let scope = rowScope(row["scope"])
+                switch kind {
+                case "facts":
+                    let fact = StoredFactData(id: s(row["id"]), scope: scope, content: s(row["content"]), contentHash: s(row["content_hash"]))
+                    return try factReseal(keys: keys, kid: rwKid, repoKeys: repoKeys, row: fact)
+                case "skills":
+                    let files = row["files"] as! [String: String]
+                    let skill = StoredSkillData(scope: scope, name: s(row["skill"]), version: u(row["version"]), files: files, contentHash: s(row["content_hash"]))
+                    return try skillReseal(keys: keys, kid: rwKid, repoKeys: repoKeys, row: skill)
+                default:
+                    let entries = a(row["entries"]).map(o).map {
+                        StoredVaultEntryData(entryNo: UInt32(u($0["entry_no"])), version: UInt32(u($0["version"])), content: s($0["content"]))
+                    }
+                    let vault = StoredVaultData(id: s(row["id"]), scope: scope, summary: s(row["summary"]), entries: entries)
+                    return try vaultReseal(keys: keys, kid: rwKid, repoKeys: repoKeys, row: vault)
+                }
+            }
+            // A body with its sealed texts opened in place of them.
+            func opened(_ kind: String, _ row: [String: Any], _ body: [String: Any]) throws -> String {
+                var plain = body
+                switch kind {
+                case "facts":
+                    plain["content"] = try factOpen(kid: rwKid, accountKey: rwKey, id: s(row["id"]), content: s(body["content"]))
+                case "skills":
+                    let files = body["files"] as! [String: String]
+                    let version = u(body["version"])
+                    let list = try skillOpen(kid: rwKid, accountKey: rwKey, scope: rowScope(body), name: s(body["name"]), version: version, files: files)
+                    plain["files"] = list.map { [$0.path, hex($0.bytes)] }
+                default:
+                    let id = s(row["id"])
+                    plain["summary"] = try vaultSummaryOpen(kid: rwKid, accountKey: rwKey, id: id, text: s(body["summary"]))
+                    plain["entries"] = try a(body["entries"]).map(o).map { entry -> [String: Any] in
+                        var entry = entry
+                        entry["content"] = try vaultEntryOpen(kid: rwKid, accountKey: rwKey, id: id, text: s(entry["content"]))
+                        return entry
+                    }
+                }
+                return canon(plain)
+            }
+            for kind in ["facts", "skills", "vaults"] {
+                let list = a(cases[kind]).map(o)
+                for c in list {
+                    let (row, name, gives) = (o(c["row"]), s(c["name"]), s(c["gives"]))
+                    if gives == "refused" {
+                        try eq(try fieldCode { _ = try reseal(kind, row, held) }, s(c["code"]), name)
+                        continue
+                    }
+                    switch try reseal(kind, row, held) {
+                    case .unchanged: try eq("unchanged", gives, name)
+                    case .unnamedRepo: try eq("unnamed_repo", gives, name)
+                    case .rewrite(let body):
+                        try eq("rewrite", gives, name)
+                        let got = o(try JSONSerialization.jsonObject(with: utf8(body)))
+                        try eq(try opened(kind, row, got), try opened(kind, row, o(c["body"])), name)
+                    }
+                }
+                for (keys, code) in [
+                    (held + [AccountKey(kid: "0123abcd", k: Data(count: 31))], "bad_key"),
+                    (held + [AccountKey(kid: held[0].kid, k: Data(count: 32))], "key_conflict"),
+                    (held.filter { $0.kid != rwKid }, "unavailable_kid"),
+                ] {
+                    try eq(try fieldCode { _ = try reseal(kind, o(list[0]["row"]), keys) }, code, kind)
+                }
+            }
+        }
+
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 212)
+        XCTAssertEqual(passed, 247)
     }
 }
 
