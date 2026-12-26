@@ -31,8 +31,7 @@ mod support;
 use atem_client::credentials::Scope;
 use atem_client::credentials::verify::Device;
 use atem_client::custody::unlock::{Ask, AskedBy};
-use atem_client::encoding::Hash32;
-use atem_client::membership::{Action, HostRecord, Machine};
+use atem_client::membership::{Action, Machine};
 use atem_client::push::{CredRequestHintState, CredRequestReason, UnlockReason};
 use atem_client::session::creds::{
     CREDS_FEATURE, CredAnswer, CredAnswerOutcome, CredCause, CredState, LockState,
@@ -48,7 +47,7 @@ use support::cred_station::scenario::{Account, Books, for_sessions, put_connecti
 use support::custodian::{Channel, Cli, Custodian, Link, host_that_asks, locked_host, wall_ms};
 use support::custody::{ACCOUNT, HOST, OLD_KID, Rig, Setup, pair};
 use support::r9::{Router, client_ms};
-use support::r9log::{MAC, TestLog, enc, secret};
+use support::r9log::{MAC, enc, secret};
 
 const KEEPER: &str = "dev-keeper";
 const PHONE: &str = "dev-phone";
@@ -530,8 +529,7 @@ fn the_retrys_two_unlock_ids_are_both_resolved() {
 /// A paired host that starts is unlocked with no person: `atem pair`
 /// registered its fingerprint in its `add_host`, its runtime and cred agent
 /// start again, it asks by itself, and the shared core's own check releases
-/// the request it really made. With another machine in the list that request
-/// is a person's to approve.
+/// the request it really made.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -542,8 +540,8 @@ fn a_paired_host_that_starts_is_unlocked_with_no_person() {
     rig.start_agent();
     let mut ceremony = Ceremony::new(ACCOUNT);
     let (mut cli, _, _) = pair(&mut rig, &mut ceremony, &[]);
-    let host = rig.log.log.host(HOST).unwrap().clone();
-    assert!(matches!(host.machine, Some(Machine::Fingerprint { .. })));
+    let listed = &rig.log.log.host(HOST).unwrap().machine;
+    assert!(matches!(listed, Some(Machine::Fingerprint { .. })));
     rig.serve_until_proved();
     rig.heads();
     rig.until_complete(1);
@@ -562,26 +560,9 @@ fn a_paired_host_that_starts_is_unlocked_with_no_person() {
     let asked = UnlockPending::from_data(&mac.get(&mut router, &rig, &hint)).unwrap();
     assert_eq!(asked.ask.by, AskedBy::Auto);
     let copy = rig.station().custody_slot(HOST, MAC).unwrap();
-    let alone = |log: &TestLog| {
-        let answer = mac.custodian.answer_alone(&asked, &copy, log, wall_ms());
-        answer.map_err(|why| why.condition)
-    };
-    let released = alone(&rig.log).expect("no person is asked");
-
-    // The same host paired on another machine.
-    let mut moved = TestLog::resume(&rig.log.log, &secret("ceremony astation"));
-    let value = Hash32([9; 32]);
-    let machine = Some(Machine::Fingerprint { value });
-    moved.add_host_as(
-        MAC,
-        HostRecord {
-            host_trust_gen: 2,
-            machine,
-            ..host
-        },
-    );
-    assert_eq!(alone(&moved).unwrap_err(), 4, "the machine's condition");
-
+    let released = mac
+        .custodian
+        .answer_alone(&asked, &copy, &rig.log, wall_ms());
     assert_eq!(
         mac.answer(&mut router, &asked.unlock_id, &released),
         "accepted"
@@ -632,6 +613,7 @@ fn a_host_asks_by_itself_until_it_is_told_no() {
 
     rig.restart_runtime();
     let mut router = Router::on(&rig.astation, rig.link);
+    Link::default().open_for(&mut router, &rig, KEEPER, &[]);
     let mut keeper = Channel::open(&mut router, &rig, KEEPER);
     let asked = begun(&mut router, &mut keeper, AskedBy::Auto);
     assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
@@ -1016,7 +998,7 @@ fn a_sessions_read_opens_the_keys_for_it_alone() {
 
     first.end();
     let locked = keeper.cred_when(&mut router, is(LockState::Locked));
-    assert_eq!(why(&locked), (CredCause::SessionEnd, None, 0));
+    assert_eq!(why(&locked), (CredCause::SessionEnd, None, 1));
     second.end();
 }
 

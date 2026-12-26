@@ -6366,7 +6366,7 @@ binary values are base64. `SignedWire` is `{statement, signature}`;
 |---|---|---|
 | `verifyCommit` | atem → Astation | `device_id` (this atem's `atem_id`, which Astation checks against the id the connection authenticated as), `commitment` |
 | `verifyKeys` | Astation → atem | `sign_pub` (65-byte uncompressed SEC1 point, CryptoKit `x963Representation`), `enc_pub`, `recovery_sign_pub`, `nonce` |
-| `verifyReveal` | atem → Astation | `device_pub`, `device_sign_pub`, `unlock_auth_pub`, `nonce` |
+| `verifyReveal` | atem → Astation | `device_pub`, `device_sign_pub`, `unlock_auth_pub`, `nonce`; `machine` (credentials.md, "The machine proof") |
 | `deviceVerified` | Astation → atem | `device_verified: SignedWire`, `account_state: SignedWire`, `grants: [GrantWire]` (K rotation v2: `account_state` optional, a v2 state; `grants` v2 grants: "K rotation v2 (#234)", "`deviceVerified`") |
 | `verifyAbort` | either | `reason` |
 | `encryptionMode` | Astation → atem | **Retired (K rotation v2):** `account_state: SignedWire`; an incoming one is dropped with one runtime.log line |

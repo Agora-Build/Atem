@@ -85,8 +85,7 @@ pub struct PairingInputs<'a> {
 /// at the revealed encryption key's `host_enc_key` right after it
 /// (host-work-v1 §11.5), and that `add_host` carrying the revealed
 /// `machine` (designs/credentials.md, "The machine proof"); with a held
-/// tail, on the list as it will stand
-/// once the recovery takes effect.
+/// tail, on the list as it will stand once the recovery takes effect.
 pub fn verify_pairing_log(
     membership: Option<&Value>,
     inputs: &PairingInputs<'_>,

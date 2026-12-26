@@ -3671,8 +3671,8 @@ pub fn has_device_list_files(pairing: &PairingPaths) -> bool {
 
 /// Whether the profile holds a file removed with a device list that is no
 /// leftover (`DELETE_ONLY`: the host encryption key, its record, a Mac's
-/// machine proof key): only
-/// `atem unpair` asks, to remove them where nothing else would.
+/// machine proof key): only `atem unpair` asks, to remove them where nothing
+/// else would.
 pub fn has_delete_only_files(pairing: &PairingPaths) -> bool {
     let store = Store::new(pairing, &journal_of(pairing));
     DELETE_ONLY.into_iter().any(|f| store.present(f))

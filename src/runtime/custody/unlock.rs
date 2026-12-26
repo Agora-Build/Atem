@@ -6,9 +6,9 @@
 //!
 //! At most one is open for the whole host and one for each session
 //! (designs/credentials.md "Unlock"): a [`Run`] each, its requests with the
-//! [`Ask`] every custodian reads beside them. A grant for the whole host ends the
-//! sessions' as granted; a lock ends them all, and a session's end its own
-//! ([`Unlocks::withdraw`]).
+//! [`Ask`] every custodian reads beside them. A grant for the whole host
+//! ends the sessions' as granted; a lock ends them all, and a session's end
+//! its own ([`Unlocks::withdraw`]).
 //!
 //! Each asks every unlock custodian at the committed head at once, over two
 //! paths:
@@ -90,9 +90,9 @@ use crate::memory::cred_agent::CredAgentApi;
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// One request of the run: its `unlock_id`, the exact
-/// `atem-unlock-request-v1` statement and unlock-auth signature
-/// and the `ask` beside them (`unlock_pending`'s, and the link's
-/// `unlockRequest`'s), the kid it asks for, and its window on the host clock.
+/// `atem-unlock-request-v1` statement and unlock-auth signature and the
+/// `ask` beside them (`unlock_pending`'s, and the link's `unlockRequest`'s),
+/// the kid it asks for, and its window on the host clock.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub unlock_id: String,

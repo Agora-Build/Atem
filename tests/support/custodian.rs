@@ -25,8 +25,8 @@ use atem_client::connect::{Attached, Event as CEvent, Identity};
 use atem_client::credentials::CredRequest;
 use atem_client::custody::read_copy;
 use atem_client::custody::unlock::{
-    AskPerson, AutoEvidence, AutoUnlock, CheckedRequest, Confirmation, Mode, StationLock,
-    UnlockGrantRequest, check_request, check_request_auto, sign_unlock_grant,
+    AutoEvidence, AutoUnlock, CheckedRequest, Confirmation, Mode, StationLock, UnlockGrantRequest,
+    check_request, check_request_auto, sign_unlock_grant,
 };
 use atem_client::push::{
     CredRequestHint, Episode, EpisodeHint, UnlockHint, UnlockHintState, UnlockPlain, UnlockReason,
@@ -155,17 +155,17 @@ impl Custodian {
     }
 
     /// Its answer with no person, as an app that is open gives it
-    /// (designs/credentials.md "Unlock", "Automatic unlock"): the grant when
-    /// the core releases the request, the Station saying that the host has
-    /// no lock statement, comes from the network of its last unlock and is
-    /// the only one that claims to be it; else the condition that failed.
+    /// (designs/credentials.md "Unlock", "Automatic unlock"): the core's own
+    /// check releases the request, the Station saying that the host has no
+    /// lock statement, comes from the network of its last unlock and is the
+    /// only one that claims to be it.
     pub fn answer_alone(
         &self,
         pending: &UnlockPending,
         copy: &[u8],
         log: &TestLog,
         now: u64,
-    ) -> Result<AnswerBody, AskPerson> {
+    ) -> AnswerBody {
         let device = self.device_id.as_str();
         let opened = read_copy(copy, &log.log, device, None, now, &log.keys, &enc(device))
             .unwrap_or_else(|refusal| panic!("{device} can't read its copy: {refusal:?}"));
@@ -186,12 +186,11 @@ impl Custodian {
             &pending.ask,
             &evidence,
         );
-        match verdict.unwrap_or_else(|refusal| panic!("{device} refuses the request: {refusal:?}"))
-        {
-            AutoUnlock::Release(checked) => {
-                Ok(self.grant(&checked, &opened.storage_key, &[], log, now))
+        match verdict {
+            Ok(AutoUnlock::Release(checked)) => {
+                self.grant(&checked, &opened.storage_key, &[], log, now)
             }
-            AutoUnlock::AskPerson(why) => Err(why),
+            other => panic!("{device} doesn't release the request: {other:?}"),
         }
     }
 

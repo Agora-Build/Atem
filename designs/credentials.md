@@ -296,6 +296,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 
 - `sig` is P-256 ECDSA over SHA-256 of `enc(["atem-machine-proof-v1", account, host_id, request_hash])`, as `r ‖ s`, encoded as the `signature` beside it. `request_hash` is the SHA-256 of the unlock request's statement.
 - A host registers the first kind in the table that its machine has. The apps show the kind.
+- A fingerprint is the SHA-256 of `enc(["atem-machine-fingerprint-v1", …])` over what names the machine and not only its disk. On Linux: the machine id (`/etc/machine-id`), the DMI names `sys_vendor`, `product_name`, `board_vendor` and `board_name`, the board's serial number in the device tree (each empty where the machine has none), then the sorted MAC addresses of its wired network cards that aren't on USB. On a Mac: the platform UUID.
 - A fingerprint is the host's own word. It catches a moved disk or a restored backup, not a forgery.
 - A missing proof, another kind, or one that doesn't verify fails condition 4. A host whose machine changed is paired again.
 

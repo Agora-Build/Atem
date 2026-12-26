@@ -442,8 +442,9 @@ pub(crate) struct HostPinning<'a> {
 /// `add_host` signed by the verified Astation, a genesis never frozen here;
 /// carrying the revealed `machine`, ending at that `add_host` or at the
 /// revealed key's `host_enc_key` right after it) and pinned with the host
-/// channel key and the ceremony's other keys; then `complete_verification`; if that fails, the pin is
-/// taken back. `agent` must not be a `BoundAgent` (the lock is already held).
+/// channel key and the ceremony's other keys; then `complete_verification`;
+/// if that fails, the pin is taken back. `agent` must not be a `BoundAgent`
+/// (the lock is already held).
 /// With the outcome, when the pinned list holds this host's own `add_host`
 /// behind the account's pending recovery (#234 item 2), when that recovery
 /// takes effect on this host's clock (wall ms, an estimate).

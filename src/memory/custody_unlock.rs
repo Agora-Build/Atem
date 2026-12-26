@@ -4,9 +4,9 @@
 //! 10 and 11): the runtime's side of `atem cred unlock`, of an app's
 //! `unlock_begin`, of a session's unlock and of a host that starts. Its
 //! [`Ask`] says which, on both paths, with the machine proof of each request
-//! (designs/credentials.md "The machine proof"). One unlock asks every custodian at the host's committed head at
-//! once, over two paths that share one run (`runtime::custody::unlock`,
-//! [`Unlocks`]):
+//! (designs/credentials.md "The machine proof"). One unlock asks every
+//! custodian at the host's committed head at once, over two paths that share
+//! one run (`runtime::custody::unlock`, [`Unlocks`]):
 //! - **the hints** (row 11): the runtime's bridge signs an
 //!   `unlock_requested` hint to each custodian and answers its
 //!   `unlock_get` and `unlock_answer` over r9 (`runtime::custody::carrier`);
@@ -334,10 +334,10 @@ enum Wake<L> {
 /// How often the wait looks at expiry itself (the bridge's pass does too).
 const POLL: Duration = Duration::from_millis(250);
 
-/// One unlock (the module docs), asked for by `by`: its first request, the shared
-/// run, both paths until it ends. `say` shows a line to the user; `ttl` is
-/// each request's life (300 s). Gives the grant, or the reason the keys stay
-/// locked ([`OwnerDenied`] among them).
+/// One unlock (the module docs), asked for by `by`: its first request, the
+/// shared run, both paths until it ends. `say` shows a line to the user;
+/// `ttl` is each request's life (300 s). Gives the grant, or the reason the
+/// keys stay locked ([`OwnerDenied`] among them).
 pub(crate) async fn unlock<L: AstationLink>(
     unlocks: &Unlocks,
     agent: &Arc<dyn CredAgentApi>,

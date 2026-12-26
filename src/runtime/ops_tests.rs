@@ -4468,7 +4468,8 @@ fn the_runtime_is_not_replaced_while_an_operation_runs() {
 }
 
 /// The unlock a locked host asks for by itself is in no person's way: it
-/// ends for `atem pair`, and the runtime can be replaced.
+/// ends for `atem pair` (one right after `atem unpair`), and the runtime can
+/// be replaced.
 #[test]
 fn the_hosts_own_unlock_holds_up_no_pairing_and_no_restart() {
     local(async {
@@ -4483,8 +4484,9 @@ fn the_hosts_own_unlock_holds_up_no_pairing_and_no_restart() {
 
         let mut c = Custody::start().await;
         c.peer.wait_from(0, |v| v["type"] == "unlockRequest").await;
-        let _op = Op::start(c.rt.client().await, OpKind::Pair).await;
-        c.peer.next("verifyCommit").await;
+        // Not "another pairing or unlock is in progress".
+        let mut op = Op::start(c.rt.client().await, OpKind::Pair).await;
+        op.done().await.unwrap();
         c.rt.shutdown().await;
     });
 }

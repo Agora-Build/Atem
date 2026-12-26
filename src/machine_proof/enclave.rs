@@ -35,11 +35,7 @@ mod mac {
         // SAFETY: both buffers are valid for the lengths the call is given
         // or knows (65).
         let made = unsafe {
-            atem_enclave_make(
-                blob.as_mut_ptr(),
-                blob.len() as isize,
-                public.as_mut_ptr(),
-            )
+            atem_enclave_make(blob.as_mut_ptr(), blob.len() as isize, public.as_mut_ptr())
         };
         let length = usize::try_from(made).map_err(|_| failure(made, "made no key"))?;
         blob.truncate(length);

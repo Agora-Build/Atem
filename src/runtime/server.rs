@@ -2011,12 +2011,11 @@ impl Server {
 
     /// `restart`: the runtime exits after this pass so the client can start
     /// its own build (the workers keep running; the next runtime adopts
-    /// them). Never while an Astation operation a person waits for runs (its
-    /// link would go) or
-    /// a session is starting (its launch would be cut off; a workspace a
-    /// launch creates included, whose Git would outlive the runtime). The
-    /// other frontends get `restarting` too: they reattach to the next
-    /// runtime.
+    /// them). Never while an Astation operation runs (its link would go; the
+    /// host's own unlock is in no one's way) or a session is starting (its
+    /// launch would be cut off; a workspace a launch creates included, whose
+    /// Git would outlive the runtime). The other frontends get `restarting`
+    /// too: they reattach to the next runtime.
     fn restart_for(&mut self, id: u64) {
         let busy = if !self.ops.iter().all(ActiveOp::by_itself) {
             Some("an Astation operation is running")
@@ -2173,8 +2172,8 @@ impl Server {
             .any(|running| (*op == Op::Pair && !running.by_itself()) || running.op == Op::Pair)
     }
 
-    /// Starts `op`; `kept`: an app or this host asked for it. The commands waiting for it
-    /// (none yet).
+    /// Starts `op`; `kept`: an app or this host asked for it. The commands
+    /// waiting for it (none yet).
     fn run_op(&mut self, op: Op, kept: bool) -> Waiters {
         let waiters = Waiters::default();
         let (answers, answered) = mpsc::unbounded_channel();

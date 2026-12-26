@@ -40,7 +40,12 @@ fn linux(root: &Path, machine_id: &str) -> Hash32 {
         .flatten()
         .flatten()
         .filter(|card| is_wired(&card.path()))
-        .map(|card| read(format!("sys/class/net/{}/address", card.file_name().display())))
+        .map(|card| {
+            read(format!(
+                "sys/class/net/{}/address",
+                card.file_name().display()
+            ))
+        })
         .collect();
     addresses.sort();
     fields.extend(addresses);

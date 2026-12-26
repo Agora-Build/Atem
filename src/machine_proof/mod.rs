@@ -35,7 +35,7 @@ pub fn register(pairing: &PairingPaths) -> Registered {
     match hardware {
         Ok(registered) => registered,
         Err(why) => {
-            eprintln!("atem: machine proof: a fingerprint, no hardware key ({why})");
+            eprintln!("atem runtime: machine proof: a fingerprint, no hardware key ({why})");
             Registered {
                 machine: Machine::Fingerprint {
                     value: fingerprint::value(),
