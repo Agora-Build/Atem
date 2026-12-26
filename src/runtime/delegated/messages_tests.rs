@@ -939,6 +939,46 @@ fn a_reply_to_another_hosts_session_goes_back_in_an_envelope() {
         assert_eq!(counted(&rig, &format!("receive:{}", answer.workflow_id)), 0);
         let shown = rig.bridge.collab_status(None, &answer.task_id).unwrap();
         assert_eq!(shown.reply_to.as_ref(), Some(&back));
+        // Its one reply, unless B refused it.
+        ms_reply(&mut rig, &agent, &item.task_id, "MS_SECOND").unwrap_err();
+        let refused = rb_for(&back, Reason::NotAccepted, 1);
+        rb_receive(&mut rig, &mut host, &[refused]);
+        assert_eq!(
+            ms_hosts(&mut rig, &back),
+            ["host-b: cancelled (not accepted)"]
+        );
+        ms_reply(&mut rig, &agent, &item.task_id, "MS_CORRECTED").unwrap();
+        ms_reply(&mut rig, &agent, &item.task_id, "MS_SECOND").unwrap_err();
+    });
+}
+
+/// §8: a reply cancelled before its session took it never arrived, so the
+/// agent makes another, and that is its one reply.
+#[test]
+fn a_reply_that_never_arrived_is_made_again() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let _s = host_senders_host(&mut rig, root, &os);
+        let agents = ms_agents(&mut rig, root, 1).await;
+        let (a, b) = (&agents[0], &agents[1]);
+        let (id, _) = ms_send(&mut rig, Some(&a.sid), "build/host", "MS_ASKED").unwrap();
+        rig.until(|r| said(r, &id) == "consumed").await;
+        ms_busy(&mut rig, a, "MS_BUSY").await;
+        let Replied::Message(gone) = ms_reply(&mut rig, b, &id, "MS_WRONG").unwrap() else {
+            panic!("a message back");
+        };
+        waits(&mut rig, &gone, "agent working").await;
+        ms_reply(&mut rig, b, &id, "MS_RIGHT").unwrap_err();
+        collab_cancel(&mut rig, Some(&b.sid), &gone).unwrap();
+        let Replied::Message(back) = ms_reply(&mut rig, b, &id, "MS_RIGHT").unwrap() else {
+            panic!("a message back");
+        };
+        a.completes();
+        rig.until(|r| said(r, &back) == "consumed").await;
+        rig.until(|_| a.input().contains("MS_RIGHT")).await;
+        assert!(!a.input().contains("MS_WRONG"), "{}", a.input());
+        ms_reply(&mut rig, b, &id, "MS_AGAIN").unwrap_err();
     });
 }
 

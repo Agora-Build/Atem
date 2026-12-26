@@ -829,12 +829,15 @@ pub(super) fn sent(db: &rusqlite::Connection, id: &str) -> Result<Option<SentRow
 }
 
 /// The message back that a session sent in reply to a message
-/// ([`message_back_of`]), through the index on `reply_to`.
-pub(super) const MESSAGE_BACK_OF: &str = "SELECT id FROM outbox
-    WHERE json_extract(record,'$.reply_to')=?1
-    AND json_extract(record,'$.origin.target.session_id')=?2";
+/// ([`message_back_of`]), through the index on `reply_to`. One that ended
+/// Cancelled, on another host or here, never arrived and is none.
+pub(super) const MESSAGE_BACK_OF: &str = "SELECT o.id FROM outbox o
+    WHERE json_extract(o.record,'$.reply_to')=?1
+    AND json_extract(o.record,'$.origin.target.session_id')=?2
+    AND NOT EXISTS(SELECT 1 FROM outbox_hosts h WHERE h.id=o.id AND h.status='cancelled')
+    AND NOT EXISTS(SELECT 1 FROM work w WHERE w.id=o.id AND w.status='cancelled')";
 
-/// The id of the message back that `session` sent in reply to the message
+/// The id of the one message back that `session` sent in reply to the message
 /// `to`, if it did.
 pub(super) fn message_back_of(
     db: &rusqlite::Connection,

@@ -174,8 +174,8 @@ impl HostBridge {
     /// it, by any sender. To a message a session sent it is a message back
     /// ([`Self::message_back`]). To a task ([`takes_reply`] says when), or to
     /// a member device's or a service's message it took, it is the item's one
-    /// reply, before its expiry: committed, bound to the item, the session,
-    /// its process and the turn the prompt became, before this returns; its
+    /// reply: committed, bound to the item, the session, its process and the
+    /// turn the prompt became, before this returns; its
     /// context is published, and a task's is delivered to a local sender,
     /// later and only outside a pause. A pause refuses new sends, never such
     /// a reply.
@@ -496,20 +496,20 @@ impl HostBridge {
         results::refuse(&self.work.store.as_ref().unwrap().db, task_id, detail)
     }
 
-    /// Whether `task`'s deadline passed for a reply to it, at wall time
-    /// `wall`: on the delegated clock `D` (step 4's clock rule; `d` keeps
-    /// the reading taken for it, one a pass; without one, the wall clock,
-    /// which `D` never trails). A reply then is refused, `expired`. Never for
-    /// a task Paused with its turn over: its expiry doesn't end it
-    /// (designs/messages-and-tasks.md §9).
+    /// Whether `item`'s expiry, at wall time `wall`, ends a reply to it, which
+    /// is then refused, `expired`: only a task's does, and only while it still
+    /// ends the task, so not once that is Paused with its turn over; a
+    /// message's ends its delivery (designs/messages-and-tasks.md §8, §9). On
+    /// the delegated clock `D` (step 4's clock rule; `d` keeps the reading
+    /// taken for it, one a pass; without one, the wall clock, which `D` never
+    /// trails).
     pub(super) fn reply_past_deadline(
         &self,
-        task: &WorkRecord,
+        item: &WorkRecord,
         wall: u64,
         d: &mut Option<u64>,
     ) -> bool {
-        // A message's ends its delivery only (§8).
-        if task.state.kind == Kind::Message {
+        if item.state.kind == Kind::Message || item.state.undecided() {
             return false;
         }
         let now = *d.get_or_insert_with(|| {
@@ -522,7 +522,7 @@ impl HostBridge {
                 .map_or(0, |n| n.d_ms);
             wall.max(d)
         });
-        now >= task.task.expires_at && !task.state.undecided()
+        now >= item.task.expires_at
     }
 
     /// Publishes `specs` in the background (at most two at a time); the

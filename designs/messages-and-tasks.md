@@ -220,8 +220,9 @@ own with its own rules ([credentials.md](credentials.md), "Requests").
 | 7 | **Completed** | Task only: the turn ended. The answer comes with it (section 8) | The target's Atem |
 | | **Cancelled** | Either kind: ended without finishing, with a reason (section 10) | Whoever saw it last |
 
-- A status moves forward only, except that Working and Paused alternate.
-  Completed and Cancelled are final. There is no Failed status.
+- A status moves forward only, except that Working and Paused alternate, and
+  a Resume makes a Paused task Delivered again (section 9). Completed and
+  Cancelled are final. There is no Failed status.
 - An item is **finished** when it is Completed or Cancelled, or, for a
   message, Consumed.
 - Waiting isn't a status: an item that waits keeps its status and carries
@@ -318,9 +319,13 @@ A receipt tells the sender an item's status on one target host.
   member device or a service reads a reply to its message with
   `reply_query`: the first one an agent made, the message's one reply. A
   message from an owner's terminal takes none.
-- An agent replies once to a message. A message that is itself a reply takes
-  no reply. Anything further is a new message (`atem message send`), which
-  counts (section 13).
+- **A task takes one reply in each turn.** One that was refused (its context
+  can't be published) is replaced by the next; a Resume (section 9) removes
+  an earlier turn's.
+- **An agent replies once to a message.** A reply that was refused or
+  cancelled never arrived, and the agent may make another. A message that is
+  itself a reply takes none. Anything further is a new message (`atem message
+  send`), which counts (section 13).
 - A message's expiry ends its delivery only: an agent that took it may reply
   after it.
 - An item's prompt is rendered as host-work-v1 §4 "Rendering" says. Its
