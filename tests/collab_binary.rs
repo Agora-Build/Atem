@@ -1601,7 +1601,7 @@ fn a_task_whose_sender_is_gone_completes_and_keeps_its_answer() {
     let (sender, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
     let id = rig.send(&a, 1, B, "the sender leaves");
-    let task = await_task(&rig, &id, &b);
+    await_task(&rig, &id, &b);
     let stopped = rig.request(json!({"op":"stop","session_id":sender}), "stopped");
     assert_eq!(stopped["op"], "stopped", "{stopped}");
     within("the sender's session ended", || {
@@ -1654,7 +1654,6 @@ fn a_task_whose_sender_left_while_it_waited_still_runs_and_keeps_its_reply() {
     });
     let id = rig.send(&a, 1, B, "queued while its sender leaves");
     waits(&rig, &id, "agent working");
-    let task = id.clone();
     let stopped = rig.request(json!({"op":"stop","session_id":sender}), "stopped");
     assert_eq!(stopped["op"], "stopped", "{stopped}");
     std::thread::sleep(Duration::from_millis(1_000));
@@ -1667,11 +1666,7 @@ fn a_task_whose_sender_left_while_it_waited_still_runs_and_keeps_its_reply() {
             .contains("queued while its sender leaves")
     });
     within("the task's turn", || rig.status(&id)["status"] == "working");
-    let reply = rig.agent(
-        &b,
-        1,
-        &["message", "reply", &task, "an answer nobody takes"],
-    );
+    let reply = rig.agent(&b, 1, &["message", "reply", &id, "an answer nobody takes"]);
     assert_eq!(reply["code"], 0, "{reply}");
     end_turn(&rig, &id, &b);
     let status = &rig.status(&id);

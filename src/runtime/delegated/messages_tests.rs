@@ -100,7 +100,7 @@ fn ms_publish(
         v: 1,
         id: uuid::Uuid::new_v4().to_string(),
         host: rig.bridge.work_host(),
-        message: message.clone(),
+        message: Box::new(message.clone()),
     });
     ask_req(rig, who, &req)
 }

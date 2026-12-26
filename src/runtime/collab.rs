@@ -63,7 +63,7 @@ pub struct ReplyRequest {
 #[derive(Debug)]
 pub enum Replied {
     /// The task's answer, or the reply a member device or a service reads.
-    Reply(results::ResultRow),
+    Reply(Box<results::ResultRow>),
     /// A message back, by its id.
     Message(String),
 }

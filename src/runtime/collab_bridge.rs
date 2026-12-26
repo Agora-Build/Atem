@@ -273,7 +273,7 @@ impl HostBridge {
         // to the task since.
         if let Some(old) = results::load(&store.db, &id)? {
             if old.digest == digest {
-                return Ok(Replied::Reply(old));
+                return Ok(Replied::Reply(Box::new(old)));
             }
             if message && old.state != ReplyState::Refused {
                 bail!("message {id} has a reply already");
@@ -320,7 +320,7 @@ impl HostBridge {
             }
         };
         tx.commit()?;
-        Ok(Replied::Reply(row))
+        Ok(Replied::Reply(Box::new(row)))
     }
 
     /// The reply of `session` to the message `to`, which it took and which a

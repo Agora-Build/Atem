@@ -87,7 +87,7 @@ pub enum Request {
         v: u8,
         id: String,
         host: HostTarget,
-        message: Message,
+        message: Box<Message>,
     },
     /// Cancel (§9, §10): `task_id` is the id of a task or of a message, a
     /// UUID v4 either way. Answered with that item's status.
@@ -171,7 +171,7 @@ impl Request {
             v: 1,
             id: id.to_owned(),
             host: host.clone(),
-            message,
+            message: Box::new(message),
         }
     }
 

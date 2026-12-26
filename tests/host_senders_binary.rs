@@ -629,7 +629,6 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
         pair.b.count("mailbox_dones", "1") == 0
     });
     let task = pair.b.task_of(&id);
-    let tid = task.as_str().unwrap().to_owned();
     support::delegated::in_turn(&pair.b, &task, "HS_ONCE");
     pair.a
         .message_status(&id, &[format!("  host {B}: working")]);
