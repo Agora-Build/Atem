@@ -43,25 +43,23 @@ launches and work from other devices.
   lease. Raw keystrokes are a live stream, never replayed. Receipts last the
   session plus 7 days (at most 4096 per session). The journal keeps no prompt
   text past acceptance (owner-only, not encrypted), and Atem keeps no
-  conversation store. **Not implemented:** the approved 30-day history.
-- **Transports.** The direct port-8080 link and the relay are thin adapters
-  over one registry, lease and receipt implementation; neither grants trust.
-  Remote access is bounded (24 h per r9 native channel, a
-  grant's expiry), then pauses until it authenticates again; agents and the
-  local terminal go on.
+  conversation store.
+- **Transport.** The relay link is a thin adapter over the registry, lease and
+  receipt implementation; it grants no trust. Remote access is bounded (24 h per
+  r9 native channel, a grant's expiry), then pauses until it authenticates
+  again; agents and the local terminal go on.
 - **Astation** views sessions, terminals and chats; with `control` and the
   lease it types, prompts (a chat Send may take the lease), interrupts and
   stops; with `control` alone it answers approvals and revokes session rules;
   it publishes Chisel/mark through the shared authenticated task queue.
-- **CLI.** `atem status` is the one status command (no `atem cred status`),
-  offline; it changes nothing, but as the first command it sets an older
-  Atem's profile aside (below). `atem pair` on a paired, verified profile only
-  reports; replacing a pairing is `atem unpair`, then `atem pair`. On a
-  paired profile that isn't verified with its device list pinned, `atem
-  pair` verifies the existing pairing and keeps it on failure. `atem cred
-  unlock|lock` never start pairing or verification (lock works offline).
-  `atem unpair` commits a new host trust generation and ends remote access,
-  keeping account data, keys and running agents.
+- **CLI.** `atem status` is the one status command, offline; it changes nothing,
+  but as the first command it sets an older Atem's profile aside (below). `atem
+  pair` on a paired, verified profile only reports; replacing a pairing is `atem
+  unpair`, then `atem pair`. On a paired profile that isn't verified with its
+  device list pinned, `atem pair` verifies the existing pairing and keeps it on
+  failure. `atem cred unlock|lock` never start pairing or verification (lock
+  works offline). `atem unpair` commits a new host trust generation and ends
+  remote access, keeping account data, keys and running agents.
 
 ## The broker and its workers
 
@@ -158,12 +156,12 @@ atem pair / cred / list  ─┘  (same user)    └─ one authenticated Astatio
 - A frontend sends keys, paste and resize; the runtime sends a restore
   snapshot followed by output (the canonical-screen frames terminal-v1 uses).
   The status row, prefix keys and `terminal_prefix` stay in the frontend;
-  `h`/`m` (hide) become detach, which prints one line saying the session is
-  still running and how to reattach or stop it; `x` still stops it.
+  `h`/`m` detach and print one line saying the session is still running and how
+  to reattach or stop it; `x` stops it.
 - One local frontend per session: attaching from a second terminal moves the
   session there and the first frontend detaches with a notice.
 - Local input counts as terminal input for chat-v1's draft check; the remote
-  control lease rules (prefix `g` reclaims) are unchanged.
+  control lease rules hold (prefix `g` reclaims).
 - Bare `atem` keeps its menu; its Claude/Codex entries launch a session
   through the runtime.
 
@@ -296,9 +294,9 @@ it drains (input is never dropped silently).
 ### Astation operations through the runtime
 
 Only the runtime opens Astation WebSockets. `atem pair` and `atem cred
-unlock` become runtime clients (starting it if needed). If the runtime can't be started or reached, or speaks another
-protocol version with live sessions, these commands fail with a clear message;
-they never fall back to their own socket.
+unlock` are runtime clients (starting it if needed). If the runtime can't be
+started or reached, or speaks another protocol version with live sessions,
+these commands fail with a clear message; they never open a socket of their own.
 
 The CLI is only the user interface. The operation runs in the runtime
 (`src/runtime/ops.rs`) and prints and asks through the CLI, which renders `print`,
@@ -315,14 +313,13 @@ reads `ask` answers from `/dev/tty`, and exits with `done`.
   new one, and it doesn't keep the runtime from being replaced.
 - **Reply routing.** While an operation is active, the handshake and key
   messages (`verifyKeys`, `deviceVerified`, `verifyAbort`, `unlockGrant`,
-  `unlockDenied`, and pairing replies; the `storageKey*` messages are gone
-  since unlock custody's cutover)
-  go to it, not to the general handler. When no operation is active, or after
-  it ended (success, refusal, Touch ID timeout, client gone), such messages
-  are dropped with a log line; a late `deviceVerified` is never applied.
+  `unlockDenied`, and pairing replies) go to it, not to the general handler.
+  When no operation is active, or after it ended (success, refusal, Touch ID
+  timeout, client gone), such messages are dropped with a log line; a late
+  `deviceVerified` is never applied.
 - **Client gone.** If the CLI disconnects or is interrupted mid-operation, the
-  runtime ends it as a failure: device verification sends `verifyAbort`
-  (as `atem pair` does today); the saved pairing stays.
+  runtime ends it as a failure: device verification sends `verifyAbort`; the
+  saved pairing stays.
 - **Connection lost mid-operation.** The operation fails (best-effort
   `verifyAbort` if the socket is still writable); the runtime reconnects for
   its sessions only. The ceremony is never resumed or replayed; the user runs
@@ -330,11 +327,11 @@ reads `ask` answers from `/dev/tty`, and exits with `done`.
   operation: the link counts as down only once what it read was handled. So
   a `deviceVerified` followed by the Station's 1013 close (it asks a
   re-verified host to prove its route under the new device list) is applied
-  and the verification succeeds (K rotation v2: it has no tail on the link;
-  a host lacking `K` asks the managers with its `key_needed` hint). When that certificate came over the relay, the
-  next connect attempt (its local step too) waits until the operation ended
-  and the next pass read the list it pinned, at most 10 s, and that 1013
-  close skips the 30 s short-link backoff.
+  and the verification succeeds (it has no tail on the link; a host lacking `K`
+  asks the managers with its `key_needed` hint). When that certificate came over
+  the relay, the next connect attempt (its local step too) waits until the
+  operation ended and the next pass read the list it pinned, at most 10 s, and
+  that 1013 close skips the 30 s short-link backoff.
 - **`atem pair` cases**, by the profile's state when the operation runs
   (`status::pair_start`). A paired and verified profile only gets its status.
   1. Paired, and this pairing isn't verified with its device list pinned: the
@@ -349,7 +346,7 @@ reads `ask` answers from `/dev/tty`, and exits with `done`.
 
 `atem sync`, `memory`, `skill` and `vault` call the Station over HTTP themselves.
 
-### Astation-visible changes
+### What Astation sees
 
 Everything Astation sees of sessions is atem-session: the contract is
 [protocol/atem-session-v1.md](protocol/atem-session-v1.md), and
@@ -365,8 +362,8 @@ tasks arrive as tasks (`work_enqueue`) with a mark and an uploaded screenshot
 | Agent process exits | Session shows exited (final screen kept 10 min); Astation gets `exited`, chat gets `unknown` |
 | Session or client handler panics | That session or client ends; cause in `runtime.log`; others continue |
 | Runtime crashes | Workers and agents keep running; frontends report it; the next command starts a new runtime, which adopts them (receipts executing at the crash become `outcome_unknown`) |
-| Astation disconnects / re-authenticates | Sessions unaffected; the runtime reconnects. An unchanged re-authentication keeps the link's r9 channels (session-v1 R9.7a item 6, as amended) |
-| Connection replaced by another process (an older Atem binary) | Close code 4001, or two closes without a reason within 5 s of authenticating: notice naming the cause and no reconnect for 60 s, then backoff up to 10 min |
+| Astation disconnects / re-authenticates | Sessions unaffected; the runtime reconnects. An unchanged re-authentication keeps the link's r9 channels (session-v1 R9.7a item 6) |
+| The link drops within 10 s of connecting | The next connect waits 30 s, so a peer that closes at once can't make a tight loop |
 | Connection lost during an Astation operation | Operation fails, no replay; sessions reconnect |
 | CLI gone during an operation | Operation fails (`verifyAbort` for verification) |
 | Second Astation operation while one runs | Refused |
@@ -384,43 +381,6 @@ tasks arrive as tasks (`work_enqueue`) with a mark and an uploaded screenshot
 - Remote authorization: the verified Astation pairing (r9: the
   device list, [account-trust.md](account-trust.md)), re-authentication and
   session-v1 control leases.
-
-## Testing
-
-Atem side:
-
-- Unit: session ids, registry, protocol encode/decode and limits, version
-  check, backpressure, shared task routing by approved project/session, operation
-  serialization and reply routing.
-- In-process with fake agents and a fake Astation (`runtime/*_tests.rs`):
-  session-v1 registry, leases and receipts; terminal-v1 subscribe by session
-  id; chat on the Claude one; stop one while the other runs; broker restart
-  with adopted workers.
-- The shared atem-session host fixtures against the real binaries
-  (`tests/runtime_fixtures_binary.rs`; see
-  [protocol/README.md](protocol/README.md)).
-- Pairing and unlock (fake Astation, a session attached throughout):
-  verification completes on the runtime's connection and the session's
-  terminal and chat are still attached and unchanged afterwards; Touch ID
-  timeout; CLI interrupted (Ctrl-C) → `verifyAbort`; connection dropped
-  mid-ceremony → failure, no replay, sessions reconnect; a late
-  `deviceVerified` after abort/timeout is dropped; a competing connection for
-  the same `atem_id` during pairing (fake old binary) → failure reported, no
-  tight reconnect loop; `cred unlock` while sessions are attached; `pair`
-  while `cred unlock` runs → refused.
-- Binary (temp `HOME`/`XDG_RUNTIME_DIR`): `atem agent launch` starts the
-  runtime; a second launch uses the same runtime; closing the frontend leaves
-  the session listed; `attach` restores the screen; `stop` ends it; idle exit
-  (shortened by a test-only setting); `pair` refuses when the runtime is
-  unreachable.
-
-Astation/relay side (for the Astation team):
-cross-replica replacement, stale approval rejection on their side, close code
-4001, and owner-authenticated device verification in a separately owned test
-session.
-
-Manual: Codex and Claude launched separately, `atem pair` again, both visible
-and controllable in Astation throughout, verification approved with Touch ID.
 
 ## Out of scope
 
