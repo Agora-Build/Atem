@@ -131,19 +131,6 @@ pub enum ClientMsg {
         id: String,
     },
     MessageDirectory,
-    /// The owner's view of the tasks whose outcome is unknown and
-    /// unresolved (`atem task list --unknown`; host-work-v1 §11.6 "On the
-    /// host"). From the owner's terminal only. → `task_list`
-    TaskList {
-        unknown: bool,
-    },
-    /// The owner resolves a task of unknown outcome on this host
-    /// (`atem task resolve`; its `resolved.by` is `local`). From the owner's
-    /// terminal only. → `task_resolved`
-    TaskResolve {
-        task_id: String,
-        resolution: LocalResolution,
-    },
     Stop {
         session_id: String,
     },
@@ -189,38 +176,6 @@ pub enum ClientMsg {
         question_id: u64,
         value: AnswerValue,
     },
-}
-
-/// How `atem task resolve` settles a task (step 4's open question 2): as
-/// `failed`, with the owner's detail or, without one, `resolved as failed on
-/// the host`; or as `done`, with one context snapshot the runtime captures
-/// and publishes as `atem message reply` does (`--memory ID` or `--vault
-/// ID:ENTRY@VERSION`), and no free text.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum LocalResolution {
-    Failed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-    Done {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        memory: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        vault: Option<String>,
-    },
-}
-
-/// One unresolved outcome as `atem task list --unknown` shows it: the task,
-/// its session, its sender, why its outcome is unknown and when it became
-/// so (the host's wall clock, Unix ms).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnknownTask {
-    pub task_id: String,
-    pub session_id: String,
-    pub sender: String,
-    pub reason: String,
-    pub at_ms: u64,
 }
 
 /// The Astation operations a client may ask the runtime to run.
@@ -292,8 +247,6 @@ impl ClientMsg {
             ClientMsg::MessageStatus { .. } => "message_status",
             ClientMsg::MessageCancel { .. } => "message_cancel",
             ClientMsg::MessageDirectory => "message_directory",
-            ClientMsg::TaskList { .. } => "task_list",
-            ClientMsg::TaskResolve { .. } => "task_resolve",
             ClientMsg::Stop { .. } => "stop",
             ClientMsg::Reload => "reload",
             ClientMsg::CredLock => "cred_lock",
@@ -476,9 +429,9 @@ pub struct RuntimeStatus {
     pub feeds: Option<String>,
     /// The tasks' line (host-work-v1 §11.6 "On the host"): only
     /// on a host with a pinned device list, or while a task is
-    /// open or an outcome unresolved.
+    /// open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated: Option<DelegatedStatus>,
+    pub tasks: Option<TasksStatus>,
     /// The created workspaces' line (designs/agent-workspaces.md §3,
     /// "Lifecycle"; `HostBridge::workspaces_status`): only with hosting on
     /// and a created workspace.
@@ -565,11 +518,12 @@ impl CustodyProgress {
     }
 }
 
-/// What `atem status`'s `Delegated:` line shows.
+/// What `atem status`'s `Tasks:` line shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DelegatedStatus {
-    /// Tasks of unknown outcome nobody resolved yet.
-    pub unresolved: u32,
+pub struct TasksStatus {
+    /// Tasks Paused with their turn over: each waits for a decision
+    /// (designs/messages-and-tasks.md §9).
+    pub undecided: u32,
 }
 
 /// What `atem status`'s `Workspaces:` line shows, as the runtime last read
@@ -584,26 +538,6 @@ pub struct WorkspacesStatus {
     /// Those idle past `idle_days` and safe to remove: due at the next
     /// daily expiry.
     pub expiring: u32,
-}
-
-/// `atem message cancel` of a task on another host (host senders): its
-/// host and what became of the cancel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteStop {
-    pub host: String,
-    pub outcome: StopOutcome,
-}
-
-/// What became of a cancel of a task on another host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StopOutcome {
-    /// Sealed and committed now; put until the host's status shows it.
-    Sent,
-    /// An earlier one of the task still stands: nothing new.
-    Pending,
-    /// The host's status already shows its effect: nothing sent.
-    Done,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -676,28 +610,13 @@ pub enum RuntimeMsg {
     MessageStatus {
         item: super::collab::ItemView,
     },
+    /// The item as the cancel left it: Cancelled, or still what it was
+    /// until its turn, or its host, has stopped it.
     MessageCancelled {
-        task_id: String,
-        /// A task on another host: its host, and what became of the
-        /// `cancel`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        remote: Option<RemoteStop>,
+        item: super::collab::ItemView,
     },
     MessageDirectory {
         directory: super::collab::Directory,
-    },
-    /// The unresolved outcomes, in the host's order.
-    TaskList {
-        tasks: Vec<UnknownTask>,
-    },
-    /// The task as resolved (committed before this is sent): `failed` or
-    /// `completed`, its detail, and who resolved it (`local`, or the first
-    /// resolver when the same resolution came before).
-    TaskResolved {
-        task_id: String,
-        state: String,
-        detail: String,
-        by: String,
     },
     Detached {
         session_id: String,

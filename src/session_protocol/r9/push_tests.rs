@@ -1009,7 +1009,7 @@ fn make_room_takes_finished_then_unpublished_never_published() {
 use super::push::{MAX_TASK_FLOORS, MAX_TASKS, TASK_HINT_LIFETIME_MS, TaskStatusFact};
 use atem_client::KeyProvider as _;
 use atem_client::push::{TaskHint, TaskHintKey, TaskPlain};
-use atem_client::session::host_work::WorkState;
+use atem_client::session::items::Status;
 
 /// The rig with hosting on (the welcome lists `host.task_hints`).
 fn task_rig() -> Rig {
@@ -1021,13 +1021,13 @@ fn task_rig() -> Rig {
 const HINT_ID: &str = "0f1e2d3c-4b5a-4968-8778-a6b5c4d3e2f1";
 const TASK_ID: &str = "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a";
 
-fn task_fact(device: &str, state: WorkState, detail: &str) -> TaskStatusFact {
+fn task_fact(device: &str, status: Status) -> TaskStatusFact {
     TaskStatusFact {
         hint_id: HINT_ID.into(),
         device_id: device.into(),
         task_id: TASK_ID.into(),
-        state,
-        detail: detail.into(),
+        status,
+        reason: None,
     }
 }
 
@@ -1057,7 +1057,7 @@ fn task_hints(rig: &Rig, message: &Value) -> Vec<TaskHint> {
 
 /// Designs/offline-tasks.md §4.4: a native task's admission sends one hint,
 /// to its sender alone (never the Mac, which holds `control` too), named by
-/// its `hint_id`, the task, state and detail sealed to the sender (none of
+/// its `hint_id`, the task and its status sealed to the sender (none of
 /// them in clear), its window 900 s; resent with the same bytes every 10 s
 /// until acknowledged; the same facts again sign nothing. Its settling sends
 /// a later hint, under the same `hint_id`, which replaces the admission's
@@ -1067,12 +1067,12 @@ fn task_hints(rig: &Rig, message: &Value) -> Vec<TaskHint> {
 fn a_task_hint_goes_to_its_sender_alone_until_acknowledged() {
     let mut rig = task_rig();
     rig.link_up();
-    let admitted = task_fact("dev-phone", WorkState::Queued, "");
+    let admitted = task_fact("dev-phone", Status::Delivered);
     hint_task(&mut rig, &admitted);
     let out = rig.relay_out();
     assert_eq!(out.len(), 1, "{out:?}");
     let text = out[0].to_string();
-    for clear in [TASK_ID, "queued"] {
+    for clear in [TASK_ID, "delivered"] {
         assert!(!text.contains(clear), "{clear} in clear: {text}");
     }
     let hs = task_hints(&rig, &out[0]);
@@ -1094,8 +1094,8 @@ fn a_task_hint_goes_to_its_sender_alone_until_acknowledged() {
             .unwrap(),
         TaskPlain {
             task_id: TASK_ID.into(),
-            state: WorkState::Queued,
-            detail: String::new(),
+            status: Status::Delivered,
+            reason: None,
         }
     );
     assert!(first.open(&rig.log.keys, &enc(MAC), MAC).is_err());
@@ -1109,11 +1109,7 @@ fn a_task_hint_goes_to_its_sender_alone_until_acknowledged() {
     assert_eq!(resent[0]["hints"], out[0]["hints"], "the same bytes");
     // Its settling, at the same host clock reading: a later hint replaces
     // the admission's.
-    let settled = task_fact(
-        "dev-phone",
-        WorkState::Completed,
-        "turn done; its final answer is the reply",
-    );
+    let settled = task_fact("dev-phone", Status::Completed);
     let wall = rig.now.host.wall_ms;
     hint_task(&mut rig, &settled);
     hint_task(&mut rig, &settled);
@@ -1127,8 +1123,8 @@ fn a_task_hint_goes_to_its_sender_alone_until_acknowledged() {
         second
             .open(&rig.log.keys, &enc("dev-phone"), "dev-phone")
             .unwrap()
-            .state,
-        WorkState::Completed
+            .status,
+        Status::Completed
     );
     rig.advance(10_000);
     let resent = rig.relay_out();
@@ -1170,14 +1166,14 @@ fn a_task_hint_needs_host_task_hints_and_a_recipient() {
             .iter()
             .any(|f| f == TASK_HINTS_FEATURE)
     );
-    hint_task(&mut rig, &task_fact("dev-phone", WorkState::Queued, ""));
+    hint_task(&mut rig, &task_fact("dev-phone", Status::Delivered));
     assert!(rig.relay_out().is_empty(), "host work not running");
     rig.engine.enable_host_work(true);
     for device in ["svc-bot", "dev-viewer", "dev-gone"] {
-        hint_task(&mut rig, &task_fact(device, WorkState::Queued, ""));
+        hint_task(&mut rig, &task_fact(device, Status::Delivered));
         assert!(rig.relay_out().is_empty(), "{device}");
     }
-    hint_task(&mut rig, &task_fact("dev-phone", WorkState::Queued, ""));
+    hint_task(&mut rig, &task_fact("dev-phone", Status::Delivered));
     let out = rig.relay_out();
     assert_eq!(out.len(), 1);
     // Made: resent once the welcome no longer lists it.
@@ -1196,27 +1192,7 @@ fn a_task_hint_needs_host_task_hints_and_a_recipient() {
     assert!(rig.relay_out().is_empty());
 }
 
-/// A detail longer than the hint's bound is cut back to a whole character
-/// within 256 bytes, a line break a space and its other control and format
-/// characters left out; the task's own detail stays whole (`work_query`).
-#[test]
-fn a_task_hint_cuts_a_long_detail() {
-    let mut rig = task_rig();
-    rig.link_up();
-    let detail = format!("two\nlines\u{200b}{}", "é".repeat(300));
-    hint_task(
-        &mut rig,
-        &task_fact("dev-phone", WorkState::Failed, &detail),
-    );
-    let out = rig.relay_out();
-    let opened = task_hints(&rig, &out[0])[0]
-        .open(&rig.log.keys, &enc("dev-phone"), "dev-phone")
-        .unwrap();
-    assert!(opened.detail.starts_with("two linesé"));
-    assert!(opened.detail.len() <= 256 && opened.detail.len() >= 255);
-}
-
-/// Bounded apart from the approvals and the alerts: at most `MAX_TASKS`
+/// Bounded apart from the approvals: at most `MAX_TASKS`
 /// tasks tracked; one whose hints are published is never forgotten for
 /// room (a newer task goes unhinted, counted), an unpublished one (the link
 /// was down) makes room for a newer; a tracked task's later hint always
@@ -1239,10 +1215,10 @@ fn task_hints_are_bounded_and_a_published_one_is_never_forgotten() {
             &format!("8c3e9d6b-1f40-4b52-8dae-{n:012x}"),
         )
     };
-    let plain = |state| TaskPlain {
+    let plain = |status| TaskPlain {
         task_id: TASK_ID.into(),
-        state,
-        detail: String::new(),
+        status,
+        reason: None,
     };
     let mut push = HostPush::default();
     push.link_up(None, wall);
@@ -1251,7 +1227,7 @@ fn task_hints_are_bounded_and_a_published_one_is_never_forgotten() {
             key(n),
             "dev-phone",
             &enc_key,
-            plain(WorkState::Queued),
+            plain(Status::Delivered),
             Some(signer()),
             wall,
         );
@@ -1264,7 +1240,7 @@ fn task_hints_are_bounded_and_a_published_one_is_never_forgotten() {
         key(0),
         "dev-phone",
         &enc_key,
-        plain(WorkState::Completed),
+        plain(Status::Completed),
         Some(signer()),
         wall,
     );
@@ -1282,7 +1258,7 @@ fn task_hints_are_bounded_and_a_published_one_is_never_forgotten() {
             key(n),
             "dev-phone",
             &enc_key,
-            plain(WorkState::Queued),
+            plain(Status::Delivered),
             Some(signer()),
             wall,
         );
@@ -1297,7 +1273,7 @@ fn task_hints_are_bounded_and_a_published_one_is_never_forgotten() {
         key(1),
         "dev-phone",
         &enc_key,
-        plain(WorkState::Queued),
+        plain(Status::Delivered),
         Some(signer()),
         wall,
     );
@@ -1326,10 +1302,10 @@ fn a_replaced_hint_keeps_its_task_published() {
             &format!("8c3e9d6b-1f40-4b52-8dae-{n:012x}"),
         )
     };
-    let plain = |state| TaskPlain {
+    let plain = |status| TaskPlain {
         task_id: TASK_ID.into(),
-        state,
-        detail: String::new(),
+        status,
+        reason: None,
     };
     let mut push = HostPush::default();
     push.link_up(None, wall);
@@ -1337,7 +1313,7 @@ fn a_replaced_hint_keeps_its_task_published() {
         key(0),
         "dev-phone",
         &enc_key,
-        plain(WorkState::Queued),
+        plain(Status::Delivered),
         Some(signer()),
         wall,
     );
@@ -1347,7 +1323,7 @@ fn a_replaced_hint_keeps_its_task_published() {
         key(0),
         "dev-phone",
         &enc_key,
-        plain(WorkState::Completed),
+        plain(Status::Completed),
         Some(signer()),
         wall,
     );
@@ -1356,7 +1332,7 @@ fn a_replaced_hint_keeps_its_task_published() {
             key(n),
             "dev-phone",
             &enc_key,
-            plain(WorkState::Queued),
+            plain(Status::Delivered),
             Some(signer()),
             wall,
         );
@@ -1392,10 +1368,10 @@ fn an_acknowledged_task_makes_room_and_keeps_its_floor() {
             &format!("8c3e9d6b-1f40-4b52-8dae-{n:012x}"),
         )
     };
-    let plain = |state| TaskPlain {
+    let plain = |status| TaskPlain {
         task_id: TASK_ID.into(),
-        state,
-        detail: String::new(),
+        status,
+        reason: None,
     };
     let mut push = HostPush::default();
     push.link_up(None, wall);
@@ -1404,7 +1380,7 @@ fn an_acknowledged_task_makes_room_and_keeps_its_floor() {
             key(n),
             "dev-phone",
             &enc_key,
-            plain(WorkState::Queued),
+            plain(Status::Delivered),
             Some(signer()),
             wall,
         );
@@ -1425,7 +1401,7 @@ fn an_acknowledged_task_makes_room_and_keeps_its_floor() {
         key(0),
         "dev-phone",
         &enc_key,
-        plain(WorkState::Completed),
+        plain(Status::Completed),
         Some(signer()),
         wall,
     );
@@ -1471,10 +1447,10 @@ fn a_tasks_floor_expires_with_its_window() {
             &format!("8c3e9d6b-1f40-4b52-8dae-{n:012x}"),
         )
     };
-    let plain = |state| TaskPlain {
+    let plain = |status| TaskPlain {
         task_id: TASK_ID.into(),
-        state,
-        detail: String::new(),
+        status,
+        reason: None,
     };
     let mut push = HostPush::default();
     push.link_up(None, wall);
@@ -1483,7 +1459,7 @@ fn a_tasks_floor_expires_with_its_window() {
             key(n),
             "dev-phone",
             &enc_key,
-            plain(WorkState::Queued),
+            plain(Status::Delivered),
             Some(signer()),
             wall,
         );
@@ -1508,7 +1484,7 @@ fn a_tasks_floor_expires_with_its_window() {
         key(0),
         "dev-phone",
         &enc_key,
-        plain(WorkState::Completed),
+        plain(Status::Completed),
         Some(signer()),
         wall - 5,
     );
@@ -1559,11 +1535,8 @@ fn a_task_fact_while_the_link_is_down_is_signed_when_it_returns() {
     rig.link_up();
     rig.link_down();
     let down_at = rig.now.host.wall_ms;
-    hint_task(&mut rig, &task_fact("dev-phone", WorkState::Queued, ""));
-    hint_task(
-        &mut rig,
-        &task_fact("dev-phone", WorkState::Completed, "turn done"),
-    );
+    hint_task(&mut rig, &task_fact("dev-phone", Status::Delivered));
+    hint_task(&mut rig, &task_fact("dev-phone", Status::Completed));
     assert!(rig.relay_out().is_empty());
     assert_eq!(rig.engine.push.pending_tasks(), 1, "its latest fact only");
     assert!(!rig.engine.push.tracks_task(HINT_ID), "nothing signed");
@@ -1579,8 +1552,8 @@ fn a_task_fact_while_the_link_is_down_is_signed_when_it_returns() {
         hs[0]
             .open(&rig.log.keys, &enc("dev-phone"), "dev-phone")
             .unwrap()
-            .state,
-        WorkState::Completed
+            .status,
+        Status::Completed
     );
     let mut ledger = RelayLedger::new();
     assert_eq!(
@@ -1593,13 +1566,13 @@ fn a_task_fact_while_the_link_is_down_is_signed_when_it_returns() {
 }
 
 /// Task `n`'s fact: its own `hint_id` and task.
-fn nth_fact(n: usize, device: &str, state: WorkState) -> TaskStatusFact {
+fn nth_fact(n: usize, device: &str, status: Status) -> TaskStatusFact {
     TaskStatusFact {
         hint_id: format!("8c3e9d6b-1f40-4b52-8dae-{n:012x}"),
         device_id: device.into(),
         task_id: format!("7d1c2b3a-4f5e-4d6c-8b7a-{n:012x}"),
-        state,
-        detail: String::new(),
+        status,
+        reason: None,
     }
 }
 
@@ -1615,7 +1588,7 @@ fn hint_ids(hints: &[TaskHint]) -> Vec<String> {
 
 fn fact_ids(range: std::ops::Range<usize>) -> Vec<String> {
     range
-        .map(|n| nth_fact(n, "dev-phone", WorkState::Queued).hint_id)
+        .map(|n| nth_fact(n, "dev-phone", Status::Delivered).hint_id)
         .collect()
 }
 
@@ -1626,7 +1599,7 @@ fn waiting_task_facts_do_not_outlive_hosting() {
     let mut rig = task_rig();
     rig.link_up();
     for n in 0..MAX_TASKS + 3 {
-        hint_task(&mut rig, &nth_fact(n, "dev-phone", WorkState::Queued));
+        hint_task(&mut rig, &nth_fact(n, "dev-phone", Status::Delivered));
     }
     assert_eq!(rig.engine.push.pending_tasks(), 3);
     assert_eq!(task_hints_out(&mut rig).len(), MAX_TASKS);
@@ -1652,7 +1625,7 @@ fn task_facts_past_the_table_wait_for_room() {
     rig.link_up();
     rig.link_down();
     for n in 0..MAX_TASKS + 6 {
-        hint_task(&mut rig, &nth_fact(n, "dev-phone", WorkState::Queued));
+        hint_task(&mut rig, &nth_fact(n, "dev-phone", Status::Delivered));
     }
     assert_eq!(rig.engine.push.pending_tasks(), MAX_TASKS + 6);
     rig.link_up();
@@ -1694,28 +1667,28 @@ fn a_new_tasks_fact_waits_for_room_and_a_tracked_ones_goes_at_once() {
     let mut rig = task_rig();
     rig.link_up();
     for n in 0..MAX_TASKS {
-        hint_task(&mut rig, &nth_fact(n, "dev-phone", WorkState::Queued));
+        hint_task(&mut rig, &nth_fact(n, "dev-phone", Status::Delivered));
     }
     let first = task_hints_out(&mut rig);
     assert_eq!(first.len(), MAX_TASKS);
     hint_task(
         &mut rig,
-        &nth_fact(MAX_TASKS, "dev-phone", WorkState::Queued),
+        &nth_fact(MAX_TASKS, "dev-phone", Status::Delivered),
     );
     hint_task(
         &mut rig,
-        &nth_fact(MAX_TASKS + 1, "dev-phone", WorkState::Queued),
+        &nth_fact(MAX_TASKS + 1, "dev-phone", Status::Delivered),
     );
     assert!(task_hints_out(&mut rig).is_empty(), "no room");
     assert_eq!(rig.engine.push.pending_tasks(), 2);
     // A newer fact of the first waiting task: in its place.
     hint_task(
         &mut rig,
-        &nth_fact(MAX_TASKS, "dev-phone", WorkState::Completed),
+        &nth_fact(MAX_TASKS, "dev-phone", Status::Completed),
     );
     assert_eq!(rig.engine.push.pending_tasks(), 2);
     // A tracked task's settling: at once.
-    hint_task(&mut rig, &nth_fact(0, "dev-phone", WorkState::Completed));
+    hint_task(&mut rig, &nth_fact(0, "dev-phone", Status::Completed));
     let settled = task_hints_out(&mut rig);
     assert_eq!(hint_ids(&settled), fact_ids(0..1));
     assert_eq!(rig.engine.push.pending_tasks(), 2);
@@ -1724,15 +1697,15 @@ fn a_new_tasks_fact_waits_for_room_and_a_tracked_ones_goes_at_once() {
     rig.advance(1_000);
     let next = task_hints_out(&mut rig);
     assert_eq!(hint_ids(&next), fact_ids(MAX_TASKS..MAX_TASKS + 2));
-    let opened: Vec<WorkState> = next
+    let opened: Vec<Status> = next
         .iter()
         .map(|h| {
             h.open(&rig.log.keys, &enc("dev-phone"), "dev-phone")
                 .unwrap()
-                .state
+                .status
         })
         .collect();
-    assert_eq!(opened, [WorkState::Completed, WorkState::Queued]);
+    assert_eq!(opened, [Status::Completed, Status::Delivered]);
     assert_eq!(rig.engine.push.pending_tasks(), 0);
     assert_eq!(rig.engine.push.unhinted_tasks(), 0);
 }
@@ -1752,23 +1725,23 @@ fn only_a_recipients_fact_waits() {
     rig.link_up();
     rig.link_down();
     for device in ["dev-viewer", "svc-bot", "dev-gone"] {
-        hint_task(&mut rig, &nth_fact(0, device, WorkState::Queued));
+        hint_task(&mut rig, &nth_fact(0, device, Status::Delivered));
     }
     assert_eq!(rig.engine.push.pending_tasks(), 0, "the link down");
     rig.link_up();
     assert!(task_hints_out(&mut rig).is_empty());
     for n in 0..MAX_TASKS {
-        hint_task(&mut rig, &nth_fact(n, "dev-phone", WorkState::Queued));
+        hint_task(&mut rig, &nth_fact(n, "dev-phone", Status::Delivered));
     }
     let first = task_hints_out(&mut rig);
     assert_eq!(first.len(), MAX_TASKS);
     for device in ["dev-viewer", "svc-bot", "dev-gone"] {
-        hint_task(&mut rig, &nth_fact(MAX_TASKS, device, WorkState::Queued));
+        hint_task(&mut rig, &nth_fact(MAX_TASKS, device, Status::Delivered));
     }
     assert_eq!(rig.engine.push.pending_tasks(), 0, "no room");
     hint_task(
         &mut rig,
-        &nth_fact(MAX_TASKS + 1, "dev-tablet", WorkState::Queued),
+        &nth_fact(MAX_TASKS + 1, "dev-tablet", Status::Delivered),
     );
     assert_eq!(rig.engine.push.pending_tasks(), 1);
     // The tablet demoted below `control` while its fact waits: dropped.

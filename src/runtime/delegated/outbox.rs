@@ -2,19 +2,19 @@
 //! rules 3 and 8; the delegated host-work design II.4.3, II.4.4): every object
 //! this host puts into another host's mailbox on its Station, whatever made
 //! it. A row is one object to put: its target host, its exact sealed bytes,
-//! its state, and when it is put again. Its users are the remote delivery rows
-//! (envelopes: `remote_send.rs`) and the receiving host's status objects and
-//! results back (`admit_pass.rs`); each enqueues already sealed bytes in its
+//! its state, and when it is put again. Its users are the envelopes of the
+//! items sent from here (`remote_send.rs`) and the receiving host's receipts
+//! (`admit_pass.rs`); each enqueues already sealed bytes in its
 //! own transaction ([`enqueue`]), so an object is durable with whatever
 //! decided it, before any put.
 //!
 //! - **Two policies, differing only in when a put is repeated.**
 //!   [`Policy::Repeat`] (an envelope: a request or a `cancel`):
 //!   the same bytes again every [`RESEND_MS`] until its owner settles it
-//!   ([`settle`]: accepted), it is refused, or it expires; a mailbox that
+//!   ([`settle`]: a receipt came), it is refused, or it expires; a mailbox that
 //!   lost it (a reset, a done object's resend) gets it again and
-//!   deduplicates it. [`Policy::UntilStored`] (a status or a result): put
-//!   until the Station answers `mailbox_stored`, never after.
+//!   deduplicates it. [`Policy::UntilStored`] (a receipt): put until the
+//!   Station answers `mailbox_stored`, never after.
 //! - **Answers** (rule 3). `mailbox_stored`: a repeat row is `stored`, put
 //!   again in 10 minutes; an until-stored row is `done`. `quota`: put
 //!   again after a backoff ([`quota_backoff_ms`]), the object kept.
@@ -41,12 +41,12 @@ pub const RESEND_MS: u64 = 10 * 60 * 1000;
 const KEEP_BYTES_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// When a row is put again (the module docs). `UntilStored` is the
-/// receiving host's (its status objects and results back).
+/// receiving host's (its receipts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
     /// Every 10 minutes until settled, refused or expired: envelopes.
     Repeat,
-    /// Until stored: status objects and results.
+    /// Until stored: receipts.
     UntilStored,
 }
 
@@ -187,8 +187,8 @@ pub fn due(
 /// again in [`RESEND_MS`]; an until-stored row `done`; its last refusal's
 /// code cleared. A row settled,
 /// refused or expired meanwhile stays so.
-pub fn stored(store: &Store, n: i64, now_ms: u64) -> Result<()> {
-    store.db.execute(
+pub fn stored(tx: &Transaction, n: i64, now_ms: u64) -> Result<()> {
+    tx.execute(
         "UPDATE mail_outbox SET puts=puts+1, quota=0, code=NULL, held_link=NULL, held_seq=NULL,
             state=CASE policy WHEN 'repeat' THEN 'stored' ELSE 'done' END,
             next_put_ms=?2
@@ -209,22 +209,28 @@ pub fn quota_backoff_ms(count: u32) -> u64 {
 /// `forbidden` holds it to `place` (rule 3: final on that link generation,
 /// put again on a later one or once the device list moved); `expired`
 /// refuses it for good, with the code; `id_reused` puts no copy again
-/// ([`final_for_copies`]: a stored row still expires at its expiry).
-pub fn refused(store: &Store, n: i64, code: PutRefusal, now_ms: u64, place: Place) -> Result<()> {
+/// ([`final_for_copies`]: a stored row still expires at its expiry). Whether
+/// the row is refused for good now.
+pub fn refused(
+    tx: &Transaction,
+    n: i64,
+    code: PutRefusal,
+    now_ms: u64,
+    place: Place,
+) -> Result<bool> {
     if code == PutRefusal::Forbidden {
-        store.db.execute(
+        tx.execute(
             "UPDATE mail_outbox SET code='forbidden', held_link=?2, held_seq=?3
             WHERE n=?1 AND state IN ('queued','stored')",
             params![n, place.link_gen, place.head_seq],
         )?;
     } else if code == PutRefusal::Quota {
-        let count: Option<u32> = store
-            .db
+        let count: Option<u32> = tx
             .query_row("SELECT quota FROM mail_outbox WHERE n=?1", [n], |r| {
                 r.get(0)
             })
             .optional()?;
-        store.db.execute(
+        tx.execute(
             "UPDATE mail_outbox SET quota=quota+1, next_put_ms=?2, code='quota'
             WHERE n=?1 AND state IN ('queued','stored')",
             params![
@@ -233,41 +239,45 @@ pub fn refused(store: &Store, n: i64, code: PutRefusal, now_ms: u64, place: Plac
             ],
         )?;
     } else if code == PutRefusal::Expired {
-        store.db.execute(
+        return Ok(tx.execute(
             "UPDATE mail_outbox SET state='refused', code=?2
             WHERE n=?1 AND state IN ('queued','stored')",
             params![n, code.code()],
-        )?;
+        )? == 1);
     } else {
-        final_for_copies(store, n, code.code())?;
+        return final_for_copies(tx, n, code.code());
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Row `n`'s bytes no longer read as a mailbox object (a stricter reader
-/// than the one that enqueued it): `malformed`, never put again.
-pub fn unreadable(store: &Store, n: i64) -> Result<()> {
-    final_for_copies(store, n, "malformed")
+/// than the one that enqueued it): `malformed`, never put again. Whether it
+/// is refused for good now.
+pub fn unreadable(tx: &Transaction, n: i64) -> Result<bool> {
+    final_for_copies(tx, n, "malformed")
 }
 
 /// No copy of row `n` is put again (`code`): one never stored is
 /// `refused`; one stored keeps `stored` (its first copy was stored) with
 /// the code, its next put at its expiry, so it is never due again and
-/// still expires then (review L-N4).
-fn final_for_copies(store: &Store, n: i64, code: &str) -> Result<()> {
-    store.db.execute(
-        "UPDATE mail_outbox SET code=?2,
-            state=CASE state WHEN 'stored' THEN 'stored' ELSE 'refused' END,
-            next_put_ms=CASE state WHEN 'stored' THEN expires_at ELSE next_put_ms END
-        WHERE n=?1 AND state IN ('queued','stored')",
-        params![n, code],
-    )?;
-    Ok(())
+/// still expires then (review L-N4). Whether it was refused.
+fn final_for_copies(tx: &Transaction, n: i64, code: &str) -> Result<bool> {
+    let state: Option<String> = tx
+        .query_row(
+            "UPDATE mail_outbox SET code=?2,
+                state=CASE state WHEN 'stored' THEN 'stored' ELSE 'refused' END,
+                next_put_ms=CASE state WHEN 'stored' THEN expires_at ELSE next_put_ms END
+            WHERE n=?1 AND state IN ('queued','stored') RETURNING state",
+            params![n, code],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(state.as_deref() == Some("refused"))
 }
 
-/// The owner settles row `n` in its own transaction (a repeat row's
-/// delivery accepted, or a newer status superseding one never stored):
-/// put no more.
+/// The owner settles row `n` in its own transaction (a receipt came for an
+/// envelope's item, or a newer receipt supersedes one never stored): put no
+/// more.
 pub fn settle(tx: &Transaction, n: i64) -> Result<()> {
     tx.execute(
         "UPDATE mail_outbox SET state='done' WHERE n=?1 AND state IN ('queued','stored')",
@@ -276,13 +286,15 @@ pub fn settle(tx: &Transaction, n: i64) -> Result<()> {
     Ok(())
 }
 
-/// Rows whose object expired by `now_ms` without being settled: `expired`.
-pub fn expire(store: &Store, now_ms: u64) -> Result<usize> {
-    Ok(store.db.execute(
+/// The rows whose object expired by `now_ms` without being settled:
+/// `expired`.
+pub fn expire(tx: &Transaction, now_ms: u64) -> Result<Vec<i64>> {
+    let mut q = tx.prepare(
         "UPDATE mail_outbox SET state='expired'
-        WHERE state IN ('queued','stored') AND expires_at <= ?1",
-        [now_ms],
-    )?)
+        WHERE state IN ('queued','stored') AND expires_at <= ?1 RETURNING n",
+    )?;
+    let rows = q.query_map([now_ms], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// A final row's bytes dropped a day after its object's expiry.

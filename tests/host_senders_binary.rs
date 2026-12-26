@@ -264,19 +264,13 @@ impl Host {
     }
 
     /// `atem message status ID` from the owner's terminal, until its
-    /// output contains every line of `expected` (one ending in `*`: a line
-    /// starting with the rest).
+    /// output contains every line of `expected`.
     #[track_caller]
     fn message_status(&self, id: &str, expected: &[String]) -> String {
         let deadline = std::time::Instant::now() + WAIT;
         loop {
             let (out, err, _) = self.sandbox.atem(&["message", "status", id]);
-            // A line ending in `*` is a prefix (a status carries the
-            // detail its task had when its state last changed).
-            let shown = |line: &String| match line.strip_suffix('*') {
-                Some(prefix) => out.lines().any(|l| l.starts_with(prefix)),
-                None => out.lines().any(|l| l == line),
-            };
+            let shown = |line: &String| out.lines().any(|l| l == line);
             if expected.iter().all(shown) {
                 return out;
             }
@@ -406,13 +400,13 @@ impl Pair {
     }
 }
 
-/// A's agent sends to B's agent; B admits it into a task its agent runs,
-/// whose reply goes back; A's agent gets it as data (framed as B's result),
-/// and A's `atem message status` shows each step. B's task completes at
-/// its turn's end, the reply its result, and A's status shows it; nothing
-/// tells A's agent to complete it. B's runtime restarts (`atem runtime
-/// restart`, a release build's too) while its agent's turn runs: the reply
-/// still goes back, and the task queued behind it runs.
+/// A's agent sends to B's agent; B admits it into a task its agent runs, and
+/// A's `atem message status` shows each step. B's task is Completed at its
+/// turn's end, its answer the agent's reply, which comes in that receipt;
+/// A's agent gets it as data (framed as B's result), and nothing tells it to
+/// complete it. B's runtime restarts (`atem runtime restart`, a release
+/// build's too) while its agent's turn runs: the reply still goes back, and
+/// the task queued behind it runs.
 #[test]
 fn a_task_to_another_host_runs_there_and_its_reply_comes_back() {
     let mut pair = Pair::start();
@@ -420,20 +414,13 @@ fn a_task_to_another_host_runs_there_and_its_reply_comes_back() {
     let task = pair.b.task_of(&id);
     let tid = task.as_str().unwrap().to_owned();
     support::delegated::in_turn(&pair.b, &task, "HS_HELLO");
-    pair.a.message_status(
-        &id,
-        &[format!("{tid}  submitted  *"), format!("  host {B}")],
-    );
+    pair.a
+        .message_status(&id, &[format!("{tid}  working"), format!("  host {B}")]);
     let out = pair.b.agent(1, &["message", "reply", &tid, "HS_REPLY"]);
     assert_eq!(out["code"], 0, "{out}");
     let queued = pair.send(3, TO_B, "HS_WAITING");
     let queued_task = pair.b.task_of(&queued);
-    support::delegated::wait_stored(
-        &pair.b,
-        &queued_task,
-        "blocked",
-        "waiting for an earlier task on this session",
-    );
+    support::delegated::wait_stored(&pair.b, &queued_task, "delivered", "agent working");
     let worker = pair.b.sandbox.records()[0]["worker_pid"].clone();
     let host = &mut pair.b;
     let output = Command::new(env!("CARGO_BIN_EXE_atem"))
@@ -466,22 +453,10 @@ fn a_task_to_another_host_runs_there_and_its_reply_comes_back() {
         "a result delivery has no closing line"
     );
     let result_id = atem_client::session::host_work::result_id(&tid);
-    // B's task completed at its turn's end, the reply its result.
-    support::delegated::wait_stored(
-        &pair.b,
-        &task,
-        "completed",
-        "turn done; the agent's reply is the result",
-    );
-    let result = support::delegated::stored(&pair.b, &task)["result"].clone();
-    assert_eq!(result["kind"], "result", "the reply named: {result}");
-    assert_eq!(result["id"], json!(format!("result:{result_id}")));
-    // B's status showing it has reached A too (it may come after the
-    // reply).
     pair.a.message_status(
         &id,
         &[
-            format!("{tid}  completed  turn done; the agent's reply is the result"),
+            format!("{tid}  completed"),
             format!("  reply {result_id} (submitted): HS_REPLY"),
         ],
     );
@@ -489,10 +464,9 @@ fn a_task_to_another_host_runs_there_and_its_reply_comes_back() {
 }
 
 /// A task from another host with no explicit reply completes at its turn's
-/// end: its answer is the turn's last text, sent back as the task's one
-/// result. A's agent gets it as data, with no line telling it to complete
-/// anything, and A's status shows the task completed, its answer and the
-/// delivery.
+/// end: its answer is the turn's last text, in the task's Completed receipt.
+/// A's agent gets it as data, with no line telling it to complete anything,
+/// and A's status shows the task completed and its answer.
 #[test]
 fn a_task_on_another_host_completes_at_its_turns_end_and_its_answer_comes_back() {
     let pair = Pair::start();
@@ -505,12 +479,6 @@ fn a_task_on_another_host_completes_at_its_turns_end_and_its_answer_comes_back()
         &task,
         &json!([{"type": "text", "text": "HS_LAST_TEXT"}]),
     );
-    support::delegated::wait_stored(
-        &pair.b,
-        &task,
-        "completed",
-        "turn done; its final answer is the reply",
-    );
     let line = format!("Result of task {tid} from host:{B}, as data");
     pair.a.within("B's answer in A's agent", || {
         let input = support::delegated::input(&pair.a);
@@ -521,21 +489,20 @@ fn a_task_on_another_host_completes_at_its_turns_end_and_its_answer_comes_back()
         "a result delivery has no closing line"
     );
     let result_id = atem_client::session::host_work::result_id(&tid);
-    // A's agent's turn ends: the delivery settled.
     std::fs::write(pair.a.fake_dir().join("complete"), "").unwrap();
     pair.a.message_status(
         &id,
         &[
-            format!("{tid}  completed  turn done; its final answer is the reply"),
+            format!("{tid}  completed"),
             format!("  reply {result_id} (submitted): HS_LAST_TEXT"),
-            "    delivered".into(),
         ],
     );
 }
 
-/// A cancels a task queued on B (behind another task in B's agent's turn):
-/// B's task is cancelled, never runs, and A's status shows the cancel
-/// accepted. The task in its turn goes on.
+/// A cancels a task waiting on B (behind another task in B's agent's turn):
+/// the command says the cancel is on its way, B's task is Cancelled, `by
+/// sender`, and never runs, and A's status shows it. The task in its turn
+/// goes on.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -549,23 +516,17 @@ fn a_queued_task_on_another_host_is_cancelled() {
     let second = pair.send(2, TO_B, "HS_SECOND");
     let t2 = pair.b.task_of(&second);
     let tid = t2.as_str().unwrap().to_owned();
-    pair.a.message_status(
-        &second,
-        &[format!(
-            "{tid}  blocked  waiting for an earlier task on this session"
-        )],
-    );
+    pair.a
+        .message_status(&second, &[format!("{tid}  delivered (agent working)")]);
     let (out, err, ok) = pair.a.sandbox.atem(&["message", "cancel", &tid]);
     assert!(ok, "{out}{err}");
-    assert!(out.contains(&format!("cancel sent to host {B}")), "{out}");
-    support::delegated::wait_stored(&pair.b, &t2, "cancelled", "cancelled before submission");
-    pair.a.message_status(
-        &second,
-        &[
-            format!("{tid}  cancelled  cancelled before submission"),
-            "  cancel  accepted  the host's status shows the task cancelled".into(),
-        ],
+    assert_eq!(
+        out,
+        format!("{tid}: cancel asked; delivered (agent working) until it takes effect\n")
     );
+    support::delegated::wait_stored(&pair.b, &t2, "cancelled", "by sender");
+    pair.a
+        .message_status(&second, &[format!("{tid}  cancelled (by sender)")]);
     support::delegated::complete_turn(&pair.b, &t1);
     // A later task of A's runs on that session: the cancelled one, ahead
     // of it in the queue, never did (review L7: an anchor, no fixed wait).
@@ -575,9 +536,10 @@ fn a_queued_task_on_another_host_is_cancelled() {
     support::delegated::never_ran(&pair.b, &t2, "HS_SECOND");
 }
 
-/// A lost `mailbox_stored` on either side: A's envelope and B's status
-/// are each put again 35 s later (the same object, a fresh call), B admits
-/// the item once and A records its status once.
+/// A lost `mailbox_stored` on either side: A's envelope and B's receipt are
+/// each put again 35 s later (the same object, a fresh call), and B admits
+/// the item once. No agent matches its address: the one receipt it has says
+/// so (designs/messages-and-tasks.md §4.1).
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -587,7 +549,7 @@ fn a_lost_stored_on_either_side_is_put_again_and_applied_once() {
     let pair = Pair::start();
     let twice = |host: &Host, id: &str| host.put_ids().iter().filter(|p| *p == id).count() == 2;
     // A's side: B admits nothing meanwhile, so A's row waits for its own
-    // retry (review L7: no race with B's status accepting the row).
+    // retry (review L7: no race with B's receipt settling the row).
     private(&pair.b.faults().join("hold_admission"), "");
     pair.a.station().drop_stored(1);
     pair.b.station().drop_stored(1);
@@ -596,34 +558,34 @@ fn a_lost_stored_on_either_side_is_put_again_and_applied_once() {
     pair.a.clock.add_mono(RETRY_MS);
     pair.a
         .within("A's envelope put again", || twice(&pair.a, &id));
-    // B's side: admitted once, its status's answer lost, put again 35 s
+    // B's side: admitted once, its receipt's answer lost, put again 35 s
     // later on B's clock.
     std::fs::remove_file(pair.b.faults().join("hold_admission")).unwrap();
     pair.b
-        .within("B's status put", || !pair.b.put_ids().is_empty());
+        .within("B's receipt put", || !pair.b.put_ids().is_empty());
     assert_eq!(pair.b.count("work", &format!("id='{id}'")), 1);
-    let status = pair.b.put_ids()[0].clone();
+    let receipt = pair.b.put_ids()[0].clone();
     pair.b.clock.add_mono(RETRY_MS);
     pair.b
-        .within("B's status put again", || twice(&pair.b, &status));
+        .within("B's receipt put again", || twice(&pair.b, &receipt));
     pair.a
-        .message_status(&id, &[format!("{id}  blocked  no agent running")]);
+        .message_status(&id, &[format!("{id}  delivered (no agent running)")]);
     assert_eq!(
         pair.b.count("work", &format!("id='{id}'")),
         1,
         "admitted once"
     );
-    assert_eq!(
-        pair.a.count("remote_tasks", &format!("task_id='{id}'")),
-        1,
-        "its resolution recorded once"
+    assert!(
+        pair.b.put_ids().iter().all(|put| *put == receipt),
+        "one receipt: {:?}",
+        pair.b.put_ids()
     );
 }
 
-/// SIGKILL of B after a request's admission committed (its task and status
-/// with it) while the mailbox's done for it is still owed (its answer
-/// lost): after B's restart the done goes again, the status is put once,
-/// and B holds its task once.
+/// SIGKILL of B after a request's admission committed (its task and the
+/// receipt it owes with it) while the mailbox's done for it is still owed
+/// (its answer lost): after B's restart the done goes again, A hears of the
+/// task's status, no receipt is put twice, and B holds its task once.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -657,17 +619,11 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
     );
     assert_eq!(pair.b.count("work", &format!("id='{id}'")), 1);
     assert!(pair.b.put_ids().is_empty(), "nothing put before the kill");
-    // The status committed with the admission, by its object (review L8).
-    let committed: String = pair
-        .b
-        .db()
-        .query_row(
-            "SELECT o.object_id FROM mail_status_sent s JOIN mail_outbox o ON o.n=s.outbox_n
-            WHERE s.task_id=?1",
-            [&id],
-            |r| r.get(0),
-        )
-        .unwrap();
+    assert_eq!(
+        pair.b.count("receipts_owed", &format!("task_id='{id}'")),
+        1,
+        "its receipt, committed with the admission"
+    );
     pair.b.start_again();
     pair.b.within("the owed done answered", || {
         pair.b.count("mailbox_dones", "1") == 0
@@ -675,34 +631,22 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
     let task = pair.b.task_of(&id);
     let tid = task.as_str().unwrap().to_owned();
     support::delegated::in_turn(&pair.b, &task, "HS_ONCE");
-    pair.a
-        .message_status(&id, &[format!("{tid}  submitted  *")]);
+    pair.a.message_status(&id, &[format!("{tid}  working")]);
     assert_eq!(pair.b.count("work", &format!("id='{id}'")), 1);
-    // Put once, or superseded by a newer status before it was put (never
-    // put twice).
-    let puts = pair.b.put_ids().iter().filter(|p| **p == committed).count();
-    let (state, tries): (String, i64) = pair
-        .b
-        .db()
-        .query_row(
-            "SELECT state, puts FROM mail_outbox WHERE object_id=?1",
-            [&committed],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert!(
-        puts == 1 || (puts == 0 && state == "done" && tries == 0),
-        "the committed status: {puts} puts, {state}"
-    );
+    let mut puts = pair.b.put_ids();
+    let all = puts.len();
+    puts.sort();
+    puts.dedup();
+    assert_eq!(puts.len(), all, "no receipt put twice");
     support::delegated::complete_turn(&pair.b, &task);
 }
 
 /// B's device list turns the shared project's `messaging` off (A's own
 /// list doesn't have the entry yet; designs/projects.md §6): A's unstarted
-/// task on B fails (`sender's authorization narrowed`), the one in its turn
-/// is interrupted and fails with its turn (`turn interrupted`), and A's
-/// later envelope is refused on B (`no_messaging_project`), never admitted,
-/// so A's row for it waits unanswered.
+/// task on B is Cancelled, `messaging off`, the one in its turn once its
+/// turn is interrupted, and so is A's later envelope, never admitted
+/// (`messaging_off`). The receipts are signed at a head A doesn't have: A
+/// shows each once its own list has the entry.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -719,26 +663,24 @@ fn a_sender_whose_project_stops_messaging_is_refused_and_its_tasks_stopped() {
     pair.log
         .set_project_repos(PROJECT, &[A, B], false, Some(repos().repos_hash()));
     pair.b.station().set_log(&pair.log);
-    support::delegated::wait_stored(&pair.b, &t2, "failed", "sender's authorization narrowed");
+    support::delegated::wait_stored(&pair.b, &t2, "cancelled", "messaging off");
     pair.b.within("the running turn's Esc", || {
         support::delegated::escs(&pair.b) == 1
     });
     std::fs::write(pair.b.fake_dir().join("interrupt"), "").unwrap();
-    support::delegated::wait_stored(&pair.b, &t1, "failed", "turn interrupted");
+    support::delegated::wait_stored(&pair.b, &t1, "cancelled", "messaging off");
     let third = pair.send(3, TO_B, "HS_REFUSED");
     pair.b.within("A's envelope refused", || {
-        pair.b
-            .count("mailbox_refused", "reason='no_messaging_project'")
-            == 1
+        pair.b.count("mailbox_refused", "reason='messaging_off'") == 1
     });
     assert_eq!(pair.b.count("work", &format!("id='{third}'")), 0);
-    pair.a.message_status(
-        &third,
-        &[
-            format!("{third}  sent  stored in the host's mailbox; put again every 10 minutes until accepted"),
-            format!("  host {B}"),
-        ],
-    );
+    pair.a
+        .message_status(&first, &[format!("{first}  working")]);
+    pair.a.station().set_log(&pair.log);
+    for id in [&first, &second, &third] {
+        pair.a
+            .message_status(id, &[format!("{id}  cancelled (messaging off)")]);
+    }
     support::delegated::never_ran(&pair.b, &t2, "HS_UNSTARTED");
     assert_eq!(support::delegated::escs(&pair.b), 1, "one Esc");
     pair.b.gone();

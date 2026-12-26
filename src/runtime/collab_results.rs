@@ -12,10 +12,7 @@
 use super::*;
 use crate::runtime::collab_context::ContextSpec;
 use crate::runtime::host_work::session_target;
-use atem_client::session::{
-    host_work::{ContextKind, ResultReply, WorkState},
-    wire,
-};
+use atem_client::session::{host_work::ResultReply, wire};
 use rusqlite::Connection;
 
 /// The session of this host that sent a task, under `local`'s authority then.
@@ -31,24 +28,6 @@ pub struct ReturnGrant {
     pub workflow_id: String,
     pub origin: Origin,
     pub expires_at: u64,
-    /// It ended before its deadline while its task went on: the sending
-    /// session ended, or its process was replaced. The result is kept, never
-    /// delivered.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sender_gone: bool,
-}
-
-impl ReturnGrant {
-    /// The grant still permits its one delivery at `now`, its task in
-    /// `state`. A task whose outcome is unknown after a restart keeps it: its
-    /// agent may still reply.
-    pub fn live(&self, now: u64, state: WorkState) -> bool {
-        now < self.expires_at
-            && !matches!(
-                state,
-                WorkState::Cancelled | WorkState::Expired | WorkState::Failed
-            )
-    }
 }
 
 /// A new grant, due at once (`grant_dues`, `collab_result_pass`).
@@ -227,10 +206,6 @@ pub const PUBLISHING: &str = "publishing its context";
 /// published: an expired task takes no new reply.
 pub const EXPIRED: &str = "expired before context publication";
 
-/// The detail of a submitted reply its return grant could not carry to its
-/// sender (the reason follows); the only detail a submitted reply has.
-pub const UNDELIVERED: &str = "result could not be delivered: ";
-
 impl ResultRow {
     /// A new reply: `submitted` at once, unless it has context to publish.
     pub fn new(reply: Reply, now: u64) -> Self {
@@ -259,24 +234,6 @@ impl ResultRow {
         &self.reply.binding.task_id
     }
 
-    /// The reply as a task's result.
-    pub fn snapshot(&self) -> ContextSnapshot {
-        let text = serde_json::to_string(&serde_json::json!({
-            "result_id": self.result_id,
-            "binding": self.reply.binding,
-            "text": self.reply.text,
-            "context": self.reply.context,
-        }))
-        .expect("serializable result");
-        ContextSnapshot {
-            kind: ContextKind::Result,
-            id: format!("result:{}", self.result_id),
-            version: 1,
-            digest: atem_client::session::host_work::digest(text.as_bytes()),
-            text,
-        }
-    }
-
     /// The reply as its sender reads it with `reply_query`. A reply that
     /// isn't submitted has no context yet (or none at all, if refused); one
     /// whose payload was dropped has neither text nor context.
@@ -295,22 +252,6 @@ impl ResultRow {
                 .submitted_at
                 .filter(|_| self.state == ReplyState::Submitted),
             dropped: self.reply.dropped,
-        }
-    }
-
-    /// What the replied task's detail says about its reply.
-    pub fn task_detail(&self) -> String {
-        match self.state {
-            ReplyState::Publishing => "reply received; publishing its context".into(),
-            ReplyState::Submitted if self.detail.starts_with(UNDELIVERED) => self.detail.clone(),
-            ReplyState::Submitted => "reply submitted".into(),
-            ReplyState::Refused if self.detail == EXPIRED => {
-                format!("reply refused ({})", self.detail)
-            }
-            ReplyState::Refused => format!(
-                "reply refused ({}); a corrected reply replaces it",
-                self.detail
-            ),
         }
     }
 }
@@ -734,34 +675,6 @@ mod tests {
         assert!(!load(&store.db, row.task_id()).unwrap().unwrap().reply.turn);
     }
 
-    /// An expired task takes no new reply, so a reply refused because the
-    /// task expired before its context was published invites none; any
-    /// other refusal does.
-    #[test]
-    fn a_reply_refused_for_its_expired_task_invites_no_correction() {
-        let (_dir, store) = store();
-        let row = ResultRow::new(reply("late", vec![vault(1)]), 100);
-        submit_now(&store, &row).unwrap();
-        refuse(&store.db, row.task_id(), EXPIRED).unwrap();
-        assert_eq!(
-            load(&store.db, row.task_id())
-                .unwrap()
-                .unwrap()
-                .task_detail(),
-            "reply refused (expired before context publication)"
-        );
-        let (_dir, store) = self::store();
-        submit_now(&store, &row).unwrap();
-        refuse(&store.db, row.task_id(), "context changed").unwrap();
-        assert_eq!(
-            load(&store.db, row.task_id())
-                .unwrap()
-                .unwrap()
-                .task_detail(),
-            "reply refused (context changed); a corrected reply replaces it"
-        );
-    }
-
     /// The result reaches the sending agent as data, with no closing line:
     /// its task ended with its turn. Its lines are framed (delegated
     /// host-work design III.2).
@@ -786,7 +699,6 @@ mod tests {
             None,
             carrier,
             String::new(),
-            "",
         );
         let tag = Tag::parse("7QK2-M9XD-4TPA").unwrap();
         let p = tag.prefix();
@@ -829,7 +741,7 @@ mod tests {
         store
             .db
             .execute(
-                "INSERT INTO work(id,record,state) VALUES(?1,?2,'awaiting_result')",
+                "INSERT INTO work(id,record,status,n,at_ms) VALUES(?1,?2,'working',1,0)",
                 params![
                     row.task_id(),
                     serde_json::json!({ "principal": principal }).to_string()
@@ -869,30 +781,6 @@ mod tests {
         sent_by(&store, &remote, "service:svc-work");
         submit_now(&store, &remote).unwrap();
         assert_eq!(publishing_due(&store.db, 100, false).unwrap().len(), 1);
-    }
-
-    /// A grant lasts until its deadline and while its task goes on: a
-    /// restart in the task's turn leaves its outcome unknown and the grant
-    /// live, so the agent's reply still reaches its sender.
-    #[test]
-    fn a_grant_ends_with_its_tasks_cancel_failure_or_expiry() {
-        let g = ReturnGrant {
-            task_id: uuid::Uuid::new_v4().to_string(),
-            workflow_id: uuid::Uuid::new_v4().to_string(),
-            origin: Origin {
-                target: target("ses-aaaaaaaaaaaa"),
-                control_gen: 1,
-            },
-            expires_at: 10_000,
-            sender_gone: false,
-        };
-        for state in [WorkState::AwaitingResult, WorkState::OutcomeUnknown] {
-            assert!(g.live(100, state));
-            assert!(!g.live(g.expires_at, state));
-        }
-        for state in [WorkState::Cancelled, WorkState::Expired, WorkState::Failed] {
-            assert!(!g.live(100, state));
-        }
     }
 
     fn target(session: &str) -> wire::Target {

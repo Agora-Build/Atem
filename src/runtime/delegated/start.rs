@@ -17,9 +17,9 @@
 //!   `accepted` → `executing` step, sees a freeze committed earlier in the same
 //!   call chain.
 //! - **The check** ([`may_start`]) is conditions 2, 2a, 3 and 5, and the
-//!   deadline on the delegated clock. It answers the event that stops the
-//!   task, if any ([`Event`]), whose state the task takes
-//!   ([`Event::outcome`]).
+//!   deadline on the delegated clock. It answers the reason the task gets
+//!   when it may not start: one of a Delivered task makes it wait, one of a
+//!   Cancelled task ends it (designs/messages-and-tasks.md §6).
 //! - **A launch** ([`launch_check`]) of a delegated sender is checked the
 //!   same way at the spawn boundary, before its worker is spawned
 //!   ("Launches"): conditions 2, 2a, 3 with `launch`, 4 (the profile it was
@@ -28,14 +28,13 @@
 //!   ([`LaunchVerdict`]); the bridge's `launches` acts on it.
 //! - **At the start** ([`DelegatedStart`], the session host's `StartCheck`)
 //!   the same check runs for the attempt being made `executing`; a refusal
-//!   withdraws it (`withdrawn by the host`) and the event is kept with the
-//!   attempt, so its end can tell a hold's withdrawal (not counted) from the
-//!   rest. The check only locks the view: nothing that holds the view's lock
+//!   withdraws it (`withdrawn by the host`) and the reason is kept with the
+//!   attempt. The check only locks the view: nothing that holds the view's lock
 //!   calls into the session host.
 use super::details;
 use super::fetch::ListPart;
 use super::gate::{GateWait, Gates};
-use super::host_senders::{host_sender_permits, messages};
+use super::host_senders::host_sender_permits;
 use super::{Admission, DelegatedSender, SenderStanding, grant_issuer, wire_sender};
 use crate::runtime::host_work::{Config, Profile, WorkRecord, may_send_task};
 use crate::runtime::session_project::Projects;
@@ -47,24 +46,13 @@ use atem_client::encoding::Hash32;
 use atem_client::membership::entry::MemberKind;
 use atem_client::membership::{MemberState, MemberStatus, Membership};
 use atem_client::principal::{Authority, RevokedGrants};
-use atem_client::session::host_work::WorkState;
-use atem_client::session::items::Aim;
+use atem_client::session::items::{Aim, Reason};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// An unstarted task past its deadline (host-work-v1 §4).
-pub const EXPIRED_BEFORE_SUBMISSION: &str = "expired before submission";
-/// A task its sender cancelled before it started (host-work-v1 §4,
-/// `work_cancel`; a host sender's `cancel`, design II.7).
-pub const CANCELLED_BEFORE_SUBMISSION: &str = "cancelled before submission";
-
-/// A task that waits for its (next) attempt (host-work-v1 §4).
-pub const WAITING_FOR_A_READY_AGENT: &str = "waiting for a ready agent";
-
-/// What stops a task from starting now (design I.3.3, I.4.3).
-/// Serialized (snake case) only in a task's `list_stop`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// What stops a sender's work from starting now (design I.3.3, I.4.3): a
+/// task gets its [`Event::reason`], a launch its [`Event::launch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A `revoke` record (I.5.5), or a browser grant's `revoke_grant`.
     Revoked,
@@ -73,84 +61,63 @@ pub enum Event {
     Removed,
     /// Held (a `hold` record): waits for `release` or the deadline.
     Held,
-    /// The current grant no longer covers the target, `notify` and `prompt`.
+    /// The current grant no longer covers the target or the op.
     Narrowed,
     /// A launch's profile is no longer the one it was approved under.
     ProfileChanged,
     /// The device list is frozen, held or faulted (or gone).
     AuthorityChanged,
-    /// The sender's revocation gate is closed (I.5.8).
+    /// The sender's revocation gate is closed (I.5.8), a native's for its
+    /// mailbox's part too (designs/offline-tasks.md §3.7).
     GateClosed,
-    /// A native's gate is open but for the native mailbox's part
-    /// (designs/offline-tasks.md §3.7): the part closed, or the native's
-    /// own inbox row waiting for admission. Waits as [`Event::GateClosed`]
-    /// does.
-    MailboxClosed,
     /// The host's last carriage stopped at a deferred entry, or the list is
     /// held at an action this build doesn't know (designs/projects.md §8:
     /// nothing starts until an updated build reads on).
     Deferred,
     /// Host-work's effects of the device list's entries aren't written up
-    /// to its committed head yet (`StartView::host_effects_at`): a host
-    /// sender's task or launch waits, as for a deferred entry. So does a
-    /// service's whose `projects` scope may hold the session once a repos
-    /// document this host lacks is read (`Projects::untold`). A
-    /// withdrawal of an attempt for it isn't counted (design I.6.4, as a
-    /// hold's: host-work's own lag, not the sender's).
+    /// to its committed head yet (`StartView::host_effects_at`), or a
+    /// service's `projects` scope may hold the session once a repos
+    /// document this host lacks is read (`Projects::untold`).
     EffectsPending,
     /// The session journal halted, the device list usable.
     Halted,
-    /// The deadline passed on the delegated clock.
+    /// Its expiry passed on the delegated clock.
     Expired,
-    /// A host sender's own `cancel` (design II.7, II.8): an unstarted task
-    /// cancelled, a live attempt withdrawn first.
-    Cancelled,
 }
 
 impl Event {
-    /// The state and detail the task takes (host-work-v1 §11.6 "Details").
-    pub fn outcome(&self) -> (WorkState, &'static str) {
+    /// The task's reason: Cancelled when its sender may not send any more or
+    /// its expiry passed, else Delivered: it waits.
+    pub fn reason(self) -> Reason {
         match self {
-            Event::Revoked | Event::Removed => (WorkState::Cancelled, details::SENDER_REVOKED),
-            Event::Held => (WorkState::Blocked, details::PAUSED),
-            Event::Narrowed => (WorkState::Failed, details::AUTHORIZATION_NARROWED),
-            Event::ProfileChanged => (WorkState::Failed, details::PROFILE_CHANGED),
-            Event::AuthorityChanged => (WorkState::Failed, details::AUTHORITY_CHANGED),
-            Event::GateClosed => (WorkState::Blocked, details::REVOCATIONS_NOT_YET_CHECKED),
-            Event::MailboxClosed => (
-                WorkState::Blocked,
-                details::WAITING_FOR_THE_STATIONS_MAILBOX,
-            ),
-            Event::Deferred | Event::EffectsPending => {
-                (WorkState::Blocked, details::DEVICE_LIST_UPDATE_PENDING)
+            Event::Revoked | Event::Removed | Event::Narrowed | Event::ProfileChanged => {
+                Reason::SenderRemoved
             }
-            Event::Halted => (WorkState::Blocked, details::JOURNAL_HALTED),
-            Event::Expired => (WorkState::Expired, EXPIRED_BEFORE_SUBMISSION),
-            Event::Cancelled => (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION),
+            Event::Expired => Reason::Expired,
+            Event::Held => Reason::SenderOnHold,
+            Event::AuthorityChanged
+            | Event::GateClosed
+            | Event::Deferred
+            | Event::EffectsPending
+            | Event::Halted => Reason::HostNotReady,
         }
     }
 
-    /// A task blocked by it keeps its place in its session's queue. Not for
-    /// `paused`, `revocations not yet checked`, `waiting for the Station's
-    /// mailbox` (designs/offline-tasks.md §3.7) and `device list update
-    /// pending` (§11.6, "Waiting doesn't hold the session"): later tasks of
-    /// other senders, local ones included, may pass it.
-    pub fn holds_session(&self) -> bool {
-        !matches!(
-            self,
-            Event::Held
-                | Event::GateClosed
-                | Event::MailboxClosed
-                | Event::Deferred
-                | Event::EffectsPending
-        )
-    }
-
-    /// A withdrawal of an attempt for it counts toward the attempt limit
-    /// (design I.6.4): every event's but a hold's and host-work's own wait
-    /// for its device-list effects.
-    pub fn counts_withdrawal(&self) -> bool {
-        !matches!(self, Event::Held | Event::EffectsPending)
+    /// What it does to a launch at the spawn boundary, and the launch's
+    /// detail (host-work-v1 §11.6, "Launches").
+    fn launch(self) -> LaunchVerdict {
+        use LaunchVerdict::{Fail, Wait};
+        match self {
+            Event::Revoked | Event::Removed => Fail(details::SENDER_REVOKED),
+            Event::Narrowed => Fail(details::AUTHORIZATION_NARROWED),
+            Event::ProfileChanged => Fail(details::PROFILE_CHANGED),
+            Event::AuthorityChanged => Fail(details::AUTHORITY_CHANGED),
+            Event::Expired => Fail(details::EXPIRED_BEFORE_THE_SPAWN),
+            Event::Held => Wait(details::PAUSED),
+            Event::GateClosed => Wait(details::REVOCATIONS_NOT_YET_CHECKED),
+            Event::Deferred | Event::EffectsPending => Wait(details::DEVICE_LIST_UPDATE_PENDING),
+            Event::Halted => Wait(details::JOURNAL_HALTED),
+        }
     }
 }
 
@@ -177,13 +144,8 @@ pub struct StartTask {
     /// project its launch named (`WorkRecord::named`).
     pub repo_key: String,
     pub named: Option<String>,
-    /// Its host sender's `cancel` reached it while its attempt waited
-    /// (`WorkRecord::cancel_id`, review N1): it never starts.
-    pub cancelled: bool,
-    /// A device-list entry stopped it while its attempt was live
-    /// (`WorkRecord::list_stop`, review H1): it never starts, and settles
-    /// with this event.
-    pub list_stop: Option<Event>,
+    /// Why it ends ([`WorkRecord::ending`]): it never starts.
+    pub ending: Option<Reason>,
 }
 
 impl StartTask {
@@ -206,8 +168,7 @@ impl StartTask {
             agent: r.agent.clone(),
             repo_key: r.project.clone(),
             named: r.named.clone(),
-            cancelled: r.cancel_id.is_some(),
-            list_stop: r.list_stop.map(|stop| stop.event),
+            ending: r.ending.clone(),
         }
     }
 
@@ -252,7 +213,7 @@ pub struct StartView {
     pub standings: BTreeMap<String, SenderStanding>,
     /// The stored control state couldn't be read (`Feeds::Damaged`): no
     /// sender's revocations can be checked, so no task but `local`'s
-    /// starts, `revocations not yet checked`, a native's caught-up channel
+    /// starts, `host not ready`, a native's caught-up channel
     /// included (fail closed, never an empty state in its place).
     pub controls_damaged: bool,
     /// The revoked browser grants as the r9 engine keeps them
@@ -292,8 +253,8 @@ pub struct StartView {
     /// The live attempts the session host may ask about: attempt id → its
     /// task.
     live: HashMap<String, StartTask>,
-    /// The event a start refused each attempt for.
-    refused: HashMap<String, Event>,
+    /// The reason a start refused each attempt for.
+    refused: HashMap<String, Reason>,
 }
 
 impl StartView {
@@ -364,7 +325,7 @@ impl StartView {
     }
 
     /// What it judges a project by.
-    fn projects(&self) -> Projects<'_> {
+    pub fn projects(&self) -> Projects<'_> {
         Projects {
             list: self.list.as_ref().map(|list| &*list.membership),
             repos: &self.repos,
@@ -372,33 +333,23 @@ impl StartView {
         }
     }
 
-    /// The event a start refused `attempt_id` for, if one did.
-    pub fn refused(&self, attempt_id: &str) -> Option<Event> {
-        self.refused.get(attempt_id).copied()
+    /// The reason a start refused `attempt_id` for, if one did.
+    pub fn refused(&self, attempt_id: &str) -> Option<Reason> {
+        self.refused.get(attempt_id).cloned()
     }
 
-    /// The task of the live attempt `attempt_id` was cancelled by its host
-    /// sender (review N1), in the transaction that just committed: the
-    /// session host's check refuses it from now on (`Event::Cancelled`).
-    pub fn cancel(&mut self, attempt_id: &str) {
+    /// The task of the live attempt `attempt_id` ends for `reason`
+    /// ([`WorkRecord::ending`], in the transaction that just committed): the
+    /// session host's check refuses it from now on (the first reason kept).
+    pub fn stop(&mut self, attempt_id: &str, reason: Reason) {
         if let Some(task) = self.live.get_mut(attempt_id) {
-            task.cancelled = true;
+            task.ending.get_or_insert(reason);
         }
     }
 
-    /// The task of the live attempt `attempt_id` was stopped by a
-    /// device-list entry (`WorkRecord::list_stop`, review H1), in the
-    /// transaction that just committed: the session host's check refuses it
-    /// with `event` from now on (the first stop kept).
-    pub fn list_stop(&mut self, attempt_id: &str, event: Event) {
-        if let Some(task) = self.live.get_mut(attempt_id) {
-            task.list_stop.get_or_insert(event);
-        }
-    }
-
-    /// `attempt_id` ended: forgotten, and the event a start refused it
+    /// `attempt_id` ended: forgotten, and the reason a start refused it
     /// for, if one did.
-    pub fn forget(&mut self, attempt_id: &str) -> Option<Event> {
+    pub fn forget(&mut self, attempt_id: &str) -> Option<Reason> {
         self.live.remove(attempt_id);
         self.refused.remove(attempt_id)
     }
@@ -406,110 +357,125 @@ impl StartView {
 
 /// Conditions 2, 2a, 3 and 5 of design I.4.3, and the deadline on the
 /// delegated clock (`now_d_ms`; none: not compared), for `task` against
-/// `view`: `Ok` when it may start, else what stops it. Events that settle
-/// the task come before those that only make it wait, so a revoked or
-/// removed sender is cancelled however its gate stands:
+/// `view`: `Ok` when it may start, else the reason the task gets. The device
+/// list comes first, since nothing else is judged without one; then what
+/// ends the task, before what only makes it wait, so a revoked or removed
+/// sender is cancelled however its gate stands:
 ///
-/// 1. the device list frozen, held or faulted (or gone): `failed`,
-///    `sender's authority changed` (2a);
+/// 1. the device list frozen, held or faulted (or gone) (2a): `host not
+///    ready`;
 /// 2. the sender removed from the list (or another key in its place), a
 ///    browser grant's issuer removed, under another key or without
-///    `control`, then revoked: `cancelled`, `sender revoked` (2);
-/// 3. the grant narrowed (3): `failed`;
-/// 4. the deadline passed: `expired`;
-/// 5. the journal halted (2a), a control state that doesn't read (5), the
-///    sender held (2), a deferred entry or the list held at an unknown
-///    action (2), the gate closed (5), a native's gate open but for the
-///    native mailbox's part (5, designs/offline-tasks.md §3.7), or a repos
-///    document this host lacks that decides whether the grant covers the
-///    session (3): `blocked`.
+///    `control`, then revoked (2): `sender removed`;
+/// 3. the grant narrowed (3): `sender removed`; the project of an address
+///    this host sent to on itself, gone or without `messaging`: §6's
+///    project reasons;
+/// 4. its expiry passed: `expired`;
+/// 5. the sender held (2): `sender on hold`; the journal halted (2a), a
+///    control state that doesn't read (5), a deferred entry or the list
+///    held at an unknown action (2), the gate closed (5) for its Station's
+///    part or, a native's, for the native mailbox's
+///    (designs/offline-tasks.md §3.7), or a repos document this host lacks
+///    that decides whether the grant covers the session (3): `host not
+///    ready`.
 ///
 /// Expiry alone is ignored: a lapsed grant is judged as it stood (3). A browser
 /// grant names its ops and session for good, so what admitted the task still
 /// holds (3), and a task's deadline is never past the grant's expiry, so the
 /// deadline (4) is that expiry's check too. `local` passes 2, 3 and the gate:
 /// nobody revokes it; one sent to an address needs its project as a host
-/// sender's does. Before all of them, a task its host sender cancelled
-/// while its attempt waited never starts: `cancelled`, `cancelled before
-/// submission` (design II.8; review N1).
-pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> Result<(), Event> {
-    if task.cancelled {
-        return Err(Event::Cancelled);
-    }
-    if let Some(event) = task.list_stop {
-        return Err(event);
+/// sender's does. Before all of them, a task that ends
+/// ([`WorkRecord::ending`]) never starts.
+pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> Result<(), Reason> {
+    if let Some(reason) = &task.ending {
+        return Err(reason.clone());
     }
     let adm = &task.admission;
     if matches!(adm.sender, DelegatedSender::Host { .. }) {
         return host_may_start(view, task, now_d_ms);
     }
-    let sender = in_effect(view, adm)?;
+    let sender = in_effect(view, adm).map_err(Event::reason)?;
     if let (DelegatedSender::Local, Some(to)) = (&adm.sender, &task.address)
-        && !messages(
-            &sender.list.membership,
-            &to.project_id,
+        && let Some(reason) = Reason::of_project(
+            sender.list.membership.project(&to.project_id),
             &view.host_id,
             &view.host_id,
         )
     {
-        return Err(Event::Narrowed);
+        return Err(reason);
     }
-    let untold = match sender.authority(view)? {
-        Some(authority) => {
-            let (session, project) = task.reaches(&view.projects());
-            let (repo_key, named) = (&task.repo_key, task.named.as_deref());
-            project_in_scope(view, project, repo_key, named, |project| {
-                may_send_task(&authority, &view.host_id, session, project)
-            })?
-        }
+    let covered = match sender.authority(view).map_err(Event::reason)? {
+        Some(authority) => covers(&view.projects(), &authority, task),
         None => Ok(()),
     };
-    if now_d_ms.is_some_and(|d| d >= task.deadline) {
-        return Err(Event::Expired);
+    if let Err(event) = covered
+        && event != Event::EffectsPending
+    {
+        return Err(event.reason());
     }
-    waits(view, sender.list, &sender.standing, adm, false)?;
-    untold
+    if now_d_ms.is_some_and(|d| d >= task.deadline) {
+        return Err(Reason::Expired);
+    }
+    waits(view, sender.list, &sender.standing, adm, false)
+        .and(covered)
+        .map_err(Event::reason)
+}
+
+/// Condition 3 for `task` under `authority`, its sender's now
+/// ([`may_send_task`], asked about what the task reaches): `Narrowed` when
+/// it doesn't cover it, `EffectsPending` while the session's project can't
+/// be told.
+pub fn covers(
+    projects: &Projects<'_>,
+    authority: &Authority,
+    task: &StartTask,
+) -> Result<(), Event> {
+    let (session, project) = task.reaches(projects);
+    project_in_scope(
+        projects,
+        project,
+        &task.repo_key,
+        task.named.as_deref(),
+        |project| may_send_task(authority, projects.host_id, session, project),
+    )
 }
 
 /// [`may_start`] for a host sender's task (designs/projects.md §6), in the
 /// same order:
 ///
-/// 1. the device list usable (2a): else `AuthorityChanged`;
+/// 1. the device list usable (2a): else `host not ready`;
 /// 2. its standing (2): a current host at the membership epoch its
-///    admission recorded: else `Removed` (`cancelled`, `sender revoked`). A
-///    new key changes nothing; a host sender is never held;
+///    admission recorded: else `sender removed`. A new key changes nothing;
+///    a host sender is never held;
 /// 3. the rule (3): the project it was sent under still live, `messaging`
-///    on, holding both hosts ([`host_sender_permits`]): else `Narrowed`;
+///    on, holding both hosts ([`host_sender_permits`]): else §6's project
+///    reasons;
 /// 4. the deadline, then the waits: the journal halted, a control state that
 ///    doesn't read, a deferred entry, the host's own Station's gate (its
 ///    feed and device-list parts, and the mailbox's with none of its own
 ///    inbox rows waiting for admission; another sender's rows don't hold
 ///    it), and last host-work's effects of the device list's entries not yet
-///    written up to its head ([`StartView::host_effects_at`]):
-///    `EffectsPending`, `device list update pending` (an attempt withdrawn
-///    for it at `executing` isn't counted), so no start crosses a stop an
-///    entry has and the head doesn't show (a project left and joined again
-///    by a later entry, per entry).
+///    written up to its head ([`StartView::host_effects_at`]), so no start
+///    crosses a stop an entry has and the head doesn't show (a project left
+///    and joined again by a later entry, per entry).
 ///
 /// A record that names a host sender without what its admission recorded
-/// can't be checked: `Narrowed` (fail closed).
-fn host_may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> Result<(), Event> {
+/// can't be checked: `sender removed` (fail closed).
+fn host_may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> Result<(), Reason> {
     let adm = &task.admission;
-    let list = usable(view)?;
-    let Some((host_id, epoch)) = adm.host_admitted() else {
-        return Err(Event::Narrowed);
-    };
+    let list = usable(view).map_err(Event::reason)?;
+    let (host_id, epoch) = adm.host_admitted().ok_or(Reason::SenderRemoved)?;
     let project = task.address.as_ref().map_or("", |to| &to.project_id);
     let me = &view.host_id;
     host_sender_permits(&list.membership, me, host_id, project, Some(epoch))?;
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
-        return Err(Event::Expired);
+        return Err(Reason::Expired);
     }
     // Its stops are the device list's: never held, never covered (no
     // control record names a host principal).
-    waits(view, list, &SenderStanding::default(), adm, false)?;
+    waits(view, list, &SenderStanding::default(), adm, false).map_err(Event::reason)?;
     if !view.host_effects_at(&list.membership) {
-        return Err(Event::EffectsPending);
+        return Err(Event::EffectsPending.reason());
     }
     Ok(())
 }
@@ -629,25 +595,24 @@ fn grant_revoked(view: &StartView, adm: &Admission) -> bool {
 
 /// Condition 3's scope: `project` (a task's, [`StartTask::reaches`], or the
 /// one a launch's session belongs to, designs/projects.md §4, §7) is
-/// `in_scope`, else `Narrowed`. While the project of a session with the
+/// `in_scope`, else `Narrowed`; while the project of a session with the
 /// recorded repo key `repo_key` (`""` for none, or for no session yet), its
-/// launch having named `named`, can't be told (`Projects::untold`), the
-/// inner wait, `EffectsPending`: the caller's last, after its deadline.
+/// launch having named `named`, can't be told (`Projects::untold`),
+/// `EffectsPending`: the caller's last wait, after its deadline.
 fn project_in_scope(
-    view: &StartView,
+    projects: &Projects<'_>,
     project: Option<String>,
     repo_key: &str,
     named: Option<&str>,
     in_scope: impl Fn(Option<&str>) -> bool,
-) -> Result<Result<(), Event>, Event> {
+) -> Result<(), Event> {
     if in_scope(project.as_deref()) {
-        Ok(Ok(()))
-    } else if view
-        .projects()
+        Ok(())
+    } else if projects
         .untold(repo_key, named, |id| in_scope(Some(id)))
         .is_some()
     {
-        Ok(Err(Event::EffectsPending))
+        Err(Event::EffectsPending)
     } else {
         Err(Event::Narrowed)
     }
@@ -655,9 +620,9 @@ fn project_in_scope(
 
 /// What makes it wait: the journal halted (2a), a control state that doesn't
 /// read (5), the sender held (2), a deferred entry or the list held at an
-/// unknown action (2), the gate closed (5: its Station's part or channel first,
-/// `GateClosed`, then, for a native's task, the native mailbox's part alone,
-/// `MailboxClosed`, designs/offline-tasks.md §3.7), and for a browser grant's
+/// unknown action (2), the gate closed (5: its Station's part or channel, or,
+/// for a native's task, the native mailbox's part, designs/offline-tasks.md
+/// §3.7), and for a browser grant's
 /// the revoked grants that can't be read. Of these only the halted journal
 /// holds `local`'s: the others are remote senders' stops. The control state
 /// that doesn't read holds every remote sender's task (fail closed), but of
@@ -698,9 +663,9 @@ fn waits(
         .gates
         .wait_for(&adm.sender, coverage, view.fetched(list))
     {
-        Some(GateWait::Station) => Err(Event::GateClosed),
-        Some(GateWait::Mailbox) if !launch => Err(Event::MailboxClosed),
-        Some(GateWait::Mailbox) | None => Ok(()),
+        Some(GateWait::Mailbox) if launch => Ok(()),
+        Some(_) => Err(Event::GateClosed),
+        None => Ok(()),
     }
 }
 
@@ -710,9 +675,9 @@ fn waits(
 pub enum LaunchVerdict {
     /// It may be spawned now.
     Go,
-    /// A reason that can clear (§11.6's `blocked` details: the sender held,
-    /// the gate closed, a deferred entry, the journal halted): it waits at the spawn boundary while its expiry
-    /// holds, nothing spawned.
+    /// A reason that can clear (the sender held, the gate closed, a deferred
+    /// entry, the journal halted): it waits at the spawn boundary while its
+    /// expiry holds, nothing spawned.
     Wait(&'static str),
     /// A reason that can't clear, with the event's detail (the sender
     /// revoked or removed, narrowed, its profile changed, the device list
@@ -758,11 +723,7 @@ pub struct StartLaunch {
 pub fn launch_check(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> LaunchVerdict {
     match launch_event(view, launch, now_d_ms) {
         Ok(()) => LaunchVerdict::Go,
-        Err(Event::Expired) => LaunchVerdict::Fail(details::EXPIRED_BEFORE_THE_SPAWN),
-        Err(event) => match event.outcome() {
-            (WorkState::Blocked, detail) => LaunchVerdict::Wait(detail),
-            (_, detail) => LaunchVerdict::Fail(detail),
-        },
+        Err(event) => event.launch(),
     }
 }
 
@@ -776,31 +737,34 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
     // None when the launch couldn't read it (ruling R10): a `projects`
     // scope never holds it. A launch names no session.
     let repo_key = launch.workspace.project.as_deref().unwrap_or_default();
-    let untold = match sender.authority(view)? {
+    let covered = match sender.authority(view)? {
         // Still `launch` with no `sessions` scope, as the device list gives
         // it (as `host_launch` was authorized, §3).
         Some(authority) if !launch.profile.permits(&authority) => return Err(Event::Narrowed),
         Some(authority) => {
             let named = launch.named.as_deref();
-            let project = view.projects().of(repo_key, named);
-            project_in_scope(view, project, repo_key, named, |project| {
+            let projects = view.projects();
+            let project = projects.of(repo_key, named);
+            project_in_scope(&projects, project, repo_key, named, |project| {
                 authority.session_in_scope(&view.host_id, "", project)
-            })?
+            })
         }
         None => Ok(()),
     };
+    if covered == Err(Event::Narrowed) {
+        return Err(Event::Narrowed);
+    }
     if now_d_ms >= launch.expires_at {
         return Err(Event::Expired);
     }
-    waits(view, sender.list, &sender.standing, adm, true)?;
-    untold
+    waits(view, sender.list, &sender.standing, adm, true).and(covered)
 }
 
 /// Host-work's start check in the session host (session-v1 R9.14 item 3):
 /// the attempt being made `executing` may start when it is a task's live
 /// attempt, the view has a reading of the delegated clock, and
 /// [`may_start`] says so; anything else is withdrawn (fail closed), and the
-/// event, when there is one, is kept with the attempt.
+/// reason, when there is one, is kept with the attempt.
 pub struct DelegatedStart(pub Arc<Mutex<StartView>>);
 
 impl StartCheck for DelegatedStart {
@@ -824,8 +788,8 @@ impl StartCheck for DelegatedStart {
         }
         match may_start(&view, task, view.now_d_ms) {
             Ok(()) => StartVerdict::Go,
-            Err(event) => {
-                view.refused.insert(req.request_id.to_string(), event);
+            Err(reason) => {
+                view.refused.insert(req.request_id.to_string(), reason);
                 StartVerdict::Withdraw
             }
         }

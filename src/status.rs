@@ -102,10 +102,10 @@ pub struct StatusReport {
     /// Station's gate and
     /// why it is closed, a refusal included.
     pub feeds: Option<Line>,
-    /// The runtime's tasks (`Delegated:`, host-work-v1 §11.6 "On
-    /// the host"): on a host with a pinned device list, or while its store
-    /// holds a task or an unresolved outcome.
-    pub delegated: Option<Line>,
+    /// The runtime's tasks (`Tasks:`, host-work-v1 §11.6 "On the host"): on
+    /// a host with a pinned device list, or while its store holds an open
+    /// task.
+    pub tasks: Option<Line>,
     /// The runtime's created workspaces (`Workspaces:`,
     /// designs/agent-workspaces.md §3, "Lifecycle"): how many, how many
     /// aren't safe to remove and how many expire at the next daily expiry;
@@ -587,11 +587,11 @@ fn gather_report(
         } => status.feeds.clone().map(Line::new),
         _ => None,
     };
-    let delegated = match runtime {
+    let tasks = match runtime {
         Look::Running {
             status: Some(status),
             ..
-        } => status.delegated.as_ref().map(delegated_line),
+        } => status.tasks.as_ref().map(tasks_line),
         _ => None,
     };
     let workspaces = match runtime {
@@ -651,7 +651,7 @@ fn gather_report(
         device_list,
         clock,
         feeds,
-        delegated,
+        tasks,
         workspaces,
         host_key: host_key_line(src, running),
         custody,
@@ -805,13 +805,13 @@ fn workspaces_line(status: &crate::runtime::protocol::WorkspacesStatus) -> Optio
     }))
 }
 
-/// `Delegated:` (host-work-v1 §11.6 "On the host"): how many delegated
-/// tasks' outcomes are unknown and unresolved, and where to see them.
-fn delegated_line(status: &crate::runtime::protocol::DelegatedStatus) -> Line {
-    Line::new(match status.unresolved {
-        0 => "no unresolved outcomes".to_string(),
-        1 => "1 unresolved outcome (atem task list --unknown)".to_string(),
-        n => format!("{n} unresolved outcomes (atem task list --unknown)"),
+/// `Tasks:` (host-work-v1 §11.6 "On the host"): how many tasks are Paused
+/// with their turn over, each waiting for a decision.
+fn tasks_line(status: &crate::runtime::protocol::TasksStatus) -> Line {
+    Line::new(match status.undecided {
+        0 => "none waits for a decision".to_string(),
+        1 => "1 paused task waits for a decision".to_string(),
+        n => format!("{n} paused tasks wait for a decision"),
     })
 }
 
@@ -1268,8 +1268,8 @@ pub fn render(report: &StatusReport) -> String {
     if let Some(line) = &report.feeds {
         out.push_str(&format!("{:<16}{}\n", "Control feeds:", line.value));
     }
-    if let Some(line) = &report.delegated {
-        out.push_str(&format!("{:<16}{}\n", "Delegated:", line.value));
+    if let Some(line) = &report.tasks {
+        out.push_str(&format!("{:<16}{}\n", "Tasks:", line.value));
     }
     if let Some(line) = &report.host_key {
         out.push_str(&format!("{:<16}{}\n", "Host key:", line.value));
@@ -1511,7 +1511,7 @@ pub(crate) mod tests {
             device_list: Some(line),
             clock: None,
             feeds: None,
-            delegated: None,
+            tasks: None,
             workspaces: None,
             host_key: None,
             custody: None,
@@ -1674,7 +1674,7 @@ pub(crate) mod tests {
             device_list: None,
             clock: None,
             feeds: None,
-            delegated: None,
+            tasks: None,
             workspaces: None,
             host_key: None,
             custody: None,
@@ -1857,91 +1857,82 @@ pub(crate) mod tests {
         assert_eq!(report(dir.path()).feeds, None);
     }
 
-    /// PR 11 (PR 7's `Delegated:` line and PR 10's `Control feeds:` line
-    /// together): each appears only when the runtime sends it, and with
-    /// both the order is Clock, Control feeds, Delegated: the host's own
-    /// state (its clock, its Station's gate and control alerts), then its
-    /// tasks' (the unresolved outcomes, PR 7's alerts).
+    /// The `Control feeds:` and `Tasks:` lines: each appears only when the
+    /// runtime sends it, and with both the order is Clock, Control feeds,
+    /// Tasks: the host's own state (its clock, its Station's gate and control
+    /// alerts), then its tasks'.
     #[test]
-    fn the_control_feeds_and_delegated_lines_come_in_order() {
-        use crate::runtime::protocol::DelegatedStatus;
+    fn the_control_feeds_and_tasks_lines_come_in_order() {
+        use crate::runtime::protocol::TasksStatus;
         let dir = tempfile::tempdir().unwrap();
         let src = Sources::in_dir(dir.path());
-        let with = |feeds: Option<&str>, delegated: Option<u32>| {
+        let with = |feeds: Option<&str>, tasks: Option<u32>| {
             render(&gather_full(
                 &src,
                 None,
                 &running(RuntimeStatus {
                     clock: Some("c".into()),
                     feeds: feeds.map(Into::into),
-                    delegated: delegated.map(|unresolved| DelegatedStatus { unresolved }),
+                    tasks: tasks.map(|undecided| TasksStatus { undecided }),
                     ..Default::default()
                 }),
             ))
         };
         let clock = "\nClock:          c\n";
         let feeds = "Control feeds:  revocations checked\n";
-        let delegated = "Delegated:      1 unresolved outcome (atem task list --unknown)\n";
+        let tasks = "Tasks:          1 paused task waits for a decision\n";
         let folders = no_folders();
         let both = with(Some("revocations checked"), Some(1));
         assert!(
-            both.ends_with(&format!("{clock}{feeds}{delegated}{folders}")),
+            both.ends_with(&format!("{clock}{feeds}{tasks}{folders}")),
             "{both}"
         );
         assert!(
             with(Some("revocations checked"), None).ends_with(&format!("{clock}{feeds}{folders}"))
         );
-        assert!(with(None, Some(1)).ends_with(&format!("{clock}{delegated}{folders}")));
+        assert!(with(None, Some(1)).ends_with(&format!("{clock}{tasks}{folders}")));
         assert!(with(None, None).ends_with(&format!("{clock}{folders}")));
     }
 
-    /// Host-work-v1 §11.6 "On the host" ("`atem status` shows the number of
-    /// unresolved outcomes"), design I.4.6: the runtime's `Delegated:` line,
-    /// after the others, only when the runtime sends it
-    /// (`HostBridge::delegated_status`); without it the block has no such
-    /// line, the runtime running or not.
+    /// Host-work-v1 §11.6 "On the host": the runtime's `Tasks:` line, after
+    /// the others, only when the runtime sends it
+    /// (`HostBridge::tasks_status`): how many paused tasks wait for a
+    /// decision.
     #[test]
-    fn status_shows_unresolved_outcomes() {
-        use crate::runtime::protocol::DelegatedStatus;
+    fn status_shows_the_tasks_that_wait_for_a_decision() {
+        use crate::runtime::protocol::TasksStatus;
         let dir = tempfile::tempdir().unwrap();
         let src = Sources::in_dir(dir.path());
-        let with = |delegated: Option<DelegatedStatus>| {
+        let with = |tasks: Option<TasksStatus>| {
             gather_full(
                 &src,
                 None,
                 &running(RuntimeStatus {
-                    delegated,
+                    tasks,
                     ..Default::default()
                 }),
             )
         };
-        // Nothing delegated: no line, and the block is exactly the one
-        // before the line existed.
         let quiet = with(None);
-        assert_eq!(quiet.delegated, None);
-        let before_the_line = StatusReport {
-            delegated: None,
-            ..quiet.clone()
-        };
-        assert_eq!(render(&quiet), render(&before_the_line));
-        assert!(!render(&quiet).contains("Delegated"));
-        assert_eq!(report(dir.path()).delegated, None);
-        for (unresolved, text) in [
-            (0, "no unresolved outcomes"),
-            (1, "1 unresolved outcome (atem task list --unknown)"),
-            (2, "2 unresolved outcomes (atem task list --unknown)"),
+        assert_eq!(quiet.tasks, None);
+        assert!(!render(&quiet).contains("Tasks:"));
+        assert_eq!(report(dir.path()).tasks, None);
+        for (undecided, text) in [
+            (0, "none waits for a decision"),
+            (1, "1 paused task waits for a decision"),
+            (2, "2 paused tasks wait for a decision"),
         ] {
-            let report = with(Some(DelegatedStatus { unresolved }));
-            assert_eq!(report.delegated, Some(Line::new(text)));
+            let report = with(Some(TasksStatus { undecided }));
+            assert_eq!(report.tasks, Some(Line::new(text)));
             let rendered = render(&report);
             assert!(
-                rendered.ends_with(&format!("\nDelegated:      {text}\n{}", no_folders())),
+                rendered.ends_with(&format!("\nTasks:          {text}\n{}", no_folders())),
                 "{rendered}"
             );
             // Only the line is added.
             assert_eq!(
-                rendered.replace(&format!("Delegated:      {text}\n"), ""),
-                { render(&quiet) }
+                rendered.replace(&format!("Tasks:          {text}\n"), ""),
+                render(&quiet)
             );
         }
     }

@@ -1,12 +1,10 @@
-// The sending host's delivery rows (design II.4.4): a list of this host `a`
+// The sending host's envelopes (design II.4.4): a list of this host `a`
 // and host `b`, each with a key, and a project that lists both; an item's
-// envelope sealed once at acceptance, its row moved by the put engine,
-// accepted by the results back.
+// envelope sealed once at acceptance, put no more once settled.
 use super::*;
 use crate::runtime::delegated::send_plan::Me;
 use crate::runtime::host_work::Store;
 use crate::session_protocol::membership::r9log::{MAC, TestLog, project_id, secret};
-use atem_client::host_mail::mailbox::PutRefusal;
 use atem_client::host_mail::{VerifiedMail, unseal_envelope};
 use atem_client::session::host_work::{ContextKind, ContextSnapshot, digest};
 use atem_client::{KeyId, SoftwareKeys};
@@ -62,22 +60,6 @@ fn snapshot(text: &str) -> ContextSnapshot {
     }
 }
 
-/// (state, code, detail) of `sent`'s one row.
-fn row_of(store: &Store, sent: &Sent) -> (String, Option<String>, String) {
-    store
-        .db
-        .query_row(
-            "SELECT state, code, detail FROM remote_deliveries WHERE task_id=?1",
-            [&sent.task_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap()
-}
-
-fn is(state: &str, code: Option<&str>, detail: &str) -> (String, Option<String>, String) {
-    (state.into(), code.map(Into::into), detail.into())
-}
-
 fn engine_bytes(store: &Store, sent: &Sent) -> (i64, Vec<u8>) {
     store
         .db
@@ -103,29 +85,20 @@ fn commit(store: &Store, log: &TestLog, me: Me, sent: &Sent) -> Result<()> {
     Ok(())
 }
 
-/// A committed item: itself and its engine row.
-fn committed(store: &Store, log: &TestLog) -> (Sent, i64) {
-    let sent = item(vec![]);
-    commit(store, log, ME, &sent).unwrap();
-    let (n, _) = engine_bytes(store, &sent);
-    (sent, n)
-}
-
 /// The item's envelope is sealed once to its host's current key in the
 /// committed list, signed by this host at the committed head: its kind and
 /// project in the body, its text, target and frozen context sealed. Its exact
-/// bytes are the engine's, committed with the row `ready`.
+/// bytes are the engine's.
 #[test]
 fn an_envelope_is_sealed_once_with_the_frozen_context() {
     let (_dir, store) = store();
     let log = list();
     let sent = item(vec![snapshot("the contract changed")]);
     commit(&store, &log, ME, &sent).unwrap();
-    assert_eq!(
-        row_of(&store, &sent),
-        is("ready", None, "waiting to be put in the host's mailbox")
-    );
-    let (_, bytes) = engine_bytes(&store, &sent);
+    let (n, bytes) = engine_bytes(&store, &sent);
+    let tx = store.db.unchecked_transaction().unwrap();
+    assert_eq!(item_of(&tx, n).unwrap().as_ref(), Some(&sent.task_id));
+    drop(tx);
     let object = atem_client::host_mail::parse_object(&bytes).unwrap();
     assert_eq!(
         object.to_json().to_string().into_bytes(),
@@ -167,7 +140,11 @@ fn an_item_that_cant_be_sealed_is_refused_with_why() {
         let sent = item(vec![]);
         let why = commit(&store, log, me, &sent).unwrap_err();
         assert!(why.downcast_ref::<ForGood>().is_some(), "{why}");
-        assert!(rows(&store.db, &sent.task_id).unwrap().is_empty());
+        assert!(
+            standing(&store.db, &sent.task_id, false)
+                .unwrap()
+                .is_empty()
+        );
         why.to_string()
     };
     let stale = Me {
@@ -188,172 +165,44 @@ fn an_item_that_cant_be_sealed_is_refused_with_why() {
     );
 }
 
-/// The engine moves a request's row: `ready` through the Station's quota and
-/// `forbidden` (held for a later link or a moved list, ruling R41), refused
-/// with its code, stored `sent`, expired; the results back accept it,
-/// settling its engine row.
+/// A receipt ends its item's envelope's puts ([`settle`]), whose cancels go
+/// on until one shows it finished. Only a request's row names its item: what
+/// the Station says of a cancel says nothing of the item.
 #[test]
-fn the_engine_moves_the_rows_and_acceptance_settles_them() {
+fn a_receipt_settles_the_request_and_a_finished_item_its_cancels() {
     let (_dir, store) = store();
     let log = list();
-    let (refused, n) = committed(&store, &log);
-    let refuse = |n, code| outbox::refused(&store, n, code, T0, outbox::tests::AT).unwrap();
-    for (code, now) in [
-        (
-            PutRefusal::Quota,
-            is(
-                "ready",
-                Some("quota"),
-                "the Station's quota is full; put again after a backoff",
-            ),
-        ),
-        (
-            PutRefusal::Forbidden,
-            is(
-                "ready",
-                Some("forbidden"),
-                "the Station refused it (forbidden); put again on a later link or once the device list moves",
-            ),
-        ),
-        (
-            PutRefusal::IdReused,
-            is(
-                "refused",
-                Some("id_reused"),
-                "the Station refused it (id_reused)",
-            ),
-        ),
-    ] {
-        refuse(n, code);
-        assert_eq!(row_of(&store, &refused), now);
-    }
-    let (sent, n) = committed(&store, &log);
-    outbox::stored(&store, n, T0).unwrap();
-    outbox::stored(&store, n, T0 + outbox::RESEND_MS).unwrap();
-    assert_eq!(
-        row_of(&store, &sent),
-        is(
-            "sent",
-            None,
-            "stored in the host's mailbox; put again every 10 minutes until accepted"
-        )
-    );
-    let tx = store.db.unchecked_transaction().unwrap();
-    assert!(accepted(&tx, &sent.task_id, "b").unwrap());
-    assert!(
-        !accepted(&tx, &refused.task_id, "b").unwrap(),
-        "refused stays refused"
-    );
-    tx.commit().unwrap();
-    assert_eq!(row_of(&store, &sent).0, "accepted");
-    let engine = outbox::row_state(&store.db, n).unwrap().unwrap();
-    assert_eq!(engine.state, "done");
-    // Expiry, for one never accepted.
-    let (late, _) = committed(&store, &log);
-    outbox::expire(&store, late.expires_at).unwrap();
-    assert_eq!(
-        row_of(&store, &late),
-        is("expired", None, "expired before it was accepted")
-    );
-}
-
-/// A Station refusal of a resend says only that this copy wasn't stored
-/// again (review M2): a `sent` row stays `sent`, the code recorded, and
-/// the results back may still accept it; a Station `expired` on a stored
-/// object is the row's expiry.
-#[test]
-fn a_refused_resend_keeps_a_sent_row() {
-    let (_dir, store) = store();
-    let log = list();
-    let resend = |code| {
-        let (sent, n) = committed(&store, &log);
-        outbox::stored(&store, n, T0).unwrap();
-        let at = T0 + outbox::RESEND_MS;
-        outbox::refused(&store, n, code, at, outbox::tests::AT).unwrap();
-        sent
+    let sent = item(vec![]);
+    commit(&store, &log, ME, &sent).unwrap();
+    let request = engine_bytes(&store, &sent).0;
+    let key = HostKey::new(&secret("a"));
+    let sealer = Sealer {
+        list: &log.log,
+        me: ME,
+        account: "acct",
+        key: &key,
     };
-    let sent = resend(PutRefusal::IdReused);
-    assert_eq!(
-        row_of(&store, &sent),
-        is(
-            "sent",
-            Some("id_reused"),
-            "stored in the host's mailbox; the Station refused a later copy (id_reused)"
-        )
+    let (id, plain) = (
+        uuid::Uuid::new_v4().to_string(),
+        EnvelopePlain::Cancel {
+            id: sent.task_id.clone(),
+        },
     );
+    let bytes = seal(&sealer, &sent, &id, (T0, T0 + 1_000), &plain).unwrap();
+    assert!(!cancelling(&store.db, &sent.task_id).unwrap());
     let tx = store.db.unchecked_transaction().unwrap();
-    assert!(accepted(&tx, &sent.task_id, "b").unwrap());
-    tx.commit().unwrap();
-    assert_eq!(row_of(&store, &sent).0, "accepted");
-    let sent = resend(PutRefusal::Expired);
+    enqueue(&tx, &sent.task_id, &bytes, &sent.to(), true).unwrap();
+    assert!(cancelling(&tx, &sent.task_id).unwrap());
+    let cancel = standing(&tx, &sent.task_id, true).unwrap()[0];
+    assert_eq!(item_of(&tx, request).unwrap().as_ref(), Some(&sent.task_id));
+    assert_eq!(item_of(&tx, cancel).unwrap(), None);
+    let state = |n| outbox::row_state(&tx, n).unwrap().unwrap().state;
+    settle(&tx, &sent.task_id, false).unwrap();
     assert_eq!(
-        row_of(&store, &sent),
-        is("expired", Some("expired"), "expired before it was accepted")
+        (state(request), state(cancel)),
+        ("done".into(), "queued".into())
     );
-}
-
-/// The results back's other seam (review L5): the receiver's status
-/// refusing an envelope refuses its row with the code and settles its
-/// engine row; a row already final stays as it is.
-#[test]
-fn the_receivers_refusal_refuses_the_row_and_settles_it() {
-    let (_dir, store) = store();
-    let log = list();
-    let (sent, n) = committed(&store, &log);
-    outbox::stored(&store, n, T0).unwrap();
-    let tx = store.db.unchecked_transaction().unwrap();
-    assert!(refused_by_receiver(&tx, &sent.task_id, "b", "forbidden").unwrap());
-    tx.commit().unwrap();
-    assert_eq!(
-        row_of(&store, &sent),
-        is(
-            "refused",
-            Some("forbidden"),
-            "refused by the host (forbidden)"
-        )
-    );
-    let engine = outbox::row_state(&store.db, n).unwrap().unwrap();
-    assert_eq!(engine.state, "done");
-    let tx = store.db.unchecked_transaction().unwrap();
-    assert!(!refused_by_receiver(&tx, &sent.task_id, "b", "forbidden").unwrap());
-    assert!(!accepted(&tx, &sent.task_id, "b").unwrap());
-}
-
-/// A `sent` row whose later copy is refused `id_reused`, or whose bytes no
-/// longer read, is put no more but still expires at its object's expiry
-/// (review L-N4).
-#[test]
-fn a_sent_row_whose_later_copy_is_refused_still_expires() {
-    let (_dir, store) = store();
-    let log = list();
-    let (reused, b) = committed(&store, &log);
-    let (unread, c) = committed(&store, &log);
-    for n in [b, c] {
-        outbox::stored(&store, n, T0).unwrap();
-    }
-    let at = T0 + outbox::RESEND_MS;
-    outbox::refused(&store, b, PutRefusal::IdReused, at, outbox::tests::AT).unwrap();
-    outbox::unreadable(&store, c).unwrap();
-    let states = || {
-        [&reused, &unread].map(|sent| {
-            let (state, code, _) = row_of(&store, sent);
-            (state, code.unwrap())
-        })
-    };
-    let both = |state: &str| {
-        [
-            (state.to_owned(), "id_reused".to_owned()),
-            (state.to_owned(), "malformed".to_owned()),
-        ]
-    };
-    assert_eq!(states(), both("sent"));
-    let sender = HostRef {
-        host_id: "a".into(),
-        host_trust_gen: 1,
-    };
-    let last = reused.expires_at - 1;
-    let due = outbox::due(&store, &sender, last, outbox::tests::AT, &[], 8);
-    assert!(due.unwrap().is_empty(), "put no more");
-    outbox::expire(&store, reused.expires_at).unwrap();
-    assert_eq!(states(), both("expired"));
+    settle(&tx, &sent.task_id, true).unwrap();
+    assert_eq!(state(cancel), "done");
+    assert!(!cancelling(&tx, &sent.task_id).unwrap());
 }

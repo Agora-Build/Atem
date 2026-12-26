@@ -515,6 +515,8 @@ pub struct FakeStation {
     /// The link served, and when it last got `heads`.
     link: Option<u64>,
     last_heads: Option<Instant>,
+    /// The other hosts without a link ([`FakeStation::set_online`]).
+    offline: HashSet<String>,
     /// Every call the host sent, as its bytes, and the link it came on.
     sent: Vec<String>,
     sent_on: Vec<u64>,
@@ -638,6 +640,7 @@ impl FakeStation {
             time: None,
             link: None,
             last_heads: None,
+            offline: HashSet::new(),
             sent: Vec::new(),
             sent_on: Vec::new(),
             retired_below: 0,
@@ -2364,6 +2367,7 @@ impl FakeStation {
             .values()
             .find(|s| s.sender == f.device_id && s.id == f.id)
             .map(|s| s.hash);
+        let online = self.is_online(&recipient.0);
         let answer = |refused: Option<PutRefusal>| match refused {
             Some(code) => MailboxPutRefused {
                 request_id: put.request_id.clone(),
@@ -2376,6 +2380,7 @@ impl FakeStation {
             None => MailboxStored {
                 request_id: put.request_id.clone(),
                 id: f.id.clone(),
+                online,
             }
             .to_json()
             .expect("a stored answer")
@@ -2576,16 +2581,38 @@ impl FakeStation {
             && account_bytes + size <= quota.per_account_bytes
     }
 
+    /// Whether `host_id` has a link to the Station: the host it serves by
+    /// its link, any other unless the test took it offline
+    /// ([`FakeStation::set_online`]).
+    fn is_online(&self, host_id: &str) -> bool {
+        if host_id == self.host_id {
+            self.link.is_some_and(|link| !self.out.ended(link))
+        } else {
+            !self.offline.contains(host_id)
+        }
+    }
+
+    /// Whether the other host `host_id` has a link from now on: what a
+    /// put's `mailbox_stored` says of it (`online`).
+    pub fn set_online(&mut self, host_id: &str, online: bool) {
+        if online {
+            self.offline.remove(host_id);
+        } else {
+            self.offline.insert(host_id.to_owned());
+        }
+    }
+
     /// `mailbox_stored` for `put`, unless the next one is lost.
     fn stored_answer(&mut self, put: &MailboxPut) -> Option<String> {
         if self.drop_stored > 0 {
             self.drop_stored -= 1;
             return None;
         }
-        let id = put.mail().expect("a put that reads").1.id;
+        let mail = put.mail().expect("a put that reads").1;
         let stored = MailboxStored {
             request_id: put.request_id.clone(),
-            id,
+            id: mail.id,
+            online: self.is_online(&mail.recipient.host_id),
         };
         Some(stored.to_json().expect("a stored answer").to_string())
     }
@@ -2865,7 +2892,7 @@ impl Online {
     }
 
     /// The Station's feed covers `service` from now on: until it does, the
-    /// service's tasks wait, `revocations not yet checked`.
+    /// service's tasks wait, `host not ready`.
     pub fn cover(&self, service: &str) {
         let mut station = self.station.lock().unwrap();
         let record = station.record_for(service, ControlAction::Cover);

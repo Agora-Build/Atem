@@ -305,7 +305,7 @@ fn status_of(status: ItemStatus) -> Status {
     }
 }
 
-fn status_info(status: Status) -> ItemStatus {
+pub(crate) fn status_info(status: Status) -> ItemStatus {
     match status {
         Status::Sent => ItemStatus::Sent,
         Status::Relayed => ItemStatus::Relayed,
@@ -332,7 +332,7 @@ fn kind_info(kind: Kind) -> ItemKind {
     }
 }
 
-fn reason_info(reason: &Reason) -> ItemReason {
+pub(crate) fn reason_info(reason: &Reason) -> ItemReason {
     let kind = match reason {
         Reason::HostOffline { .. } => ItemReasonKind::HostOffline,
         Reason::NoAgentRunning => ItemReasonKind::NoAgentRunning,

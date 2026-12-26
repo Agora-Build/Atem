@@ -556,7 +556,7 @@ fn a_repair_mid_rotation_completes_the_new_pairings_first_rotation() {
     rig.station().set_log(&rig.log);
     rig.write_plain_keys();
     let before = rig.link;
-    support::r9::write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed2);
+    support::r9::write_pin_live(&rig.sandbox.config(), &rig.log, HOST, 2, &seed2, || {});
     rig.link = rig.next_link(before);
     rig.heads();
     rig.serve_until("the new pairing's first rotation complete", |rig| {

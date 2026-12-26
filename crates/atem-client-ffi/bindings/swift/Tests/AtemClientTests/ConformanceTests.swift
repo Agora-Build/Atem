@@ -2881,7 +2881,7 @@ final class ConformanceTests: XCTestCase {
         }
         func mailOutbox(_ v: Any?) -> MailOutboxData {
             let x = o(v)
-            return MailOutboxData(recipient: mailHost(x["recipient"]), itemId: s(x["item_id"]), cancelIds: a(x["cancel_ids"]).map(s))
+            return MailOutboxData(recipient: mailHost(x["recipient"]), itemId: s(x["item_id"]))
         }
         func sha256Hex(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
         // A verdict as `expect` writes it; an open's plaintext against the object's.
@@ -2962,18 +2962,18 @@ final class ConformanceTests: XCTestCase {
                 throw Failure(description: "the canonical seal doesn't open")
             }
             try eq(openedJson, try canonicalJson(json: loosePlain))
-            let status = mailObject["status"]!
-            let freshResult = try sealResult(provider: store, hostKeyId: "host-b", fields: mailFields(o(status["object"])["body"]), plainJson: s(o(status["sealed"])["plaintext"]), recipientEnc: encKey("host-a-enc-1"))
+            let receipt = mailObject["delivered"]!
+            let freshResult = try sealResult(provider: store, hostKeyId: "host-b", fields: mailFields(o(receipt["object"])["body"]), plainJson: s(o(receipt["sealed"])["plaintext"]), recipientEnc: encKey("host-a-enc-1"))
             let toA = MailRecipientData(
                 hostId: "host-a", hostTrustGen: 1, keys: [MailKeyData(keyId: "host-a-enc-1", encKid: try encKid(encKey: encKey("host-a-enc-1")))],
                 generated: [try encKid(encKey: encKey("host-a-enc-1"))])
-            let row = mailOutbox(mailChecks.first { s($0["label"]) == "status_accepted" }!["outbox"])
+            let row = mailOutbox(mailChecks.first { s($0["label"]) == "delivered_accepted" }!["outbox"])
             guard case .accepted(_, _) = try acceptResult(objectJson: freshResult, log: try mailList(b), me: toA, outbox: row, provider: store, nowMs: mailNow) else {
                 throw Failure(description: "a fresh result isn't accepted")
             }
             let nul = mailObject["plaintext_null"]!
             try throwsCode("null_value") { _ = try sealEnvelope(provider: store, hostKeyId: "host-a", fields: mailFields(o(nul["object"])["body"]), plainJson: s(o(nul["sealed"])["plaintext"]), recipientEnc: encKey("host-b-enc-1")) }
-            let dropped = mailObject["dropped_reply"]!
+            let dropped = mailObject["receipt_dropped_answer"]!
             try throwsCode("malformed") { _ = try sealResult(provider: store, hostKeyId: "host-b", fields: mailFields(o(dropped["object"])["body"]), plainJson: s(o(dropped["sealed"])["plaintext"]), recipientEnc: encKey("host-a-enc-1")) }
             // The enc_kid names the key sealed to.
             try throwsCode("malformed") { _ = try sealEnvelope(provider: store, hostKeyId: "host-a", fields: mailFields(o(req["object"])["body"]), plainJson: reqPlain, recipientEnc: encKey("host-a-enc-1")) }
@@ -3437,13 +3437,8 @@ final class ConformanceTests: XCTestCase {
                 try eq(try hint.open(provider: provider, encKeyId: "enc", deviceId: device), .approval(tool: s(plain["tool"]), summary: s(plain["summary"])))
                 let other = device == "dev-phone" ? "dev-mac" : "dev-phone"
                 try throwsCode("malformed") { _ = try hint.open(provider: provider, encKeyId: "enc", deviceId: other) }
-                try throwsCode("malformed") { _ = try hint.alert() }
             }
         }
-        // The outcome_unknown hints (delegated host work, I.4.6).
-        let alertHints = a(push["outcome_unknown"]).map(o)
-        let alertDetails = a(push["outcome_unknown_details"]).map(o)
-        let alertAcks = a(push["outcome_unknown_acks"]).map(o)
         func providerFor(_ device: String) throws -> AppKeyProvider {
             #if canImport(CryptoKit)
             let keysCK = CryptoKitKeys()
@@ -3457,66 +3452,6 @@ final class ConformanceTests: XCTestCase {
         }
         func verified(_ h: [String: Any]) throws -> PushHint {
             try verifyPushHint(hintJson: js(h), log: logL(), nowMs: nowP, verifier: .client)
-        }
-        check("outcome_unknown hints verify and open for their device only") {
-            for (i, h) in alertHints.enumerated() {
-                let d = alertDetails[i]
-                let device = s(d["device_id"])
-                let body = o(h["body"])
-                let hint = try verified(h)
-                try eq(hint.state(), .outcomeUnknown(deviceId: device, encKid: s(d["enc_kid"]), sealedHash: s(d["sealed_hash"])))
-                try eq(hex(try signedObjectInfo(json: js(h)).signingInput), s(d["signing_input_hex"]))
-                try hint.checkSealed()
-                try eq(hint.createdAt(), u(body["created_at"]))
-                try eq(hint.expiresAt(), u(body["expires_at"]))
-                try eq(try hint.alert(), AlertRef(accountId: s(body["account_id"]), genesisHash: s(body["genesis_hash"]), hostId: s(body["host_id"]), hostTrustGen: u(body["host_trust_gen"]), alertId: s(body["alert_id"])))
-                try throwsCode("malformed") { _ = try hint.approval() }
-                try eq(canon(try JSONSerialization.jsonObject(with: utf8(hint.ackJson()))), canon(alertAcks[i]))
-                let facts = o(d["facts"])
-                try eq(try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device), .outcomeUnknown(taskId: s(facts["task_id"]), sessionId: s(facts["session_id"]), sender: s(facts["sender"]), reason: s(facts["reason"])))
-                let other = device == "dev-phone" ? "dev-mac" : "dev-phone"
-                try throwsCode("malformed") { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: other) }
-            }
-        }
-        check("outcome_unknown hints: refusals, dedup and acks") {
-            let cases = a(push["outcome_unknown_invalid"]).map(o)
-            for c in cases {
-                let code = s(c["code"])
-                if ["malformed", "binding", "invalid_times", "skew"].contains(code) {
-                    for verifier in [PushVerifier.client, PushVerifier.relay] {
-                        try throwsCode(code) { _ = try verifyPushHint(hintJson: js(c["hint"]!), log: logL(), nowMs: nowP, verifier: verifier) }
-                    }
-                }
-            }
-            let book = PushHintBook()
-            try eq(try book.offer(hint: verified(alertHints[0])), .accepted)
-            try eq(try book.offer(hint: verified(alertHints[0])), .idempotent)
-            try eq(try book.offer(hint: verified(alertHints[1])), .accepted)
-            let duplicate = cases.first { s($0["code"]) == "duplicate" }!
-            try throwsCode("duplicate") { _ = try book.offer(hint: verified(o(duplicate["hint"]))) }
-            // A swapped sealed part verifies (its body and signature are the
-            // host's) and is refused where the sealed part counts.
-            let swapped = try verified(o(cases.first { s($0["code"]) == "bad_sealed" }!["hint"]))
-            try throwsCode("bad_sealed") { try swapped.checkSealed() }
-            try throwsCode("bad_sealed") { _ = try PushHintBook().offer(hint: swapped) }
-            try throwsCode("open_failed") { _ = try swapped.open(provider: providerFor("dev-phone"), encKeyId: "enc", deviceId: "dev-phone") }
-            // Well signed and well sealed, but the sealed facts aren't a
-            // delegated sender's UUID v4 task, or the reason is blank:
-            // verified and kept, refused at open.
-            for c in a(push["outcome_unknown_invalid_facts"]).map(o) {
-                for verifier in [PushVerifier.client, PushVerifier.relay] {
-                    _ = try verifyPushHint(hintJson: js(c["hint"]!), log: logL(), nowMs: nowP, verifier: verifier)
-                }
-                let hint = try verified(o(c["hint"]))
-                try hint.checkSealed()
-                let device = s(c["device_id"])
-                try throwsCode(s(c["code"])) { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device) }
-            }
-            // The ack entries, and an approval hint is no alert.
-            let acks = try alertHints.map { try verified($0).ackJson() }
-            try eq(try parsePushAck(messageJson: pushAckMessage(acks: acks)), acks)
-            try eq(try acks.map { canon(try JSONSerialization.jsonObject(with: utf8($0))) }, alertAcks.map { canon($0) })
-            try throwsCode("malformed") { _ = try verified(opens[0]).alert() }
         }
         // The task_status hints (designs/offline-tasks.md §4.4).
         let taskHints = a(push["task_status"]).map(o)
@@ -3535,10 +3470,11 @@ final class ConformanceTests: XCTestCase {
                 try eq(hint.expiresAt(), u(body["expires_at"]))
                 try eq(try hint.task(), TaskHintRef(accountId: s(body["account_id"]), genesisHash: s(body["genesis_hash"]), hostId: s(body["host_id"]), hostTrustGen: u(body["host_trust_gen"]), hintId: s(body["hint_id"])))
                 try throwsCode("malformed") { _ = try hint.approval() }
-                try throwsCode("malformed") { _ = try hint.alert() }
                 try eq(canon(try JSONSerialization.jsonObject(with: utf8(hint.ackJson()))), canon(taskAcks[i]))
                 let facts = o(d["facts"])
-                try eq(try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device), .taskStatus(taskId: s(facts["task_id"]), state: s(facts["state"]), detail: s(facts["detail"])))
+                guard let status = itemStatusRead(name: s(facts["state"])) else { throw Failure(description: "\(s(facts["state"])): no status") }
+                let reason = s(facts["detail"]).isEmpty ? nil : itemReasonRead(status: status, text: s(facts["detail"]))
+                try eq(try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device), .taskStatus(taskId: s(facts["task_id"]), status: status, reason: reason))
                 let other = device == "dev-phone" ? "dev-mac" : "dev-phone"
                 try throwsCode("malformed") { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: other) }
             }
@@ -3685,10 +3621,10 @@ final class ConformanceTests: XCTestCase {
                 let device = s(c["device_id"])
                 try throwsCode(s(c["code"])) { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device) }
             }
-            // Each kind's verifier refuses the other kinds' hints (approvals,
-            // alerts and task hints share verifyPushHint).
+            // Each kind's verifier refuses the other kinds' hints (approvals
+            // and task hints share verifyPushHint).
             let crossKind = a(push["astation_message_cross_kind"]).map(o)
-            try eq(crossKind.count, 11)
+            try eq(crossKind.count, 9)
             for c in crossKind {
                 let source = push[s(c["from"])]!
                 let hint: Any = c["index"] != nil ? a(source)[Int(u(c["index"]))] : source
@@ -4035,7 +3971,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 60)
+            try eq(answers.count, 58)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -4050,7 +3986,7 @@ final class ConformanceTests: XCTestCase {
         // reads and its UUID v5, uppercase, version 3 and variant forms
         // don't; no reply yet and a reply in each state answer it, each with
         // the task's own result_id; another task's reply, the same reply to
-        // a work_query and a status to the reply_query answer nothing.
+        // a work_query and a task's status to the reply_query answer nothing.
         check("host work: a task's replies answer its reply_query (§4)") {
             func named(_ list: String, _ name: String) throws -> [String: Any] {
                 guard let c = a(requests[list]).map(o).first(where: { s($0["name"]) == name }) else {
@@ -4098,7 +4034,7 @@ final class ConformanceTests: XCTestCase {
             for name in [
                 "reply_for_another_task_does_not_answer",
                 "a_reply_does_not_answer_a_work_query",
-                "a_work_status_does_not_answer_a_reply_query",
+                "an_item_does_not_answer_a_reply_query",
             ] {
                 let c = try named("answers", name)
                 try eq(s(o(o(c["request"])["data"])["task_id"]), task, name)
@@ -4144,40 +4080,26 @@ final class ConformanceTests: XCTestCase {
             try eq(moved, 11)
         }
 
-        // Every work result of the vectors (results, host-work-v1 §4
-        // "Status") through hostWorkResultAnswers, as the answer to the
-        // work_query of its own task (work_query, whose id and host every
-        // result names, with the result's task_id): it answers exactly when
-        // it is valid. Among them a completed status whose result is the
-        // snapshot naming its task's own reply, with the reply's digest and
-        // without (designs/task-results.md §1.2,
-        // agreed with Astation, #120 7689758065), and every other result
-        // snapshot refused.
-        check("host work: work results read as the core reads them (task results)") {
+        // Every item result of the vectors (results,
+        // designs/messages-and-tasks.md §4.2) through hostWorkResultAnswers,
+        // as the answer to the work_query of its own task (work_query, whose
+        // id and host every result names, with the item's id): it answers
+        // exactly when it is valid.
+        check("host work: item results read as the core reads them") {
             guard let queryCase = a(requests["cases"]).map(o).first(where: { s($0["name"]) == "work_query" }) else {
                 throw Failure(description: "work_query missing")
             }
             let query = o(queryCase["message"])
             try eq(hostWorkRequestValid(messageJson: js(query)), true, "work_query")
-            let works = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "work" }
-            try eq(works.count, 46)
-            var naming = 0
-            for c in works {
-                let valid = c["valid"] as! Bool
+            let results = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "item" }
+            try eq(results.count, 12)
+            for c in results {
                 let result = o(c["result"])
-                let work = o(o(result["result"])["work"])
                 var data = o(query["data"])
-                data["task_id"] = work["task_id"]
+                data["task_id"] = o(o(result["result"])["item"])["id"]
                 var request = query
                 request["data"] = data
-                try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: js(result)), valid, s(c["name"]))
-                if valid, let named = work["result"] as? [String: Any], s(named["kind"]) == "result" {
-                    naming += 1
-                }
-            }
-            try eq(naming, 4)
-            for name in ["work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version"] {
-                try eq(works.contains { s($0["name"]) == name && !($0["valid"] as! Bool) }, true, name)
+                try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: js(result)), c["valid"] as! Bool, s(c["name"]))
             }
         }
 
@@ -4225,7 +4147,7 @@ final class ConformanceTests: XCTestCase {
         // a host whose welcome lists `features` takes the named request, as
         // sendJson checks it before sealing (its op's feature, and each
         // gated form's own: rollback needs host.interrupt_rollback beside
-        // host.delegated). hostWorkInterruptRollbackAllowed holds only with
+        // host.work). hostWorkInterruptRollbackAllowed holds only with
         // both listed.
         check("host work: the gates, work_interrupt's rollback among them") {
             let cases = a(requests["cases"]).map(o)
@@ -4240,15 +4162,15 @@ final class ConformanceTests: XCTestCase {
                 try eq(try named(name)["valid"] as! Bool, false, name)
             }
             let gates = a(requests["gates"]).map(o)
-            try eq(gates.count, 9)
+            try eq(gates.count, 8)
             for g in gates {
                 let features = a(g["features"]).map { s($0) }
                 let message = o(try named(s(g["request"]))["message"])
                 try eq(hostWorkRequestAvailable(messageJson: js(message), features: features), g["available"] as! Bool, s(g["name"]))
             }
-            try eq(hostWorkRequestAvailable(messageJson: "not json", features: ["host.delegated"]), false, "not json")
-            try eq(hostWorkInterruptRollbackAllowed(features: ["host.delegated", "host.interrupt_rollback"]), true, "both features")
-            try eq(hostWorkInterruptRollbackAllowed(features: ["host.delegated"]), false, "host.delegated alone")
+            try eq(hostWorkRequestAvailable(messageJson: "not json", features: ["host.work"]), false, "not json")
+            try eq(hostWorkInterruptRollbackAllowed(features: ["host.work", "host.interrupt_rollback"]), true, "both features")
+            try eq(hostWorkInterruptRollbackAllowed(features: ["host.work"]), false, "host.work alone")
             try eq(hostWorkInterruptRollbackAllowed(features: ["host.interrupt_rollback"]), false, "host.interrupt_rollback alone")
             try eq(hostWorkInterruptRollbackAllowed(features: []), false, "none")
         }
@@ -4260,7 +4182,7 @@ final class ConformanceTests: XCTestCase {
         // hostWorkRollbackRefusalTexts' after its prefix.
         check("host work: rollback refusals") {
             let refusals = a(requests["rollback_refusals"]).map(o)
-            try eq(refusals.count, 11)
+            try eq(refusals.count, 10)
             for c in refusals {
                 try eq(hostWorkRollbackRefused(detail: s(c["detail"])), c["rollback_refused"] as! Bool, s(c["name"]))
             }
@@ -4568,7 +4490,7 @@ final class ConformanceTests: XCTestCase {
             try eq(itemRequestAvailable(messageJson: asked, features: ["host.work", "host.interrupt_rollback"]), true)
             try eq(itemRequestAvailable(messageJson: asked, features: ["host.work"]), false)
             try eq(itemRequestAvailable(messageJson: asked, features: ["host.interrupt_rollback"]), false)
-            try eq(itemRequestAvailable(messageJson: asked, features: ["host.delegated", "host.interrupt_rollback"]), false)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.reply", "host.interrupt_rollback"]), false)
             // The answers: the status of the item the request names.
             let answers = a(items["answers"]).map(o).filter { features[s(asks($0)["op"])] != nil }
             try eq(answers.count, 22)
@@ -7130,7 +7052,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 249)
+        XCTAssertEqual(passed, 247)
     }
 }
 

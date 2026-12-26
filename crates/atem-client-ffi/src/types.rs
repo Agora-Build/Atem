@@ -3,6 +3,7 @@
 //! (camelCase fields; enums with data as `{type, …}`, unit enums as
 //! strings). Hashes and genesis hashes are lowercase hex; keys are raw
 //! bytes with their algorithm; JSON values are canonical JSON text.
+use crate::items::{ItemReason, ItemStatus};
 
 unit_enum! {
     /// §R9.1's algorithms. `X25519` keys encrypt and never sign.
@@ -1240,17 +1241,6 @@ record! {
 }
 
 record! {
-    /// The alert an `outcome_unknown` hint is about.
-    pub struct AlertRef {
-        pub account_id: String,
-        pub genesis_hash: String,
-        pub host_id: String,
-        pub host_trust_gen: u64,
-        pub alert_id: String,
-    }
-}
-
-record! {
     /// The task a `task_status` hint is about (designs/offline-tasks.md
     /// §4.4): its `hint_id` (a UUID v4 the host drew at the task's
     /// admission, never the task id, which only the sealed part names)
@@ -1266,28 +1256,23 @@ record! {
 }
 
 data_enum! {
-    /// Where a hint stands: an approval's `open` or `resolved`, an
-    /// `outcome_unknown` hint (delegated host work, I.4.6), or a
-    /// `task_status` hint (designs/offline-tasks.md §4.4), each of the last
-    /// two naming, like an open hint, its recipient and sealed part.
+    /// Where a hint stands: an approval's `open` or `resolved`, or a
+    /// `task_status` hint (designs/offline-tasks.md §4.4) naming, like an
+    /// open hint, its recipient and sealed part.
     pub enum HintStateInfo {
         Open { device_id: String, enc_kid: String, sealed_hash: String },
         Resolved { reason: String, resolved_at: u64 },
-        OutcomeUnknown { device_id: String, enc_kid: String, sealed_hash: String },
         TaskStatus { device_id: String, enc_kid: String, sealed_hash: String },
     }
 }
 
 data_enum! {
-    /// A hint's sealed content: an approval's redacted tool and summary, an
-    /// `outcome_unknown` hint's task, session, sender and reason, or a
-    /// `task_status` hint's task, its state (`queued` … `expired`, never
-    /// `outcome_unknown`) and its detail (at most 256 bytes, perhaps
-    /// empty).
+    /// A hint's sealed content: an approval's redacted tool and summary, or
+    /// a `task_status` hint's task, its status and the reason beside it
+    /// (designs/messages-and-tasks.md §5, §6).
     pub enum HintContent {
         Approval { tool: String, summary: String },
-        OutcomeUnknown { task_id: String, session_id: String, sender: String, reason: String },
-        TaskStatus { task_id: String, state: String, detail: String },
+        TaskStatus { task_id: String, status: ItemStatus, reason: Option<ItemReason> },
     }
 }
 

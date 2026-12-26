@@ -7,15 +7,14 @@
 //! (…, Relay)`, its book, and the schedule (`push_stages`, `push_send_now`,
 //! `push_next_due`), all from the signed `created_at`.
 //!
-//! One entry point for three kinds of hint: an approval's (`state()` `Open`
-//! or `Resolved`, `approval()`), an `outcome_unknown` hint's (delegated host
-//! work, I.4.6: `state()` `OutcomeUnknown`, `alert()`) and a `task_status`
-//! hint's (designs/offline-tasks.md §4.4: `state()` `TaskStatus`, `task()`,
-//! to the task's sender only), told apart by the body's `kind`; `open`
-//! returns each kind's own sealed content. A task's later hint dominates its
+//! One entry point for two kinds of hint: an approval's (`state()` `Open`
+//! or `Resolved`, `approval()`) and a `task_status` hint's
+//! (designs/offline-tasks.md §4.4: `state()` `TaskStatus`, `task()`, to the
+//! task's sender only), told apart by the body's `kind`; `open` returns
+//! each kind's own sealed content. A task's later hint dominates its
 //! earlier one in a `PushHintBook` (`IgnoredAfterResolved`).
 //!
-//! The fourth kind, `unlock_requested` (unlock custody, e2e-encryption.md
+//! Another kind, `unlock_requested` (unlock custody, e2e-encryption.md
 //! "Unlock custody (#234)": an unlock custodian is asked to answer one
 //! unlock request), has its own verifier and object, `verify_unlock_hint`
 //! and `UnlockHint` (`verify_push_hint` refuses it `malformed`, as the
@@ -25,7 +24,7 @@
 //! it (a resolved hint dominates its unlock's opens); its `ack_json` goes
 //! through the same `push_ack_message` and `parse_push_ack`.
 //!
-//! The fifth kind, `key_needed` (K rotation v2, e2e-encryption.md "K
+//! Another, `key_needed` (K rotation v2, e2e-encryption.md "K
 //! rotation v2 (#234)": a host lacks its current key, a counting state, or
 //! `on` after its migration), has its own verifier and object too,
 //! `verify_key_hint` and `KeyHint`: an open's `open` gives the kid and the
@@ -33,7 +32,7 @@
 //! `send_key_put`. `PushHintBook::offer_key` keeps it (a resolved hint
 //! dominates its need's opens).
 //!
-//! The sixth kind, `astation_message` (designs/messages-and-tasks.md §4.3:
+//! Another, `astation_message` (designs/messages-and-tasks.md §4.3:
 //! a message to the people in Astation, told to every member device
 //! holding `manage`; no host sends one yet), has its own verifier and
 //! object as well, `verify_astation_message_hint` and
@@ -41,7 +40,7 @@
 //! sent it and the start of its text (`AstationMessageInfo`).
 //! `PushHintBook::offer_astation_message` keeps it.
 //!
-//! The seventh kind, `cred_requested` (designs/credentials.md "Requests"),
+//! The last, `cred_requested` (designs/credentials.md "Requests"),
 //! is `cred_requests.rs`'s, `verify_cred_request_hint` and
 //! `CredRequestHint`; `PushHintBook::offer_cred_request` keeps it.
 use std::collections::BTreeSet;
@@ -50,33 +49,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use atem_client::principal::{BrowserGrant, Op};
 use atem_client::provider::{KeyId, KeyProvider};
 use atem_client::push::{
-    self, Accepted, AlertHint, AlertKey, ApprovalKey,
-    AstationMessageHint as CoreAstationMessageHint, DeviceClass, EpisodeKey, Hint, HintBook,
-    HintState, Identity, KeyHint as CoreKeyHint, KeyHintState, KeyReason as CoreKeyReason,
-    RecipientInfo, Seen, Stage, TASK_KIND, TaskHint, TaskHintKey, UnlockHint as CoreUnlockHint,
-    UnlockHintState, UnlockReason as CoreUnlockReason, Verifier,
+    self, Accepted, ApprovalKey, AstationMessageHint as CoreAstationMessageHint, DeviceClass,
+    EpisodeKey, Hint, HintBook, HintState, Identity, KeyHint as CoreKeyHint, KeyHintState,
+    KeyReason as CoreKeyReason, RecipientInfo, Seen, Stage, TASK_KIND, TaskHint, TaskHintKey,
+    UnlockHint as CoreUnlockHint, UnlockHintState, UnlockReason as CoreUnlockReason, Verifier,
 };
 
 use crate::custody::{UnlockPlain, plain_info};
 use crate::encoding::{canonical, canonical_lossy, hash_of, safe_int, signed, strict};
 use crate::error::{AtemError, Result};
+use crate::items;
 use crate::log::{MembershipLog, object_json};
 use crate::types::{
-    AlertRef, ApprovalRef, BrowserGrantInfo, DeviceKind, HintContent, HintOffer, HintStateInfo,
+    ApprovalRef, BrowserGrantInfo, DeviceKind, HintContent, HintOffer, HintStateInfo,
     PublicKeyData, PushRecipient, PushStage, PushStageDue, PushVerifier, SeenInfo, TaskHintRef,
 };
-
-impl From<&AlertKey> for AlertRef {
-    fn from(k: &AlertKey) -> Self {
-        AlertRef {
-            account_id: k.account_id.clone(),
-            genesis_hash: k.genesis_hash.clone(),
-            host_id: k.host_id.clone(),
-            host_trust_gen: k.host_trust_gen,
-            alert_id: k.alert_id.clone(),
-        }
-    }
-}
 
 impl From<&TaskHintKey> for TaskHintRef {
     fn from(k: &TaskHintKey) -> Self {
@@ -151,8 +138,8 @@ pub(crate) fn ack_json(identity: &Identity) -> String {
     canonical_lossy(&identity.to_ack())
 }
 
-/// A verified push hint (only `verify_push_hint` makes one): an approval's,
-/// an `outcome_unknown` or a `task_status` hint.
+/// A verified push hint (only `verify_push_hint` makes one): an approval's
+/// or a `task_status` hint.
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct PushHint {
     hint: Verified,
@@ -160,7 +147,6 @@ pub struct PushHint {
 
 enum Verified {
     Approval(Hint),
-    Alert(AlertHint),
     Task(TaskHint),
 }
 
@@ -180,24 +166,12 @@ impl PushHint {
                     summary: plain.summary,
                 }
             }
-            Verified::Alert(hint) => {
-                let plain = hint.open(provider, &key, device_id)?;
-                HintContent::OutcomeUnknown {
-                    task_id: plain.task_id,
-                    session_id: plain.session_id,
-                    sender: plain.sender,
-                    reason: plain.reason,
-                }
-            }
             Verified::Task(hint) => {
                 let plain = hint.open(provider, &key, device_id)?;
                 HintContent::TaskStatus {
                     task_id: plain.task_id,
-                    state: serde_json::to_value(plain.state)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .unwrap_or_default(),
-                    detail: plain.detail,
+                    status: items::status_info(plain.status),
+                    reason: plain.reason.as_ref().map(items::reason_info),
                 }
             }
         })
@@ -220,8 +194,8 @@ pub fn verify_push_hint(
         PushVerifier::Client => Verifier::Client,
         PushVerifier::Relay => Verifier::Relay,
     };
-    // An `outcome_unknown` or `task_status` hint carries a `kind`, which no
-    // approval hint has (any other kind is the alert verifier's `malformed`).
+    // A `task_status` hint carries its `kind`; an approval hint has none
+    // (any other kind is the approval verifier's `malformed`).
     let hint = match object
         .body()
         .get("kind")
@@ -230,9 +204,6 @@ pub fn verify_push_hint(
         Some(TASK_KIND) => {
             Verified::Task(TaskHint::verify(&object, &log.lock(), now_ms, verifier)?)
         }
-        _ if object.body().get("kind").is_some() => {
-            Verified::Alert(AlertHint::verify(&object, &log.lock(), now_ms, verifier)?)
-        }
         _ => Verified::Approval(Hint::verify(&object, &log.lock(), now_ms, verifier)?),
     };
     Ok(Arc::new(PushHint { hint }))
@@ -240,25 +211,12 @@ pub fn verify_push_hint(
 
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 impl PushHint {
-    /// The approval an approval hint is about (an `outcome_unknown` hint is
-    /// about none: `alert()`; a `task_status` hint neither: `task()`).
+    /// The approval an approval hint is about (a `task_status` hint is about
+    /// none: `task()`).
     pub fn approval(&self) -> Result<ApprovalRef> {
         match &self.hint {
             Verified::Approval(hint) => Ok(hint.key().into()),
-            Verified::Alert(_) => Err(AtemError::malformed(
-                "an outcome_unknown hint names no approval",
-            )),
             Verified::Task(_) => Err(AtemError::malformed("a task_status hint names no approval")),
-        }
-    }
-
-    /// The alert an `outcome_unknown` hint is about (an approval hint is
-    /// about none: `approval()`; a `task_status` hint neither: `task()`).
-    pub fn alert(&self) -> Result<AlertRef> {
-        match &self.hint {
-            Verified::Alert(hint) => Ok(hint.key().into()),
-            Verified::Approval(_) => Err(AtemError::malformed("an approval hint names no alert")),
-            Verified::Task(_) => Err(AtemError::malformed("a task_status hint names no alert")),
         }
     }
 
@@ -292,11 +250,6 @@ impl PushHint {
                     resolved_at: *resolved_at,
                 },
             },
-            Verified::Alert(hint) => HintStateInfo::OutcomeUnknown {
-                device_id: hint.device_id().to_owned(),
-                enc_kid: hint.enc_kid().to_owned(),
-                sealed_hash: hint.sealed_hash().to_hex(),
-            },
             Verified::Task(hint) => HintStateInfo::TaskStatus {
                 device_id: hint.device_id().to_owned(),
                 enc_kid: hint.enc_kid().to_owned(),
@@ -308,7 +261,6 @@ impl PushHint {
     pub fn created_at(&self) -> u64 {
         match &self.hint {
             Verified::Approval(hint) => hint.created_at(),
-            Verified::Alert(hint) => hint.created_at(),
             Verified::Task(hint) => hint.created_at(),
         }
     }
@@ -316,7 +268,6 @@ impl PushHint {
     pub fn expires_at(&self) -> u64 {
         match &self.hint {
             Verified::Approval(hint) => hint.expires_at(),
-            Verified::Alert(hint) => hint.expires_at(),
             Verified::Task(hint) => hint.expires_at(),
         }
     }
@@ -325,7 +276,6 @@ impl PushHint {
     pub fn ack_json(&self) -> String {
         ack_json(&match &self.hint {
             Verified::Approval(hint) => hint.identity(),
-            Verified::Alert(hint) => hint.identity(),
             Verified::Task(hint) => hint.identity(),
         })
     }
@@ -334,7 +284,6 @@ impl PushHint {
     pub fn json(&self) -> String {
         object_json(match &self.hint {
             Verified::Approval(hint) => hint.object(),
-            Verified::Alert(hint) => hint.object(),
             Verified::Task(hint) => hint.object(),
         })
     }
@@ -343,7 +292,6 @@ impl PushHint {
     pub fn check_sealed(&self) -> Result<()> {
         match &self.hint {
             Verified::Approval(hint) => hint.check_sealed()?,
-            Verified::Alert(hint) => hint.check_sealed()?,
             Verified::Task(hint) => hint.check_sealed()?,
         }
         Ok(())
@@ -354,10 +302,9 @@ impl PushHint {
 #[uniffi::export]
 impl PushHint {
     /// Opens the sealed content with this device's `enc_key` (`enc_key_id`
-    /// in the provider): an approval hint's tool and summary, an
-    /// `outcome_unknown` hint's task, session, sender and reason, a
-    /// `task_status` hint's task, state and detail. Refused for another
-    /// device or another key before anything is opened.
+    /// in the provider): an approval hint's tool and summary, or
+    /// a `task_status` hint's task, its status and the reason. Refused for
+    /// another device or another key before anything is opened.
     pub fn open(
         &self,
         provider: Arc<dyn crate::provider::AppKeyProvider>,
@@ -401,7 +348,6 @@ impl PushHintBook {
     pub fn offer(&self, hint: Arc<PushHint>) -> Result<HintOffer> {
         let offered = match &hint.hint {
             Verified::Approval(hint) => self.lock().offer(hint.clone())?,
-            Verified::Alert(hint) => self.lock().offer_alert(hint.clone())?,
             Verified::Task(hint) => self.lock().offer_task(hint.clone())?,
         };
         Ok(offer_of(offered))
@@ -590,14 +536,14 @@ impl UnlockHint {
 
 /// §R9.9's verification of an `unlock_requested` hint with the verifier's
 /// log and wall clock, in an open approval hint's order: exact fields (an
-/// unknown field, another `kind` or `state`, an approval's or an alert's
-/// ids, a `reason` no unlock ends with, an `unlock_id` that isn't a
-/// lowercase UUID v4: `malformed`), the host's newest key, binding, the
+/// unknown field, another `kind` or `state`, an approval's ids, a `reason`
+/// no unlock ends with, an `unlock_id` that isn't a lowercase UUID v4:
+/// `malformed`), the host's newest key, binding, the
 /// window (`expires_at` after `created_at` by at most 300 s:
 /// `invalid_times`), skew (the verifier's rule; the relay's only for an
 /// open), staleness (`expires_at + 300 s`). `Push{code}` otherwise. The
 /// sealed part is checked when it is offered to a book or opened. An
-/// approval's or an `outcome_unknown` hint is `malformed` here.
+/// approval's or a `task_status` hint is `malformed` here.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn verify_unlock_hint(
     hint_json: String,

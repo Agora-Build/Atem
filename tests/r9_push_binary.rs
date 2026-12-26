@@ -868,7 +868,7 @@ fn after_a_suspend_displayed_times_follow_the_wall_clock() {
     );
 }
 
-/// Unlock custody's `unlock_requested` hints (R9.9's third kind; the custody
+/// Unlock custody's `unlock_requested` hints (R9.9; the custody
 /// plan's row 11), on a host whose first rotation
 /// completed and whose agent is then locked (tests/support/custody.rs's rig,
 /// Astation's local link playing the relay): `atem cred unlock`'s hints go

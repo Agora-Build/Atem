@@ -615,10 +615,8 @@ pub struct Attached {
     keys: HashMap<String, KeysAsked>,
     /// The `host.creds` requests awaiting their answers, by `id`.
     creds: HashMap<String, CredsRequest>,
-    /// `work_resume`, `work_done` and `activity_list` requests, and the
-    /// `work_cancel`, `work_query`, `message_query` and `work_interrupt`
-    /// sent by their own methods, awaiting their answers, by `id`
-    /// (designs/messages-and-tasks.md §4.2, §9, §12).
+    /// The requests of [`crate::session::items::Request`] awaiting their
+    /// answers, by `id` (designs/messages-and-tasks.md §4.2, §9, §12).
     items: HashMap<String, crate::session::items::Request>,
     /// An `activity_list` was answered on this attachment: the host may
     /// send `activity_changed`.
@@ -815,7 +813,15 @@ impl Attached {
         if message["type"] == "session"
             && matches!(
                 data["op"].as_str(),
-                Some("work_resume" | "work_done" | "activity_list")
+                Some(
+                    "work_resume"
+                        | "work_done"
+                        | "activity_list"
+                        | "work_cancel"
+                        | "work_query"
+                        | "message_query"
+                        | "work_interrupt"
+                )
             )
         {
             let request = crate::session::items::Request::from_data(data)
@@ -853,12 +859,7 @@ impl Attached {
                         | "workspace_browse"
                         | "workspace_delete"
                         | "work_enqueue"
-                        | "work_query"
                         | "reply_query"
-                        | "work_cancel"
-                        | "work_interrupt"
-                        | "work_resolve"
-                        | "alert_list"
                         | "attachment_put"
                 )
             )
@@ -873,9 +874,7 @@ impl Attached {
                 return Err(ConnectError::Request("stale host target"));
             }
             // Its feature listed; a launch with `auth` or `model` also
-            // needs `host.agent_options` (`launch_options_allowed`), and a
-            // `work_interrupt` with `rollback` `host.interrupt_rollback`
-            // (`interrupt_rollback_allowed`).
+            // needs `host.agent_options` (`launch_options_allowed`).
             if !request.available_in(&w.features) {
                 return Err(ConnectError::Request("host feature not available"));
             }
@@ -1565,9 +1564,7 @@ impl Attached {
     /// item's status (`{"kind":"item","item"}`), arrives as a `session`
     /// [`Event::Family`] message (read it with
     /// [`crate::session::items::Response::from_data`]); an answer in
-    /// another shape, or for another item, fails the record. The same op
-    /// through [`Attached::send`] is host work's request, answered and
-    /// checked in host work's shape.
+    /// another shape, or for another item, fails the record.
     pub fn send_work_cancel(
         &mut self,
         item_id: &str,

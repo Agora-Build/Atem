@@ -76,7 +76,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Pairing and device verification | `src/pairing.rs`, `pairing_wire.rs`, `pair_verify.rs`, `pair_folders.rs`, `memory/verification.rs`, `runtime/ops.rs` | `astation-connection.md`, `e2e-encryption.md` |
 | Agent PTY and the shared terminal | `src/pty_session.rs`, `pty_open.rs`, `terminal_share.rs`, `tui/` | `shared-terminal.md` |
 | Agent chat and approvals (Claude and Codex adapters, the hook script) | `src/chat/`, `runtime/worker_chat.rs`, `runtime/worker_approvals.rs` | `agent-chat-host.md`, `agent-chat-api.md` |
-| Hosting: `runtime.toml`, remote launch, tasks, messages, attachments | `src/runtime/host_work*.rs`, `host_attachments.rs`, `turn_results.rs` | `agent-hosting.md`, `protocol/atem-host-work-v1.md`, `task-results.md`, `task-delete.md` |
+| Hosting: `runtime.toml`, remote launch, tasks, messages, attachments | `src/runtime/host_work*.rs`, `host_attachments.rs`, `task_turns_bridge.rs` | `agent-hosting.md`, `protocol/atem-host-work-v1.md`, `task-results.md`, `task-delete.md` |
 | Delegated work, messages between hosts, mailboxes, control feeds | `src/runtime/delegated/`, `host_clock/` | `messages-and-tasks.md`, `offline-tasks.md`, `protocol/atem-host-work-v1.md` |
 | Agent workspaces | `src/runtime/workspaces/`, `workspace_*.rs` | `agent-workspaces.md` |
 | Sign-in modes, models, the `credentials` launch mode | `src/runtime/{agent_auth*,sign_in,session_model*,cred_launch,worker_creds,key_proxy}.rs` | `agent-auth.md` |
@@ -117,7 +117,7 @@ The Agora project of a command resolves in this order: `AGORA_APP_ID` with `AGOR
 | Needs | Commands |
 |---|---|
 | nothing | `status`, `config`, `serv files`, `serv webhooks`, and `token`, `serv rtc` and `serv convo` with `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` |
-| paired with Astation (verified, for remote sessions) | `vault`, `sync`, `memory`, `skill`, `cred`, `task`, the Agora connections, hosting, and everything Astation drives |
+| paired with Astation (verified, for remote sessions) | `vault`, `sync`, `memory`, `skill`, `cred`, `message`, the Agora connections, hosting, and everything Astation drives |
 
 The gate is `require_pairing(feature)` in `src/auth.rs`: a local check that returns an error saying what to run.
 

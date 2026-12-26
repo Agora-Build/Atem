@@ -262,15 +262,36 @@ impl Mail {
     }
 
     fn seal(&self, fields: &MailFields) -> SignedObject {
-        let plain = EnvelopePlain::Cancel { id: uuid() };
+        self.seal_plain(fields, &EnvelopePlain::Cancel { id: uuid() })
+    }
+
+    fn seal_plain(&self, fields: &MailFields, plain: &EnvelopePlain) -> SignedObject {
         seal_envelope(
             &self.sender,
             &KeyId::new("host-b"),
             fields,
-            &plain,
+            plain,
             &self.enc_pub,
         )
         .unwrap()
+    }
+
+    /// A task from B at this list's head, valid for an hour.
+    fn request(&self) -> SignedObject {
+        use atem_client::host_mail::{ItemRequest, SealedTarget};
+        let plain = EnvelopePlain::Request(ItemRequest {
+            target: SealedTarget {
+                repo: None,
+                session: None,
+            },
+            workflow_id: uuid(),
+            from_session: None,
+            text: "work".into(),
+            context: vec![],
+            reply_to: None,
+        });
+        let fields = self.fields("host-b", self.log.log.head(), now_ms() + HOUR);
+        self.seal_plain(&fields, &plain)
     }
 
     /// A cancel from B at this list's head, valid for an hour.
@@ -890,6 +911,12 @@ fn claims_and_evidence_are_pruned_a_margin_after_their_expiry() {
     assert_eq!(b.count("mailbox_refused") + b.count("mailbox_claims"), 0);
 }
 
+/// A receipt of an item this host may have sent.
+fn receipt() -> atem_client::session::items::Receipt {
+    use atem_client::session::items::{Receipt, Status};
+    Receipt::new(&uuid(), Status::Delivered, None, now_ms(), 1, None).unwrap()
+}
+
 /// Ruling R28: an `atem-result` in this host's mailbox is never judged as
 /// an envelope: it is kept durably for the sending host's own check (its
 /// exact bytes, `object_hash`, sender, id and position), committed with
@@ -898,21 +925,17 @@ fn claims_and_evidence_are_pruned_a_margin_after_their_expiry() {
 /// limits is left on the Station, not done (ruling R31).
 #[test]
 fn a_result_is_kept_and_marked_done() {
-    use atem_client::host_mail::{ResultPlain, seal_result};
+    use atem_client::host_mail::seal_result;
     let mail = Mail::new();
     let mut b = Box::new();
     let result = |mail: &Mail| {
         let mut fields = mail.fields("host-b", mail.log.log.head(), now_ms() + HOUR);
         fields.item = None;
-        let plain = ResultPlain::Refusal {
-            object_id: uuid(),
-            refused: "invalid_request".into(),
-        };
         let object = seal_result(
             &mail.sender,
             &KeyId::new("host-b"),
             &fields,
-            &plain,
+            &receipt(),
             &mail.enc_pub,
         )
         .unwrap();
@@ -949,25 +972,21 @@ fn a_result_is_kept_and_marked_done() {
     };
     assert_eq!(
         decided(b.put_with(&cx, &result(&mail).0.to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: false }
     );
     assert_eq!((b.count("mailbox_results"), b.owed()), (1, vec![1, 2]));
 }
 
 /// A result from `sender` (claimed: kept results aren't verified here).
 fn result_from(mail: &Mail, sender: &str) -> SignedObject {
-    use atem_client::host_mail::{ResultPlain, seal_result};
+    use atem_client::host_mail::seal_result;
     let mut fields = mail.fields(sender, mail.log.log.head(), now_ms() + HOUR);
     fields.item = None;
-    let plain = ResultPlain::Refusal {
-        object_id: uuid(),
-        refused: "invalid_request".into(),
-    };
     seal_result(
         &mail.sender,
         &KeyId::new("host-b"),
         &fields,
-        &plain,
+        &receipt(),
         &mail.enc_pub,
     )
     .unwrap()
@@ -994,7 +1013,7 @@ fn a_result_over_its_limits_waits_on_the_station_until_room_frees() {
     assert_eq!(decided(b.put_with(&cx, &first.to_json())), Decision::Result);
     assert_eq!(
         decided(b.put_with(&cx, &second.to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: false }
     );
     decided(b.put_with(&cx, &serde_json::json!("junk")));
     assert_eq!(b.owed(), [1, 3], "no done for the skipped one");
@@ -1050,7 +1069,7 @@ fn one_sender_filling_its_share_doesnt_block_another() {
     );
     assert_eq!(
         decided(b.put_with(&cx, &result_from(&mail, "host-b").to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: false }
     );
     assert_eq!(
         decided(b.put_with(&cx, &result_from(&mail, "host-c").to_json())),
@@ -1072,7 +1091,7 @@ fn one_sender_filling_its_share_doesnt_block_another() {
     let second = mail.cancel();
     assert_eq!(
         decided(b.put_with(&cx, &second.to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: true }
     );
     let mut c = SoftwareKeys::new();
     c.insert_ed25519(KeyId::new("host-c"), &secret("mail host c"));
@@ -1195,7 +1214,7 @@ fn a_later_skip_keeps_the_room_freed_since_an_earlier_one() {
     }
     assert_eq!(
         decided(b.put_with(&cx, &result_from(&mail, "host-b").to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: false }
     );
     b.store
         .db
@@ -1204,7 +1223,7 @@ fn a_later_skip_keeps_the_room_freed_since_an_earlier_one() {
     assert!(read(&b.store, &identity(1)).unwrap().rewind_due);
     assert_eq!(
         decided(b.put_with(&cx, &mail.cancel().to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: true }
     );
     assert!(
         read(&b.store, &identity(1)).unwrap().rewind_due,
@@ -1233,12 +1252,12 @@ fn the_lowest_skipped_position_is_kept() {
     decided(b.put_with(&cx, &result_from(&mail, "host-b").to_json()));
     assert_eq!(
         decided(b.put_with(&cx, &result_from(&mail, "host-b").to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: false }
     );
     decided(b.put_with(&cx, &serde_json::json!("junk")));
     assert_eq!(
         decided(b.put_with(&cx, &result_from(&mail, "host-b").to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: false }
     );
     b.store
         .db
@@ -1283,7 +1302,7 @@ fn the_inbox_total_holds_every_sender() {
     .unwrap();
     assert_eq!(
         decided(b.put_with(&cx, &from_c.to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: true }
     );
     assert_eq!(b.owed(), [1], "no done for the one left on the Station");
     assert!(read(&b.store, &identity(1)).unwrap().skipped);
@@ -1306,7 +1325,7 @@ fn the_results_bytes_hold() {
     assert_eq!(decided(b.put_with(&cx, &first.to_json())), Decision::Result);
     assert_eq!(
         decided(b.put_with(&cx, &result_from(&mail, "host-c").to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: false }
     );
 }
 
@@ -1400,17 +1419,17 @@ fn an_expired_result_is_done_as_expired_never_skipped() {
     assert_eq!(b.count("mailbox_results"), 0);
 }
 
-/// Ruling R35: a result left on the Station for want of room holds no gate
-/// (a result starts no work: host senders' tasks never wait for one); a
-/// request or cancel left there does, until a read after the
+/// A request or a result left on the Station for want of room holds no gate:
+/// it stops nothing, and the request waits for the very tasks the gate would
+/// hold (designs/messages-and-tasks.md §13). A cancel left there does, until
+/// a read after the
 /// rewind passes its position (a later page of the first read doesn't: it
 /// only moves on). Through the rewind's re-read the mailbox stays read to
 /// the furthest position reached (`read_to`), so a re-read never closes the
 /// gate on its own; a reset forgets both.
 #[test]
-fn only_a_skipped_request_or_cancel_holds_the_gate() {
+fn only_a_skipped_stop_holds_the_gate() {
     let mail = Mail::new();
-    let mut b = Box::new();
     let cx = DecideCx {
         limits: Limits {
             results_per_sender: 1,
@@ -1419,6 +1438,15 @@ fn only_a_skipped_request_or_cancel_holds_the_gate() {
         },
         ..mail.cx()
     };
+    let mut b = Box::new();
+    let first = decided(b.put_with(&cx, &mail.request().to_json()));
+    assert_eq!(first, Decision::Opened);
+    let left = decided(b.put_with(&cx, &mail.request().to_json()));
+    assert_eq!(left, Decision::Skipped { stop: false });
+    let observed = read(&b.store, &identity(1)).unwrap();
+    assert!(observed.skipped, "left on the Station");
+    assert!(!observed.skipped_inbox, "a request holds no gate");
+    let mut b = Box::new();
     assert_eq!(
         decided(b.put_with(&cx, &result_from(&mail, "host-b").to_json())),
         Decision::Result
@@ -1426,11 +1454,11 @@ fn only_a_skipped_request_or_cancel_holds_the_gate() {
     let second = result_from(&mail, "host-b");
     assert_eq!(
         decided(b.put_with(&cx, &second.to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: false }
     );
     let observed = read(&b.store, &identity(1)).unwrap();
     assert!(observed.skipped, "left on the Station");
-    assert!(!observed.skipped_inbox, "a result holds no gate");
+    assert!(!observed.skipped_inbox, "nor does a result");
     assert_eq!(
         decided(b.put_with(&cx, &mail.cancel().to_json())),
         Decision::Opened
@@ -1438,7 +1466,7 @@ fn only_a_skipped_request_or_cancel_holds_the_gate() {
     let fourth = mail.cancel();
     assert_eq!(
         decided(b.put_with(&cx, &fourth.to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: true }
     );
     assert!(read(&b.store, &identity(1)).unwrap().skipped_inbox);
     // A later page of the first read only moves on: it still waits there.
@@ -1465,7 +1493,7 @@ fn only_a_skipped_request_or_cancel_holds_the_gate() {
     b.at = 1;
     assert_eq!(
         decided(b.put_with(&cx, &second.to_json())),
-        Decision::Skipped
+        Decision::Skipped { stop: false }
     );
     let observed = read(&b.store, &identity(1)).unwrap();
     assert!(observed.skipped && observed.skipped_inbox);
@@ -1500,7 +1528,7 @@ fn only_a_skipped_request_or_cancel_holds_the_gate() {
     );
 }
 
-/// Review finding 1 (ruling R35): a request or cancel left on the
+/// Review finding 1 (ruling R35): a cancel left on the
 /// Station keeps holding the gate through a re-read of several pages. A's
 /// cancel (position 3) and B's (7) are left there, each sender's share full;
 /// room frees for B only, and the re-read leaves A's again (position 3) and
@@ -1553,8 +1581,14 @@ fn a_skip_left_again_on_a_reread_still_holds_the_gate() {
     // 1. The first read leaves A's cancel (3) and B's (7) on the Station.
     let a = mail.cancel();
     let c = from_c();
-    assert_eq!(read_page(&b, 2, 3, Some(&a)), Some(Decision::Skipped));
-    assert_eq!(read_page(&b, 3, 7, Some(&c)), Some(Decision::Skipped));
+    assert_eq!(
+        read_page(&b, 2, 3, Some(&a)),
+        Some(Decision::Skipped { stop: true })
+    );
+    assert_eq!(
+        read_page(&b, 3, 7, Some(&c)),
+        Some(Decision::Skipped { stop: true })
+    );
     assert!(held(&b));
     // 2. Admission takes B's row: the rewind to just before 3.
     b.store
@@ -1567,7 +1601,10 @@ fn a_skip_left_again_on_a_reread_still_holds_the_gate() {
         Some((MAILBOX.into(), 2))
     );
     // 3. The re-read leaves A's again; 4. B's opens.
-    assert_eq!(read_page(&b, 2, 3, Some(&a)), Some(Decision::Skipped));
+    assert_eq!(
+        read_page(&b, 2, 3, Some(&a)),
+        Some(Decision::Skipped { stop: true })
+    );
     assert_eq!(read_page(&b, 3, 7, Some(&c)), Some(Decision::Opened));
     assert!(held(&b), "A's cancel still waits on the Station");
     // 5. Admission drains everything: the rewind again; until a page covers

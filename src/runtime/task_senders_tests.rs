@@ -118,14 +118,11 @@ fn ask(rig: &mut LocalRig, a: &Authority, req: &hw::Request) -> Result<ResultBod
     )
 }
 
-/// `a`'s `work_enqueue` to the rig's session, due in a minute: the state its
-/// task was stored in, or the refusal.
-fn enqueue(rig: &mut LocalRig, a: &Authority) -> Result<WorkState, HostWorkError> {
+/// `a`'s `work_enqueue` to the rig's session, due in a minute: the status
+/// it answers, or the refusal.
+fn enqueue(rig: &mut LocalRig, a: &Authority) -> Result<String, HostWorkError> {
     let req = request(rig, host_now().wall_ms + 60_000, "TASK_SENDER");
-    match ask(rig, a, &req)? {
-        ResultBody::Work { work } => Ok(work.state),
-        other => panic!("a work result: {other:?}"),
-    }
+    Ok(answered(&ask(rig, a, &req)?))
 }
 
 /// designs/messages-and-tasks.md §2, with no profile of the session's
@@ -149,7 +146,7 @@ fn a_task_is_taken_by_its_senders_authority_alone() {
             ("browser-out", &c.browser_out, false),
         ] {
             let expected = if taken {
-                Ok(WorkState::Queued)
+                Ok("delivered n 1".into())
             } else {
                 Err("forbidden".into())
             };
@@ -226,7 +223,7 @@ fn a_projects_scope_sends_no_task() {
             .unwrap()
         };
         let (proj, open) = (service("svc-proj"), service("svc-open"));
-        assert_eq!(enqueue(&mut rig, &open), Ok(WorkState::Queued));
+        assert_eq!(enqueue(&mut rig, &open), Ok("delivered n 1".into()));
         assert_eq!(enqueue(&mut rig, &proj), Err("forbidden".into()));
     });
 }
@@ -246,10 +243,7 @@ fn a_natives_task_records_its_sessions_project() {
             unreachable!()
         };
         let reply = ask(&mut rig, &c.phone, &first).unwrap();
-        assert!(
-            matches!(&reply, ResultBody::Work { work } if work.state == WorkState::Queued),
-            "{reply:?}"
-        );
+        assert_eq!(answered(&reply), "delivered n 1");
         let record = stored_record(&rig, &task.task_id);
         assert_eq!(record.project, project);
         // A retry returns the task.
@@ -259,43 +253,28 @@ fn a_natives_task_records_its_sessions_project() {
 
 /// A task's target need not be live (host-work-v1 §4): `work_enqueue`
 /// queues a task for a registered session at its process generation that has
-/// ended; the session's readiness holds it (`agent is busy, unavailable or
-/// readiness is unknown`), so it waits until its deadline, never failed.
+/// ended; it stays Delivered, `no agent running`, until its deadline.
 #[test]
-fn a_task_for_a_session_that_isnt_live_is_queued_and_waits() {
+fn a_task_for_a_session_that_isnt_live_stays_delivered() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let c = callers(&mut rig);
+        let station = "https://station-dev.agora.build";
+        rig.bridge.start_view().gates.open_own_station(station);
         let sid = rig.sid.to_string();
         rig.sessions[&rig.sid].stop().unwrap();
         rig.until(|r| !r.sessions[&r.sid].is_live()).await;
         assert!(rig.bridge.repos.repo_of(&sid).is_some());
         let req = request(&rig, host_now().wall_ms + 60_000, "NOT_LIVE");
         let reply = ask(&mut rig, &c.phone, &req).unwrap();
-        let ResultBody::Work { work } = reply else {
-            panic!("a work result: {reply:?}");
-        };
-        assert_eq!(work.state, WorkState::Queued);
-        let record = stored_record(&rig, &work.task_id);
-        let blocker = rig.bridge.delegated_session_blocker(
-            &record,
-            &Cx {
-                client: &rig.app.astation_client,
-                sessions: &mut rig.sessions,
-            },
-        );
-        assert_eq!(
-            blocker,
-            Some("agent is busy, unavailable or readiness is unknown")
-        );
+        assert_eq!(answered(&reply), "delivered n 1");
         for _ in 0..3 {
             rig.bridge.work.scheduled = Instant::now();
             rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
         }
-        let state = stored_record(&rig, &work.task_id).status.state;
-        assert!(
-            matches!(state, WorkState::Queued | WorkState::Blocked),
-            "{state:?}"
-        );
+        let hw::Request::Enqueue { task, .. } = &req else {
+            unreachable!()
+        };
+        assert_eq!(said(&rig, &task.task_id), "delivered (no agent running)");
     });
 }

@@ -12,8 +12,8 @@
 //! Every reader is strict: exactly its members, no `null`, each value
 //! within its rule. A builder makes nothing a reader refuses.
 //!
-//! The Task and the envelope carry the kind, the address and the target; the
-//! runtime doesn't use the statuses, the reasons and the receipt yet.
+//! A host answers `work_enqueue` with an [`Item`] too
+//! ([`crate::session::host_work::ResultBody::Item`]).
 
 use serde_json::{Map, Value, json};
 
@@ -200,7 +200,7 @@ fn read_state(o: &Fields) -> Result<(Status, Option<Reason>, u64), &'static str>
 /// status is one a receipt carries ([`Status::in_receipt`]) and its `n`
 /// counts from 1. A reason reads beside its status ([`Reason::beside`]);
 /// Paused and Cancelled always carry one.
-fn check_state(
+pub(crate) fn check_state(
     kind: Option<Kind>,
     status: Status,
     reason: Option<&Reason>,
@@ -424,6 +424,19 @@ impl Item {
         };
         item.check()?;
         Ok(item)
+    }
+}
+
+impl serde::Serialize for Item {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Item {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Item, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Item::read(&value).map_err(serde::de::Error::custom)
     }
 }
 

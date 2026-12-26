@@ -3016,10 +3016,6 @@ mod creds_ops {
     }
 }
 
-/// `work_interrupt` and `work_resolve` (delegated host-work design I.4.5)
-/// on the client: host-work requests of `host.delegated`, sent only to a
-/// host that advertised it, read as the host reads them, and tracked until
-/// the host answers.
 mod key_ops {
     use super::*;
     use atem_client::account_key::{KGrantWire, KeyMode, KeyNeed, KeySigned, SignedStatement};
@@ -3290,38 +3286,39 @@ mod key_ops {
     }
 }
 
-mod delegated_work_ops {
+/// `work_interrupt` (designs/messages-and-tasks.md §4.2) on the client: a
+/// request of `host.work`, sent only to a host that advertised it, read as
+/// the host reads it, and tracked until the host answers.
+mod work_interrupt_op {
     use super::*;
-    use atem_client::session::host_work::DELEGATED_FEATURE;
+    use atem_client::session::host_work::{INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE};
 
     const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000e1";
     const TASK: &str = "aaaaaaaa-0000-4000-8000-0000000000e2";
+    const ROLLBACK: &str = "aaaaaaaa-0000-4000-8000-0000000000f1";
 
-    /// The message an app builds for `op`, for the host `attached` is on.
-    fn message(attached: &Attached, id: &str, op: &str) -> Value {
+    /// The message an app builds, for the host `attached` is on.
+    fn message(attached: &Attached, id: &str) -> Value {
         let w = attached.welcome();
-        let mut data = json!({
-            "v": 1, "id": id, "op": op, "task_id": TASK,
+        json!({"type": "session", "data": {
+            "v": 1, "id": id, "op": "work_interrupt", "task_id": TASK,
             "host": {
                 "account_id": w.account_id,
                 "atem_device_id": w.atem_device_id,
                 "host_trust_gen": w.host_trust_gen,
             },
-        });
-        if op == "work_resolve" {
-            data["resolution"] = json!({"kind": "failed", "detail": "agent exited"});
-        }
-        json!({"type": "session", "data": data})
+        }})
     }
 
-    fn advertise_delegated(world: &World) {
-        world.core.lock().unwrap().welcome_override =
-            Some(|w| w.features.push(DELEGATED_FEATURE.into()));
+    fn with_rollback(attached: &Attached, id: &str, rollback: &str) -> Value {
+        let mut m = message(attached, id);
+        m["data"]["rollback"] = json!({"task_id": rollback});
+        m
     }
 
-    /// A host that doesn't advertise `host.delegated` is never sent either
-    /// op: the request fails before anything is sealed, so the channel
-    /// carries on (its next record is the next in sequence).
+    /// A host that doesn't advertise `host.work` is never sent it: the
+    /// request fails before anything is sealed, so the channel carries on
+    /// (its next record is the next in sequence).
     #[test]
     fn client_refuses_without_feature() {
         let world = World::new(&L);
@@ -3335,110 +3332,68 @@ mod delegated_work_ops {
                 .welcome()
                 .features
                 .iter()
-                .any(|f| f == DELEGATED_FEATURE)
+                .any(|f| f == WORK_FEATURE)
         );
-        for op in ["work_interrupt", "work_resolve"] {
-            let sent = message(&attached, MINE, op);
-            assert_eq!(
-                attached.send(&sent, now()).err(),
-                Some(ConnectError::Request("host feature not available")),
-                "{op}"
-            );
-        }
+        let sent = message(&attached, MINE);
+        assert_eq!(
+            attached.send(&sent, now()).err(),
+            Some(ConnectError::Request("host feature not available"))
+        );
         assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
 
-        // With the feature the same messages go (the host's own reading of
-        // them first), each once while it waits for its answer.
-        advertise_delegated(&world);
+        // With the feature the same message goes (the host's own reading of
+        // it first), once while it waits for its answer.
+        world.core.lock().unwrap().welcome_override =
+            Some(|w| w.features.push(WORK_FEATURE.into()));
         let mut wire = world.tcp();
         let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(
-            attached
-                .welcome()
-                .features
-                .iter()
-                .any(|f| f == DELEGATED_FEATURE)
-        );
-        let interrupt = message(&attached, MINE, "work_interrupt");
+        let interrupt = message(&attached, MINE);
         attached.send(&interrupt, now()).unwrap();
         assert_eq!(
             attached.send(&interrupt, now()).err(),
             Some(ConnectError::Request("duplicate host work message id"))
         );
-        let resolve = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000e3",
-            "work_resolve",
-        );
-        attached.send(&resolve, now()).unwrap();
         // Refused for what they are: another host's, or not what the host
         // would read.
-        let mut stale = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000e4",
-            "work_resolve",
-        );
+        let mut stale = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000e4");
         stale["data"]["host"]["host_trust_gen"] = json!(99);
         assert_eq!(
             attached.send(&stale, now()).err(),
             Some(ConnectError::Request("stale host target"))
         );
-        let mut bad = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000e5",
-            "work_resolve",
-        );
-        bad["data"]["resolution"] = json!({"kind": "done"});
-        assert_eq!(
-            attached.send(&bad, now()).err(),
-            Some(ConnectError::Request("invalid_request"))
-        );
-        let mut extra = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000e6",
-            "work_interrupt",
-        );
-        extra["data"]["resolution"] = json!({"kind": "failed", "detail": "x"});
+        let mut extra = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000e6");
+        extra["data"]["detail"] = json!("x");
         assert_eq!(
             attached.send(&extra, now()).err(),
             Some(ConnectError::Request("invalid_request"))
         );
     }
 
-    /// `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
-    /// decision 2026-12-15, for Astation's agreement): sent only to a host
-    /// whose welcome lists it beside `host.delegated`; refused before
+    /// `work_interrupt` with `rollback`: sent only to a host whose welcome
+    /// lists `host.interrupt_rollback` beside `host.work`; refused before
     /// anything is sealed otherwise, while the same interrupt without
     /// `rollback` goes. A `rollback` naming the interrupted task itself is
     /// no request the host reads.
     #[test]
     fn a_rollback_goes_only_to_a_host_listing_it() {
-        use atem_client::session::host_work::INTERRUPT_ROLLBACK_FEATURE;
-        const ROLLBACK: &str = "aaaaaaaa-0000-4000-8000-0000000000f1";
         let world = World::new(&L);
         let log = world.log(&L);
         let now = || world.mono();
         let phone = Device::native(&world, "dev-phone", log);
-        advertise_delegated(&world);
+        world.core.lock().unwrap().welcome_override =
+            Some(|w| w.features.push(WORK_FEATURE.into()));
         let mut wire = world.tcp();
         let mut attached = phone.connect(&mut wire).unwrap();
-        let with_rollback = |attached: &Attached, id: &str, rollback: &str| {
-            let mut m = message(attached, id, "work_interrupt");
-            m["data"]["rollback"] = json!({"task_id": rollback});
-            m
-        };
         let asked = with_rollback(&attached, MINE, ROLLBACK);
         assert_eq!(
             attached.send(&asked, now()).err(),
             Some(ConnectError::Request("host feature not available"))
         );
-        attached
-            .send(&message(&attached, MINE, "work_interrupt"), now())
-            .unwrap();
+        attached.send(&message(&attached, MINE), now()).unwrap();
 
         world.core.lock().unwrap().welcome_override = Some(|w| {
             w.features
-                .extend([DELEGATED_FEATURE, INTERRUPT_ROLLBACK_FEATURE].map(String::from))
+                .extend([WORK_FEATURE, INTERRUPT_ROLLBACK_FEATURE].map(String::from))
         });
         let mut wire = world.tcp();
         let mut attached = phone.connect(&mut wire).unwrap();
@@ -3452,105 +3407,6 @@ mod delegated_work_ops {
         assert_eq!(
             attached.send(&asked, now()).err(),
             Some(ConnectError::Request("duplicate host work message id"))
-        );
-    }
-}
-
-/// `alert_list` (delegated host-work design I.4.6) on the client: a host-work
-/// request of `host.alerts`, sent only to a host that advertised it, read as
-/// the host reads it, and tracked until the host answers.
-mod alert_list_op {
-    use super::*;
-    use atem_client::session::host_work::ALERTS_FEATURE;
-
-    const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000f1";
-
-    /// The message an app builds, for the host `attached` is on.
-    fn message(attached: &Attached, id: &str, after: Option<&str>) -> Value {
-        let w = attached.welcome();
-        let mut data = json!({
-            "v": 1, "id": id, "op": "alert_list",
-            "host": {
-                "account_id": w.account_id,
-                "atem_device_id": w.atem_device_id,
-                "host_trust_gen": w.host_trust_gen,
-            },
-        });
-        if let Some(after) = after {
-            data["after"] = json!(after);
-        }
-        json!({"type": "session", "data": data})
-    }
-
-    #[test]
-    fn client_refuses_without_feature() {
-        let world = World::new(&L);
-        let log = world.log(&L);
-        let now = || world.mono();
-        let phone = Device::native(&world, "dev-phone", log);
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(
-            !attached
-                .welcome()
-                .features
-                .iter()
-                .any(|f| f == ALERTS_FEATURE)
-        );
-        let sent = message(&attached, MINE, None);
-        assert_eq!(
-            attached.send(&sent, now()).err(),
-            Some(ConnectError::Request("host feature not available"))
-        );
-        // The channel carries on: nothing was sealed.
-        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
-
-        // With the feature the same message goes, once while it waits.
-        world.core.lock().unwrap().welcome_override =
-            Some(|w| w.features.push(ALERTS_FEATURE.into()));
-        let mut wire = world.tcp();
-        let mut attached = phone.connect(&mut wire).unwrap();
-        assert!(
-            attached
-                .welcome()
-                .features
-                .iter()
-                .any(|f| f == ALERTS_FEATURE)
-        );
-        let sent = message(&attached, MINE, None);
-        attached.send(&sent, now()).unwrap();
-        assert_eq!(
-            attached.send(&sent, now()).err(),
-            Some(ConnectError::Request("duplicate host work message id"))
-        );
-        // A cursor is the id of an alert (a UUID v4); another host's target
-        // or anything the host wouldn't read is refused before sealing.
-        let after = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000f2",
-            Some("aaaaaaaa-0000-4000-8000-0000000000f3"),
-        );
-        attached.send(&after, now()).unwrap();
-        let bad = message(
-            &attached,
-            "aaaaaaaa-0000-4000-8000-0000000000f4",
-            Some("not-an-alert"),
-        );
-        assert_eq!(
-            attached.send(&bad, now()).err(),
-            Some(ConnectError::Request("invalid_request"))
-        );
-        let mut stale = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000f5", None);
-        stale["data"]["host"]["host_trust_gen"] = json!(99);
-        assert_eq!(
-            attached.send(&stale, now()).err(),
-            Some(ConnectError::Request("stale host target"))
-        );
-        let mut extra = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000f6", None);
-        extra["data"]["limit"] = json!(10);
-        assert_eq!(
-            attached.send(&extra, now()).err(),
-            Some(ConnectError::Request("invalid_request"))
         );
     }
 }

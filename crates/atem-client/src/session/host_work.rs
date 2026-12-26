@@ -6,7 +6,6 @@ use sha2::{Digest, Sha256};
 use super::agent_options::{
     self, AgentOption, AuthMode, LaunchReport, SignInAction, SignInCode, SignInKind,
 };
-use super::alerts::{self, Alert};
 use super::items;
 use super::wire::{Target, is_digest, is_opaque_id, is_session_id, is_uuid_v4, is_uuid_v5};
 use super::workspace::{
@@ -23,20 +22,12 @@ pub const REPLY_FEATURE: &str = "host.reply";
 /// `host_launch`'s optional `auth` and `model`. A host lists it whenever
 /// hosting is on; a client asks only when it is listed.
 pub const AGENT_OPTIONS_FEATURE: &str = "host.agent_options";
-/// The host completes `work_enqueue` tasks at their turn's end, with the
-/// turn's final answer as the task's reply and a `completed` status whose
-/// `result` names it ([`ContextSnapshot::naming_reply`]; designs/task-results.md
-/// §1.2, agreed with Astation, #120 7689758065). It names no op. A reader
-/// takes the naming result whatever the welcome lists
-/// ([`WorkStatus::valid`]).
-pub const TURN_RESULTS_FEATURE: &str = "host.turn_results";
-
 /// Whether a client may send a `work_interrupt` carrying `rollback`: only
-/// when the host's welcome lists both `host.delegated` (the op's own
-/// feature) and `host.interrupt_rollback`.
+/// when the host's welcome lists both `host.work` (the op's own feature)
+/// and `host.interrupt_rollback`.
 pub fn interrupt_rollback_allowed<S: AsRef<str>>(features: &[S]) -> bool {
     let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
-    listed(DELEGATED_FEATURE) && listed(INTERRUPT_ROLLBACK_FEATURE)
+    listed(WORK_FEATURE) && listed(INTERRUPT_ROLLBACK_FEATURE)
 }
 /// Whether a client may send a `host_launch` carrying `auth` or `model`:
 /// only when the host's welcome lists both `host.workspaces` (the launch's
@@ -45,17 +36,11 @@ pub fn launch_options_allowed<S: AsRef<str>>(features: &[S]) -> bool {
     let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
     listed(WORKSPACES_FEATURE) && listed(AGENT_OPTIONS_FEATURE)
 }
-/// Delegated host work (`work_interrupt`, `work_resolve`, and each
-/// attempt's own `receipt_id`; delegated host-work design I.4.5, I.6.4,
-/// plan decision 4). Planned: no host advertises it yet, so a client never
-/// sends either op and a host refuses them.
-pub const DELEGATED_FEATURE: &str = "host.delegated";
 /// `work_interrupt`'s optional `rollback` ([`Rollback`]; owner decision
 /// 2026-12-15, for Astation's agreement): the interrupted task's session
 /// gets a rollback task, queued behind the stopped turn, whose prompt asks
-/// the agent to undo what it did for the task. A host lists it wherever it
-/// lists [`DELEGATED_FEATURE`] (it serves `work_interrupt`); a client sends
-/// `rollback` only when both are listed ([`interrupt_rollback_allowed`]).
+/// the agent to undo what it did for the task. A client sends `rollback`
+/// only to a host listing it ([`interrupt_rollback_allowed`]).
 /// The agent does any rollback: the host touches no file.
 pub const INTERRUPT_ROLLBACK_FEATURE: &str = "host.interrupt_rollback";
 /// What starts the `detail` of every refusal of a `work_interrupt` with
@@ -98,23 +83,19 @@ pub const NAME_A_PROJECT: &str = "the workspace is in several projects; name one
 /// workspace.
 pub const NOT_IN_THAT_PROJECT: &str = "the workspace isn't in that project";
 
-/// `alert_list`: the host's alerts. Planned: no host advertises it yet.
-pub const ALERTS_FEATURE: &str = "host.alerts";
 /// Host senders (with `host_enc_key_get` and `host_enc_key_new`, which
 /// [`NATIVE_MAIL_FEATURE`] serves too). A client sends neither key op to a
 /// host that lists neither feature, and such a host refuses them.
 pub const SENDERS_FEATURE: &str = "host.senders";
 /// The host reads natives' sealed objects from its native mailbox
-/// (designs/offline-tasks.md §3.1, §7.1): listed in the welcome beside
-/// `host.delegated`, so a phone may seal to it while it is offline. It
+/// (designs/offline-tasks.md §3.1, §7.1): a phone may seal to it while it
+/// is offline. It
 /// brings the host encryption key: `host_enc_key_get` and
 /// `host_enc_key_new` go to a host listing it
 /// ([`crate::session::r9::host_enc_key_allowed`]).
 pub const NATIVE_MAIL_FEATURE: &str = crate::host_features::HOST_NATIVE_MAIL;
 /// The host signs `task_status` push hints (session-v1 R9.9;
-/// designs/offline-tasks.md §4.4, §7.1): one to a native task's sender
-/// device at its admission and at each settling. Listed in every build
-/// beside `host.delegated` (hosting on).
+/// designs/offline-tasks.md §4.4, §7.1) to a native task's sender device.
 pub const TASK_HINTS_FEATURE: &str = "host.task_hints";
 pub const MAX_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_CONTEXT_BYTES: usize = 128 * 1024;
@@ -181,49 +162,6 @@ impl ContextSnapshot {
             && self.digest == digest(self.text.as_bytes())
             && self.text.len() <= MAX_CONTEXT_BYTES
             && !self.text.contains('\0')
-    }
-
-    /// The `result` snapshot naming task `task_id`'s own reply
-    /// (host-work-v1 §11.5): id `result:<result_id>`, version 1, its text
-    /// exactly `jcs({"digest", "result_id", "task_id"})` with the reply's
-    /// digest, or without `digest` when it names no reply (completed
-    /// without one).
-    pub fn naming_reply(task_id: &str, reply_digest: Option<&str>) -> ContextSnapshot {
-        let result_id = result_id(task_id);
-        let mut named = json!({"result_id": result_id, "task_id": task_id});
-        if let Some(reply) = reply_digest {
-            named["digest"] = json!(reply);
-        }
-        let text = crate::canonical::jcs(&named).expect("strings only");
-        ContextSnapshot {
-            kind: ContextKind::Result,
-            id: format!("result:{result_id}"),
-            version: 1,
-            digest: digest(text.as_bytes()),
-            text,
-        }
-    }
-
-    /// A `result`-kind snapshot that names task `task_id`'s own reply: its
-    /// id `result:<result_id(task_id)>`, otherwise valid as a local one. No
-    /// other `result` snapshot leaves its host.
-    ///
-    /// Exactly the contract's naming ([`ContextSnapshot::naming_reply`]):
-    /// a copy of the reply, another version, or a text that isn't the
-    /// canonical naming is no such snapshot.
-    pub fn names_reply_of(&self, task_id: &str) -> bool {
-        if self.kind != ContextKind::Result || self.version != 1 {
-            return false;
-        }
-        let Ok(named) = serde_json::from_str::<Value>(&self.text) else {
-            return false;
-        };
-        let reply = match named.get("digest") {
-            None => None,
-            Some(Value::String(d)) if is_digest(d) => Some(d.as_str()),
-            Some(_) => return false,
-        };
-        *self == ContextSnapshot::naming_reply(task_id, reply)
     }
 }
 
@@ -430,13 +368,6 @@ pub enum Request {
         host: HostTarget,
         task: WorkTask,
     },
-    #[serde(rename = "work_query")]
-    WorkQuery {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        task_id: String,
-    },
     #[serde(rename = "reply_query")]
     ReplyQuery {
         v: u8,
@@ -444,50 +375,11 @@ pub enum Request {
         host: HostTarget,
         task_id: String,
     },
-    #[serde(rename = "work_cancel")]
-    Cancel {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        task_id: String,
-    },
-    /// Interrupts the task's turn if it is the session's current turn
-    /// (`host.delegated`, I.4.5). With `rollback` (`host.interrupt_rollback`
-    /// too: [`interrupt_rollback_allowed`]), a task that started also gets
-    /// a rollback task of that id queued to its session behind the stopped
-    /// turn, whether or not the turn still ran; one that never started gets
-    /// none (host-work-v1 §11.2). Omitted when absent: the request is then
-    /// today's, byte for byte.
-    #[serde(rename = "work_interrupt")]
-    WorkInterrupt {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        task_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rollback: Option<Rollback>,
-    },
-    /// Resolves an `outcome_unknown` task (`host.delegated`, I.4.6).
-    #[serde(rename = "work_resolve")]
-    WorkResolve {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        task_id: String,
-        resolution: Resolution,
-    },
-    /// The host's alerts (`host.alerts`, I.4.6): an unresolved
-    /// `outcome_unknown` task each, oldest first, [`alerts::MAX_PAGE`] at a
-    /// time. `after` is the `alert_id` of the last alert the caller has;
-    /// omitted for the first page.
-    #[serde(rename = "alert_list")]
-    AlertList {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        after: Option<String>,
-    },
+    /// `work_query`, `work_cancel`, `work_interrupt` and the other requests
+    /// answered with an item's status or the activity list: each of them is
+    /// [`items::Request`]'s, read and written by it.
+    #[serde(untagged, skip_deserializing)]
+    Item(items::Request),
 }
 
 /// `work_interrupt`'s `rollback` (owner decision 2026-12-15, for Astation's
@@ -514,21 +406,11 @@ impl Rollback {
     }
 }
 
-/// How `work_resolve` settles an `outcome_unknown` task: `failed`, with the
-/// detail the task then shows, or `done`, which makes it `completed` with
-/// the result snapshot (`host.delegated`, I.4.6).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Resolution {
-    Failed { detail: String },
-    Done { result: ContextSnapshot },
-}
-
-/// The longest `detail` of a status or a `failed` resolution.
+/// The longest `detail` of a failed launch.
 pub const MAX_DETAIL_BYTES: usize = 1024;
 
-/// A `failed` resolution's detail, and a failed launch's: shown to people
-/// as it is (a client never compares it), but never blank, at most
+/// A failed launch's detail: shown to people as it is (a client never
+/// compares it), but never blank, at most
 /// [`MAX_DETAIL_BYTES`], and no control or Cf character.
 pub fn failure_detail_ok(detail: &str) -> bool {
     !detail.trim().is_empty()
@@ -536,17 +418,6 @@ pub fn failure_detail_ok(detail: &str) -> bool {
         && !detail
             .chars()
             .any(|c| c.is_control() || super::framing::is_format(c))
-}
-
-impl Resolution {
-    pub fn valid(&self) -> bool {
-        match self {
-            // Kept exactly as given (the host shows it as the task's
-            // detail).
-            Self::Failed { detail } => failure_detail_ok(detail),
-            Self::Done { result } => result.valid(),
-        }
-    }
 }
 
 impl Request {
@@ -572,12 +443,8 @@ impl Request {
             | Self::WorkspaceDelete { id, .. }
             | Self::LaunchQuery { id, .. }
             | Self::Enqueue { id, .. }
-            | Self::WorkQuery { id, .. }
-            | Self::ReplyQuery { id, .. }
-            | Self::Cancel { id, .. }
-            | Self::WorkInterrupt { id, .. }
-            | Self::WorkResolve { id, .. }
-            | Self::AlertList { id, .. } => id,
+            | Self::ReplyQuery { id, .. } => id,
+            Self::Item(request) => request.id(),
         }
     }
 
@@ -594,24 +461,9 @@ impl Request {
             | Self::WorkspaceDelete { host, .. }
             | Self::LaunchQuery { host, .. }
             | Self::Enqueue { host, .. }
-            | Self::WorkQuery { host, .. }
-            | Self::ReplyQuery { host, .. }
-            | Self::Cancel { host, .. }
-            | Self::WorkInterrupt { host, .. }
-            | Self::WorkResolve { host, .. }
-            | Self::AlertList { host, .. } => host,
+            | Self::ReplyQuery { host, .. } => host,
+            Self::Item(request) => request.host(),
         }
-    }
-
-    /// Whether it is a `work_interrupt` carrying `rollback`.
-    pub fn asks_interrupt_rollback(&self) -> bool {
-        matches!(
-            self,
-            Self::WorkInterrupt {
-                rollback: Some(_),
-                ..
-            }
-        )
     }
 
     /// Whether it is a `host_launch` carrying `auth` or `model`.
@@ -621,14 +473,16 @@ impl Request {
 
     /// Whether a host listing `features` takes it: its [`Request::feature`]
     /// listed, for a `host_launch` with `auth` or `model`
-    /// [`launch_options_allowed`] too, and for a `work_interrupt` with
-    /// `rollback` [`interrupt_rollback_allowed`]. The one check a client
-    /// makes before it seals a request.
+    /// [`launch_options_allowed`] too, and an item's request as it says
+    /// ([`items::Request::available_in`]). The one check a client makes
+    /// before it seals a request.
     pub fn available_in<S: AsRef<str>>(&self, features: &[S]) -> bool {
+        if let Self::Item(request) = self {
+            return request.available_in(features);
+        }
         let feature = self.feature();
         features.iter().any(|f| f.as_ref() == feature)
             && (!self.asks_launch_options() || launch_options_allowed(features))
-            && (!self.asks_interrupt_rollback() || interrupt_rollback_allowed(features))
     }
 
     /// What a `host_launch` asks for, whatever message carries it: the hex
@@ -679,10 +533,8 @@ impl Request {
             LAUNCH_FEATURE
         } else if matches!(self, Self::ReplyQuery { .. }) {
             REPLY_FEATURE
-        } else if matches!(self, Self::WorkInterrupt { .. } | Self::WorkResolve { .. }) {
-            DELEGATED_FEATURE
-        } else if matches!(self, Self::AlertList { .. }) {
-            ALERTS_FEATURE
+        } else if let Self::Item(request) = self {
+            request.feature()
         } else {
             WORK_FEATURE
         }
@@ -693,6 +545,9 @@ impl Request {
             || serde_json::to_vec(value).map_or(true, |b| b.len() > MAX_REQUEST_BYTES)
         {
             return Err("invalid_request");
+        }
+        if let Some(request) = items::Request::read(value) {
+            return request.map(Self::Item).map_err(|_| "invalid_request");
         }
         let request: Self = serde_json::from_value(value.clone()).map_err(|_| "invalid_request")?;
         if serde_json::to_value(&request).map_err(|_| "invalid_request")? != *value {
@@ -771,21 +626,9 @@ impl Request {
                 }
                 Self::LaunchQuery { request_id, .. } => is_uuid_v4(request_id),
                 Self::Enqueue { task, host, .. } => task.valid(host),
-                Self::WorkQuery { task_id, .. }
-                | Self::ReplyQuery { task_id, .. }
-                | Self::Cancel { task_id, .. } => is_uuid_v4(task_id),
-                // A rollback task's id is a fresh UUID v4, never the
-                // interrupted task's.
-                Self::WorkInterrupt {
-                    task_id, rollback, ..
-                } => is_uuid_v4(task_id) && rollback.as_ref().is_none_or(|r| r.valid_for(task_id)),
-                Self::WorkResolve {
-                    task_id,
-                    resolution,
-                    ..
-                } => is_uuid_v4(task_id) && resolution.valid(),
+                Self::ReplyQuery { task_id, .. } => is_uuid_v4(task_id),
                 Self::Profiles { .. } => true,
-                Self::AlertList { after, .. } => after.as_deref().is_none_or(is_uuid_v4),
+                Self::Item(request) => request.valid(),
             };
         if valid {
             Ok(request)
@@ -919,82 +762,6 @@ impl LaunchStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkState {
-    Queued,
-    Blocked,
-    Submitting,
-    Submitted,
-    AwaitingResult,
-    Completed,
-    Failed,
-    Cancelled,
-    Expired,
-    OutcomeUnknown,
-}
-
-impl WorkState {
-    pub fn terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Completed | Self::Failed | Self::Cancelled | Self::Expired | Self::OutcomeUnknown
-        )
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkStatus {
-    pub task_id: String,
-    /// The session-v1 `request_id` of the prompt: the current attempt's own
-    /// id behind `host.delegated` (each dispatch is an attempt, I.6.4),
-    /// the one id fixed at enqueue otherwise. Opaque to a client, which
-    /// compares it with nothing.
-    pub receipt_id: String,
-    pub state: WorkState,
-    pub detail: String,
-    /// Exactly when `completed`: a `memory` or `vault` snapshot (the
-    /// sender's own, from a resolution), or the `result` snapshot naming the
-    /// task's own reply ([`ContextSnapshot::naming_reply`]): a task completed
-    /// at its turn's end with its final answer (`host.turn_results`,
-    /// designs/task-results.md §1.2). It names the reply, never copies it:
-    /// `reply_query` reads the reply.
-    pub result: Option<ContextSnapshot>,
-    /// Who resolved the task and when, once `work_resolve` (or the host's
-    /// own `atem task resolve`) has; omitted until then, never `null`
-    /// (`host.delegated`).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    pub resolved: Option<Resolved>,
-}
-
-impl WorkStatus {
-    /// Its task a UUID v4: which task a status is, the request it answers
-    /// decides ([`Response::answers`]). Its `result` a `memory` or `vault` snapshot, or the one naming this
-    /// task's own reply ([`ContextSnapshot::names_reply_of`]; the reader
-    /// change of designs/task-results.md §1.2, agreed with Astation, #120
-    /// 7689758065), and only on a `completed` status.
-    pub fn valid(&self) -> bool {
-        is_uuid_v4(&self.task_id)
-            && is_uuid_v4(&self.receipt_id)
-            && self.detail.len() <= MAX_DETAIL_BYTES
-            && self
-                .result
-                .as_ref()
-                .is_none_or(|result| result.valid() || result.names_reply_of(&self.task_id))
-            && (self.state == WorkState::Completed) == self.result.is_some()
-            // A resolution settles the task for good: `failed`, or
-            // `completed` with the resolver's result.
-            && self.resolved.as_ref().is_none_or(|resolved| {
-                resolved.valid() && matches!(self.state, WorkState::Completed | WorkState::Failed)
-            })
-    }
-}
-
 /// An optional field that is omitted when absent: `null` is no value
 /// (strict I-JSON, "absent fields are omitted").
 fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -1003,28 +770,6 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
-}
-
-/// `resolved{by, at}`: the principal that resolved a task and the host's
-/// wall clock then, Unix ms. `by` is `member:<id>` or `service:<id>` (an id
-/// of 1-128 bytes, as a message's sender is): the task's sender or the
-/// owner, or `local` for the host's own command. A browser grant (its tasks
-/// are the owner's to resolve) and a host sender (`host:`) never are one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Resolved {
-    pub by: String,
-    pub at: u64,
-}
-
-impl Resolved {
-    pub fn valid(&self) -> bool {
-        (self.by == "local"
-            || ["member:", "service:"]
-                .iter()
-                .any(|prefix| self.by.strip_prefix(prefix).is_some_and(is_opaque_id)))
-            && self.at <= MAX_SAFE_INTEGER
-    }
 }
 
 /// Where a task's reply stands. `publishing`: the agent's reply is recorded
@@ -1159,19 +904,14 @@ pub enum ResultBody {
     LaunchReport {
         report: LaunchReport,
     },
-    Work {
-        work: WorkStatus,
+    /// `work_enqueue`, and every request of [`items::Request`] about one
+    /// item: that item's status (designs/messages-and-tasks.md §4.2).
+    Item {
+        item: items::Item,
     },
     /// The task's reply, or none yet.
     Reply {
         reply: Option<ResultReply>,
-    },
-    /// The host's alerts, oldest first (`host.alerts`, I.4.6): at most
-    /// [`alerts::MAX_PAGE`]; `more` when others follow (and then the page
-    /// isn't empty, so its last alert is the next request's `after`).
-    Alerts {
-        alerts: Vec<Alert>,
-        more: bool,
     },
 }
 
@@ -1237,18 +977,9 @@ impl Response {
             ResultBody::Launch { launch } => launch.valid(),
             ResultBody::AgentOptions { options } => agent_options::options_valid(options),
             ResultBody::LaunchReport { report } => report.valid(),
-            ResultBody::Work { work } => work.valid(),
+            // Read by its own reader, every field within its rule.
+            ResultBody::Item { .. } => true,
             ResultBody::Reply { reply } => reply.as_ref().is_none_or(ResultReply::valid),
-            // Every alert is this host's own, in the host's order; a page
-            // that goes on has a last alert to go on from.
-            ResultBody::Alerts { alerts, more } => {
-                alerts.len() <= alerts::MAX_PAGE
-                    && alerts
-                        .iter()
-                        .all(|a| a.valid() && a.host_id == r.host.atem_device_id)
-                    && alerts::in_order(alerts)
-                    && (!*more || !alerts.is_empty())
-            }
         };
         if !valid {
             return Err("invalid host work result");
@@ -1324,42 +1055,10 @@ impl Response {
             (ResultBody::Reply { reply }, Request::ReplyQuery { task_id, .. }) => reply
                 .as_ref()
                 .is_none_or(|reply| reply.result_id == result_id(task_id)),
-            (ResultBody::Work { work }, Request::Enqueue { task, .. }) => {
-                work.task_id == task.task_id
+            (ResultBody::Item { item }, Request::Enqueue { task, .. }) => {
+                item.id() == task.task_id && item.kind() == items::Kind::Task
             }
-            (
-                ResultBody::Work { work },
-                Request::WorkQuery { task_id, .. } | Request::Cancel { task_id, .. },
-            ) => &work.task_id == task_id,
-            // `work_interrupt`: the task's status as it is, `not running`
-            // and unchanged included; with `rollback` too (the rollback
-            // task's own status answers nothing: its client queries it).
-            (ResultBody::Work { work }, Request::WorkInterrupt { task_id, .. }) => {
-                &work.task_id == task_id
-            }
-            // `work_resolve`: the task as resolved, settled the way it asked.
-            (
-                ResultBody::Work { work },
-                Request::WorkResolve {
-                    task_id,
-                    resolution,
-                    ..
-                },
-            ) => {
-                &work.task_id == task_id
-                    && work.resolved.is_some()
-                    && match resolution {
-                        Resolution::Failed { .. } => work.state == WorkState::Failed,
-                        Resolution::Done { result } => {
-                            work.state == WorkState::Completed
-                                && work.result.as_ref() == Some(result)
-                        }
-                    }
-            }
-            // `alert_list`: a page that never repeats the cursor it follows.
-            (ResultBody::Alerts { alerts, .. }, Request::AlertList { after, .. }) => after
-                .as_ref()
-                .is_none_or(|after| alerts.iter().all(|a| &a.alert_id != after)),
+            (ResultBody::Item { item }, Request::Item(request)) => item.answers(request),
             _ => false,
         }
     }
@@ -1410,25 +1109,7 @@ mod tests {
             "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
         ))
         .unwrap();
-        // The delegated ops' vectors are among them (valid and invalid).
         let cases = fixtures["cases"].as_array().unwrap();
-        for (op, kind) in [
-            ("work_interrupt", None),
-            ("work_resolve", Some("failed")),
-            ("work_resolve", Some("done")),
-        ] {
-            for valid in [true, false] {
-                assert!(
-                    cases.iter().any(|c| {
-                        let data = &c["message"]["data"];
-                        c["valid"] == valid
-                            && data["op"] == op
-                            && kind.is_none_or(|k| data["resolution"]["kind"] == k || !valid)
-                    }),
-                    "{op} {kind:?} valid={valid}"
-                );
-            }
-        }
         // The task ops name a task by its id, a UUID v4 only.
         for (name, valid) in [
             ("work_query_task_id_version_5", false),
@@ -1443,14 +1124,7 @@ mod tests {
             ("work_interrupt_task_id_upper_case", false),
             ("work_interrupt_task_id_version_1", false),
             ("work_interrupt_task_id_variant", false),
-            ("work_resolve_task_id_version_5", false),
-            ("work_resolve_task_id_upper_case", false),
-            ("work_resolve_task_id_version_3", false),
-            ("work_resolve_task_id_variant", false),
             ("work_cancel_task_id_must_be_uuid_v4", false),
-            // A request's result is a `memory` or `vault` snapshot, never
-            // the one naming a reply (designs/task-results.md §1.2).
-            ("work_resolve_done_naming_its_reply", false),
         ] {
             assert!(
                 cases
@@ -1495,21 +1169,6 @@ mod tests {
             ("work_interrupt_rollback_true", false),
             ("work_interrupt_rollback_null", false),
             ("work_interrupt_rollback_task_id_twice", false),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
-        // `alert_list` (`host.alerts`, I.4.6): the first page and a page after
-        // a cursor, and what a host refuses.
-        // A failed resolution's detail: kept as given, never blank, no Cf.
-        for (name, valid) in [
-            ("work_resolve_failed_detail_not_blank", false),
-            ("work_resolve_failed_detail_without_cf", false),
-            ("work_resolve_failed_detail_kept_as_given", true),
         ] {
             assert!(
                 cases
@@ -1618,20 +1277,6 @@ mod tests {
                 "{name}"
             );
         }
-        for (name, valid) in [
-            ("alert_list_first_page", true),
-            ("alert_list_after", true),
-            ("alert_list_after_must_be_uuid_v4", false),
-            ("alert_list_after_null", false),
-            ("alert_list_unknown_field", false),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
         for case in cases {
             let raw = case
                 .get("raw")
@@ -1665,52 +1310,6 @@ mod tests {
                 .iter()
                 .any(|c| c["result"]["result"]["reply"]["dropped"] == true)
         );
-        // A `resolved` that is `null` is refused, as the resolvers that
-        // aren't principals.
-        for name in [
-            "work_resolved_null",
-            "work_resolved_by_a_bare_id",
-            "work_resolved_not_by_a_browser_grant",
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == false),
-                "{name}"
-            );
-        }
-        // Alerts results (`alert_list`): a page, the senders an alert may
-        // name, and every strictness rule.
-        for (name, valid) in [
-            ("alerts_empty", true),
-            ("alerts_page", true),
-            ("alerts_senders", true),
-            ("alerts_more_needs_an_alert", false),
-            ("alert_kind_is_outcome_unknown", false),
-            ("alerts_in_order", false),
-            ("alert_is_this_hosts", false),
-            // Only a sender a receipt names, and its UUID v4 task.
-            ("alert_sender_not_local", false),
-            ("alert_sender_browser_grant", true),
-            ("alert_task_id_is_uuid_v4", false),
-            // The host's order, by its sequence number.
-            ("alerts_by_seq_not_time", true),
-            ("alerts_by_seq_even_when_time_ascends", false),
-            ("alert_seq_from_one", false),
-            ("alert_needs_a_seq", false),
-            // No Cf character in a reason, and not a reason of white space
-            // only (ASCII, or Unicode's: no-break, em, ideographic).
-            ("alert_reason_without_cf", false),
-            ("alert_reason_all_blank", false),
-            ("alert_reason_all_unicode_space", false),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
         // A reply in each state it has, and what a reply may not carry.
         for (name, valid) in [
             ("reply_publishing", true),
@@ -1731,40 +1330,15 @@ mod tests {
                 "{name}"
             );
         }
-        // A status's task id, a UUID v4 only.
-        // And a `completed` status whose `result` names its task's own
-        // reply, with the reply's digest or without one (designs/task-results.md
-        // §1.2, agreed with Astation, #120 7689758065); any other `result`
-        // snapshot refused, the naming one on another state too.
+        // An item's status: its shape's own vectors are `items-v1.json`.
         for (name, valid) in [
-            ("work_status_task_id_version_5", false),
-            ("work_status_task_id_upper_case", false),
-            ("work_status_task_id_version_3", false),
-            ("work_status_task_id_variant", false),
-            ("work_completed_naming_its_reply", true),
-            ("work_completed_naming_its_reply_cut", true),
-            ("work_completed_naming_no_reply", true),
-            ("work_completed_naming_no_reply_unreadable", true),
-            ("work_completed_naming_another_tasks_reply", false),
-            (
-                "work_completed_naming_another_tasks_reply_under_its_id",
-                false,
-            ),
-            ("work_completed_naming_another_result_id", false),
-            ("work_completed_result_copies_the_reply", false),
-            ("work_completed_naming_another_version", false),
-            ("work_completed_naming_not_canonical", false),
-            ("work_completed_naming_with_spaces", false),
-            ("work_completed_naming_an_extra_member", false),
-            ("work_completed_naming_digest_upper_case", false),
-            ("work_completed_naming_digest_null", false),
-            ("work_completed_naming_id_is_the_task_id", false),
-            ("work_completed_naming_digest_mismatch", false),
-            ("work_completed_naming_unknown_field", false),
-            ("work_completed_result_kind_under_another_id", false),
-            ("work_awaiting_result_with_the_naming_result", false),
-            ("work_failed_with_the_naming_result", false),
-            ("work_completed_without_a_result", false),
+            ("item_delivered", true),
+            ("item_with_a_reason_the_reader_does_not_know", true),
+            ("item_id_version_5", false),
+            ("item_status_unknown", false),
+            ("item_cancelled_without_a_reason", false),
+            ("item_reason_null", false),
+            ("item_unknown_field", false),
         ] {
             assert!(
                 cases
@@ -1883,12 +1457,6 @@ mod tests {
                 "{name}"
             );
         }
-        // Work results too: a task's current attempt and a resolved task.
-        assert!(
-            cases.iter().any(
-                |c| c["valid"] == true && c["result"]["result"]["work"]["resolved"].is_object()
-            )
-        );
         for case in cases {
             assert_eq!(
                 Response::from_data(&case["result"]).is_ok(),
@@ -1927,16 +1495,16 @@ mod tests {
             ("reply_answers_its_task", true),
             ("reply_for_another_task_does_not_answer", false),
             ("null_reply_answers", true),
-            ("work_status_answers_its_task", true),
-            ("another_tasks_status_does_not_answer", false),
+            ("item_answers_its_task", true),
+            ("another_tasks_item_does_not_answer", false),
             // A reply in each state with its task's `result_id`; a reply to
-            // a `work_query` and a status to a `reply_query` answer nothing.
+            // a `work_query` and an item to a `reply_query` answer nothing.
             ("reply_publishing_answers_its_task", true),
             ("reply_submitted_answers_its_task", true),
             ("reply_refused_answers_its_task", true),
             ("reply_dropped_answers_its_task", true),
             ("a_reply_does_not_answer_a_work_query", false),
-            ("a_work_status_does_not_answer_a_reply_query", false),
+            ("an_item_does_not_answer_a_reply_query", false),
             // Agent workspaces: a list asked for a root or a project lists
             // only those; a browse result its directory; a deletion its
             // request and workspace; a launch into a workspace by its
@@ -1976,21 +1544,20 @@ mod tests {
             // A failed launch's status, its detail with it (Stage 2).
             ("a_failed_launch_with_its_detail_answers_its_query", true),
             ("another_launchs_failure_does_not_answer", false),
-            // A status naming its task's own reply answers that task's
-            // `work_query` (designs/task-results.md §1.2).
-            ("a_status_naming_its_reply_answers_its_work_query", true),
-            ("a_status_naming_no_reply_answers_its_work_query", true),
             // A `work_interrupt` with `rollback` is answered by the
-            // interrupted task's status, as without it (`not running`
-            // included); the rollback task's own status answers nothing
-            // (its client asks `work_query` for it).
+            // interrupted task's status, as without it (a finished task's
+            // included); the rollback task's own answers nothing (its
+            // client asks `work_query` for it).
             (
-                "the_interrupted_tasks_status_answers_an_interrupt_with_rollback",
+                "the_interrupted_tasks_item_answers_an_interrupt_with_rollback",
                 true,
             ),
-            ("not_running_answers_an_interrupt_with_rollback", true),
             (
-                "the_rollback_tasks_status_does_not_answer_its_interrupt",
+                "a_finished_tasks_item_answers_an_interrupt_with_rollback",
+                true,
+            ),
+            (
+                "the_rollback_tasks_item_does_not_answer_its_interrupt",
                 false,
             ),
         ] {
@@ -2019,7 +1586,7 @@ mod tests {
     /// `features` takes a request (`Request::available_in`, `Attached::send`'s
     /// check before it seals one): its op's feature, and each gated form's
     /// own (`work_interrupt` with `rollback` needs `host.interrupt_rollback`
-    /// beside `host.delegated`; a launch with `auth` or `model`, its own).
+    /// beside `host.work`; a launch with `auth` or `model`, its own).
     #[test]
     fn shared_host_work_fixture_gates() {
         let fixtures: Value = serde_json::from_str(include_str!(
@@ -2029,11 +1596,10 @@ mod tests {
         let cases = fixtures["cases"].as_array().unwrap();
         let gates = fixtures["gates"].as_array().unwrap();
         for (name, available) in [
-            ("an_interrupt_needs_host_delegated", false),
-            ("an_interrupt_with_host_delegated", true),
-            ("an_interrupt_without_rollback_needs_no_more", true),
+            ("an_interrupt_needs_host_work", false),
+            ("an_interrupt_with_host_work", true),
             ("a_rollback_needs_host_interrupt_rollback", false),
-            ("a_rollback_needs_host_delegated_too", false),
+            ("a_rollback_needs_host_work_too", false),
             ("a_rollback_with_both", true),
         ] {
             assert!(
@@ -2393,12 +1959,7 @@ mod tests {
             assert!(reply_answer(&request, Some(reply.clone())).answers(&request));
         }
         // Only a reply query is answered by a reply, and only its own.
-        assert!(!submitted.answers(&Request::WorkQuery {
-            v: 1,
-            id: request.id().into(),
-            host: reply_host(),
-            task_id: super::super::new_id(),
-        }));
+        assert!(!submitted.answers(&work_query(&request, &super::super::new_id())));
         let other = reply_query();
         assert!(!submitted.answers(&other));
     }
@@ -2475,6 +2036,15 @@ mod tests {
         assert!(build(&|r| r.text = "x".repeat(MAX_REPLY_TEXT_BYTES)).is_ok());
     }
 
+    /// `work_query` of `task_id` under `request`'s id and host.
+    fn work_query(request: &Request, task_id: &str) -> Request {
+        Request::Item(items::Request::work_query(
+            request.id(),
+            request.host(),
+            task_id,
+        ))
+    }
+
     fn reply_task(request: &Request) -> &str {
         match request {
             Request::ReplyQuery { task_id, .. } => task_id,
@@ -2527,15 +2097,7 @@ mod tests {
         assert!(none.answers(&request));
         // Only its own query.
         assert!(!none.answers(&reply_query()));
-        let Request::ReplyQuery { v, id, host, .. } = request.clone() else {
-            unreachable!()
-        };
-        assert!(!none.answers(&Request::WorkQuery {
-            v,
-            id,
-            host,
-            task_id: reply_task(&request).into(),
-        }));
+        assert!(!none.answers(&work_query(&request, reply_task(&request))));
     }
 
     /// The derivation, `UUIDv5(NAMESPACE_OID, "result:" + task_id)`, with
@@ -2657,648 +2219,90 @@ mod tests {
         );
     }
 
-    // ── `work_interrupt` and `work_resolve` (`host.delegated`, I.4.5) ──
+    // ── an item's requests and its status (designs/messages-and-tasks.md §4.2) ──
 
-    fn work_interrupt() -> Request {
-        Request::WorkInterrupt {
-            v: 1,
-            id: super::super::new_id(),
-            host: reply_host(),
-            task_id: super::super::new_id(),
-            rollback: None,
-        }
-    }
-
-    /// `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
-    /// decision 2026-12-15, for Astation's agreement): the field is exactly
-    /// `{task_id}`, the rollback task's fresh UUID v4, never the interrupted
-    /// task's; it is sent only to a host listing both `host.delegated` and
-    /// `host.interrupt_rollback`; its answer is the interrupted task's
-    /// status, as without it, never the rollback task's.
-    #[test]
-    fn work_interrupt_with_rollback() {
-        assert_eq!(INTERRUPT_ROLLBACK_FEATURE, "host.interrupt_rollback");
-        let plain = work_interrupt();
-        let Request::WorkInterrupt { task_id, .. } = &plain else {
-            unreachable!()
-        };
-        let rollback_id = super::super::new_id();
-        let asked = Request::WorkInterrupt {
-            v: 1,
-            id: plain.id().into(),
-            host: reply_host(),
-            task_id: task_id.clone(),
-            rollback: Some(Rollback {
-                task_id: rollback_id.clone(),
-            }),
-        };
-        let data = asked.to_json()["data"].clone();
-        assert_eq!(
-            data,
-            json!({
-                "v": 1, "id": plain.id(), "host": reply_host(), "op": "work_interrupt",
-                "task_id": task_id, "rollback": {"task_id": rollback_id},
-            })
-        );
-        assert_eq!(Request::from_data(&data), Ok(asked.clone()));
-        // Absent, the request is today's, byte for byte.
-        assert!(plain.to_json()["data"].get("rollback").is_none());
-        assert!(!plain.asks_interrupt_rollback() && asked.asks_interrupt_rollback());
-        // Its own feature, beside `host.delegated`'s.
-        assert_eq!(asked.feature(), DELEGATED_FEATURE);
-        let both = [DELEGATED_FEATURE, INTERRUPT_ROLLBACK_FEATURE];
-        assert!(interrupt_rollback_allowed(&both));
-        assert!(!interrupt_rollback_allowed(&[DELEGATED_FEATURE]));
-        assert!(!interrupt_rollback_allowed(&[INTERRUPT_ROLLBACK_FEATURE]));
-        assert!(asked.available_in(&both));
-        assert!(!asked.available_in(&[DELEGATED_FEATURE]));
-        assert!(!asked.available_in(&[INTERRUPT_ROLLBACK_FEATURE]));
-        assert!(plain.available_in(&[DELEGATED_FEATURE]));
-        assert!(plain.available_in(&both));
-        // Never the interrupted task's own id; a UUID v4 only.
-        let mut itself = data.clone();
-        itself["rollback"]["task_id"] = json!(task_id);
-        assert_eq!(Request::from_data(&itself), Err("invalid_request"));
-        let mut v5 = data.clone();
-        v5["rollback"]["task_id"] = json!(result_id(TASK));
-        assert_eq!(Request::from_data(&v5), Err("invalid_request"));
-        // Answered by the interrupted task's status only.
-        let answer = work_answer(&asked, work_status(task_id, WorkState::Submitted)).unwrap();
-        assert!(answer.answers(&asked));
-        let other = work_answer(&asked, work_status(&rollback_id, WorkState::Queued)).unwrap();
-        assert!(!other.answers(&asked));
-    }
-
-    fn work_resolve(resolution: Resolution) -> Request {
-        Request::WorkResolve {
-            v: 1,
-            id: super::super::new_id(),
-            host: reply_host(),
-            task_id: super::super::new_id(),
-            resolution,
-        }
-    }
-
-    fn done_snapshot() -> ContextSnapshot {
-        ContextSnapshot {
-            kind: ContextKind::Vault,
-            id: "v-notes:entry".into(),
-            version: 3,
-            digest: digest(b"the notes"),
-            text: "the notes".into(),
-        }
-    }
-
-    fn failed(detail: &str) -> Resolution {
-        Resolution::Failed {
-            detail: detail.into(),
-        }
-    }
-
-    fn work_status(task_id: &str, state: WorkState) -> WorkStatus {
-        WorkStatus {
-            task_id: task_id.into(),
-            receipt_id: super::super::new_id(),
-            state,
-            detail: "d".into(),
-            result: None,
-            resolved: None,
-        }
-    }
-
-    fn work_answer(request: &Request, work: WorkStatus) -> Result<Response, &'static str> {
+    fn item_answer(request: &Request, id: &str, kind: items::Kind) -> Response {
+        let item = items::Item::new(id, kind, items::Status::Delivered, None, 1, 1).unwrap();
         let json = result(
             &super::super::new_id(),
             request.id(),
             request.host(),
             &super::super::new_id(),
             "channel",
-            ResultBody::Work { work },
+            ResultBody::Item { item },
         );
-        Response::from_data(&json["data"])
+        Response::from_data(&json["data"]).unwrap()
     }
 
-    fn task_of(request: &Request) -> String {
-        match request {
-            Request::WorkInterrupt { task_id, .. } | Request::WorkResolve { task_id, .. } => {
-                task_id.clone()
-            }
-            _ => panic!("not a delegated op"),
-        }
-    }
-
-    /// Both ops are `host.delegated`'s, whatever else a request is.
+    /// `work_query`, `work_cancel` and `work_interrupt` are the items
+    /// module's, read with the other host-work requests and sent as they
+    /// are; `work_enqueue` and each of them is answered by the named task's
+    /// status, and by nothing else.
     #[test]
-    fn feature_is_host_delegated() {
-        assert_eq!(DELEGATED_FEATURE, "host.delegated");
-        for request in [work_interrupt(), work_resolve(failed("agent exited"))] {
-            assert_eq!(request.feature(), DELEGATED_FEATURE);
-            assert!(!request.is_launch());
-        }
-        // The feature of every older op is as it was.
-        let host = reply_host();
-        let task_id = super::super::new_id();
-        let id = super::super::new_id();
-        let work = |op: &str| {
-            Request::from_data(&json!({
-                "v": 1, "id": id, "host": host, "op": op, "task_id": task_id,
-            }))
-            .unwrap()
-        };
-        assert_eq!(work("work_query").feature(), WORK_FEATURE);
-        assert_eq!(work("work_cancel").feature(), WORK_FEATURE);
-        assert_eq!(work("reply_query").feature(), REPLY_FEATURE);
-    }
-
-    /// The two requests have exactly the fields below, and a result that
-    /// answers them is the task's status, `resolved` once it is resolved.
-    #[test]
-    fn work_interrupt_and_resolve_round_trip() {
-        let interrupt = work_interrupt();
-        let data = interrupt.to_json()["data"].clone();
-        assert_eq!(data["op"], "work_interrupt");
-        assert_eq!(
-            data,
-            json!({
-                "v": 1, "id": interrupt.id(), "host": reply_host(),
-                "op": "work_interrupt", "task_id": task_of(&interrupt),
-            })
-        );
-        assert_eq!(Request::from_data(&data), Ok(interrupt.clone()));
-        assert_eq!(
-            Request::decode(interrupt.to_json().to_string().as_bytes()),
-            Ok(interrupt.clone())
-        );
-
-        let resolutions = [
-            (
-                failed("agent exited"),
-                json!({"kind":"failed","detail":"agent exited"}),
-            ),
-            (
-                Resolution::Done {
-                    result: done_snapshot(),
-                },
-                json!({"kind":"done","result":done_snapshot()}),
-            ),
-        ];
-        for (resolution, wire) in resolutions {
-            let resolve = work_resolve(resolution.clone());
-            let data = resolve.to_json()["data"].clone();
-            assert_eq!(data["op"], "work_resolve");
-            assert_eq!(data["resolution"], wire);
-            assert_eq!(Request::from_data(&data), Ok(resolve.clone()));
+    fn a_tasks_requests_are_answered_by_its_item() {
+        let (host, id) = (reply_host(), super::super::new_id());
+        let task = super::super::new_id();
+        let rollback = super::super::new_id();
+        for request in [
+            items::Request::work_query(&id, &host, &task),
+            items::Request::work_cancel(&id, &host, &task),
+            items::Request::work_interrupt(&id, &host, &task, None),
+            items::Request::work_interrupt(&id, &host, &task, Some(&rollback)),
+        ] {
+            let asked = Request::Item(request.clone());
+            assert_eq!(asked.to_json(), request.to_json());
             assert_eq!(
-                Request::decode(resolve.to_json().to_string().as_bytes()),
-                Ok(resolve)
+                Request::from_data(&asked.to_json()["data"]),
+                Ok(asked.clone())
             );
+            assert_eq!(asked.feature(), WORK_FEATURE);
+            let rolls_back = matches!(
+                request,
+                items::Request::WorkInterrupt {
+                    rollback: Some(_),
+                    ..
+                }
+            );
+            assert_eq!(asked.available_in(&[WORK_FEATURE]), !rolls_back);
+            assert!(asked.available_in(&[WORK_FEATURE, INTERRUPT_ROLLBACK_FEATURE]));
+            assert!(!asked.available_in(&[INTERRUPT_ROLLBACK_FEATURE]));
+            assert!(item_answer(&asked, &task, items::Kind::Task).answers(&asked));
+            assert!(!item_answer(&asked, &rollback, items::Kind::Task).answers(&asked));
+            assert!(!reply_answer(&asked, None).answers(&asked));
         }
+        // An item op this reader takes is refused when a field isn't right.
+        let mut data = items::Request::work_query(&id, &host, &task).to_json()["data"].clone();
+        data["extra"] = json!(1);
+        assert_eq!(Request::from_data(&data), Err("invalid_request"));
+    }
 
-        // `work_interrupt` is answered by the task's status, whatever it is
-        // (`not running` leaves it unchanged), and by no other task's.
-        let task = task_of(&interrupt);
-        for state in [
-            WorkState::Submitted,
-            WorkState::AwaitingResult,
-            WorkState::Queued,
-        ] {
-            let answer = work_answer(&interrupt, work_status(&task, state)).unwrap();
-            assert!(answer.answers(&interrupt), "{state:?}");
-            // It is the same wire as a query's (no `resolved` unless resolved).
-            let wire = serde_json::to_value(&answer.result).unwrap();
-            assert!(wire["work"].get("resolved").is_none(), "{wire}");
-        }
-        let other = work_answer(
-            &interrupt,
-            work_status(&super::super::new_id(), WorkState::Submitted),
-        )
-        .unwrap();
-        assert!(!other.answers(&interrupt));
-
-        // `work_resolve{done}`: the task is `completed` with that result,
-        // and the resolver and the time are recorded.
-        let resolve = work_resolve(Resolution::Done {
-            result: done_snapshot(),
-        });
-        let task = task_of(&resolve);
-        let resolved = |by: &str| {
-            Some(Resolved {
-                by: by.into(),
-                at: 1_793_620_800_000,
+    /// `work_interrupt`'s `rollback`: the rollback task's fresh UUID v4,
+    /// never the interrupted task's; it is sent only to a host listing both
+    /// `host.work` and `host.interrupt_rollback`.
+    #[test]
+    fn work_interrupt_with_rollback() {
+        assert_eq!(INTERRUPT_ROLLBACK_FEATURE, "host.interrupt_rollback");
+        assert!(interrupt_rollback_allowed(&[
+            WORK_FEATURE,
+            INTERRUPT_ROLLBACK_FEATURE
+        ]));
+        assert!(!interrupt_rollback_allowed(&[WORK_FEATURE]));
+        assert!(!interrupt_rollback_allowed(&[INTERRUPT_ROLLBACK_FEATURE]));
+        let (host, id) = (reply_host(), super::super::new_id());
+        let task = super::super::new_id();
+        let data = |rollback: &str| {
+            json!({
+                "v": 1, "id": id, "host": host, "op": "work_interrupt",
+                "task_id": task, "rollback": {"task_id": rollback},
             })
         };
-        let mut done = work_status(&task, WorkState::Completed);
-        done.result = Some(done_snapshot());
-        done.resolved = resolved("member:dev-phone");
-        let answer = work_answer(&resolve, done.clone()).unwrap();
-        assert!(answer.answers(&resolve));
-        let wire = serde_json::to_value(&answer.result).unwrap();
+        assert!(Request::from_data(&data(&super::super::new_id())).is_ok());
+        assert_eq!(Request::from_data(&data(&task)), Err("invalid_request"));
         assert_eq!(
-            wire["work"]["resolved"],
-            json!({"by": "member:dev-phone", "at": 1_793_620_800_000u64})
+            Request::from_data(&data(&result_id(&task))),
+            Err("invalid_request"),
+            "a UUID v5"
         );
-        assert_eq!(
-            serde_json::from_value::<ResultBody>(wire).unwrap(),
-            answer.result
-        );
-        // Not the result it asked for, not resolved, or another task's.
-        let mut other_result = done.clone();
-        other_result.result.as_mut().unwrap().version = 4;
-        assert!(
-            !work_answer(&resolve, other_result)
-                .unwrap()
-                .answers(&resolve)
-        );
-        let mut unresolved = done.clone();
-        unresolved.resolved = None;
-        assert!(!work_answer(&resolve, unresolved).unwrap().answers(&resolve));
-        let mut failed_status = work_status(&task, WorkState::Failed);
-        failed_status.resolved = resolved("local");
-        assert!(
-            !work_answer(&resolve, failed_status)
-                .unwrap()
-                .answers(&resolve)
-        );
-        let mut elsewhere = done;
-        elsewhere.task_id = super::super::new_id();
-        assert!(!work_answer(&resolve, elsewhere).unwrap().answers(&resolve));
-
-        // `work_resolve{failed}`: the task is `failed`, resolved.
-        let resolve = work_resolve(failed("agent exited"));
-        let task = task_of(&resolve);
-        let mut status = work_status(&task, WorkState::Failed);
-        status.detail = "agent exited".into();
-        status.resolved = resolved("service:svc-bot");
-        assert!(
-            work_answer(&resolve, status.clone())
-                .unwrap()
-                .answers(&resolve)
-        );
-        status.state = WorkState::Completed;
-        status.result = Some(done_snapshot());
-        assert!(!work_answer(&resolve, status).unwrap().answers(&resolve));
-        // Neither op is answered by a reply, a launch or a message.
-        let reply = reply_answer(&resolve, None);
-        assert!(!reply.answers(&resolve));
-        assert!(!reply.answers(&interrupt));
-    }
-
-    /// `receipt_id` is the current attempt's id (I.6.4): two statuses of one
-    /// task with other ids are both valid, and each answers the same query.
-    #[test]
-    fn receipt_id_may_change_between_attempts() {
-        let query = Request::from_data(&json!({
-            "v": 1, "id": super::super::new_id(), "host": reply_host(),
-            "op": "work_query", "task_id": "22222222-2222-4222-8222-222222222222",
-        }))
-        .unwrap();
-        let first = work_status("22222222-2222-4222-8222-222222222222", WorkState::Queued);
-        let mut second = first.clone();
-        second.receipt_id = super::super::new_id();
-        assert_ne!(first.receipt_id, second.receipt_id);
-        for work in [first, second] {
-            assert!(work_answer(&query, work).unwrap().answers(&query));
-        }
-        let mut bad = work_status("22222222-2222-4222-8222-222222222222", WorkState::Queued);
-        bad.receipt_id = "not-a-uuid".into();
-        assert!(work_answer(&query, bad).is_err());
-    }
-
-    /// A resolution is `failed{detail}` or `done{result}`, nothing else, and
-    /// every bound of the fields it carries holds.
-    #[test]
-    fn resolution_forms_strict() {
-        let resolve = work_resolve(failed("agent exited"));
-        let base = resolve.to_json()["data"].clone();
-        let with = |resolution: Value| {
-            let mut data = base.clone();
-            data["resolution"] = resolution;
-            Request::from_data(&data)
-        };
-        let snapshot = json!(done_snapshot());
-        // The two valid forms, at their bounds.
-        assert!(with(json!({"kind":"failed","detail":"x"})).is_ok());
-        assert!(with(json!({"kind":"failed","detail":"x".repeat(1024)})).is_ok());
-        assert!(with(json!({"kind":"done","result":snapshot})).is_ok());
-        let mut tabs = snapshot.clone();
-        tabs["text"] = json!("a\tb\nc");
-        tabs["digest"] = json!(digest(b"a\tb\nc"));
-        assert!(with(json!({"kind":"done","result":tabs})).is_ok());
-
-        let mut bad_digest = snapshot.clone();
-        bad_digest["digest"] = json!(digest(b"other"));
-        let mut version_zero = snapshot.clone();
-        version_zero["version"] = json!(0);
-        let mut local_kind = snapshot.clone();
-        local_kind["kind"] = json!("result");
-        let mut extra_field = snapshot.clone();
-        extra_field["extra"] = json!(1);
-        // A NUL is refused, nothing else of the text is (a snapshot's text
-        // is the publisher's).
-        let mut nul = snapshot.clone();
-        nul["text"] = json!("a\0b");
-        nul["digest"] = json!(digest("a\0b".as_bytes()));
-        let invalid: Vec<(&str, Value)> = vec![
-            ("no kind", json!({"detail":"x"})),
-            ("unknown kind", json!({"kind":"unknown","detail":"x"})),
-            (
-                "another kind",
-                json!({"kind":"completed","result":snapshot}),
-            ),
-            ("kind is a case off", json!({"kind":"Failed","detail":"x"})),
-            ("failed without detail", json!({"kind":"failed"})),
-            (
-                "failed with a null detail",
-                json!({"kind":"failed","detail":null}),
-            ),
-            (
-                "failed with an empty detail",
-                json!({"kind":"failed","detail":""}),
-            ),
-            (
-                "failed detail too long",
-                json!({"kind":"failed","detail":"x".repeat(1025)}),
-            ),
-            (
-                "failed detail with a control character",
-                json!({"kind":"failed","detail":"bell \u{7}"}),
-            ),
-            (
-                "failed detail with a NUL",
-                json!({"kind":"failed","detail":"a\0b"}),
-            ),
-            (
-                "failed detail is a number",
-                json!({"kind":"failed","detail":1}),
-            ),
-            (
-                "failed with a result",
-                json!({"kind":"failed","detail":"x","result":snapshot}),
-            ),
-            (
-                "failed with an unknown field",
-                json!({"kind":"failed","detail":"x","by":"owner"}),
-            ),
-            ("done without a result", json!({"kind":"done"})),
-            (
-                "done with a null result",
-                json!({"kind":"done","result":null}),
-            ),
-            (
-                "done with a detail",
-                json!({"kind":"done","result":snapshot,"detail":"x"}),
-            ),
-            (
-                "done with an unknown field",
-                json!({"kind":"done","result":snapshot,"extra":1}),
-            ),
-            (
-                "done digest mismatch",
-                json!({"kind":"done","result":bad_digest}),
-            ),
-            (
-                "done version zero",
-                json!({"kind":"done","result":version_zero}),
-            ),
-            (
-                "done with a local-only kind",
-                json!({"kind":"done","result":local_kind}),
-            ),
-            (
-                "done snapshot with an unknown field",
-                json!({"kind":"done","result":extra_field}),
-            ),
-            (
-                "done snapshot with a NUL",
-                json!({"kind":"done","result":nul}),
-            ),
-            ("a string", json!("failed")),
-            ("an array", json!([{"kind":"failed","detail":"x"}])),
-            ("null", Value::Null),
-            ("an empty object", json!({})),
-        ];
-        for (name, resolution) in invalid {
-            assert!(with(resolution).is_err(), "{name}");
-        }
-        // The request's own fields: a resolution, a task id (a UUID v4), no
-        // more.
-        let mut missing = base.clone();
-        missing.as_object_mut().unwrap().remove("resolution");
-        assert!(Request::from_data(&missing).is_err());
-        let mut no_task = base.clone();
-        no_task.as_object_mut().unwrap().remove("task_id");
-        assert!(Request::from_data(&no_task).is_err());
-        for task_id in [
-            "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
-            "6BA7B810-9DAD-41D1-80B4-00C04FD430C8",
-            "not a uuid",
-        ] {
-            let mut bad = base.clone();
-            bad["task_id"] = json!(task_id);
-            assert!(Request::from_data(&bad).is_err(), "{task_id}");
-        }
-        let mut extra = base.clone();
-        extra["extra"] = json!(1);
-        assert!(Request::from_data(&extra).is_err());
-        // The interrupt has no resolution and no other field.
-        let mut interrupt = work_interrupt().to_json()["data"].clone();
-        assert!(Request::from_data(&interrupt).is_ok());
-        interrupt["resolution"] = json!({"kind":"failed","detail":"x"});
-        assert!(Request::from_data(&interrupt).is_err());
-    }
-
-    /// A `failed` resolution's `detail` is kept exactly as given (the client
-    /// doesn't compare it), but it says something: one that is blank after
-    /// trimming white space, or that carries a Cf character (bidi controls,
-    /// zero-width characters: the framing module's rule), is refused.
-    #[test]
-    fn failed_detail_is_not_blank_and_has_no_cf_character() {
-        let data = |detail: &str| {
-            let mut data = work_resolve(failed("x")).to_json()["data"].clone();
-            data["resolution"]["detail"] = json!(detail);
-            data
-        };
-        for good in [
-            "agent exited",
-            "  agent exited ",
-            "the owner checked: nothing ran",
-            "é ü 中文",
-        ] {
-            assert!(Request::from_data(&data(good)).is_ok(), "{good:?}");
-        }
-        for bad in [
-            "",
-            " ",
-            "   ",
-            "\u{3000}",
-            "a\u{200B}b",
-            "\u{202E}detail",
-            "x\u{2066}y",
-            "\u{FEFF}x",
-            "a\nb",
-        ] {
-            assert!(Request::from_data(&data(bad)).is_err(), "{bad:?}");
-        }
-    }
-
-    /// `resolved{by, at}` is the resolver and the time, on a settled task
-    /// only; a status without it is as it was.
-    #[test]
-    fn resolved_is_the_resolver_and_the_time_of_a_settled_task() {
-        let task = super::super::new_id();
-        let query = Request::WorkQuery {
-            v: 1,
-            id: super::super::new_id(),
-            host: reply_host(),
-            task_id: task.clone(),
-        };
-        let build = |state: WorkState, resolved: Option<Resolved>| {
-            let mut work = work_status(&task, state);
-            if state == WorkState::Completed {
-                work.result = Some(done_snapshot());
-            }
-            work.resolved = resolved;
-            work_answer(&query, work)
-        };
-        let by = |by: &str, at: u64| Some(Resolved { by: by.into(), at });
-        // The resolver is the task's sender or the owner (`member:` or
-        // `service:` and an id of 1-128 bytes), or the host's own `local`
-        // command; a browser grant never is one.
-        let long_id = "x".repeat(128);
-        for who in [
-            "member:dev-phone",
-            "service:svc-bot",
-            "local",
-            "member:x",
-            &format!("member:{long_id}"),
-            &format!("service:{long_id}"),
-            "member:a.b_c:d-e",
-        ] {
-            assert!(build(WorkState::Failed, by(who, 1)).is_ok(), "{who}");
-        }
-        assert!(
-            build(
-                WorkState::Completed,
-                by("member:dev-phone", MAX_SAFE_INTEGER)
-            )
-            .is_ok()
-        );
-        for (why, state, resolved) in [
-            ("no resolver", WorkState::Failed, by("", 1)),
-            (
-                "a resolver with a space",
-                WorkState::Failed,
-                by("member: x", 1),
-            ),
-            ("a bare id", WorkState::Failed, by("x", 1)),
-            ("a prefix and no id", WorkState::Failed, by("member:", 1)),
-            ("an unknown prefix", WorkState::Failed, by("whatever:y", 1)),
-            (
-                "a host sender (it has no work_resolve)",
-                WorkState::Failed,
-                by("host:host-a", 1),
-            ),
-            (
-                "a browser grant (its tasks are the owner's to resolve)",
-                WorkState::Failed,
-                by("browser:grant-1", 1),
-            ),
-            (
-                "a prefix of another case",
-                WorkState::Failed,
-                by("Member:x", 1),
-            ),
-            ("local with an id", WorkState::Failed, by("local:x", 1)),
-            (
-                "a prefix with a space",
-                WorkState::Failed,
-                by("service:a b", 1),
-            ),
-            (
-                "an id over 128 bytes",
-                WorkState::Failed,
-                by(&format!("member:{}", "x".repeat(129)), 1),
-            ),
-            (
-                "a resolver over 128 bytes, no prefix",
-                WorkState::Failed,
-                by(&"x".repeat(129), 1),
-            ),
-            (
-                "an unsafe time",
-                WorkState::Failed,
-                by("local", MAX_SAFE_INTEGER + 1),
-            ),
-            ("a queued task", WorkState::Queued, by("local", 1)),
-            ("a running task", WorkState::Submitted, by("local", 1)),
-            (
-                "an unknown outcome",
-                WorkState::OutcomeUnknown,
-                by("local", 1),
-            ),
-            ("an expired task", WorkState::Expired, by("local", 1)),
-        ] {
-            assert!(build(state, resolved).is_err(), "{why}");
-        }
-        // Unknown fields of `resolved`, or one of another type.
-        let good = serde_json::to_value(ResultBody::Work {
-            work: {
-                let mut work = work_status(&task, WorkState::Failed);
-                work.resolved = by("local", 1);
-                work
-            },
-        })
-        .unwrap();
-        for edit in [
-            |v: &mut Value| v["work"]["resolved"]["extra"] = json!(1),
-            |v: &mut Value| v["work"]["resolved"]["at"] = json!("1"),
-            |v: &mut Value| v["work"]["resolved"]["by"] = json!(null),
-            |v: &mut Value| v["work"]["resolved"] = json!("local"),
-            // Absent fields are omitted, never `null`.
-            |v: &mut Value| v["work"]["resolved"] = json!(null),
-        ] {
-            let mut bad = good.clone();
-            edit(&mut bad);
-            assert!(serde_json::from_value::<ResultBody>(bad).is_err());
-        }
-        // Omitted, the status is as before; present, it reads back.
-        let mut omitted = good.clone();
-        omitted["work"].as_object_mut().unwrap().remove("resolved");
-        let ResultBody::Work { work } = serde_json::from_value(omitted).unwrap() else {
-            panic!("work")
-        };
-        assert_eq!(work.resolved, None);
-        assert!(matches!(
-            serde_json::from_value::<ResultBody>(good).unwrap(),
-            ResultBody::Work { work } if work.resolved == by("local", 1)
-        ));
-    }
-
-    /// A status that says `"resolved": null` is no `work` result: the
-    /// host never writes it, and a reader that took it would let an SDK
-    /// drift from "omitted, never null".
-    #[test]
-    fn resolved_null_is_refused() {
-        let task = super::super::new_id();
-        let query = Request::WorkQuery {
-            v: 1,
-            id: super::super::new_id(),
-            host: reply_host(),
-            task_id: task.clone(),
-        };
-        let mut wire = result(
-            &super::super::new_id(),
-            query.id(),
-            query.host(),
-            &super::super::new_id(),
-            "channel",
-            ResultBody::Work {
-                work: work_status(&task, WorkState::Failed),
-            },
-        );
-        assert!(Response::from_data(&wire["data"]).is_ok());
-        wire["data"]["result"]["work"]["resolved"] = json!(null);
-        assert!(Response::from_data(&wire["data"]).is_err());
     }
 
     const SES_A: &str = "ses-aaaaaaaaaaaa";
@@ -3919,93 +2923,6 @@ mod tests {
         }
     }
 
-    // ── Results at the turn's end (`host.turn_results`, designs/task-results.md
-    // §1.2; agreed with Astation, #120 7689758065) ──
-
-    const TASK: &str = "22222222-2222-4222-8222-222222222222";
-
-    fn work_query(task_id: &str) -> Request {
-        Request::from_data(&json!({
-            "v": 1, "id": super::super::new_id(), "host": reply_host(),
-            "op": "work_query", "task_id": task_id,
-        }))
-        .unwrap()
-    }
-
-    fn completed(task_id: &str, result: ContextSnapshot) -> WorkStatus {
-        WorkStatus {
-            result: Some(result),
-            ..work_status(task_id, WorkState::Completed)
-        }
-    }
-
-    /// A `result` snapshot with exactly `text`, its own digest, version 1
-    /// and the task's own id: what [`ContextSnapshot::naming_reply`] makes
-    /// when `text` is its canonical naming, else some other snapshot.
-    fn result_snapshot(task_id: &str, text: &str) -> ContextSnapshot {
-        ContextSnapshot {
-            kind: ContextKind::Result,
-            id: format!("result:{}", result_id(task_id)),
-            version: 1,
-            digest: digest(text.as_bytes()),
-            text: text.into(),
-        }
-    }
-
-    #[test]
-    fn the_turn_results_constants() {
-        assert_eq!(TURN_RESULTS_FEATURE, "host.turn_results");
-        // A feature of no op: no request is gated on it.
-        let host = reply_host();
-        for op in ["work_query", "work_cancel", "reply_query"] {
-            let request = Request::from_data(&json!({
-                "v": 1, "id": super::super::new_id(), "host": host,
-                "op": op, "task_id": TASK,
-            }))
-            .unwrap();
-            assert_ne!(request.feature(), TURN_RESULTS_FEATURE, "{op}");
-        }
-    }
-
-    /// The contract texts of a task's status as its turn ends
-    /// (`requests-v1.json`'s `turn_end_details`, designs/task-results.md
-    /// §1.4, §1.12): each is a status this reader takes in its state and
-    /// answers its task's `work_query` with (a `completed` one carrying the
-    /// result naming its task's own reply, without the reply's digest where
-    /// `reply_query` answers `null`), within a detail's bound.
-    #[test]
-    fn the_turn_end_details_read_as_statuses() {
-        let fixtures: Value = serde_json::from_str(include_str!(
-            "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
-        ))
-        .unwrap();
-        let cases = fixtures["turn_end_details"].as_array().unwrap();
-        assert_eq!(cases.len(), 6);
-        let reply = digest(b"the reply");
-        for case in cases {
-            let state: WorkState = serde_json::from_value(case["state"].clone()).unwrap();
-            let detail = case["detail"].as_str().unwrap();
-            let null_reply = case.get("reply").is_some_and(Value::is_null);
-            assert!(detail.len() <= MAX_DETAIL_BYTES, "{case}");
-            let mut status = WorkStatus {
-                detail: detail.into(),
-                ..work_status(TASK, state)
-            };
-            if state == WorkState::Completed {
-                let named = (!null_reply).then_some(reply.as_str());
-                status.result = Some(ContextSnapshot::naming_reply(TASK, named));
-            } else {
-                assert!(!null_reply, "{case}");
-            }
-            assert!(status.valid(), "{case}");
-            let query = work_query(TASK);
-            assert!(
-                work_answer(&query, status).unwrap().answers(&query),
-                "{case}"
-            );
-        }
-    }
-
     /// The contract texts of a `work_interrupt` refused for its `rollback`
     /// part (`requests-v1.json`'s `rollback_refusals`, host-work-v1 §11.2;
     /// agreed with Astation, #120 7808168877): each case's verdict is
@@ -4026,7 +2943,7 @@ mod tests {
         ))
         .unwrap();
         let cases = fixtures["rollback_refusals"].as_array().unwrap();
-        assert_eq!(cases.len(), 11);
+        assert_eq!(cases.len(), 10);
         let detail_of = |name: &str| {
             cases.iter().find(|c| c["name"] == name).unwrap()["detail"]
                 .as_str()
@@ -4072,204 +2989,5 @@ mod tests {
             assert!(rollback_refused(&rollback_refusal(why)), "{why}");
             assert!(!rollback_refused(why), "{why}");
         }
-    }
-
-    /// The contract texts of a delegated task's wait at the host's start
-    /// check (`requests-v1.json`'s `wait_details`, designs/offline-tasks.md
-    /// §3.7, §7.3: `waiting for the Station's mailbox` and the
-    /// `revocations not yet checked` it gives way to): each is a `blocked`
-    /// status this reader takes and answers its task's `work_query` with,
-    /// within a detail's bound.
-    #[test]
-    fn the_wait_details_read_as_statuses() {
-        let fixtures: Value = serde_json::from_str(include_str!(
-            "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
-        ))
-        .unwrap();
-        let cases = fixtures["wait_details"].as_array().unwrap();
-        assert_eq!(cases.len(), 5);
-        for case in cases {
-            let state: WorkState = serde_json::from_value(case["state"].clone()).unwrap();
-            assert_eq!(state, WorkState::Blocked, "{case}");
-            let detail = case["detail"].as_str().unwrap();
-            assert!(detail.len() <= MAX_DETAIL_BYTES, "{case}");
-            let status = WorkStatus {
-                detail: detail.into(),
-                ..work_status(TASK, state)
-            };
-            assert!(status.valid(), "{case}");
-            let query = work_query(TASK);
-            assert!(
-                work_answer(&query, status).unwrap().answers(&query),
-                "{case}"
-            );
-        }
-    }
-
-    /// A `completed` status's `result` may be the snapshot naming the
-    /// task's own reply, with the reply's digest or without one (completed
-    /// without an answer). It answers the `work_query` of its task. A
-    /// `memory` or `vault` result still reads.
-    #[test]
-    fn a_completed_status_takes_the_snapshot_naming_its_own_reply() {
-        let reply = digest(b"Done: /v2/orders is live");
-        for named in [Some(reply.as_str()), None] {
-            let result = ContextSnapshot::naming_reply(TASK, named);
-            let status = completed(TASK, result.clone());
-            assert!(status.valid(), "{named:?}");
-            let query = work_query(TASK);
-            let answer = work_answer(&query, status.clone()).unwrap();
-            assert!(answer.answers(&query), "{named:?}");
-            // It reads as written, and goes on as written.
-            let ResultBody::Work { work } = &answer.result else {
-                panic!("a work result")
-            };
-            assert_eq!(work.result.as_ref(), Some(&result));
-            assert_eq!(
-                serde_json::to_value(work).unwrap()["result"]["kind"],
-                "result"
-            );
-            // Another task's query isn't answered by it.
-            assert!(!answer.answers(&work_query(&super::super::new_id())));
-        }
-        assert_eq!(
-            ContextSnapshot::naming_reply(TASK, Some(&reply)).text,
-            format!(
-                r#"{{"digest":"{reply}","result_id":"{}","task_id":"{TASK}"}}"#,
-                result_id(TASK)
-            )
-        );
-        assert!(completed(TASK, done_snapshot()).valid());
-    }
-
-    /// Any other `result` snapshot stays refused, as does the naming one
-    /// anywhere but on a `completed` status.
-    #[test]
-    fn a_completed_status_refuses_any_other_result_snapshot() {
-        let other = "33333333-3333-4333-8333-333333333333";
-        let reply = digest(b"Done: /v2/orders is live");
-        let rid = result_id(TASK);
-        let naming = ContextSnapshot::naming_reply(TASK, Some(&reply));
-        let refused: Vec<(&str, ContextSnapshot)> = vec![
-            (
-                "another task's reply named",
-                ContextSnapshot::naming_reply(other, Some(&reply)),
-            ),
-            (
-                "another task's naming under this task's id",
-                ContextSnapshot {
-                    id: naming.id.clone(),
-                    ..ContextSnapshot::naming_reply(other, Some(&reply))
-                },
-            ),
-            (
-                "a copy of the reply",
-                result_snapshot(TASK, "Done: /v2/orders is live"),
-            ),
-            (
-                "not canonical",
-                result_snapshot(
-                    TASK,
-                    &format!(r#"{{"task_id":"{TASK}","result_id":"{rid}","digest":"{reply}"}}"#),
-                ),
-            ),
-            (
-                "an extra member",
-                result_snapshot(
-                    TASK,
-                    &format!(
-                        r#"{{"digest":"{reply}","result_id":"{rid}","state":"submitted","task_id":"{TASK}"}}"#
-                    ),
-                ),
-            ),
-            (
-                "a digest not lowercase hex",
-                result_snapshot(
-                    TASK,
-                    &format!(
-                        r#"{{"digest":"{}","result_id":"{rid}","task_id":"{TASK}"}}"#,
-                        reply.to_uppercase()
-                    ),
-                ),
-            ),
-            (
-                "a null digest",
-                result_snapshot(
-                    TASK,
-                    &format!(r#"{{"digest":null,"result_id":"{rid}","task_id":"{TASK}"}}"#),
-                ),
-            ),
-            (
-                "another result_id",
-                result_snapshot(
-                    TASK,
-                    &format!(
-                        r#"{{"digest":"{reply}","result_id":"{}","task_id":"{TASK}"}}"#,
-                        result_id(other)
-                    ),
-                ),
-            ),
-            (
-                "the task id as the snapshot's id",
-                ContextSnapshot {
-                    id: format!("result:{TASK}"),
-                    ..naming.clone()
-                },
-            ),
-            (
-                "another version",
-                ContextSnapshot {
-                    version: 2,
-                    ..naming.clone()
-                },
-            ),
-            (
-                "a digest that isn't the text's",
-                ContextSnapshot {
-                    digest: reply.clone(),
-                    ..naming.clone()
-                },
-            ),
-            (
-                "a result-kind snapshot with the naming text under another id",
-                ContextSnapshot {
-                    id: "v-notes:entry".into(),
-                    ..naming.clone()
-                },
-            ),
-        ];
-        for (what, result) in refused {
-            assert!(!result.names_reply_of(TASK), "{what}");
-            let status = completed(TASK, result);
-            assert!(!status.valid(), "{what}");
-            assert!(work_answer(&work_query(TASK), status).is_err(), "{what}");
-        }
-        // The naming snapshot only on a `completed` status; a `completed`
-        // status only with a result.
-        for state in [
-            WorkState::Submitted,
-            WorkState::AwaitingResult,
-            WorkState::Failed,
-            WorkState::Expired,
-        ] {
-            let status = WorkStatus {
-                result: Some(naming.clone()),
-                ..work_status(TASK, state)
-            };
-            assert!(!status.valid(), "{state:?}");
-        }
-        assert!(!work_status(TASK, WorkState::Completed).valid());
-    }
-
-    /// `work_resolve{done}` carries a `memory` or `vault` snapshot only.
-    #[test]
-    fn a_resolution_never_names_the_tasks_reply() {
-        let naming = ContextSnapshot::naming_reply(TASK, Some(&digest(b"reply")));
-        let resolve = Request::from_data(&json!({
-            "v": 1, "id": super::super::new_id(), "host": reply_host(),
-            "op": "work_resolve", "task_id": TASK,
-            "resolution": {"kind": "done", "result": naming},
-        }));
-        assert!(resolve.is_err());
     }
 }

@@ -545,16 +545,20 @@ impl BrokerSession {
         }
     }
 
-    /// Whether an interrupted session's worker or its agent may still run
-    /// (a removal of its workspace must not run under it): until each is
-    /// confirmed gone by the check adoption uses (its pid no longer running
-    /// with its recorded start time, `adopt::same_process`), then never
-    /// asked again; with neither known, it may. False in every other state.
-    /// Blocking (a look at each process: `/proc` on Linux).
+    /// Whether the session's agent may still run (a removal of its workspace
+    /// must not run under it, and a task's turn may go on): not once it
+    /// exited. An interrupted session's may until its worker and its agent
+    /// are each confirmed gone by the check adoption uses (its pid no longer
+    /// running with its recorded start time, `adopt::same_process`), then
+    /// never asked again; with neither known, it may. Blocking then (a look
+    /// at each process: `/proc` on Linux).
     pub fn may_still_run(&self) -> bool {
         use std::sync::atomic::Ordering;
-        if self.state != SessionState::Interrupted || self.gone.load(Ordering::Relaxed) {
-            return false;
+        match self.state {
+            SessionState::Running | SessionState::RecoveryRequired => return true,
+            SessionState::Exited => return false,
+            SessionState::Interrupted if self.gone.load(Ordering::Relaxed) => return false,
+            SessionState::Interrupted => {}
         }
         let runs = self.processes.is_none_or(|p| {
             adopt::same_process(Some(p.worker_pid), Some(p.worker_start))
@@ -890,6 +894,16 @@ impl BrokerSession {
         worker.set_epoch(epoch)?;
         self.input_epoch = epoch;
         Ok(epoch)
+    }
+
+    /// Tests: the worker's input epoch goes far ahead of this broker's, as
+    /// when a change of control overtakes a write: the worker drops what the
+    /// broker writes, until [`BrokerSession::raise_input_epoch_to`] this.
+    #[cfg(test)]
+    pub fn outrun_input_epoch(&mut self) -> u64 {
+        let ahead = self.input_epoch + 1_000_000;
+        self.worker.as_ref().unwrap().set_epoch(ahead).unwrap();
+        ahead + 1
     }
 
     /// Resizes the agent's terminal and the mirror (a live session, a new size).

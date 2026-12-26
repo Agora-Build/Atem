@@ -184,9 +184,11 @@ fn put_refusal(code: RelayPutRefusal) -> &'static str {
 /// object is its exact text in `wire`.
 fn to_host(wire: &str) -> Result<Value, AtemError> {
     Ok(match relay_mailbox_decode_to_host(wire.to_owned())? {
-        RelayMailboxToHost::MailboxStored { request_id, id } => {
-            json!({"request_id": request_id, "id": id})
-        }
+        RelayMailboxToHost::MailboxStored {
+            request_id,
+            id,
+            online,
+        } => json!({"request_id": request_id, "id": id, "online": online}),
         RelayMailboxToHost::MailboxPutRefused {
             request_id,
             id,

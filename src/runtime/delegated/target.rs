@@ -8,9 +8,6 @@ use super::*;
 use crate::runtime::delegated::send_plan::names_repo;
 use atem_client::session::items::{Aim, Reason};
 
-/// `atem_client::session::items::Reason::NoAgentRunning`'s text.
-pub(super) const NO_AGENT_RUNNING: &str = "no agent running";
-
 /// What looking for a task's agent found.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Placed {
@@ -20,7 +17,7 @@ pub(super) enum Placed {
     Now,
     None,
     /// Several, with the reason.
-    Several(String),
+    Several(Reason),
 }
 
 impl HostBridge {
@@ -72,8 +69,9 @@ impl HostBridge {
             }
             several => {
                 let ids: Vec<String> = several.iter().map(|s| s.id.to_string()).collect();
-                let reason = Reason::several_agents_match(&ids).expect("two session ids or more");
-                Placed::Several(reason.as_text())
+                Placed::Several(
+                    Reason::several_agents_match(&ids).expect("two session ids or more"),
+                )
             }
         }
     }

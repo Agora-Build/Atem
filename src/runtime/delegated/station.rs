@@ -2048,6 +2048,7 @@ mod tests {
         let stored = MailboxStored {
             request_id: "55aa5bab-e253-4b6c-a83f-c86e6b028aa1".into(),
             id: "6f1c2a4e-3b7d-4e8a-9c01-2d5f7a9b3c4e".into(),
+            online: true,
         };
         assert!(matches!(
             s.receive(&stored.to_json().unwrap().to_string(), None, None),

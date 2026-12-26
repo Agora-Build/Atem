@@ -230,8 +230,9 @@ data_enum! {
     /// given call: `relay_mailbox_answers`.
     pub enum RelayMailboxToHost {
         /// The put `request_id` names is durably stored (also when that
-        /// object was already); `id` is its object's body `id`.
-        MailboxStored { request_id: String, id: String },
+        /// object was already); `id` is its object's body `id`, and `online`
+        /// whether the target host has a link to Station then.
+        MailboxStored { request_id: String, id: String, online: bool },
         /// The put `request_id` names is refused: `code` says whether for
         /// now or for good.
         MailboxPutRefused {
@@ -449,6 +450,7 @@ pub fn relay_mailbox_decode_to_host(message: String) -> Result<RelayMailboxToHos
         MailboxToHost::Stored(stored) => RelayMailboxToHost::MailboxStored {
             request_id: stored.request_id,
             id: stored.id,
+            online: stored.online,
         },
         MailboxToHost::PutRefused(refused) => RelayMailboxToHost::MailboxPutRefused {
             request_id: refused.request_id,

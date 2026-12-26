@@ -1,21 +1,13 @@
-//! The requests about a task, in the bridge (design I.4.5, I.4.6, I.5.5, I.5.6;
-//! host-work-v1 §11.2 "Authority"; step 4's Decision 15): who may query, cancel
-//! or resolve it and read its reply (the interaction rule, [`interaction`]), a
-//! cancel that withdraws a live attempt in the session host before the task is
-//! cancelled, and `work_resolve` ([`resolve`]). The requests of this host's own
+//! Who may ask about a task, in the bridge (design I.4.5, I.5.5; host-work-v1
+//! §11.2 "Authority"; step 4's Decision 15): the interaction rule
+//! ([`interaction`]) on the host's own grounds, and what a service is refused
+//! while its control standing decides. The requests of this host's own
 //! agents and terminal (`local`) don't come here: the bridge answers them for
 //! the task's own session or the owner's terminal (`collab_reply`,
 //! `collab_cancel`).
 use super::*;
-use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::authority::{Caller, Grounds, Refused, interaction};
-use crate::runtime::delegated::resolve::{ResolveRefusal, resolve};
-use crate::runtime::delegated::start::{Event, StartTask};
-use crate::session_protocol::host::{Immutable, Withdrawal};
-use crate::session_protocol::wire::ReceiptState;
-
-/// A task cancelled before its prompt was submitted.
-pub(super) use crate::runtime::delegated::start::CANCELLED_BEFORE_SUBMISSION;
+use crate::runtime::delegated::start::StartTask;
 
 impl HostBridge {
     /// A service sender's requests while its control standing decides
@@ -103,162 +95,5 @@ impl HostBridge {
                 project: project.as_deref(),
             },
         )
-    }
-
-    /// The cancel of the task `r` by its sender (`work_cancel`; design I.4.5,
-    /// I.5.5, I.5.6). `atem message cancel` has its own (`collab_cancel`).
-    /// With no attempt live, `queued` or `blocked` becomes `cancelled`
-    /// (again on `cancelled`: the status), anything else is `busy`. With one
-    /// live:
-    /// - **never admitted** (no receipt): nothing submits it again (the
-    ///   dispatch submits only an attempt it just made), so it ends
-    ///   unadmitted with the cancel;
-    /// - **`accepted`**: it is withdrawn in the session host first; once
-    ///   that is confirmed (`rejected`, `withdrawn by the host`) the task is
-    ///   `cancelled` and the attempt ended, in one `BEGIN IMMEDIATE`
-    ///   transaction, and the start check forgets it. A withdrawal that can't
-    ///   be confirmed (the session journal halted, before or by it) is
-    ///   `busy`, with nothing changed: never a cancelled task with a live
-    ///   attempt (the restart withdraws it);
-    /// - **started** (`executing` or past it): `busy`; it runs, and the
-    ///   pass settles it from its receipt;
-    /// - **already proven side-effect-free** (`rejected`): it ends with that
-    ///   proof, and the task is `cancelled`.
-    pub(super) fn delegated_cancel(
-        &mut self,
-        mut r: WorkRecord,
-        cx: &mut Cx,
-    ) -> Result<WorkStatus, &'static str> {
-        let task_id = r.task.task_id.clone();
-        let live = self
-            .work
-            .store
-            .as_ref()
-            .ok_or("busy")?
-            .live_attempt(&task_id)
-            .map_err(crate::runtime::store_busy::store_busy("live attempt"))?;
-        let Some(attempt) = live else {
-            match r.status.state {
-                WorkState::Cancelled => {}
-                WorkState::Queued | WorkState::Blocked => {
-                    r.status.state = WorkState::Cancelled;
-                    r.status.detail = CANCELLED_BEFORE_SUBMISSION.into();
-                    let store = self.work.store.as_ref().ok_or("busy")?;
-                    store
-                        .save_work(&r)
-                        .map_err(crate::runtime::store_busy::store_busy("save work"))?;
-                }
-                _ => return Err("busy"),
-            }
-            return Ok(r.status);
-        };
-        let id = attempt.attempt_id.clone();
-        let held = self.start_view().refused(&id) == Some(Event::Held);
-        let receipt = self
-            .host
-            .attempt_receipt(&id, &task_id)
-            .map(|rc| (rc.state, rc.detail));
-        let end = match receipt {
-            None => AttemptEnd::NotAdmitted,
-            Some((ReceiptState::Accepted, _)) => {
-                if self.host.journal_halted() {
-                    return Err("busy");
-                }
-                // The request is in the journal (`accepted`), so the
-                // withdrawal finds it by its id: these values go nowhere.
-                let immutable = Immutable {
-                    target: r.attempted_at().map_err(|_| "busy")?,
-                    payload_digest: String::new(),
-                    provenance: self.provenance(&r),
-                };
-                let withdrawal = self.host.withdraw(&id, &immutable);
-                let effects = self.host.take_effects();
-                self.exec(effects, cx);
-                match withdrawal {
-                    Withdrawal::Started | Withdrawal::Halted => return Err("busy"),
-                    w => attempt_end(SessionAnswer::Withdrawal(w), held)
-                        .unwrap_or(AttemptEnd::Withdrawn { counted: !held }),
-                }
-            }
-            Some((state, detail)) => {
-                match attempt_end(SessionAnswer::Receipt(state, detail.as_deref()), held) {
-                    Some(AttemptEnd::Started) | None => return Err("busy"),
-                    Some(end) => end,
-                }
-            }
-        };
-        self.end_attempt(
-            &mut r,
-            &attempt,
-            end,
-            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION),
-        )
-        .map_err(crate::runtime::store_busy::store_busy("query"))?;
-        Ok(r.status)
-    }
-
-    /// `work_resolve` (design I.4.5, I.4.6, host-work-v1 §11.2) of `task_id` as
-    /// `resolution`, from `a`. A task its caller may name, the task's sender
-    /// with current authority or the owner (the interaction rule,
-    /// `delegated_caller`), else `forbidden`: one the host doesn't have,
-    /// `local` (the host's own command is not this op); `busy` while the rule
-    /// can't be decided yet (a service while the control state doesn't read,
-    /// ruling T32b; a `projects` comparison not made yet), as for the task's
-    /// other requests. Its launch project is registered first, as `work_query`
-    /// registers it (ruling T20c): an unresolved task's record closes a day
-    /// after its deadline, so a start doesn't. Then [`resolve`]'s rule, in one
-    /// `BEGIN IMMEDIATE` transaction committed before the answer: the task and
-    /// its alert's end are durable before anything shows them.
-    pub(super) fn work_resolve(
-        &mut self,
-        a: &Sender,
-        task_id: &str,
-        resolution: &hw::Resolution,
-    ) -> Result<ResultBody, HostWorkError> {
-        let r = self
-            .work
-            .store
-            .as_ref()
-            .ok_or("busy")?
-            .work(task_id)
-            .map_err(crate::runtime::store_busy::store_busy("work"))?
-            .ok_or("forbidden")?;
-        self.delegated_caller(a, &r).map_err(Refused::code)?;
-        let store = self.work.store.as_ref().ok_or("busy")?;
-        let tx = store
-            .immediate()
-            .map_err(crate::runtime::store_busy::store_busy("immediate"))?;
-        let work = resolve(
-            store,
-            &tx,
-            task_id,
-            &a.name(),
-            resolution,
-            host_now().wall_ms,
-        )
-        .map_err(ResolveRefusal::error)?;
-        tx.commit()
-            .map_err(crate::runtime::store_busy::store_busy("commit"))?;
-        Ok(ResultBody::Work { work })
-    }
-
-    /// The capacity limits on unresolved outcomes (design I.4.6,
-    /// host-work-v1 §11.6 "Capacity"), for a request of `a` that would make
-    /// a new task: at 64 of its own unresolved, or 256 on the host, a remote
-    /// sender is refused `busy`, `too many unresolved outcomes`, until the
-    /// owner resolves some. `local` never is.
-    pub(super) fn unresolved_capacity(&self, a: &Sender) -> Result<(), HostWorkError> {
-        let Some(sender) = a.remote() else {
-            return Ok(());
-        };
-        let store = self.work.store.as_ref().ok_or("busy")?;
-        match store.over_capacity(&sender.name()) {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(HostWorkError {
-                code: "busy",
-                detail: Some(details::TOO_MANY_UNRESOLVED_OUTCOMES.into()),
-            }),
-            Err(_) => Err("busy".into()),
-        }
     }
 }

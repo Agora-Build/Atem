@@ -89,10 +89,10 @@ pub fn host_work_result_answers(request_json: String, result_json: String) -> bo
 
 /// Whether a host whose welcome lists `features` may be sent
 /// `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
-/// decision 2026-12-15, for Astation's agreement): both `host.delegated` and
+/// decision 2026-12-15, for Astation's agreement): both `host.work` and
 /// `host.interrupt_rollback` listed. `ClientConnection::send_json` refuses
 /// that request otherwise (`host feature not available`); the same
-/// interrupt without `rollback` needs `host.delegated` only.
+/// interrupt without `rollback` needs `host.work` only.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn host_work_interrupt_rollback_allowed(features: Vec<String>) -> bool {
     atem_client::session::host_work::interrupt_rollback_allowed(&features)

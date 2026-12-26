@@ -19,6 +19,7 @@ fn msg(id: &str, turn: &str, role: Role, text: &str) -> ChatMessage {
             markdown: text.into(),
         }],
         task: None,
+        error: false,
     }
 }
 
@@ -42,6 +43,7 @@ fn card(id: &str, turn: &str) -> ChatMessage {
             reason: None,
         })],
         task: None,
+        error: false,
     }
 }
 
@@ -888,7 +890,8 @@ fn text(text: &str) -> Answer {
 /// last text, or none; its oldest messages evicted and its last text
 /// retained, that text; a hole after the last text retained, or at the
 /// live edge after it, unreadable; nothing of the turn retained,
-/// unreadable; retained in part with no text, unreadable.
+/// unreadable; retained in part with no text, unreadable; its last text the
+/// agent's word for an error, failed, and one it went on after, nothing.
 #[test]
 fn a_turns_answer_is_its_last_text_as_its_history_retains_it() {
     let whole = turn_of(vec![
@@ -896,6 +899,13 @@ fn a_turns_answer_is_its_last_text_as_its_history_retains_it() {
         msg("t7-a2", "t7", Role::Assistant, "the answer"),
     ]);
     assert_eq!(turn_answer(&whole, "t7", "t7-u"), text("the answer"));
+    let mut error = msg("t7-a2", "t7", Role::Assistant, "API Error: 529 Overloaded");
+    error.error = true;
+    let answer = msg("t7-a3", "t7", Role::Assistant, "the answer");
+    let failed = turn_of(vec![error.clone()]);
+    assert_eq!(turn_answer(&failed, "t7", "t7-u"), Answer::Failed);
+    let went_on = turn_of(vec![error, answer]);
+    assert_eq!(turn_answer(&went_on, "t7", "t7-u"), text("the answer"));
     // Another turn's text is never this turn's.
     let silent = turn_of(vec![parts("t7-a1", "t7", &[("tool", "ls")])]);
     assert_eq!(turn_answer(&silent, "t7", "t7-u"), Answer::None);

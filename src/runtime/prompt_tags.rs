@@ -771,6 +771,7 @@ mod tests {
                 },
             ],
             task: None,
+            error: false,
         };
         let holes = vec![Hole {
             after: id(),

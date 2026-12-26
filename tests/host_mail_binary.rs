@@ -23,11 +23,9 @@ mod support;
 
 use atem_client::control::RefusedCall;
 use atem_client::encoding::Hash32;
-use atem_client::host_mail::ResultPlain;
 use atem_client::host_mail::mailbox::{MailboxDone, MailboxToStation, PutRefusal};
-use atem_client::host_mail::status::Delivery;
 use atem_client::project_repos::ReposDocument;
-use atem_client::session::host_work::WorkState;
+use atem_client::session::items::{Reason, Receipt, Status};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -129,7 +127,7 @@ impl Rig {
 
     /// [`Rig::start`] on the relay with Astation in the room (a paired
     /// host's only link), for admission: the sending host has an encryption key in the list (so
-    /// statuses go back to it). Admission runs.
+    /// receipts go back to it). Admission runs.
     fn admitting() -> Rig {
         Rig::build(Via::Relay, true)
     }
@@ -733,31 +731,35 @@ impl Rig {
     }
 
     /// The objects this host put into the sending host's mailbox (its
-    /// statuses), opened by the sending host, by position.
-    fn statuses(&self) -> Vec<ResultPlain> {
+    /// receipts), opened by the sending host, by position.
+    fn receipts(&self) -> Vec<Receipt> {
         let key = self.log.log.host(HOST).unwrap().host_key.clone();
         let objects = self.station().stored_objects(SENDER, 1);
         objects.iter().map(|o| self.sender.open(o, &key)).collect()
     }
 
-    /// Waits until a status the sending host got satisfies `done`.
+    /// Waits until the sending host got a receipt of the item `id` that says
+    /// `status` for `reason`.
     #[track_caller]
-    fn until_status(&self, what: &str, done: impl Fn(&ResultPlain) -> bool) -> ResultPlain {
+    fn until_receipt(&self, id: &str, status: Status, reason: Option<Reason>) -> Receipt {
         let mut found = None;
-        self.within(what, || {
-            found = self.statuses().into_iter().find(|s| done(s));
+        self.within(&format!("{id}: {status:?} {reason:?}"), || {
+            found = self
+                .receipts()
+                .into_iter()
+                .find(|r| r.id() == id && r.status() == status && r.reason() == reason.as_ref());
             found.is_some()
         });
         found.unwrap()
     }
 
-    /// Whether the item `id` was admitted: the store holds its task.
+    /// Whether the item `id` was admitted: the store holds its task, not
+    /// Cancelled as one it refused.
     fn admitted(&self, id: &str) -> bool {
         self.store().is_some_and(|db| {
-            db.query_row("SELECT count(*) FROM work WHERE id=?1", [id], |r| {
-                r.get::<_, i64>(0)
-            })
-            .is_ok_and(|n| n == 1)
+            let taken = "SELECT count(*) FROM work WHERE id=?1 AND status<>'cancelled'";
+            db.query_row(taken, [id], |r| r.get::<_, i64>(0))
+                .is_ok_and(|n| n == 1)
         })
     }
 
@@ -774,21 +776,6 @@ impl Rig {
         child.kill().unwrap();
         child.wait().unwrap();
         self.sandbox.track();
-    }
-}
-
-/// The state a status names for the item `id`'s task, when it is that
-/// item's.
-fn state_of(status: &ResultPlain, id: &str) -> Option<WorkState> {
-    match status {
-        ResultPlain::Status {
-            message_id,
-            recipients,
-        } if message_id == id => match &recipients[0].delivery {
-            Delivery::Work { work } => Some(work.state),
-            Delivery::Refused { .. } => None,
-        },
-        _ => None,
     }
 }
 
@@ -1652,17 +1639,18 @@ fn the_gates_mailbox_part_waits_for_the_head_and_the_inbox() {
 
 /// Ruling R35: a flood of results over the sending host's results' share
 /// (64) leaves the 65th on the Station (no row, no done; back-pressure,
-/// never loss) and host senders' gate's mailbox part open: results start
-/// no work. A request over its inbox share (32) left there closes it until
+/// never loss) and host senders' gate's mailbox part open, and so does a
+/// request over its inbox share (32): neither stops anything. A cancel left
+/// there closes it until
 /// admission frees room and the host reads it again (the rewind to just
 /// before the result, which still finds no room and stays there, holding
-/// nothing); then it waits for admission as any opened request.
+/// nothing); then it waits for admission as any opened stop.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
-fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
+fn a_results_flood_leaves_the_gate_open_and_a_skipped_cancel_closes_it() {
     const ROOM: &str = "a mailbox object waits on the Station for room in this host's inbox";
     let rig = Rig::start(Via::Relay);
     let to = rig.receiver(1);
@@ -1702,12 +1690,18 @@ fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
     });
     assert_eq!(rig.inbox().len(), 32);
     assert_eq!(rig.station().mailbox_positions(), [65, 98]);
-    rig.until_mailbox("closed by the request", |m| m["closed"] == ROOM);
+    rig.until_mailbox("held by the inbox alone", |m| holds_only(m, &[SENDER]));
+    rig.put(&rig.sender.cancel(&to, head));
+    rig.within("the cancel read", || {
+        rig.cursor() == Some((mailbox_id.clone(), 99)) && rig.owed().is_empty()
+    });
+    assert_eq!(rig.station().mailbox_positions(), [65, 98, 99]);
+    rig.until_mailbox("closed by the cancel", |m| m["closed"] == ROOM);
     // Admission takes the inbox: room frees, the host reads again from the
-    // result's position; the request opens, the result still waits.
+    // result's position; the two open, the result still waits.
     rig.admit_all();
-    rig.within("the request read again", || {
-        rig.inbox().len() == 1 && rig.owed().is_empty()
+    rig.within("both read again", || {
+        rig.inbox().len() == 2 && rig.owed().is_empty()
     });
     assert_eq!(rig.station().mailbox_positions(), [65]);
     rig.until_mailbox("waiting for admission", |m| holds_only(m, &[SENDER]));
@@ -1717,7 +1711,7 @@ fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
     rig.offline();
 }
 
-/// Review finding 1 (ruling R35), two senders: a request of A's over A's
+/// Review finding 1 (ruling R35), two senders: a cancel of A's over A's
 /// inbox share (32) is left on the Station, then one of B's over B's. Room
 /// frees for B only: the re-read leaves A's again and opens B's. Then
 /// admission drains the inbox and the cursor rewinds again, the re-read's
@@ -1728,20 +1722,23 @@ fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
-fn a_request_left_again_on_a_reread_holds_the_gate_until_read_again() {
+fn a_cancel_left_again_on_a_reread_holds_the_gate_until_read_again() {
     let rig = Rig::start_two();
     let to = rig.receiver(1);
     let head = rig.log.log.head();
     let b = SenderHost::new(&rig.log, OTHER_HOST, 1, &secret("host mail other host"));
     {
         let mut station = rig.station();
-        for n in 0..33 {
+        for n in 0..32 {
             let request = rig.sender.request(&to, head, &format!("A {n}"));
             rig.sender.put_stored(&mut station, &request);
         }
-        for n in 0..33 {
+        rig.sender
+            .put_stored(&mut station, &rig.sender.cancel(&to, head));
+        for n in 0..32 {
             b.put_stored(&mut station, &b.request(&to, head, &format!("B {n}")));
         }
+        b.put_stored(&mut station, &b.cancel(&to, head));
     }
     let mailbox_id = rig.station().mailbox_id();
     rig.online();
@@ -1772,7 +1769,7 @@ fn a_request_left_again_on_a_reread_holds_the_gate_until_read_again() {
     });
     assert_eq!(mailbox["open"], false, "{mailbox}");
     rig.two_passes();
-    assert_eq!(rig.mailbox()["open"], false, "A's request isn't read again");
+    assert_eq!(rig.mailbox()["open"], false, "A's cancel isn't read again");
     rig.answer(held);
     rig.serve_until("A's read again", |rig| {
         rig.inbox().len() == 1 && rig.owed().is_empty()
@@ -1839,8 +1836,10 @@ fn start_reverify(rig: &Rig) -> support::Frontend {
 fn finish_reverify(rig: &mut Rig) {
     let seed = secret("host mail host, verified again");
     rig.log.add_host(HOST, 2, &seed);
-    write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed);
-    support::astation::write_verified_trust(&rig.sandbox.config(), ACCOUNT, HOST);
+    let config = rig.sandbox.config();
+    support::r9::write_pin_live(&config, &rig.log, HOST, 2, &seed, || {
+        support::astation::write_verified_trust(&config, ACCOUNT, HOST);
+    });
     rig.station().set_log(&rig.log);
     let opened = format!(
         "device list: opened at seq {} for {HOST}",
@@ -1964,15 +1963,15 @@ fn an_identity_change_on_the_live_link_sends_only_the_retired_stores_done_under_
 /// host: admitted into a task delegated as the sending host's, its id the
 /// item's, it starts once host senders' gate opens (the mailbox read to its
 /// head, its request decided), runs on the fake agent and completes at its
-/// turn's end; the statuses come back to the sending host's mailbox (opened
-/// with the shared core), and its answer, the turn's last text, as the
-/// task's one result.
+/// turn's end; its receipts come back to the sending host's mailbox (opened
+/// with the shared core), each with a higher `n`, the last with its answer,
+/// the turn's last text.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
+fn a_host_senders_request_runs_on_an_agent_and_its_receipts_come_back() {
     let rig = Rig::admitting();
     rig.online();
     let sid = rig.launch();
@@ -1980,21 +1979,21 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
     let item = rig.sender.task("HM_RUNS");
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &item));
     let task = task_of(&item);
-    rig.until_status("a first status", |s| state_of(s, &item.id).is_some());
     support::delegated::in_turn(&rig, &task, "HM_RUNS");
+    rig.until_receipt(&item.id, Status::Working, None);
     support::delegated::complete_turn(&rig, &task);
-    rig.until_status("completed", |s| {
-        state_of(s, &item.id) == Some(WorkState::Completed)
-    });
-    let result = rig.until_status("the result", |s| matches!(s, ResultPlain::Result { .. }));
-    let ResultPlain::Result { task_id, reply } = &result else {
-        unreachable!()
-    };
+    let completed = rig.until_receipt(&item.id, Status::Completed, None);
     assert_eq!(
-        (task_id.as_str(), reply.text.as_str()),
-        (task.as_str().unwrap(), "done"),
+        completed.answer().map(|answer| answer.text.as_str()),
+        Some("done"),
         "the turn's last text"
     );
+    let receipts = rig.receipts();
+    assert!(
+        receipts.windows(2).all(|two| two[0].n() < two[1].n()),
+        "{receipts:?}"
+    );
+    assert_eq!(receipts.last(), Some(&completed));
     let record = support::delegated::record(&rig, &task);
     assert_eq!(record["principal"], format!("host:{SENDER}"));
     assert_eq!(
@@ -2005,18 +2004,13 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
         (&json!("host"), &json!(SENDER))
     );
     assert_eq!(record["agent"]["session_id"], sid, "the agent chosen");
-    let done = support::delegated::stored(&rig, &task);
-    assert_eq!(
-        done["detail"], "turn done; its final answer is the reply",
-        "{done}"
-    );
 }
 
 /// VII.B 31: a `cancel` from the sending host sits in this host's mailbox
 /// while its runtime is down, its task admitted and queued (host-work's
 /// scheduling held, so it hadn't started). Started again, the host reads
 /// the mailbox and admits the cancel before the task could start: it is
-/// `cancelled` and never ran. A later request then runs: the gate opened.
+/// Cancelled, `by sender`, and never ran. A later request then runs: the gate opened.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2041,11 +2035,9 @@ fn a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts() {
     std::fs::remove_file(rig.faults().join("hold_host_work")).unwrap();
     rig.start_again();
     rig.online();
-    support::delegated::wait_stored(&rig, &task, "cancelled", "cancelled before submission");
+    support::delegated::wait_stored(&rig, &task, "cancelled", "by sender");
     support::delegated::never_ran(&rig, &task, "HM_CANCELLED");
-    rig.until_status("cancelled", |s| {
-        state_of(s, &item.id) == Some(WorkState::Cancelled)
-    });
+    rig.until_receipt(&item.id, Status::Cancelled, Some(Reason::BySender));
     let later = rig.sender.task("HM_AFTER");
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &later));
     support::delegated::in_turn(&rig, &task_of(&later), "HM_AFTER");
@@ -2057,8 +2049,8 @@ fn a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts() {
 /// `cancel` of its task is committed and waits in the inbox (admission
 /// held). It holds A's task starts only, across a restart too: started
 /// again, the host reads its mailbox to the head (every host sender waits
-/// until then) and B's task runs while A's waits, `revocations not yet
-/// checked`. Admitted, A's cancel cancels A's task, which never ran.
+/// until then) and B's task runs, and A's waits, `host not ready`.
+/// Admitted, A's cancel cancels A's task, which never ran.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2092,21 +2084,24 @@ fn a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart() {
     rig.until_mailbox("read again", |m| holds_only(m, &[SENDER]));
     std::fs::remove_file(rig.faults().join("hold_host_work")).unwrap();
     support::delegated::in_turn(&rig, &b_task, "HM_GATE_B");
-    support::delegated::wait_stored(&rig, &a_task, "blocked", "revocations not yet checked");
+    // B's turn over, the agent is free and A's still waits.
+    support::delegated::complete_turn(&rig, &b_task);
+    support::delegated::wait_stored(&rig, &a_task, "delivered", "host not ready");
     support::delegated::never_ran(&rig, &a_task, "HM_GATE_A");
     assert_eq!(rig.inbox().len(), 1);
     // Admitted: A's task cancelled, never started.
     std::fs::remove_file(rig.faults().join("hold_admission")).unwrap();
-    support::delegated::wait_stored(&rig, &a_task, "cancelled", "cancelled before submission");
+    support::delegated::wait_stored(&rig, &a_task, "cancelled", "by sender");
     support::delegated::never_ran(&rig, &a_task, "HM_GATE_A");
     rig.until_mailbox("nobody held", |m| holds_only(m, &[]));
 }
 
 /// VII.B 31: the runtime is killed right after a request's admission
-/// committed (its task and its status), while the page's `mailbox_done`
-/// waits unanswered. Started again, the owed done goes, the status is put
-/// once (counted at the Station's door: it keeps an object once however
-/// often it is put), and nothing is applied twice: one task.
+/// committed (its task and the receipt it owes), while the page's
+/// `mailbox_done` waits unanswered. Started again, the owed done goes, the
+/// receipt is put once (counted at the Station's door: it keeps an object
+/// once however often it is put), `no agent running`, and nothing is applied
+/// twice: one task.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2135,25 +2130,29 @@ fn a_kill_after_admission_applies_nothing_twice() {
     rig.runtime = None;
     assert_eq!(status.signal(), Some(libc::SIGKILL));
     assert!(rig.admitted(&item.id));
-    assert_eq!(rig.count("mail_outbox"), 1, "its status committed with it");
+    assert_eq!(
+        rig.count("receipts_owed"),
+        1,
+        "its receipt committed with it"
+    );
     assert_eq!(rig.owed().len(), 1, "the done unanswered");
     rig.start_again();
     rig.online();
     rig.within("the owed done answered", || rig.owed().is_empty());
-    rig.until_status("the status", |s| state_of(s, &item.id).is_some());
+    rig.until_receipt(&item.id, Status::Delivered, Some(Reason::NoAgentRunning));
     rig.two_passes();
-    assert_eq!(rig.put_ids().len(), 1, "put once: {:?}", rig.put_ids());
-    assert_eq!(rig.statuses().len(), 1);
+    assert_eq!(rig.put_ids().len(), 1, "put once: {:?}", rig.receipts());
+    assert_eq!(rig.receipts().len(), 1);
     assert_eq!(rig.count("work"), 1);
     assert!(rig.inbox().is_empty());
 }
 
 /// VII.B 30 at admission (designs/projects.md §6): a request opened while
 /// its sender could message this host (admission held meanwhile) and
-/// admitted after their project's `messaging` was turned off is refused
-/// (`forbidden`), no task made; an envelope read after it is refused at its
-/// opening (`no_messaging_project`); with messaging on again
-/// a request is admitted.
+/// admitted after their project's `messaging` was turned off is Cancelled,
+/// `messaging off`, no task run; an envelope read after it is refused at its
+/// opening (`messaging_off`), its receipt the same; with messaging on
+/// again a request is admitted.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2175,12 +2174,7 @@ fn a_request_opened_before_messaging_went_off_is_refused_at_its_admission() {
         rig.dump()["membership"]["head"]["seq"].as_u64() == Some(head)
     });
     std::fs::remove_file(rig.faults().join("hold_admission")).unwrap();
-    rig.until_status("the early request refused", |s| {
-        *s == ResultPlain::Refusal {
-            object_id: early.id.clone(),
-            refused: "forbidden".into(),
-        }
-    });
+    rig.until_receipt(&early.id, Status::Cancelled, Some(Reason::MessagingOff));
     assert!(!rig.admitted(&early.id));
     // An envelope read now: refused at its opening.
     let late = rig.sender.task("HM_LATE");
@@ -2188,8 +2182,9 @@ fn a_request_opened_before_messaging_went_off_is_refused_at_its_admission() {
     rig.within("refused", || {
         rig.refused()
             .iter()
-            .any(|(reason, _)| reason == "no_messaging_project")
+            .any(|(reason, _)| reason == "messaging_off")
     });
+    rig.until_receipt(&late.id, Status::Cancelled, Some(Reason::MessagingOff));
     assert!(!rig.admitted(&late.id));
     rig.messaging(true);
     rig.station().set_log(&rig.log);
@@ -2202,8 +2197,8 @@ fn a_request_opened_before_messaging_went_off_is_refused_at_its_admission() {
 /// `messaging` off (it keeps serving the list before it) and keeps
 /// delivering the sending host's envelopes; the Mac connects to this host
 /// and carries the entry on its channel. The host applies it: the
-/// sender's queued task is `failed`, `sender's authorization narrowed`,
-/// and its envelopes are refused (`no_messaging_project`).
+/// sender's waiting task is Cancelled, `messaging off`, and its envelopes
+/// are refused (`messaging_off`).
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2231,13 +2226,13 @@ fn a_withheld_project_entry_carried_by_a_native_stops_and_refuses() {
     let mut r = Router::on(&rig.astation, rig.link());
     let mut mac = Dev::new_via(&mut r, "direct", ids, &rig.log, support::r9log::MAC, false);
     mac.carry(&mut r, &[entry]);
-    support::delegated::wait_stored(&rig, &task, "failed", "sender's authorization narrowed");
+    support::delegated::wait_stored(&rig, &task, "cancelled", "messaging off");
     let late = rig.sender.task("HM_LATE");
     rig.put(&rig.sender.request_of(&to, before, &late));
     rig.within("refused", || {
         rig.refused()
             .iter()
-            .any(|(reason, _)| reason == "no_messaging_project")
+            .any(|(reason, _)| reason == "messaging_off")
     });
     assert!(!rig.admitted(&late.id));
 }
@@ -2247,9 +2242,9 @@ fn a_withheld_project_entry_carried_by_a_native_stops_and_refuses() {
 /// `control`): a host sender's task on this host's agent is the owner's to
 /// manage from Astation or a phone. `work_query` gives its status in the
 /// agent's turn, `work_interrupt` writes one Esc and answers that status,
-/// and once its agent exits mid-turn (`outcome_unknown`, `agent exited`)
-/// `work_resolve` marks it failed, `resolved` by the Mac, and the status the
-/// sending host gets shows it failed. Answered `forbidden`, exactly as a
+/// and once its agent exits mid-turn (Paused, `needs a decision`)
+/// `work_cancel` cancels it, `by owner`, and the sending host's receipt says
+/// so. Answered `forbidden`, exactly as a
 /// missing task: a service holding `notify` on this host naming the task
 /// (its channel lets the request through, the host's control state reads,
 /// so the runtime's gate answers it); and a viewer (a native member without
@@ -2287,17 +2282,13 @@ fn the_owner_manages_a_host_senders_task_over_its_channel() {
     let mut mac = Dev::new_via(&mut r, "direct", ids, &rig.log, support::r9log::MAC, false);
     mac.carry(&mut r, &[viewer, service]);
     let ask = |dev: &mut Dev, r: &mut Router, op: &str, task: &Value| {
-        let mut data = json!({"op": op, "host": ids.json(), "task_id": task});
-        if op == "work_resolve" {
-            data["resolution"] = json!({"kind": "failed", "detail": "agent exited"});
-        }
-        dev.request(r, data)
+        dev.request(r, json!({"op": op, "host": ids.json(), "task_id": task}))
     };
     let query = ask(&mut mac, &mut r, "work_query", &task);
-    let work = &query["result"]["work"];
+    let item_now = &query["result"]["item"];
     assert_eq!(
-        (&work["task_id"], &work["state"]),
-        (&task, &json!("submitted")),
+        (&item_now["id"], &item_now["status"]),
+        (&task, &json!("working")),
         "{query}"
     );
     let missing = json!(support::delegated::uuid());
@@ -2319,13 +2310,13 @@ fn the_owner_manages_a_host_senders_task_over_its_channel() {
     // the host doesn't have, and the task the owner's gate keeps from it
     // answers the same.
     let mut service = Dev::new_via(&mut r, "direct", ids, &rig.log, "svc-hm", true);
-    for op in ["work_query", "work_interrupt", "work_resolve"] {
+    for op in ["work_query", "work_interrupt", "work_cancel"] {
         let refused = ask(&mut service, &mut r, op, &task);
         let absent = ask(&mut service, &mut r, op, &missing);
         same(&refused, &absent, &format!("service {op}"));
     }
     let mut viewer = Dev::new_via(&mut r, "direct", ids, &rig.log, "dev-viewer", false);
-    for op in ["work_query", "work_interrupt", "work_resolve"] {
+    for op in ["work_query", "work_interrupt", "work_cancel"] {
         let refused = ask(&mut viewer, &mut r, op, &task);
         let absent = ask(&mut viewer, &mut r, op, &missing);
         same(&refused, &absent, &format!("viewer {op}"));
@@ -2334,37 +2325,24 @@ fn the_owner_manages_a_host_senders_task_over_its_channel() {
     let interrupt = ask(&mut mac, &mut r, "work_interrupt", &task);
     assert_eq!(
         (
-            &interrupt["result"]["work"]["task_id"],
-            &interrupt["result"]["work"]["state"]
+            &interrupt["result"]["item"]["id"],
+            &interrupt["result"]["item"]["status"]
         ),
-        (&task, &json!("submitted")),
+        (&task, &json!("working")),
         "{interrupt}"
     );
     within("the Esc", || escs(&rig) == 1);
     // The fake agent ignores an Esc; it exits in its turn.
     private(&rig.fake_dir().join("exit"), "");
-    wait_stored(&rig, &task, "outcome_unknown", "agent exited");
-    let resolved = ask(&mut mac, &mut r, "work_resolve", &task);
-    let work = &resolved["result"]["work"];
+    wait_stored(&rig, &task, "paused", "needs a decision");
+    let cancelled = ask(&mut mac, &mut r, "work_cancel", &task);
+    let item_now = &cancelled["result"]["item"];
     assert_eq!(
-        (
-            &work["task_id"],
-            &work["state"],
-            &work["detail"],
-            &work["resolved"]["by"]
-        ),
-        (
-            &task,
-            &json!("failed"),
-            &json!("agent exited"),
-            &json!(format!("member:{}", support::r9log::MAC))
-        ),
-        "{resolved}"
+        (&item_now["id"], &item_now["status"], &item_now["reason"]),
+        (&task, &json!("cancelled"), &json!("by owner")),
+        "{cancelled}"
     );
-    wait_stored(&rig, &task, "failed", "agent exited");
-    rig.until_status("its status shows it failed", |s| {
-        state_of(s, &item.id) == Some(WorkState::Failed)
-    });
+    rig.until_receipt(&item.id, Status::Cancelled, Some(Reason::ByOwner));
     std::fs::remove_file(rig.fake_dir().join("exit")).unwrap();
 }
 
@@ -2372,9 +2350,9 @@ fn the_owner_manages_a_host_senders_task_over_its_channel() {
 /// Mac's native channel (the owner): a host sender's task's reply, read with
 /// `reply_query`. In the agent's turn there is none yet (`null`); once the
 /// agent replied (`atem message reply`), the reply as submitted, its
-/// `result_id` the task's own, exactly the reply the sending host got back
-/// as its result. It is a read: asked twice, nothing is put or owed again,
-/// and the store's result rows stay as they were. Answered `forbidden`,
+/// `result_id` the task's own, exactly the answer in the sending host's
+/// Completed receipt. It is a read: asked twice, nothing is put or owed
+/// again. Answered `forbidden`,
 /// exactly as a missing task: a service holding `notify` on this host naming
 /// the task (its channel lets the request through, the host's control state
 /// reads, so the runtime's gate answers it); and a viewer (a native member
@@ -2426,23 +2404,15 @@ fn the_owner_reads_a_host_senders_tasks_reply_over_its_channel() {
     let out = rig.agent(1, &["message", "reply", tid, "HM_OWNER_READ"]);
     assert_eq!(out["code"], 0, "{out}");
     complete_turn(&rig, &task);
-    rig.until_status("completed", |s| {
-        state_of(s, &item.id) == Some(WorkState::Completed)
-    });
-    let result = rig.until_status("the result", |s| matches!(s, ResultPlain::Result { .. }));
-    let ResultPlain::Result { reply: sent, .. } = &result else {
-        unreachable!()
-    };
+    let completed = rig.until_receipt(&item.id, Status::Completed, None);
     // Nothing goes on: what was put, owed and kept, before the reads.
     rig.two_passes();
     let at_rest = |rig: &Rig| {
         (
             rig.put_ids().len(),
-            rig.statuses().len(),
-            rig.count("mail_result_owed"),
-            rig.count("mail_result_sent"),
+            rig.receipts().len(),
             rig.count("mail_outbox"),
-            rig.count("mail_status_owed"),
+            rig.count("receipts_owed"),
         )
     };
     let before = at_rest(&rig);
@@ -2463,11 +2433,12 @@ fn the_owner_reads_a_host_senders_tasks_reply_over_its_channel() {
         ),
         "{read}"
     );
+    let sent = completed.answer().expect("the answer");
     assert_eq!(*reply, serde_json::to_value(sent).unwrap(), "as B got it");
     assert_eq!(ask(&mut mac, &mut r, &task)["result"], read["result"]);
     rig.two_passes();
     assert_eq!(at_rest(&rig), before, "a read: nothing put or owed again");
-    assert_eq!(stored(&rig, &task)["state"], "completed");
+    assert_eq!(stored(&rig, &task)["status"], "completed");
 
     // The same answer as a missing task's: the code, and no field but the
     // exchange's own ids differs.
@@ -2497,10 +2468,10 @@ fn the_owner_reads_a_host_senders_tasks_reply_over_its_channel() {
 /// VII.B 35: the sending host puts the same request again after this host
 /// admitted it and marked it done (a lost acknowledgment): the Station
 /// stores it again, the host reads it and takes it as a duplicate, so it
-/// is admitted once (one record); its status goes again (ruling R45: the
-/// Station may have lost the first), the same receipts. An authenticated
-/// object with a bad time (made two minutes ahead of this host's clock) is
-/// reported back `refused`, `invalid_request`.
+/// is admitted once (one record); its receipt goes again (ruling R45: the
+/// Station may have lost the first), the same. An authenticated object with
+/// a bad time (made two minutes ahead of this host's clock) is Cancelled,
+/// `not accepted`.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2512,9 +2483,8 @@ fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
     let to = rig.receiver(1);
     let item = rig.sender.task("HM_RESENT");
     let request = rig.sender.request_of(&to, rig.log.log.head(), &item);
-    let waits = |s: &ResultPlain| state_of(s, &item.id) == Some(WorkState::Blocked);
     rig.put(&request);
-    rig.until_status("no agent runs", waits);
+    let first = rig.until_receipt(&item.id, Status::Delivered, Some(Reason::NoAgentRunning));
     rig.within("marked done", || {
         rig.station().mailbox_positions().is_empty()
     });
@@ -2522,35 +2492,21 @@ fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
     rig.within("read again and done", || {
         rig.station().mailbox_positions().is_empty()
     });
-    let waiting = || -> Vec<ResultPlain> { rig.statuses().into_iter().filter(waits).collect() };
-    rig.within("its status sent again", || waiting().len() == 2);
-    let statuses = waiting();
-    let receipts = |s: &ResultPlain| match s {
-        ResultPlain::Status {
-            message_id,
-            recipients,
-        } if *message_id == item.id => recipients.clone(),
-        other => panic!("not its status: {other:?}"),
-    };
-    assert_eq!(receipts(&statuses[0]), receipts(&statuses[1]));
+    rig.within("its receipt sent again", || rig.receipts().len() == 2);
+    assert_eq!(rig.receipts(), [first.clone(), first]);
     assert_eq!(rig.count("work"), 1, "admitted once");
     let mut ahead = rig.sender.task("HM_AHEAD");
     ahead.created_at += 120_000;
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &ahead));
-    rig.until_status("reported", |s| {
-        *s == ResultPlain::Refusal {
-            object_id: ahead.id.clone(),
-            refused: "invalid_request".into(),
-        }
-    });
+    rig.until_receipt(&ahead.id, Status::Cancelled, Some(Reason::NotAccepted));
     assert!(!rig.admitted(&ahead.id));
 }
 
 /// VII.B 37: the built-in limit of 8 items per workflow bounds a host
-/// sender's items on this host: the ninth item of a workflow is
-/// refused `busy`, recorded, and nothing of it is stored. Its resend (the
-/// same object, stored again once the first copy was done) gets `busy`
-/// again from the recorded refusal: the Station may have lost the first.
+/// sender's items on this host: the ninth item of a workflow is Cancelled,
+/// `not accepted`. Its resend (the same object, stored again once the first
+/// copy was done) gets the same receipt again: the Station may have lost the
+/// first.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2573,18 +2529,14 @@ fn per_workflow_bounds_a_host_senders_items() {
     second.request.workflow_id = first.request.workflow_id.clone();
     let request = rig.sender.request_of(&to, rig.log.log.head(), &second);
     rig.put(&request);
-    let busy = ResultPlain::Refusal {
-        object_id: second.id.clone(),
-        refused: "busy".into(),
-    };
-    rig.until_status("busy", |s| *s == busy);
+    let refused = rig.until_receipt(&second.id, Status::Cancelled, Some(Reason::NotAccepted));
     assert!(!rig.admitted(&second.id));
     rig.within("marked done", || {
         rig.station().mailbox_positions().is_empty()
     });
     rig.put(&request);
-    rig.within("its resend refused busy again", || {
-        rig.statuses().iter().filter(|s| **s == busy).count() == 2
+    rig.within("its receipt again", || {
+        rig.receipts().iter().filter(|r| **r == refused).count() == 2
     });
     assert!(!rig.admitted(&second.id));
 }
@@ -2658,50 +2610,23 @@ impl Rig {
         id
     }
 
-    /// The test host's status of the item `id` (its task completed at its
-    /// turn's end) and its reply `text`, put into this host's mailbox.
+    /// The test host's receipt of the item `id`, Completed with its answer
+    /// `text`, put into this host's mailbox.
     fn answer_back(&self, id: &str, text: &str) {
-        use atem_client::host_mail::status::{ContextReference, RecipientReceipt, WorkProgress};
-        use atem_client::session::host_work::{
-            ContextSnapshot, ReplyState, ResultReply, digest, result_id,
+        use atem_client::session::host_work::{ReplyState, ResultReply, digest, result_id};
+        let answer = ResultReply {
+            result_id: result_id(id),
+            state: ReplyState::Submitted,
+            digest: digest(text.as_bytes()),
+            text: text.into(),
+            context: vec![],
+            submitted_at: Some(1),
+            dropped: false,
         };
-        let named = ContextSnapshot::naming_reply(id, Some(&digest(text.as_bytes())));
+        let receipt = Receipt::new(id, Status::Completed, None, 1, 4, Some(answer)).unwrap();
         let me = self.receiver(1);
-        let status = ResultPlain::Status {
-            message_id: id.into(),
-            recipients: vec![RecipientReceipt {
-                recipient_id: id.into(),
-                delivery: Delivery::Work {
-                    work: WorkProgress {
-                        task_id: id.into(),
-                        receipt_id: uuid::Uuid::new_v4().to_string(),
-                        state: WorkState::Completed,
-                        detail: "turn done; its final answer is the reply".into(),
-                        result: Some(ContextReference {
-                            kind: named.kind,
-                            id: named.id,
-                            version: named.version,
-                            digest: named.digest,
-                        }),
-                    },
-                },
-            }],
-        };
-        let reply = ResultPlain::Result {
-            task_id: id.into(),
-            reply: ResultReply {
-                result_id: result_id(id),
-                state: ReplyState::Submitted,
-                digest: digest(text.as_bytes()),
-                text: text.into(),
-                context: vec![],
-                submitted_at: Some(1),
-                dropped: false,
-            },
-        };
         let head = self.log.log.head();
-        self.put(&self.sender.result_of(&me, head, &status));
-        self.put(&self.sender.result_of(&me, head, &reply));
+        self.put(&self.sender.result_of(&me, head, &receipt));
     }
 }
 
@@ -2710,7 +2635,7 @@ impl Rig {
 fn delivery_of(rig: &Rig, id: &str) -> Option<String> {
     rig.db()
         .query_row(
-            "SELECT work_id FROM remote_tasks WHERE task_id=?1",
+            "SELECT work_id FROM remote_answers WHERE task_id=?1",
             [id],
             |r| r.get(0),
         )
@@ -2718,8 +2643,8 @@ fn delivery_of(rig: &Rig, id: &str) -> Option<String> {
 }
 
 /// This host ran a host sender's task: its agent's reply (`atem message
-/// reply`) goes back to the sending host as a result, which the sending
-/// host's own check (the shared core's `accept_result`) takes. The
+/// reply`) goes back to the sending host in the Completed receipt, which the
+/// sending host's own check (the shared core's `accept_result`) takes. The
 /// Station's answer to its first put is lost: 35 s later it is put again,
 /// the same object under a fresh request id, stored once, never put after.
 #[test]
@@ -2737,27 +2662,20 @@ fn a_reply_goes_back_to_its_host_sender_once_stored() {
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &item));
     let task = task_of(&item);
     support::delegated::in_turn(&rig, &task, "HM_REPLIED");
-    rig.until_status("in its turn", |s| {
-        state_of(s, &item.id) == Some(WorkState::Submitted)
-    });
-    rig.station().drop_stored(1);
+    rig.until_receipt(&item.id, Status::Working, None);
     let tid = task.as_str().unwrap();
     let out = rig.agent(1, &["message", "reply", tid, "HM_THE_REPLY"]);
     assert_eq!(out["code"], 0, "{out}");
-    let result = rig.until_status("the result", |s| matches!(s, ResultPlain::Result { .. }));
-    let ResultPlain::Result { task_id, reply } = &result else {
-        unreachable!()
-    };
-    assert_eq!(
-        (task_id.as_str(), reply.text.as_str()),
-        (tid, "HM_THE_REPLY")
-    );
+    rig.station().drop_stored(1);
+    support::delegated::complete_turn(&rig, &task);
+    let completed = rig.until_receipt(&item.id, Status::Completed, None);
+    assert_eq!(completed.answer().unwrap().text, "HM_THE_REPLY");
     let key = rig.log.log.host(HOST).unwrap().host_key.clone();
     let object = rig
         .station()
         .stored_objects(SENDER, 1)
         .into_iter()
-        .find(|o| matches!(rig.sender.open(o, &key), ResultPlain::Result { .. }))
+        .find(|o| rig.sender.open(o, &key) == completed)
         .unwrap();
     let expected = ExpectedResult {
         recipient: HostRef {
@@ -2765,7 +2683,6 @@ fn a_reply_goes_back_to_its_host_sender_once_stored() {
             host_trust_gen: 1,
         },
         item_id: item.id.clone(),
-        cancel_ids: vec![],
     };
     assert!(
         matches!(
@@ -2778,7 +2695,7 @@ fn a_reply_goes_back_to_its_host_sender_once_stored() {
     let puts = |rig: &Rig| rig.put_ids().iter().filter(|p| **p == id).count();
     assert_eq!(puts(&rig), 1);
     rig.clock.add_mono(CALL_DEADLINE + 1_000);
-    rig.within("the result put again", || puts(&rig) == 2);
+    rig.within("the receipt put again", || puts(&rig) == 2);
     let stored = |rig: &Rig| {
         rig.station()
             .stored_objects(SENDER, 1)
@@ -2793,10 +2710,10 @@ fn a_reply_goes_back_to_its_host_sender_once_stored() {
     assert_eq!(puts(&rig), 2, "never put again once stored");
 }
 
-/// This host sends to another host: that host's status and its reply come
-/// back; the reply is delivered once, as data, into the session that sent
-/// the item (its prompt framed as that host's result), and `atem message
-/// status` shows the item completed with its reply, delivered.
+/// This host sends to another host: that host's Completed receipt comes back
+/// with its answer, which is delivered once, as data, into the session that
+/// sent the item (its prompt framed as that host's result), and `atem
+/// message status` shows the item completed with its answer.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2822,27 +2739,22 @@ fn a_reply_from_another_host_is_delivered_and_shown() {
     );
     assert!(support::delegated::input(&rig).contains("HM_FROM_OTHER"));
     std::fs::write(rig.sandbox.dir.path().join("fake/complete"), "").unwrap();
-    support::delegated::wait_stored(
-        &rig,
-        &delivery,
-        "completed",
-        "explicit result delivered to the originating agent",
-    );
+    support::delegated::wait_stored(&rig, &delivery, "completed", "");
     let result_id = atem_client::session::host_work::result_id(&id);
     rig.message_status(
         &id,
         &[
-            format!("{id}  completed  turn done; its final answer is the reply"),
+            format!("{id}  completed"),
             format!("  reply {result_id} (submitted): HM_FROM_OTHER"),
-            "    delivered".into(),
         ],
     );
 }
 
-/// The project the two hosts share stops messaging after this host sent
-/// to the other (designs/projects.md §6): its status is still recorded,
-/// its reply is kept as data, never delivered, and `atem message status`
-/// says why.
+/// The project the two hosts share stops messaging after this host sent to
+/// the other (designs/projects.md §6): this host cancels the item, `messaging
+/// off` (designs/messages-and-tasks.md §10). The other host, which had
+/// completed it, says so: that is the item's status, its answer kept as
+/// data for `atem message status`, never delivered.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2859,14 +2771,14 @@ fn a_reply_from_a_host_it_may_no_longer_message_is_kept_as_data() {
     rig.within("messaging off applied", || {
         rig.dump()["membership"]["head"]["seq"].as_u64() == Some(head)
     });
+    rig.message_status(&id, &[format!("{id}  cancelled (messaging off)")]);
     rig.answer_back(&id, "HM_KEPT");
     let result_id = atem_client::session::host_work::result_id(&id);
     rig.message_status(
         &id,
         &[
-            format!("{id}  completed  turn done; its final answer is the reply"),
+            format!("{id}  completed"),
             format!("  reply {result_id} (submitted): HM_KEPT"),
-            "    result not delivered: no project with messaging holds both hosts".into(),
         ],
     );
     rig.two_passes();
@@ -2878,16 +2790,15 @@ fn a_reply_from_a_host_it_may_no_longer_message_is_kept_as_data() {
 /// §11.6, "Project entries are judged per entry"): the sending host's task
 /// is admitted and queued (host-work's scheduling held), then their
 /// project's `messaging` turned off and on again reach the host together
-/// from the Station. The task fails at the first entry, `sender's
-/// authorization narrowed`, never runs once scheduling is back, and its
-/// status says `failed`; a request sent after the second is admitted and
-/// runs.
+/// from the Station. The first entry cancels the task, `messaging off`: it
+/// never runs once scheduling is back, and its sender hears so; a request
+/// sent after the second is admitted and runs.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn messaging_off_and_on_again_read_together_fail_the_queued_task() {
+fn messaging_off_and_on_again_read_together_cancel_the_waiting_task() {
     let mut rig = Rig::admitting();
     rig.online();
     rig.launch();
@@ -2904,11 +2815,9 @@ fn messaging_off_and_on_again_read_together_fail_the_queued_task() {
     rig.within("the restore committed", || {
         rig.dump()["membership"]["head"]["seq"].as_u64() == Some(head)
     });
-    support::delegated::wait_stored(&rig, &task, "failed", "sender's authorization narrowed");
+    support::delegated::wait_stored(&rig, &task, "cancelled", "messaging off");
     std::fs::remove_file(rig.faults().join("hold_host_work")).unwrap();
-    rig.until_status("failed", |s| {
-        state_of(s, &item.id) == Some(WorkState::Failed)
-    });
+    rig.until_receipt(&item.id, Status::Cancelled, Some(Reason::MessagingOff));
     let later = rig.sender.task("HM_RESTORED");
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &later));
     support::delegated::in_turn(&rig, &task_of(&later), "HM_RESTORED");

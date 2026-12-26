@@ -276,7 +276,7 @@ impl HostBridge {
             Ok(synced) => {
                 // What its records' effects ask now that the page committed
                 // (`effects_pass` carries it out).
-                self.work.followups.extend(synced.followups);
+                self.follow_up(synced.followups);
                 synced.next.map(Call::Sync).into_iter().collect()
             }
             Err(error) => {
@@ -342,7 +342,7 @@ impl HostBridge {
             let Ok((again, followups)) = again else {
                 return;
             };
-            self.work.followups.extend(followups);
+            self.follow_up(followups);
             self.keep_reapplied(again);
         }
         self.work.reverified = Some(key);
@@ -585,6 +585,18 @@ impl HostBridge {
         }
     }
 
+    /// What a commit left to do after it: a stopped task's reason goes to the
+    /// start check now, so its attempt can't start any more (its record's
+    /// `ending` covers a restart); the rest is [`HostBridge::effects_pass`]'s.
+    pub(super) fn follow_up(&mut self, followups: Vec<Followup>) {
+        for followup in &followups {
+            if let Followup::Stop { attempt_id, reason } = followup {
+                self.start_view().stop(attempt_id, reason.clone());
+            }
+        }
+        self.work.followups.extend(followups);
+    }
+
     /// What control records' effects asked of the bridge once their
     /// transaction committed ([`Followup`], design I.5.5 to I.5.7), carried
     /// out after the Station's messages and in host-work's pass, hosting
@@ -625,8 +637,10 @@ impl HostBridge {
             })
             .collect();
         let mut rest = Vec::new();
+        let mut intents = false;
         for followup in followups {
             match followup {
+                Followup::Stop { .. } => intents = true,
                 Followup::Fence { principal } => {
                     let effects = self.r9_call(|r9, parts| r9.fence_revoked(&principal, parts));
                     self.r9_exec(effects, cx);
@@ -641,33 +655,28 @@ impl HostBridge {
             }
         }
         self.sync_services(cx);
-        if rest.is_empty() {
+        if self.work.error || self.work.store.is_none() {
             return;
         }
-        let mut later = Vec::new();
-        let mut intents = false;
+        if !self.work.recovered {
+            // The intents go with the recovery, the withdrawals after it.
+            self.work.followups = rest;
+            return;
+        }
         for followup in rest {
-            match followup {
-                _ if self.work.error || self.work.store.is_none() => {}
-                f if !self.work.recovered => later.push(f),
-                Followup::Withdraw {
-                    task_id,
-                    attempt_id,
-                    then,
-                } => {
-                    if self
-                        .withdraw_for_record(&task_id, &attempt_id, then, cx)
-                        .is_err()
-                    {
-                        self.work_fail();
-                        return;
-                    }
-                }
-                Followup::Intents { .. } => intents = true,
-                Followup::Fence { .. } | Followup::HoldFence { .. } => {}
+            if let Followup::Withdraw {
+                task_id,
+                attempt_id,
+                then,
+            } = followup
+                && self
+                    .withdraw_for_record(&task_id, &attempt_id, then, cx)
+                    .is_err()
+            {
+                self.work_fail();
+                return;
             }
         }
-        self.work.followups = later;
         if intents && self.carry_out_intents(cx).is_err() {
             self.work_fail();
         }
@@ -808,32 +817,26 @@ impl HostBridge {
     /// [`Followup::Withdraw`] (design I.5.5, I.5.6): task `task_id`'s live
     /// attempt `attempt_id` is withdrawn in the session host, and the task
     /// settles from the withdrawal with the attempt's end, in one `BEGIN
-    /// IMMEDIATE` transaction (`end_attempt`): `then`'s state
-    /// (`Event::outcome`) when it never ran, a hold's withdrawal not
-    /// counted. Left to its receipt when it started (it runs: never
-    /// `cancelled` while its turn runs) or when the withdrawal can't be
-    /// recorded (the journal halted: nothing starts until the restart,
-    /// which withdraws it). A hold lifted since asks nothing (the attempt
-    /// goes on). An attempt no longer live (ended by the scheduling pass, a
-    /// cancel or an earlier followup) leaves the task as it is, but for a
-    /// revoke, which cancels it if it waits.
+    /// IMMEDIATE` transaction (`end_attempt`): `then` when it never ran. Left
+    /// to its receipt when it started (it runs: never Cancelled while its
+    /// turn runs) or when the withdrawal can't be recorded (the journal
+    /// halted: nothing starts until the restart, which withdraws it). A hold
+    /// lifted since asks nothing (the attempt goes on), nor does an attempt no
+    /// longer live (ended by the scheduling pass, a cancel or an earlier
+    /// followup): the task waits, and the pass gives it its reason.
     fn withdraw_for_record(
         &mut self,
         task_id: &str,
         attempt_id: &str,
-        then: crate::runtime::delegated::start::Event,
+        then: Reason,
         cx: &mut Cx,
     ) -> anyhow::Result<()> {
-        use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
-        use crate::runtime::delegated::start::Event;
-        use crate::session_protocol::host::{Immutable, Withdrawal};
+        use crate::runtime::delegated::attempts::AttemptEnd;
         let store = self.work.store.as_ref().unwrap();
         let Some(mut r) = store.work(task_id)? else {
             return Ok(());
         };
-        let next = then.outcome();
-        let held = then == Event::Held;
-        if held
+        if then == Reason::SenderOnHold
             && !self
                 .start_view()
                 .standings
@@ -846,43 +849,16 @@ impl HostBridge {
             .live_attempt(task_id)?
             .filter(|a| a.attempt_id == attempt_id)
         else {
-            if next.0.terminal() && matches!(r.status.state, WorkState::Queued | WorkState::Blocked)
-            {
-                self.settle_task(&mut r, next.0, next.1)?;
-            }
             return Ok(());
         };
-        let end = match self.host.attempt_receipt(attempt_id, task_id) {
-            // Absent from the journal: never admitted (I.6.3).
-            None => AttemptEnd::NotAdmitted,
-            Some(rc) => {
-                match attempt_end(SessionAnswer::Receipt(rc.state, rc.detail.as_deref()), held) {
-                    Some(AttemptEnd::Started) => return Ok(()),
-                    Some(end) => end,
-                    // `accepted`: withdrawn in the session host, which finds it
-                    // by its id (these values go nowhere).
-                    None => {
-                        if self.host.journal_halted() {
-                            return Ok(());
-                        }
-                        let immutable = Immutable {
-                            target: r.attempted_at()?,
-                            payload_digest: String::new(),
-                            provenance: self.provenance(&r),
-                        };
-                        let withdrawal = self.host.withdraw(attempt_id, &immutable);
-                        let effects = self.host.take_effects();
-                        self.exec(effects, cx);
-                        match withdrawal {
-                            Withdrawal::Started | Withdrawal::Halted => return Ok(()),
-                            w => attempt_end(SessionAnswer::Withdrawal(w), held)
-                                .unwrap_or(AttemptEnd::Withdrawn { counted: !held }),
-                        }
-                    }
-                }
-            }
-        };
-        self.end_attempt(&mut r, &attempt, end, next)
+        let receipt = self.host.attempt_receipt(attempt_id, task_id);
+        match AttemptEnd::of(receipt.map(|rc| rc.state)) {
+            Some(AttemptEnd::Started) => Ok(()),
+            Some(end) => self.end_attempt(&mut r, &attempt, end, Some(then)),
+            None => self
+                .withdraw_attempt(&mut r, &attempt, Some(then), cx)
+                .map(|_| ()),
+        }
     }
 
     /// The gate's feed part into the start view when it changed, the
@@ -1027,7 +1003,7 @@ impl HostBridge {
         } else if self.kept_elsewhere() {
             // The next pass with the list pinned makes it, and so does an
             // owner's command that opens the store (ruling T35f, m4).
-            "; services are refused (busy) until this host identity's own store is made (by the runtime's next pass with its device list pinned, or by an owner command that opens the store, such as `atem task list --unknown` or `atem message status`) and has read its Station's control feed in full".to_string()
+            "; services are refused (busy) until this host identity's own store is made (by the runtime's next pass with its device list pinned, or by an owner command that opens the store, such as `atem message status`) and has read its Station's control feed in full".to_string()
         } else if matches!(self.work.feeds, Feeds::Loaded(_)) {
             "; services are refused (busy) until this host's first complete read of its Station's control feed (it needs the Station's heads)".to_string()
         } else {

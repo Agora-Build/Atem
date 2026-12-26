@@ -1555,7 +1555,7 @@ fn the_ops_messages() {
     let id = "aaaaaaaa-0000-4000-8000-0000000000d3";
     let unlock_id = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
     assert!(unlock_allowed(vec!["host.unlock".into()]));
-    assert!(!unlock_allowed(vec!["host.delegated".into()]));
+    assert!(!unlock_allowed(vec!["host.work".into()]));
     let get: Value =
         serde_json::from_str(&unlock_get_message(id.into(), unlock_id.into()).unwrap()).unwrap();
     assert_eq!(

@@ -33,9 +33,8 @@ use atem_client::domain::{SignLabel, SigningInput};
 use atem_client::encoding::{Hash32, b64u, b64u_decode, enc, hex, u64_field};
 use atem_client::host_mail::{
     EnvelopePlain, EnvelopeVerdict, ExpectedResult, HostRef, ItemRequest, MailBody, MailFields,
-    MailItem, MailKind, Recipient as MailRecipient, ResultPlain, ResultVerdict, SealedTarget,
-    accept_result, evidence_hash, open_envelope, seal_envelope_with_ikm, seal_info,
-    seal_result_with_ikm,
+    MailItem, MailKind, Recipient as MailRecipient, ResultVerdict, SealedTarget, accept_result,
+    evidence_hash, open_envelope, seal_envelope_with_ikm, seal_info, seal_result_with_ikm,
 };
 use atem_client::hpke;
 use atem_client::keys::{Alg, PublicKey, ed25519_public_to_x25519, enc_kid};
@@ -47,11 +46,12 @@ use atem_client::membership::{
 use atem_client::principal::{Authority, BrowserGrant, Need, Op, Refusal as PrincipalRefusal};
 use atem_client::provider::sign;
 use atem_client::push::{
-    self, Accepted, AlertHint, AlertKey, AlertPlain, Hint, HintBook, HintPlain, HintState,
-    Refusal as PushRefusal, RelayLedger, Seen, Stage, Verdict, Verifier,
+    self, Accepted, Hint, HintBook, HintPlain, HintState, Refusal as PushRefusal, RelayLedger,
+    Seen, Stage, Verdict, Verifier,
 };
 use atem_client::restore::restore;
-use atem_client::session::items::Kind;
+use atem_client::session::host_work::{ResultReply, result_id};
+use atem_client::session::items::{Kind, Reason, Receipt, Status};
 use atem_client::{Error, KeyId, KeyProvider, SignedObject, SoftwareKeys};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -2479,7 +2479,6 @@ fn push_hint() {
     }
     run.get("verifier_now");
     run.pass("verifier_now: every time rule above ran against it");
-    check_outcome_unknown(&mut run, &book);
     // The unlock_requested entries (unlock custody, e2e-encryption.md
     // "Unlock custody (#234)"): their runner is tests/unlock_carrier.rs
     // (`the_push_hint_files_unlock_vectors`), beside the core's tests of
@@ -2566,373 +2565,6 @@ fn push_hint() {
     }
     run.pass("cred_*: run by tests/cred_request_hint.rs");
     run.finish();
-}
-
-/// The `outcome_unknown` hints of `r9-vectors-push-hint` (delegated host-work
-/// design I.4.6, session-v1 R9.9): the same checks an open approval hint
-/// gets (signing input, host signature, the sealed part from `ikmE`, the
-/// seal `info` from the hint's fields, both verifiers, the recipient and no
-/// other opening it, the host's bytes rebuilt), the ack entries, and the
-/// refusals.
-fn check_outcome_unknown(run: &mut Run, book: &Book) {
-    let host_key = book.signer_public("host-a");
-    let secrets = run.get("recipient_secrets");
-    let now = run.get("verifier_now").as_u64().unwrap();
-    run.get("outcome_unknown_note");
-    let hints = run.get("outcome_unknown");
-    let details = run.get("outcome_unknown_details");
-    let acks = run.get("outcome_unknown_acks");
-    let log = log_l();
-    let hints = hints.as_array().unwrap();
-    assert_eq!(hints.len(), 3);
-    assert_eq!(details.as_array().unwrap().len(), hints.len());
-    assert_eq!(acks.as_array().unwrap().len(), hints.len());
-    let mut ledger = RelayLedger::new();
-    let mut first: Vec<AlertHint> = Vec::new();
-    for (i, ((hint, d), ack)) in hints
-        .iter()
-        .zip(details.as_array().unwrap())
-        .zip(acks.as_array().unwrap())
-        .enumerate()
-    {
-        let name = format!("outcome_unknown[{i}]");
-        let object = SignedObject::from_strict(&strict(hint)).unwrap();
-        assert_eq!(object.label(), SignLabel::PushHint);
-        assert_eq!(object.body()["kind"], "outcome_unknown");
-        assert_eq!(
-            hex(object.signing_input().as_bytes()),
-            s(d, "signing_input_hex")
-        );
-        object.verify(&host_key).unwrap();
-        assert_eq!(
-            sign(
-                &book.provider,
-                &book.signer("host-a"),
-                &object.signing_input()
-            )
-            .unwrap(),
-            object.sig()
-        );
-        run.pass(format!(
-            "{name}: signing input, host signature (reproduced)"
-        ));
-
-        let sealed = object.sealed().unwrap();
-        assert_eq!(hex(&sealed.enc), s(d, "enc_hex"));
-        assert_eq!(hex(&sealed.ct), s(d, "ct_hex"));
-        let device = s(d, "device_id");
-        let recipient = book.public(&format!("{device}/enc"));
-        let kid = enc_kid(&recipient).unwrap();
-        assert_eq!(kid, s(d, "enc_kid"));
-        assert_eq!(kid, s(&object.body()["recipient"], "enc_kid"));
-        let as_sealed = hpke::Sealed {
-            enc: sealed.enc.clone().try_into().unwrap(),
-            ct: sealed.ct.clone(),
-        };
-        assert_eq!(as_sealed.hash().to_hex(), s(d, "sealed_hash"));
-        assert_eq!(as_sealed.hash().to_hex(), s(object.body(), "sealed_hash"));
-        // The ephemeral is derived from a label anyone can recompute.
-        assert_eq!(
-            hex(&Sha256::digest(enc(&[
-                b"atem-r9-test-ikm",
-                s(d, "ikm_label").as_bytes()
-            ]))),
-            s(d, "ikmE_hex")
-        );
-        run.pass(format!("{name}: enc_kid, sealed_hash, ikmE from its label"));
-
-        let info = unhex(s(d, "info_hex"));
-        let secret = unhex32(s(&secrets, device));
-        let plain = hpke::open_with_secret(&secret, &sealed.enc, &sealed.ct, &info, b"").unwrap();
-        assert_eq!(std::str::from_utf8(&plain).unwrap(), s(d, "plain_jcs"));
-        assert_eq!(jcs(&d["facts"]).unwrap(), s(d, "plain_jcs"));
-        assert_eq!(
-            book.provider
-                .hpke_open(
-                    &KeyId::new(format!("{device}/enc")),
-                    &sealed.enc,
-                    &sealed.ct,
-                    &info,
-                    b""
-                )
-                .unwrap(),
-            plain
-        );
-        let resealed = hpke::seal_with_ikm(
-            recipient.as_32().unwrap(),
-            &info,
-            b"",
-            s(d, "plain_jcs").as_bytes(),
-            &unhex32(s(d, "ikmE_hex")),
-        )
-        .unwrap();
-        assert_eq!(resealed, as_sealed);
-        run.pass(format!(
-            "{name}: opens for {device}; seal from ikmE reproduces enc and ct"
-        ));
-
-        // The crate's own host side and recipient side.
-        let verified = AlertHint::verify(&object, &log, now, Verifier::Client).unwrap();
-        verified.check_sealed().unwrap();
-        assert_eq!(
-            hex(&push::alert_seal_info(
-                verified.key(),
-                verified.created_at(),
-                verified.expires_at(),
-                device,
-                &kid
-            )
-            .unwrap()),
-            s(d, "info_hex")
-        );
-        let facts = AlertPlain {
-            task_id: s(&d["facts"], "task_id").into(),
-            session_id: s(&d["facts"], "session_id").into(),
-            sender: s(&d["facts"], "sender").into(),
-            reason: s(&d["facts"], "reason").into(),
-        };
-        let key = |id: &str| KeyId::new(format!("{id}/enc"));
-        assert_eq!(
-            verified.open(&book.provider, &key(device), device).unwrap(),
-            facts
-        );
-        let other = if device == "dev-phone" {
-            "dev-mac"
-        } else {
-            "dev-phone"
-        };
-        assert!(
-            verified.open(&book.provider, &key(other), other).is_err(),
-            "another device can't open it"
-        );
-        assert!(
-            verified.open(&book.provider, &key(other), device).is_err(),
-            "another enc_key can't open it"
-        );
-        let rebuilt = push::alert_hint_with_ikm(
-            &book.provider,
-            &book.signer("host-a"),
-            verified.key(),
-            verified.created_at(),
-            verified.expires_at(),
-            device,
-            &recipient,
-            &facts,
-            &unhex32(s(d, "ikmE_hex")),
-        )
-        .unwrap();
-        assert_eq!(rebuilt, object, "the host's hint, byte for byte");
-        assert_eq!(
-            AlertHint::verify(&object, &log, now, Verifier::Relay).unwrap(),
-            verified
-        );
-        // An approval verifier never takes it.
-        assert!(matches!(
-            Hint::verify(&object, &log, now, Verifier::Client),
-            Err(PushRefusal::Malformed(_))
-        ));
-        run.pass(format!(
-            "{name}: seal info from the hint's fields; verified by client and relay; opened by {device} only; rebuilt byte for byte; no approval verifier takes it"
-        ));
-
-        // Its ack entry, and what the relay does with it.
-        let identity = verified.identity();
-        assert_eq!(identity.to_ack(), *ack, "{name}: ack entry");
-        assert_eq!(push::Identity::from_ack(ack).unwrap(), identity);
-        assert_eq!(
-            push::parse_push_ack(&push::push_ack(std::slice::from_ref(&identity))),
-            std::slice::from_ref(&identity)
-        );
-        assert_eq!(
-            ledger.receive_hint(&object, &log, now),
-            (Verdict::Accepted, Some(identity.clone())),
-            "{name}"
-        );
-        assert_eq!(
-            ledger.receive_hint(&object, &log, now + 200_000),
-            (Verdict::Idempotent, Some(identity)),
-            "{name}: a late resend of the same bytes"
-        );
-        run.pass(format!(
-            "{name}: ack entry; the relay accepts it, then idempotent"
-        ));
-        first.push(verified);
-    }
-    // One alert, two recipients: the hints share the alert's identity but
-    // never each other's.
-    assert_eq!(first[0].key(), first[1].key());
-    assert_ne!(first[0].identity(), first[1].identity());
-    assert_ne!(first[0].key(), first[2].key());
-    run.pass("outcome_unknown: alert A has a hint per recipient, alert B its own identity");
-
-    for (i, case) in run
-        .get("outcome_unknown_invalid")
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
-        let name = format!("outcome_unknown_invalid[{i}]");
-        let object = SignedObject::from_strict(&strict(&case["hint"])).unwrap();
-        object.verify(&host_key).unwrap();
-        run.pass(format!("{name}: well-formed and host-signed"));
-        let code = s(case, "code");
-        let client = AlertHint::verify(&object, &log, now, Verifier::Client);
-        let relay = AlertHint::verify(&object, &log, now, Verifier::Relay);
-        match code {
-            "malformed" | "binding" | "invalid_times" | "skew" => {
-                for verdict in [&client, &relay] {
-                    assert_eq!(
-                        verdict.as_ref().err().map(PushRefusal::code),
-                        Some(code),
-                        "{name}"
-                    );
-                }
-            }
-            "duplicate" => {
-                let mut book = HintBook::new();
-                assert_eq!(book.offer_alert(first[0].clone()), Ok(Accepted::Accepted));
-                let dup = client.unwrap();
-                assert_eq!(dup.check_sealed(), Ok(()), "a well-sealed envelope");
-                assert_eq!(dup.identity(), first[0].identity());
-                assert_eq!(book.offer_alert(dup), Err(PushRefusal::Duplicate));
-                let mut ledger = RelayLedger::new();
-                ledger.receive_hint(
-                    &SignedObject::from_strict(&strict(&hints[0])).unwrap(),
-                    &log,
-                    now,
-                );
-                assert_eq!(
-                    ledger.receive_hint(&object, &log, now).0,
-                    Verdict::Refused(PushRefusal::Duplicate)
-                );
-            }
-            "bad_sealed" => {
-                let swapped = client.unwrap();
-                assert_eq!(swapped.check_sealed(), Err(PushRefusal::BadSealed));
-                assert_eq!(
-                    HintBook::new().offer_alert(swapped.clone()),
-                    Err(PushRefusal::BadSealed)
-                );
-                assert!(
-                    swapped
-                        .open(&book.provider, &KeyId::new("dev-phone/enc"), "dev-phone")
-                        .is_err()
-                );
-                assert_eq!(
-                    RelayLedger::new().receive_hint(&object, &log, now).0,
-                    Verdict::Refused(PushRefusal::BadSealed)
-                );
-            }
-            other => panic!("{name}: an unexpected code {other}"),
-        }
-        run.pass(format!("{name}: refused {code}, {}", s(case, "reason")));
-    }
-    // Hints whose sealed facts aren't a delegated task's: both verifiers
-    // take them, the relay keeps them, the sealed part is the one named,
-    // and the recipient refuses each at open. A host never builds one.
-    let secrets = run.get("recipient_secrets");
-    for (i, case) in run
-        .get("outcome_unknown_invalid_facts")
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
-        let name = format!("outcome_unknown_invalid_facts[{i}]");
-        assert_eq!(s(case, "code"), "malformed");
-        let object = SignedObject::from_strict(&strict(&case["hint"])).unwrap();
-        object.verify(&host_key).unwrap();
-        let client = AlertHint::verify(&object, &log, now, Verifier::Client).unwrap();
-        assert_eq!(
-            AlertHint::verify(&object, &log, now, Verifier::Relay).unwrap(),
-            client
-        );
-        client.check_sealed().unwrap();
-        assert_eq!(
-            RelayLedger::new().receive_hint(&object, &log, now).0,
-            Verdict::Accepted,
-            "{name}: the relay never opens it"
-        );
-        let device = s(case, "device_id");
-        let sealed = object.sealed().unwrap();
-        let plain = hpke::open_with_secret(
-            &unhex32(s(&secrets, device)),
-            &sealed.enc,
-            &sealed.ct,
-            &unhex(s(case, "info_hex")),
-            b"",
-        )
-        .unwrap();
-        assert_eq!(
-            std::str::from_utf8(&plain).unwrap(),
-            jcs(&case["facts"]).unwrap(),
-            "{name}: only the facts are wrong"
-        );
-        assert!(
-            matches!(
-                client.open(&book.provider, &KeyId::new(format!("{device}/enc")), device),
-                Err(Error::Malformed(_))
-            ),
-            "{name}: refused at open"
-        );
-        let facts = AlertPlain {
-            task_id: s(&case["facts"], "task_id").into(),
-            session_id: s(&case["facts"], "session_id").into(),
-            sender: s(&case["facts"], "sender").into(),
-            reason: s(&case["facts"], "reason").into(),
-        };
-        assert!(
-            push::alert_hint_with_ikm(
-                &book.provider,
-                &book.signer("host-a"),
-                client.key(),
-                client.created_at(),
-                client.expires_at(),
-                device,
-                &book.public(&format!("{device}/enc")),
-                &facts,
-                &[7u8; 32],
-            )
-            .is_err(),
-            "{name}: a host never builds it"
-        );
-        run.pass(format!(
-            "{name}: verified, kept by the relay, refused at open: {}",
-            s(case, "reason")
-        ));
-    }
-    // The deferred blank-reason case (Astation's review of PR 2, #120
-    // comment 6848326392: before phone hint support is accepted): a
-    // delegated sender's UUID v4 task whose reason is blank, nothing but
-    // White_Space, is refused at open like the others.
-    use atem_client::session::alerts::{valid_reason, valid_sender, valid_task_id};
-    use atem_client::session::framing::is_format;
-    let blank = run
-        .get("outcome_unknown_invalid_facts")
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|case| {
-            let facts = &case["facts"];
-            let reason = s(facts, "reason");
-            // Refused by the blank rule alone: no control or format
-            // character a reader might refuse it for instead.
-            valid_task_id(s(facts, "task_id"))
-                && valid_sender(s(facts, "sender"))
-                && !reason.is_empty()
-                && reason.trim().is_empty()
-                && !reason.chars().any(|c| c.is_control() || is_format(c))
-                && !valid_reason(reason)
-        })
-        .count();
-    assert_eq!(
-        blank, 1,
-        "a delegated task's blank reason, with no control or format character"
-    );
-    run.pass("outcome_unknown_invalid_facts: a delegated task's blank reason among them");
-    // The key type is the one the builder makes.
-    let _: &AlertKey = first[0].key();
 }
 
 /// The independent checker writes out General_Category Cf (`CF_RANGES` in
@@ -3028,354 +2660,6 @@ fn checker_white_space_is_the_framing_modules() {
         }
     }
     assert_eq!(theirs, ours, "the checker's WHITE_SPACE_RANGES");
-}
-
-/// The `outcome_unknown` entries of `r9-vectors-push-hint` (kept apart from
-/// the file's other fields, whose bytes never move): hints for two alerts,
-/// their `details`, ack entries and refused cases. Every value comes from the
-/// crate's own builders with ephemerals derived from labels
-/// (`ikmE = SHA-256(enc(["atem-r9-test-ikm", label]))`).
-fn outcome_unknown_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
-    use serde_json::json;
-    let log = log_l();
-    let now = load("r9-vectors-push-hint")["verifier_now"]
-        .as_u64()
-        .unwrap();
-    let host = book.signer("host-a");
-    let ikm = |label: &str| -> [u8; 32] {
-        Sha256::digest(enc(&[b"atem-r9-test-ikm", label.as_bytes()])).into()
-    };
-    let created_at = now + 1_000;
-    // Alert A: the common case, a service's task; alert B: the bounds (a
-    // host sender with a 128-byte id, a 256-byte reason). Only a delegated
-    // sender's UUID v4 task raises an alert: the hints whose
-    // sealed facts name another are `outcome_unknown_invalid_facts`.
-    struct Alert {
-        name: &'static str,
-        alert_id: &'static str,
-        created_at: u64,
-        expires_at: u64,
-        facts: Value,
-    }
-    let alerts = [
-        Alert {
-            name: "A",
-            alert_id: "5e2a7c91-3b4d-4f68-a1c9-0d8e6f7a2b34",
-            created_at,
-            expires_at: created_at + 600_000,
-            facts: json!({
-                "task_id": "c4d9e8f7-1a2b-4c3d-8e5f-6a7b8c9d0e1f",
-                "session_id": "ses-aaaaaaaaaaaa",
-                "sender": "service:svc-discord",
-                "reason": "agent exited",
-            }),
-        },
-        Alert {
-            name: "B",
-            alert_id: "7b3c8d02-4e5f-4a79-b2da-1e9f708b3c45",
-            created_at: created_at + 1_000,
-            expires_at: created_at + 1_000 + 900_000,
-            facts: json!({
-                "task_id": "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
-                "session_id": "ses-bbbbbbbbbbbb",
-                "sender": format!("host:{}", "h".repeat(128)),
-                "reason": format!("write interrupted: {}", "x".repeat(256 - 19)),
-            }),
-        },
-    ];
-    assert_eq!(alerts[1].facts["reason"].as_str().unwrap().len(), 256);
-    let plain_of = |facts: &Value| AlertPlain {
-        task_id: s(facts, "task_id").into(),
-        session_id: s(facts, "session_id").into(),
-        sender: s(facts, "sender").into(),
-        reason: s(facts, "reason").into(),
-    };
-    let key_of = |a: &Alert| AlertKey::new(&log, "host-a", 1, a.alert_id);
-    let build = |a: &Alert, device: &str, label: &str| {
-        push::alert_hint_with_ikm(
-            &book.provider,
-            &host,
-            &key_of(a),
-            a.created_at,
-            a.expires_at,
-            device,
-            &book.public(&format!("{device}/enc")),
-            &plain_of(&a.facts),
-            &ikm(label),
-        )
-        .unwrap()
-    };
-    let mut hints = Vec::new();
-    let mut details = Vec::new();
-    let mut acks = Vec::new();
-    for (a, device) in [
-        (&alerts[0], "dev-phone"),
-        (&alerts[0], "dev-mac"),
-        (&alerts[1], "dev-phone"),
-    ] {
-        let label = format!("alert-{}-{device}", a.name);
-        let object = build(a, device, &label);
-        let recipient = book.public(&format!("{device}/enc"));
-        let kid = enc_kid(&recipient).unwrap();
-        let sealed = object.sealed().unwrap();
-        let sealed_hash = hpke::Sealed {
-            enc: sealed.enc.clone().try_into().unwrap(),
-            ct: sealed.ct.clone(),
-        }
-        .hash()
-        .to_hex();
-        let info =
-            push::alert_seal_info(&key_of(a), a.created_at, a.expires_at, device, &kid).unwrap();
-        hints.push(object.to_json());
-        details.push(json!({
-            "alert": a.name,
-            "ct_hex": hex(&sealed.ct),
-            "device_id": device,
-            "enc_hex": hex(&sealed.enc),
-            "enc_kid": kid,
-            "facts": a.facts,
-            "ikmE_hex": hex(&ikm(&label)),
-            "ikm_label": label,
-            "info_hex": hex(&info),
-            "plain_jcs": jcs(&a.facts).unwrap(),
-            "sealed_hash": sealed_hash,
-            "signing_input_hex": hex(object.signing_input().as_bytes()),
-        }));
-        acks.push(
-            push::Identity::Alert {
-                key: key_of(a),
-                device_id: device.into(),
-            }
-            .to_ack(),
-        );
-    }
-
-    // The refused cases: re-signed bodies carrying the first hint's sealed
-    // envelope (so only their stated reason refuses them), as the approval
-    // file's `invalid` do.
-    let first = SignedObject::from_strict(&strict(&hints[0])).unwrap();
-    let envelope = first.sealed().unwrap().clone();
-    let resigned = |edit: &dyn Fn(&mut Value)| {
-        let mut body = first.body().clone();
-        edit(&mut body);
-        SignedObject::sign(&book.provider, &host, body)
-            .unwrap()
-            .with_sealed(envelope.clone())
-            .to_json()
-    };
-    let mut invalid = Vec::new();
-    let mut case = |hint: Value, code: &str, reason: &str| {
-        invalid.push(json!({"code": code, "hint": hint, "reason": reason}));
-    };
-    case(
-        resigned(&|b| b["task_id"] = json!(s(&alerts[0].facts, "task_id"))),
-        "malformed",
-        "the task id beside the identity: only the sealed part names the task, session, sender and reason",
-    );
-    case(
-        resigned(&|b| b["kind"] = json!("expired")),
-        "malformed",
-        "kind `expired`: the one kind is `outcome_unknown`",
-    );
-    case(
-        resigned(&|b| b["state"] = json!("open")),
-        "malformed",
-        "an approval's `state` beside the kind",
-    );
-    case(
-        resigned(&|b| {
-            b.as_object_mut().unwrap().remove("alert_id");
-            b["approval_id"] = json!(alerts[0].alert_id);
-        }),
-        "malformed",
-        "an approval's `approval_id` where the alert's `alert_id` belongs",
-    );
-    case(
-        resigned(&|b| {
-            b["recipient"]["enc_kid"] = json!(s(&b["recipient"], "enc_kid").to_uppercase())
-        }),
-        "malformed",
-        "recipient.enc_kid in upper case",
-    );
-    case(
-        resigned(&|b| b["host_trust_gen"] = json!(2)),
-        "binding",
-        "host_trust_gen 2: not the host's newest add_host generation",
-    );
-    case(
-        resigned(&|b| b["expires_at"] = json!(alerts[0].created_at)),
-        "invalid_times",
-        "expires_at <= created_at",
-    );
-    case(
-        resigned(&|b| b["expires_at"] = json!(alerts[0].created_at + 900_001)),
-        "invalid_times",
-        "a window of 900001 ms: over 15 minutes",
-    );
-    case(
-        resigned(&|b| {
-            b["created_at"] = json!(now + 600_000);
-            b["expires_at"] = json!(now + 1_200_000);
-        }),
-        "skew",
-        "created_at 600000 ms after the verifier's clock (verifier now = verifier_now): refused by a client (over 300 s) and by the relay (over 120 s)",
-    );
-    let again = build(&alerts[0], "dev-phone", "alert-A-dev-phone-again");
-    assert_ne!(again, first);
-    case(
-        again.to_json(),
-        "duplicate",
-        "the identity of outcome_unknown[0] with other bytes (another ephemeral): the first stays",
-    );
-    let mut swapped = first.to_json();
-    swapped["ct"] = hints[1]["ct"].clone();
-    case(
-        swapped,
-        "bad_sealed",
-        "outcome_unknown[0]'s body and signature with outcome_unknown[1]'s ct: not the sealed part sealed_hash names",
-    );
-
-    // Hints a host never builds: well signed and well sealed, but their
-    // sealed facts aren't a delegated sender's UUID v4 task.
-    // The relay can't tell (it never opens them); the recipient refuses each
-    // at open (`malformed`). Sealed here from the raw facts, since the
-    // crate's builder refuses them.
-    let mut invalid_facts = Vec::new();
-    for (alert_id, facts, why) in [
-        (
-            "8c4d9e13-5f60-4b8a-93eb-2f0a819c4d56",
-            json!({
-                "task_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
-                "session_id": "ses-bbbbbbbbbbbb",
-                "sender": "local",
-                "reason": format!("write interrupted: {}", "x".repeat(256 - 19)),
-            }),
-            "a UUID v5 task whose sender is `local`: a host names its own tasks' sender host:<its own id>, never `local`",
-        ),
-        (
-            "9d5eaf24-6071-4c9b-a4fc-3a1b920d5e67",
-            json!({
-                "task_id": "1e2f3a4b-5c6d-4e7f-8091-a2b3c4d5e6f7",
-                "session_id": "ses-aaaaaaaaaaaa",
-                "sender": "host-work",
-                "reason": "agent exited",
-            }),
-            "sender `host-work`: the principal every prompt goes in under, never a task's sender",
-        ),
-        (
-            "bf70c146-8293-4ebd-962f-5c3db42f7089",
-            json!({
-                "task_id": "80160896-4fcd-5e6e-adac-98bac5497321",
-                "session_id": "ses-aaaaaaaaaaaa",
-                "sender": "service:svc-discord",
-                "reason": "agent exited",
-            }),
-            "a UUID v5 task: a task's id is a UUID v4",
-        ),
-        (
-            "ae6fb035-7182-4dac-b50d-4b2ca31e6f78",
-            json!({
-                "task_id": "c4d9e8f7-1a2b-4c3d-8e5f-6a7b8c9d0e1f",
-                "session_id": "ses-aaaaaaaaaaaa",
-                "sender": "service:svc-discord",
-                "reason": " \u{a0}\u{3000}",
-            }),
-            "a delegated sender's task whose reason is blank (nothing but White_Space: a space, a no-break space and an ideographic space, none a control or format character, so only the blank rule refuses it): refused at open (Astation's review of PR 2, #120 comment 6848326392: the deferred blank-reason vector, before phone hint support is accepted)",
-        ),
-    ] {
-        let device = "dev-phone";
-        let template = Alert {
-            name: "invalid",
-            alert_id,
-            created_at,
-            expires_at: created_at + 600_000,
-            facts: alerts[0].facts.clone(),
-        };
-        let valid = build(&template, device, "unused");
-        let recipient = book.public(&format!("{device}/enc"));
-        let kid = enc_kid(&recipient).unwrap();
-        let info = push::alert_seal_info(
-            &key_of(&template),
-            template.created_at,
-            template.expires_at,
-            device,
-            &kid,
-        )
-        .unwrap();
-        let label = format!("alert-{alert_id}-{device}-facts");
-        let sealed = hpke::seal_with_ikm(
-            recipient.as_32().unwrap(),
-            &info,
-            b"",
-            jcs(&facts).unwrap().as_bytes(),
-            &ikm(&label),
-        )
-        .unwrap();
-        let mut body = valid.body().clone();
-        body["sealed_hash"] = json!(sealed.hash().to_hex());
-        let hint = SignedObject::sign(&book.provider, &host, body)
-            .unwrap()
-            .with_sealed(atem_client::signed::SealedPart {
-                enc: sealed.enc.to_vec(),
-                ct: sealed.ct.clone(),
-            });
-        invalid_facts.push(json!({
-            "code": "malformed",
-            "device_id": device,
-            "facts": facts,
-            "hint": hint.to_json(),
-            "ikm_label": label,
-            "info_hex": hex(&info),
-            "reason": why,
-        }));
-    }
-
-    BTreeMap::from([
-        ("outcome_unknown", Value::Array(hints)),
-        ("outcome_unknown_acks", Value::Array(acks)),
-        ("outcome_unknown_details", Value::Array(details)),
-        ("outcome_unknown_invalid", Value::Array(invalid)),
-        ("outcome_unknown_invalid_facts", Value::Array(invalid_facts)),
-        (
-            "outcome_unknown_note",
-            json!(
-                "Hints of kind outcome_unknown (delegated host-work I.4.6): the body's type is atem-push-hint and its label atem-push-hint-v1 like an approval hint's, told apart by `kind` (no `state`, no session_id, process_gen or approval_id; `alert_id` instead). The task, session, sender and reason are only in the sealed part, jcs of {reason, sender, session_id, task_id}. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"outcome_unknown\", alert_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields; an approval's has 12). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Entries 0 and 1 are one alert for two recipients; entry 2 is another alert at the bounds. The sender is member:, service:, browser: or host: and an id; its task a UUID v4. outcome_unknown_acks are the push_ack entries, one per hint. Each outcome_unknown_invalid carries the first hint's sealed envelope (except bad_sealed's, which is the point) so only its code refuses it; the runner checks the code with both verifiers. Each outcome_unknown_invalid_facts is well signed and well sealed (both verifiers take it, and its sealed_hash names its sealed part), but its sealed facts aren't a delegated task's, or its reason is blank (nothing but White_Space; for Astation, amended for step 4: the deferred blank-reason case, Astation's review of PR 2): the recipient refuses it at open (malformed)."
-            ),
-        ),
-    ])
-}
-
-/// Adds the `outcome_unknown` entries to `r9-vectors-push-hint`: text
-/// insertion between `open_g75_details` and `recipient_secrets`, so every
-/// other byte of the file stays (it isn't serde's own pretty form: the
-/// refused hints keep `enc` before `ct`). A file that already has them is
-/// rewritten from the old fields.
-#[test]
-#[ignore = "writes the outcome_unknown push hint vectors"]
-fn write_outcome_unknown_vectors() {
-    let path = fixtures_dir().join("r9-vectors-push-hint.json");
-    let mut text = std::fs::read_to_string(&path).unwrap();
-    let anchor = "  \"recipient_secrets\": {\n";
-    if let Some(start) = text.find("  \"outcome_unknown\": [") {
-        let end = text.find(anchor).unwrap();
-        text.replace_range(start..end, "");
-    }
-    let fields = outcome_unknown_vectors(&Book::load());
-    let pretty = serde_json::to_string_pretty(&serde_json::Map::from_iter(
-        fields.iter().map(|(k, v)| ((*k).to_owned(), v.clone())),
-    ))
-    .unwrap();
-    let lines: Vec<&str> = pretty.lines().collect();
-    let mut block = lines[1..lines.len() - 1].join("\n");
-    block.push_str(",\n");
-    let at = text.find(anchor).unwrap();
-    text.insert_str(at, &block);
-    // Valid JSON, the new fields as built, the old ones untouched.
-    let parsed: Value = serde_json::from_str(&text).unwrap();
-    for (key, value) in &fields {
-        assert_eq!(parsed[key], *value, "{key}");
-    }
-    std::fs::write(path, text).unwrap();
 }
 
 /// `r9-vectors-pairing`: every valid `verifyCommit` gives its
@@ -13370,7 +12654,7 @@ const MAIL_B: [&str; 5] = [
 const MAIL_PROJECT: &str = "5d2a7c14-9e3b-4f68-a1c0-6b8e4d2f7a93";
 
 /// A test id: the first 16 bytes of SHA-256(enc(["atem-r9-test-id", label]))
-/// as a UUID of `version` (4; 5 for a reply's `result_id`).
+/// as a UUID of `version`.
 fn mail_uuid(label: &str, version: u8) -> String {
     let mut b: [u8; 32] = Sha256::digest(enc(&[b"atem-r9-test-id", label.as_bytes()])).into();
     b[6] = (b[6] & 0x0f) | (version << 4);
@@ -13433,7 +12717,7 @@ impl MailHost {
 /// The plaintext one of the builders seals.
 enum MailPlain {
     Envelope(EnvelopePlain),
-    Result(ResultPlain),
+    Result(Receipt),
 }
 
 /// Builds the host-envelope vectors on log L with the test keys.
@@ -13666,7 +12950,7 @@ impl<'a> MailVectors<'a> {
             MailPlain::Result(p) => (
                 MailKind::Result,
                 seal_result_with_ikm(provider, &key, &fields, &p, &to, &ikm).unwrap(),
-                p.to_bytes().unwrap().to_vec(),
+                p.to_bytes(),
             ),
         };
         let sealed = self.sealed(kind, &fields, &object, &plaintext, enc_name, &ikm_label);
@@ -13895,8 +13179,8 @@ fn mail_request_of_size(target: usize) -> (ItemRequest, String) {
 
 /// A submitted reply to `task` (`dropped`: the host no longer keeps its
 /// text); its `result_id` is the task's (host-work-v1 §11.5, "`result_id`").
-fn mail_reply(task: &str, dropped: bool) -> atem_client::session::host_work::ResultReply {
-    use atem_client::session::host_work::{ReplyState, ResultReply, digest, result_id};
+fn mail_reply(task: &str, dropped: bool) -> ResultReply {
+    use atem_client::session::host_work::{ReplyState, digest};
     let text = "Done: the contract reads well.";
     ResultReply {
         result_id: result_id(task),
@@ -13911,7 +13195,6 @@ fn mail_reply(task: &str, dropped: bool) -> atem_client::session::host_work::Res
 
 /// The host-envelope vectors file, as `write_host_envelope_vectors` writes it.
 fn host_envelope_vectors(book: &Book) -> Value {
-    use atem_client::host_mail::status::{Delivery, RecipientReceipt};
     let mut g = MailVectors::new(book);
     let b = MAIL_B;
     let on_b =
@@ -14413,184 +13696,143 @@ fn host_envelope_vectors(book: &Book) -> Value {
     );
 
     // Results from host-b (which ran the request) to host-a, sealed to
-    // host-a-enc-1.
+    // host-a-enc-1: receipts of the request's task.
     let ba = |g: &MailVectors, label: &str| g.fields(label, MAIL_B1, MAIL_A1, "host-a-enc-1", &b);
     let request_id = mail_id("request");
-    let status = || ResultPlain::Status {
-        message_id: mail_id("request"),
-        recipients: vec![RecipientReceipt {
-            recipient_id: mail_id("request"),
-            delivery: Delivery::Refused {
-                code: "forbidden".into(),
-            },
-        }],
+    let receipt = |status: Status, reason: Option<Reason>, n: u64, answer: Option<ResultReply>| {
+        let at = MAIL_T0 + n * 1_000;
+        Receipt::new(&mail_id("request"), status, reason, at, n, answer).unwrap()
     };
-    let f = ba(&g, "status");
+    let delivered = || receipt(Status::Delivered, Some(Reason::NoAgentRunning), 1, None);
+    for (label, plain, note) in [
+        (
+            "delivered",
+            delivered(),
+            "host-b's first receipt for the request: Delivered, no agent running",
+        ),
+        (
+            "paused",
+            receipt(Status::Paused, Some(Reason::NeedsADecision), 4, None),
+            "its receipt once the turn is over and a person decides",
+        ),
+        (
+            "completed",
+            receipt(Status::Completed, None, 4, Some(mail_reply(&task, false))),
+            "its receipt at the turn's end, with the agent's answer as the reply object; the answer's result_id is the task's, UUIDv5(NAMESPACE_OID, \"result:\" + id)",
+        ),
+        (
+            "cancelled",
+            receipt(Status::Cancelled, Some(Reason::NotAccepted), 1, None),
+            "its receipt when it refused the envelope at check 5 or 6",
+        ),
+    ] {
+        let f = ba(&g, label);
+        g.seal(label, note, f, MailPlain::Result(plain), "host-a-enc-1");
+    }
+    let f = g.fields("evil_receipt", MAIL_EVIL, MAIL_A1, "host-a-enc-1", &b);
     g.seal(
-        "status",
-        "host-b's receipt for the request: refused",
+        "evil_receipt",
+        "a receipt for the request from host-evil, a host of the account the outbox row didn't go to",
         f,
-        MailPlain::Result(status()),
-        "host-a-enc-1",
-    );
-    let f = ba(&g, "refusal");
-    let refusal = ResultPlain::Refusal {
-        object_id: mail_id("cancel"),
-        refused: "invalid_request".into(),
-    };
-    g.seal(
-        "refusal",
-        "host-b refused the cancel envelope at check 5 or 6",
-        f,
-        MailPlain::Result(refusal),
-        "host-a-enc-1",
-    );
-    let f = ba(&g, "result");
-    let result = ResultPlain::Result {
-        task_id: task.clone(),
-        reply: mail_reply(&task, false),
-    };
-    g.seal(
-        "result",
-        "the agent's reply to the request's task, as reply_query returns it once submitted; its result_id is the task's, UUIDv5(NAMESPACE_OID, \"result:\" + task_id)",
-        f,
-        MailPlain::Result(result),
-        "host-a-enc-1",
-    );
-    let f = ba(&g, "result_id_mismatch");
-    let mut reply = mail_reply(&task, false);
-    reply.result_id = atem_client::session::host_work::result_id(&mail_id("another task"));
-    g.seal(
-        "result_id_mismatch",
-        "a reply to the request's task whose result_id is another task's: a builder seals it (the plaintext alone is well formed); the sending host refuses it",
-        f,
-        MailPlain::Result(ResultPlain::Result {
-            task_id: task.clone(),
-            reply,
-        }),
-        "host-a-enc-1",
-    );
-    let f = g.fields("evil_status", MAIL_EVIL, MAIL_A1, "host-a-enc-1", &b);
-    g.seal(
-        "evil_status",
-        "a status for the request from host-evil, a host of the account the outbox row didn't go to",
-        f,
-        MailPlain::Result(status()),
+        MailPlain::Result(delivered()),
         "host-a-enc-1",
     );
     let f = g.fields(
-        "status_head_ahead",
+        "receipt_head_ahead",
         MAIL_B1,
         MAIL_A1,
         "host-a-enc-1",
         &on_b(&["M12_leave_a", "M13_rejoin_a"]),
     );
     g.seal(
-        "status_head_ahead",
-        "host-b's status for the request, signed at the head of B + M12_leave_a + M13_rejoin_a (seq 13)",
+        "receipt_head_ahead",
+        "host-b's receipt for the request, signed at the head of B + M12_leave_a + M13_rejoin_a (seq 13)",
         f,
-        MailPlain::Result(status()),
+        MailPlain::Result(delivered()),
         "host-a-enc-1",
     );
     let f = g.fields(
-        "status_to_new_key",
+        "receipt_to_new_key",
         MAIL_B1,
         MAIL_A1,
         "host-a-enc-2",
         &on_b(&["M12_rotate_a"]),
     );
     g.seal(
-        "status_to_new_key",
+        "receipt_to_new_key",
         "host-b's receipt for the request, sealed to host-a's new key host-a-enc-2, signed at the head of B + M12_rotate_a (seq 12), where host-b's list has the rotation",
         f,
-        MailPlain::Result(status()),
+        MailPlain::Result(delivered()),
         "host-a-enc-2",
     );
-    let f = ba(&g, "dropped_reply");
-    let text = jcs(&serde_json::json!({
-        "kind": "result",
-        "task_id": &task,
-        "reply": serde_json::to_value(mail_reply(&task, true)).unwrap(),
-    }))
-    .unwrap();
-    g.seal_raw(
-        "dropped_reply",
-        "a result whose reply the host dropped (no text left); no builder seals it",
-        MailKind::Result,
-        f,
-        text.as_bytes(),
-        "host-a-enc-1",
-    );
 
-    // A task's receipts, as host-b seals them, and statuses no builder
-    // seals.
-    let queued = format!(
-        r#"{{"kind":"status","message_id":"{task}","recipients":[{{"delivery":{{"state":"work","work":{{"detail":"waiting for a ready agent","receipt_id":"79404b10-9aa1-4764-b3a2-b76e12f0af8c","state":"queued","task_id":"{task}"}}}},"recipient_id":"{task}"}}]}}"#
-    );
-    // A completed task's `work.result` names the task's own reply; one
-    // naming another task's isn't a status.
-    let completed = |named_task: &str| {
-        let reply = atem_client::session::host_work::digest(b"Done: the client uses /v2/orders");
-        let named = atem_client::session::host_work::ContextSnapshot::naming_reply(
-            named_task,
-            Some(&reply),
-        );
-        queued
-            .replace("waiting for a ready agent", "explicit correlated result published")
-            .replace(
-                r#""receipt_id":"79404b10-9aa1-4764-b3a2-b76e12f0af8c","#,
-                &format!(
-                    r#""receipt_id":"79404b10-9aa1-4764-b3a2-b76e12f0af8c","result":{{"digest":"{}","id":"{}","kind":"result","version":1}},"#,
-                    named.digest, named.id
-                ),
-            )
-            .replace(r#""state":"queued""#, r#""state":"completed""#)
+    // Receipts no builder seals: one reads all the same, the others don't.
+    let raw = |status: &str, n: u64, more: Value| {
+        let mut v = serde_json::json!({
+            "kind": "receipt", "id": &task, "status": status, "at": MAIL_T0, "n": n,
+        });
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        jcs(&v).unwrap()
     };
-    let another = mail_id("another task");
-    for (label, text, note) in [
+    let mut anothers = mail_reply(&task, false);
+    anothers.result_id = result_id(&mail_id("another task"));
+    let answer = |reply: &ResultReply| serde_json::json!({ "answer": reply });
+    for (label, text, note, reads) in [
         (
-            "status_work",
-            queued.clone(),
-            "host-b's status of the request's task: one recipient, whose id is the item's",
+            "receipt_unknown_reason",
+            raw(
+                "paused",
+                4,
+                serde_json::json!({"reason": "waiting for the moon"}),
+            ),
+            "a reason the reader doesn't know: the status reads, the reason as its text",
+            true,
         ),
         (
-            "status_completed_names_reply",
-            completed(&task),
-            "host-b's status of the task completed: the work result's reference is the task's own reply (kind result, id result:<result_id>)",
+            "receipt_sent",
+            raw("sent", 1, serde_json::json!({})),
+            "a status no receipt carries (only a sender's own)",
+            false,
+        ),
+        (
+            "receipt_paused_without_a_reason",
+            raw("paused", 4, serde_json::json!({})),
+            "Paused always carries a reason",
+            false,
+        ),
+        (
+            "receipt_n_zero",
+            raw("delivered", 0, serde_json::json!({})),
+            "a receipt's n counts from 1",
+            false,
+        ),
+        (
+            "receipt_answer_while_working",
+            raw("working", 3, answer(&mail_reply(&task, false))),
+            "an answer comes only with completed",
+            false,
+        ),
+        (
+            "receipt_another_tasks_answer",
+            raw("completed", 4, answer(&anothers)),
+            "an answer whose result_id is another task's",
+            false,
+        ),
+        (
+            "receipt_dropped_answer",
+            raw("completed", 4, answer(&mail_reply(&task, true))),
+            "an answer whose text the host dropped",
+            false,
         ),
     ] {
+        assert_eq!(Receipt::parse(text.as_bytes()).is_ok(), reads, "{label}");
         let f = ba(&g, label);
-        let plain = ResultPlain::parse(text.as_bytes()).unwrap();
-        assert_eq!(&plain.to_bytes().unwrap()[..], text.as_bytes(), "{label}");
-        g.seal(label, note, f, MailPlain::Result(plain), "host-a-enc-1");
-    }
-    for (label, text, note) in [
-        (
-            "status_another_recipient",
-            queued.replace(
-                &format!(r#""recipient_id":"{task}""#),
-                &format!(r#""recipient_id":"{another}""#),
-            ),
-            "a status whose recipient isn't the item; no builder seals it",
-        ),
-        (
-            "status_stored",
-            format!(
-                r#"{{"kind":"status","message_id":"{task}","recipients":[{{"delivery":{{"state":"stored"}},"recipient_id":"{task}"}}]}}"#
-            ),
-            "a status in a state no item has; no builder seals it",
-        ),
-        (
-            "status_completed_names_another_reply",
-            completed(&another),
-            "a completed task whose work result's reference names another task's reply; no builder seals it",
-        ),
-    ] {
-        assert!(ResultPlain::parse(text.as_bytes()).is_err(), "{label}");
-        let f = ba(&g, label);
+        let note = format!("{note}; no builder seals it");
         g.seal_raw(
             label,
-            note,
+            &note,
             MailKind::Result,
             f,
             text.as_bytes(),
@@ -14790,32 +14032,36 @@ fn host_envelope_vectors(book: &Book) -> Value {
         e,
         "signed_at_head names a wrong hash",
     );
-    for (label, entry, note) in [
+    for (label, entry, reason, note) in [
         (
             "sender_left_the_project",
             "M12_leave_a",
+            "sender_left_the_project",
             "the request that opened at B, once host-a is out of the project",
         ),
         (
             "receiver_left_the_project",
             "M12_leave_b",
-            "the same, once host-b itself is out of the project",
+            "sender_left_the_project",
+            "the same, once host-b itself is out of the project: it doesn't hold both hosts",
         ),
         (
             "messaging_off",
             "M12_messaging_off",
+            "messaging_off",
             "the same, once the project's messaging is off",
         ),
         (
             "project_removed",
             "M12_remove_project",
+            "messaging_off",
             "the same, once the project is removed",
         ),
     ] {
-        let e = g.refused("request", "no_messaging_project");
+        let e = g.refused_authenticated("request", reason);
         at(&mut g, label, "request", &on_b(&[entry]), e, note);
     }
-    let e = g.refused("another_project", "no_messaging_project");
+    let e = g.refused_authenticated("another_project", "messaging_off");
     at(
         &mut g,
         "another_project",
@@ -14823,6 +14069,17 @@ fn host_envelope_vectors(book: &Book) -> Value {
         &b,
         e,
         "the project the envelope names isn't one of the list's, though Mail holds both hosts",
+    );
+    let e = g.refused_authenticated("request", "expired");
+    g.check(
+        "messaging_off_times_first",
+        "the request at its expires_at, once the project's messaging is off: the times come before the project",
+        "request",
+        &on_b(&["M12_messaging_off"]),
+        to_b,
+        MAIL_EXPIRES,
+        None,
+        e,
     );
     let e = g.refused("request", "removed_sender");
     at(
@@ -14855,7 +14112,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
     );
     at(
         &mut g,
-        "no_messaging_project_head_ahead_pending",
+        "project_left_head_ahead_pending",
         "removed_head_ahead",
         &on_b(&["M12_leave_a"]),
         mail_pending(MAIL_A1),
@@ -15119,11 +14376,11 @@ fn host_envelope_vectors(book: &Book) -> Value {
         e,
         "check 1: an envelope carries enc and ct",
     );
-    let e = g.refused("status", "wrong_kind");
+    let e = g.refused("delivered", "wrong_kind");
     g.check(
         "wrong_kind",
         "a result given to open_envelope",
-        "status",
+        "delivered",
         &b,
         (MAIL_A1, &["host-a-enc-1"]),
         MAIL_NOW,
@@ -15179,20 +14436,16 @@ fn host_envelope_vectors(book: &Book) -> Value {
         serde_json::json!({
             "recipient": {"host_id": "host-b", "host_trust_gen": 1},
             "item_id": item_id,
-            "cancel_ids": [mail_id("cancel")],
         })
     };
     let to_a: (MailHost, &[&str]) = (MAIL_A1, &["host-a-enc-1"]);
     let accepted = serde_json::json!({"verdict": "accepted", "sender": "host:host-b"});
     for (label, object) in [
-        ("status_accepted", "status"),
-        ("refusal_accepted", "refusal"),
-        ("result_accepted", "result"),
-        ("status_work_accepted", "status_work"),
-        (
-            "status_completed_names_reply_accepted",
-            "status_completed_names_reply",
-        ),
+        ("delivered_accepted", "delivered"),
+        ("paused_accepted", "paused"),
+        ("completed_accepted", "completed"),
+        ("cancelled_accepted", "cancelled"),
+        ("receipt_unknown_reason_accepted", "receipt_unknown_reason"),
     ] {
         g.check(
             label,
@@ -15205,11 +14458,11 @@ fn host_envelope_vectors(book: &Book) -> Value {
             accepted.clone(),
         );
     }
-    let e = g.refused("evil_status", "not_the_recipient");
+    let e = g.refused("evil_receipt", "not_the_recipient");
     g.check(
         "result_from_non_recipient",
         "a result from a host the row didn't go to",
-        "evil_status",
+        "evil_receipt",
         &b,
         to_a,
         MAIL_NOW,
@@ -15219,7 +14472,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
     g.check(
         "result_new_key_head_ahead_pending",
         "a result sealed to a key host-a made and handed out but hasn't applied: it waits",
-        "status_to_new_key",
+        "receipt_to_new_key",
         &b,
         to_a,
         MAIL_NOW,
@@ -15229,18 +14482,18 @@ fn host_envelope_vectors(book: &Book) -> Value {
     g.check(
         "result_new_key_accepted",
         "once host-a applies the rotation and lists the key, it is accepted",
-        "status_to_new_key",
+        "receipt_to_new_key",
         &on_b(&["M12_rotate_a"]),
         (MAIL_A1, &["host-a-enc-2", "host-a-enc-1"]),
         MAIL_NOW,
         Some(outbox(&request_id)),
         accepted.clone(),
     );
-    let e = g.refused("status_to_new_key", "enc_key_not_accepted");
+    let e = g.refused("receipt_to_new_key", "enc_key_not_accepted");
     g.check_made(
         "result_never_generated_key_head_ahead",
         "a result sealed to a key host-a never made: refused even beyond its head",
-        "status_to_new_key",
+        "receipt_to_new_key",
         &b,
         to_a,
         &["host-a-enc-1"],
@@ -15251,7 +14504,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
     g.check(
         "removed_result_head_ahead_pending",
         "a removed host's result signed beyond the receiver's head waits (its signature checked first), to be kept as data",
-        "status_head_ahead",
+        "receipt_head_ahead",
         &on_b(&["M12_remove_b"]),
         to_a,
         MAIL_NOW,
@@ -15261,7 +14514,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
     g.check_made(
         "result_listed_key_not_generated_head_ahead_pending",
         "a result signed beyond the receiver's head, sealed to a key it accepts now, by a receiver whose generated lists nothing: it waits",
-        "status_head_ahead",
+        "receipt_head_ahead",
         &b,
         to_a,
         &[],
@@ -15287,7 +14540,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
         g.check(
             label,
             note,
-            "status",
+            "delivered",
             &chain,
             to_a,
             MAIL_NOW,
@@ -15295,32 +14548,18 @@ fn host_envelope_vectors(book: &Book) -> Value {
             e,
         );
     }
-    let e = g.refused_authenticated("dropped_reply", "plaintext_malformed");
-    g.check(
-        "dropped_reply",
-        "a dropped reply isn't a result",
-        "dropped_reply",
-        &b,
-        to_a,
-        MAIL_NOW,
-        Some(outbox(&request_id)),
-        e,
-    );
-    for (label, note) in [
-        (
-            "status_another_recipient",
-            "a status has one recipient, the item",
-        ),
-        ("status_stored", "a task is refused or it is work"),
-        (
-            "status_completed_names_another_reply",
-            "a work result naming another task's reply isn't a status plaintext",
-        ),
+    for label in [
+        "receipt_sent",
+        "receipt_paused_without_a_reason",
+        "receipt_n_zero",
+        "receipt_answer_while_working",
+        "receipt_another_tasks_answer",
+        "receipt_dropped_answer",
     ] {
         let e = g.refused_authenticated(label, "plaintext_malformed");
         g.check(
             label,
-            note,
+            "not a receipt",
             label,
             &b,
             to_a,
@@ -15329,35 +14568,11 @@ fn host_envelope_vectors(book: &Book) -> Value {
             e,
         );
     }
-    let e = g.refused_authenticated("result_id_mismatch", "result_id_mismatch");
-    g.check(
-        "result_id_mismatch",
-        "a result whose reply's result_id isn't the derivation from its task_id (host-work-v1 §11.5, \"result_id\"): refused authenticated, nothing reported back",
-        "result_id_mismatch",
-        &b,
-        to_a,
-        MAIL_NOW,
-        Some(outbox(&request_id)),
-        e,
-    );
-    // Both checks fail: the row is another item's too. The `result_id` check comes first (host-work-v1 §11.5, Atem's reading
-    // agreed with Astation 2026-11-16).
-    let e = g.refused_authenticated("result_id_mismatch", "result_id_mismatch");
-    g.check(
-        "result_id_mismatch_off_the_row",
-        "a result whose reply's result_id isn't its task's, for another item than the outbox row's: it fails both checks and is refused result_id_mismatch, the check that runs first (with the plaintext, before the row's)",
-        "result_id_mismatch",
-        &b,
-        to_a,
-        MAIL_NOW,
-        Some(outbox(&mail_id("another task"))),
-        e,
-    );
-    let e = g.refused_authenticated("status", "does_not_answer_outbox_row");
+    let e = g.refused_authenticated("delivered", "does_not_answer_outbox_row");
     g.check(
         "does_not_answer_outbox_row",
-        "a status for another item than the row's",
-        "status",
+        "a receipt for another item than the row's",
+        "delivered",
         &b,
         to_a,
         MAIL_NOW,
@@ -15380,7 +14595,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "name": "r9-vectors-host-envelope",
         "kind": "vectors",
         "requires": "r9",
-        "note": "Envelopes and results between hosts (delegated host-work II.4.2, II.4.4; host-work-v1 §11.5). Each object is {body, sig, enc, ct}: the body signed by the sender's host_key (Ed25519) over enc([\"atem-envelope-v1\" or \"atem-result-v1\", jcs(body)]); the plaintext sealed with RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD, to the recipient's host encryption key, info = enc([\"atem-envelope-seal-v1\" or \"atem-result-seal-v1\", account_id, genesis_hash (32 bytes), sender.host_id, u64(sender.host_trust_gen), recipient.host_id, u64(recipient.host_trust_gen), enc_kid, id, u64(created_at), u64(expires_at)]); sealed_hash = SHA-256(enc([enc, ct])). The sender's ephemeral is DeriveKeyPair(ikmE), ikmE = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Device lists: log L of r9-vectors-membership-log followed by `chain`, labels of `entries` (signed by dev-mac); the objects are signed at B = L + M7..M11 (head 11; M11 is the project that holds the three hosts with messaging on) unless their signed_at_head says otherwise. An envelope's project_id must name a live project with messaging that holds both hosts at the receiver's own head, and a result's hosts share one (designs/projects.md section 6): else an envelope is refused no_messaging_project and a result kept as data. Objects: `signed_with` names the r9-vectors-keys host key whose signature `sig` is; `built` objects are what seal_envelope / seal_result make from the body's fields, `sealed.plaintext` and ikmE; `sealed` gives the seal's inputs and outputs (`plaintext`, or `plaintext_bytes` and `plaintext_sha256` over 4 KiB); `sealed_from` names the object whose sealed part it carries, `edited_from` the object it is after a change made after signing. Checks: `call` (open_envelope, or accept_result with `outbox`, the sending host's row) on L + `chain`, by `receiver` (its host_id, current host_trust_gen, the keys it accepts and every key it made at that generation, `generated`; r9-vectors-keys names), at `now`; `expect` is the verdict: open or accepted (with `sender`; the plaintext is the object's), not_delivered (with `sender` and the return grant's detail as `reason`), pending (the claimed host_id and host_trust_gen), refused (before the copy is shown to be the sender's, signed and intact (step 4): `reason` and `evidence` = SHA-256(enc([jcs(body), sig, enc, ct])), enc and ct empty when absent; it claims no id) or refused_authenticated (after it: the object's id, `reason` and `sender`, the {host_id, host_trust_gen} whose key verified it; it claims the id for that sender, (sender.host_id, id)). A key in neither `keys` nor `generated` is refused enc_key_not_accepted even beyond the receiver's head, after the checks that settle at any head, the times and a known generation's signature; one in `generated` only waits there. A result's reply carries its task's result_id = UUIDv5(NAMESPACE_OID 6ba7b812-9dad-11d1-80b4-00c04fd430c8, \"result:\" + task_id) (host-work-v1 §11.5, \"result_id\"): accept_result refuses another authenticated as result_id_mismatch, after the plaintext's strict reading and before the outbox row, whatever the sender's standing (Atem's reading, host-work-v1 §11.5). An envelope's body also names its item's kind (task or message) and project_id; its plaintext is {kind: request, target: {repo?, session?}, workflow_id, from_session?, text, context, reply_to?} or {kind: cancel, id} (designs/messages-and-tasks.md §4.1), at most 245,760 bytes: a request's body id is the item's, a cancel's its own. A status has one recipient, whose recipient_id (and its work's task_id) is the item's id, `result` omitted while null.",
+        "note": "Envelopes and results between hosts (delegated host-work II.4.2, II.4.4; host-work-v1 §11.5). Each object is {body, sig, enc, ct}: the body signed by the sender's host_key (Ed25519) over enc([\"atem-envelope-v1\" or \"atem-result-v1\", jcs(body)]); the plaintext sealed with RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD, to the recipient's host encryption key, info = enc([\"atem-envelope-seal-v1\" or \"atem-result-seal-v1\", account_id, genesis_hash (32 bytes), sender.host_id, u64(sender.host_trust_gen), recipient.host_id, u64(recipient.host_trust_gen), enc_kid, id, u64(created_at), u64(expires_at)]); sealed_hash = SHA-256(enc([enc, ct])). The sender's ephemeral is DeriveKeyPair(ikmE), ikmE = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Device lists: log L of r9-vectors-membership-log followed by `chain`, labels of `entries` (signed by dev-mac); the objects are signed at B = L + M7..M11 (head 11; M11 is the project that holds the three hosts with messaging on) unless their signed_at_head says otherwise. An envelope's project_id must name a live project with messaging that holds both hosts at the receiver's own head, and a result's hosts share one (designs/projects.md section 6): else an envelope is refused authenticated, messaging_off (no such project, or its messaging is off) or sender_left_the_project (it doesn't hold both hosts), and a result kept as data. Objects: `signed_with` names the r9-vectors-keys host key whose signature `sig` is; `built` objects are what seal_envelope / seal_result make from the body's fields, `sealed.plaintext` and ikmE; `sealed` gives the seal's inputs and outputs (`plaintext`, or `plaintext_bytes` and `plaintext_sha256` over 4 KiB); `sealed_from` names the object whose sealed part it carries, `edited_from` the object it is after a change made after signing. Checks: `call` (open_envelope, or accept_result with `outbox`, the sending host's row) on L + `chain`, by `receiver` (its host_id, current host_trust_gen, the keys it accepts and every key it made at that generation, `generated`; r9-vectors-keys names), at `now`; `expect` is the verdict: open or accepted (with `sender`; the plaintext is the object's), not_delivered (with `sender` and the return grant's detail as `reason`), pending (the claimed host_id and host_trust_gen), refused (before the copy is shown to be the sender's, signed and intact (step 4): `reason` and `evidence` = SHA-256(enc([jcs(body), sig, enc, ct])), enc and ct empty when absent; it claims no id) or refused_authenticated (after it: the object's id, `reason` and `sender`, the {host_id, host_trust_gen} whose key verified it; it claims the id for that sender, (sender.host_id, id)). A key in neither `keys` nor `generated` is refused enc_key_not_accepted even beyond the receiver's head, after the checks that settle at any head, the times and a known generation's signature; one in `generated` only waits there. An envelope's body also names its item's kind (task or message) and project_id; its plaintext is {kind: request, target: {repo?, session?}, workflow_id, from_session?, text, context, reply_to?} or {kind: cancel, id} (designs/messages-and-tasks.md §4.1), at most 245,760 bytes: a request's body id is the item's, a cancel's its own. A result's plaintext is the item's receipt, {kind: receipt, id, status, reason?, at, n, answer?} (designs/messages-and-tasks.md §7; items-v1.json holds the receipt's own vectors): `outbox.item_id` names the item it must be for.",
         "account_id": "acct-test-1",
         "genesis_hash": g.genesis.to_hex(),
         "now": MAIL_NOW,
@@ -15428,17 +14643,17 @@ fn mail_verdict(verdict: EnvelopeVerdict) -> (Value, Option<Vec<u8>>) {
 /// [`mail_verdict`] for a result.
 fn mail_result_verdict(verdict: ResultVerdict) -> (Value, Option<Vec<u8>>) {
     match verdict {
-        ResultVerdict::Accepted { plain, sender } => (
+        ResultVerdict::Accepted { receipt, sender } => (
             serde_json::json!({"verdict": "accepted", "sender": sender}),
-            Some(plain.to_bytes().unwrap().to_vec()),
+            Some(receipt.to_bytes()),
         ),
         ResultVerdict::NotDelivered {
-            plain,
+            receipt,
             sender,
             reason,
         } => (
             serde_json::json!({"verdict": "not_delivered", "sender": sender, "reason": reason}),
-            Some(plain.to_bytes().unwrap().to_vec()),
+            Some(receipt.to_bytes()),
         ),
         ResultVerdict::Pending {
             host_id,
@@ -15597,7 +14812,7 @@ fn host_envelope() {
                     &book.provider,
                     &signer,
                     &fields,
-                    &ResultPlain::parse(&plain).unwrap(),
+                    &Receipt::parse(&plain).unwrap(),
                     &to,
                     &ikm,
                 ),
@@ -15647,20 +14862,12 @@ fn host_envelope() {
             }
             "accept_result" => {
                 let o = &c["outbox"];
-                let strs = |k: &str| -> Vec<String> {
-                    o[k].as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|x| x.as_str().unwrap().to_owned())
-                        .collect()
-                };
                 let outbox = ExpectedResult {
                     recipient: HostRef {
                         host_id: s(&o["recipient"], "host_id").into(),
                         host_trust_gen: o["recipient"]["host_trust_gen"].as_u64().unwrap(),
                     },
                     item_id: s(o, "item_id").into(),
-                    cancel_ids: strs("cancel_ids"),
                 };
                 mail_result_verdict(accept_result(
                     &object,
@@ -15700,53 +14907,6 @@ fn host_envelope() {
         assert!(reasons.contains(reason), "no check refuses for {reason}");
     }
     run.pass("every reason of host_mail::receive has a check");
-
-    // The place of the `result_id` check (host-work-v1 §11.5, Atem's
-    // reading agreed with Astation): a result failing both it and the
-    // outbox row's check is `result_id_mismatch`. Read from the data: the
-    // reply's `result_id` against its task, the task against the row.
-    let mut both = Vec::new();
-    for c in file["checks"].as_array().unwrap() {
-        if c["call"] != "accept_result" {
-            continue;
-        }
-        let sealed = &objects[s(c, "object")]["sealed"];
-        let Some(plain) = sealed.get("plaintext").and_then(Value::as_str) else {
-            continue;
-        };
-        let plain: Value = serde_json::from_str(plain).unwrap();
-        if plain["kind"] != "result" {
-            continue;
-        }
-        let task = s(&plain, "task_id");
-        let mismatch =
-            s(&plain["reply"], "result_id") != atem_client::session::host_work::result_id(task);
-        let off_row = c["outbox"]["item_id"] != task;
-        if mismatch && off_row {
-            assert_eq!(
-                c["expect"]["reason"],
-                "result_id_mismatch",
-                "{}",
-                s(c, "label")
-            );
-            both.push(s(c, "label").to_owned());
-        }
-        if !mismatch && off_row {
-            assert_eq!(
-                c["expect"]["reason"],
-                "does_not_answer_outbox_row",
-                "{}",
-                s(c, "label")
-            );
-        }
-    }
-    assert!(
-        !both.is_empty(),
-        "a result failing both the result_id and the row checks"
-    );
-    run.pass(format!(
-        "a result failing both the result_id and the row checks is result_id_mismatch ({both:?})"
-    ));
     run.finish();
 }
 

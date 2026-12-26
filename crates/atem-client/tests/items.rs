@@ -1942,14 +1942,11 @@ fn the_requests_read_as_they_were_built() {
     assert!(!list(None, 0).available_in(&[WORK_FEATURE]));
     assert!(!message_query().available_in(&[WORK_FEATURE]));
     assert!(!query().available_in(&[MESSAGES_FEATURE]));
-    // An interrupt is host work's, no longer host.delegated's; with a
-    // rollback it needs host.interrupt_rollback too.
-    assert!(!interrupt(None).available_in(&["host.delegated"]));
+    // An interrupt with a rollback needs host.interrupt_rollback too.
     let rollback = interrupt(Some(ROLLBACK));
     assert_eq!(rollback.feature(), WORK_FEATURE);
     assert!(!rollback.available_in(&[WORK_FEATURE]));
     assert!(!rollback.available_in(&[INTERRUPT_ROLLBACK_FEATURE]));
-    assert!(!rollback.available_in(&["host.delegated", INTERRUPT_ROLLBACK_FEATURE]));
     assert!(rollback.available_in(&[INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE]));
 }
 
@@ -1967,7 +1964,7 @@ fn gates() -> Value {
         (done(), vec![]),
         (list(None, 0), vec![ACTIVITY_FEATURE]),
         (list(None, 0), vec![WORK_FEATURE]),
-        (list(None, 0), vec!["host.delegated", "host.messages"]),
+        (list(None, 0), vec!["host.reply", "host.messages"]),
         (cancel(TASK), vec![WORK_FEATURE]),
         (cancel(TASK), vec![MESSAGES_FEATURE, ACTIVITY_FEATURE]),
         (query(), vec![WORK_FEATURE]),
@@ -1977,7 +1974,7 @@ fn gates() -> Value {
         (interrupt(None), vec![WORK_FEATURE]),
         (
             interrupt(None),
-            vec!["host.delegated", INTERRUPT_ROLLBACK_FEATURE],
+            vec!["host.reply", INTERRUPT_ROLLBACK_FEATURE],
         ),
         (
             interrupt(Some(ROLLBACK)),
@@ -1986,7 +1983,7 @@ fn gates() -> Value {
         (interrupt(Some(ROLLBACK)), vec![WORK_FEATURE]),
         (
             interrupt(Some(ROLLBACK)),
-            vec!["host.delegated", INTERRUPT_ROLLBACK_FEATURE],
+            vec!["host.reply", INTERRUPT_ROLLBACK_FEATURE],
         ),
     ]
     .into_iter()

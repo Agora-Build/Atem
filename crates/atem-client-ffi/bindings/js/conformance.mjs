@@ -2067,7 +2067,7 @@ const mailRecipient = (r) => ({
   keys: r.keys.map((name) => ({ keyId: name, encKid: m.encKid(encRaw(name)) })),
   generated: r.generated.map((name) => m.encKid(encRaw(name))),
 });
-const mailOutbox = (o) => ({ recipient: mailHost(o.recipient), itemId: o.item_id, cancelIds: o.cancel_ids });
+const mailOutbox = (o) => ({ recipient: mailHost(o.recipient), itemId: o.item_id });
 // A verdict as `expect` writes it; an open's plaintext against the object's.
 const mailExpect = (c, got) => {
   const { type, plainJson, hostId, hostTrustGen, objectId, senderHost, ...rest } = got;
@@ -2107,13 +2107,13 @@ check("host mail: the builders reproduce every built object; a fresh seal opens;
   const loose = mailObject.plaintext_not_canonical;
   const canonical = m.sealEnvelope(store, "host-a", mailFields(loose.object.body), loose.sealed.plaintext, encRaw("host-b-enc-1"));
   eq(m.openEnvelope(canonical, mailList(B), toB, store, mail.now).plainJson, m.canonicalJson(loose.sealed.plaintext));
-  const status = mailObject.status;
-  const freshResult = m.sealResult(store, "host-b", mailFields(status.object.body), status.sealed.plaintext, encRaw("host-a-enc-1"));
+  const receipt = mailObject.delivered;
+  const freshResult = m.sealResult(store, "host-b", mailFields(receipt.object.body), receipt.sealed.plaintext, encRaw("host-a-enc-1"));
   const toA = mailRecipient({ host_id: "host-a", host_trust_gen: 1, keys: ["host-a-enc-1"], generated: ["host-a-enc-1"] });
-  const row = mailOutbox(mail.checks.find((c) => c.label === "status_accepted").outbox);
+  const row = mailOutbox(mail.checks.find((c) => c.label === "delivered_accepted").outbox);
   eq(m.acceptResult(freshResult, mailList(B), toA, row, store, mail.now).type, "accepted");
   throwsCode(() => m.sealEnvelope(store, "host-a", mailFields(mailObject.plaintext_null.object.body), mailObject.plaintext_null.sealed.plaintext, encRaw("host-b-enc-1")), "null_value");
-  throwsCode(() => m.sealResult(store, "host-b", mailFields(mailObject.dropped_reply.object.body), mailObject.dropped_reply.sealed.plaintext, encRaw("host-a-enc-1")), "malformed");
+  throwsCode(() => m.sealResult(store, "host-b", mailFields(mailObject.receipt_dropped_answer.object.body), mailObject.receipt_dropped_answer.sealed.plaintext, encRaw("host-a-enc-1")), "malformed");
   // The enc_kid names the key sealed to.
   throwsCode(() => m.sealEnvelope(store, "host-a", mailFields(req.object.body), req.sealed.plaintext, encRaw("host-a-enc-1")), "malformed");
 });
@@ -2457,70 +2457,9 @@ check("open hints verify and open for their device only", () => {
     store.insertX25519("enc", unhex(push.recipient_secrets[d.device_id]));
     const plain = JSON.parse(d.plain_jcs);
     eq(hint.open(store, "enc", d.device_id), { type: "approval", tool: plain.tool, summary: plain.summary });
-    throwsCode(() => hint.alert(), "malformed");
     const other = d.device_id === "dev-phone" ? "dev-mac" : "dev-phone";
     throwsCode(() => hint.open(store, "enc", other), "malformed");
   });
-});
-check("outcome_unknown hints verify and open for their device only", () => {
-  push.outcome_unknown.forEach((h, i) => {
-    const d = push.outcome_unknown_details[i];
-    const hint = m.verifyPushHint(str(h), logL(), NOWP, "client");
-    eq(hint.state(), { type: "outcome_unknown", deviceId: d.device_id, encKid: d.enc_kid, sealedHash: d.sealed_hash });
-    eq(hex(m.signedObjectInfo(str(h)).signingInput), d.signing_input_hex);
-    hint.checkSealed();
-    eq(hint.createdAt(), h.body.created_at);
-    eq(hint.expiresAt(), h.body.expires_at);
-    eq(hint.alert(), { accountId: h.body.account_id, genesisHash: h.body.genesis_hash, hostId: h.body.host_id, hostTrustGen: h.body.host_trust_gen, alertId: h.body.alert_id });
-    throwsCode(() => hint.approval(), "malformed");
-    eq(JSON.parse(hint.ackJson()), push.outcome_unknown_acks[i]);
-    const store = new m.SoftwareKeyStore();
-    store.insertX25519("enc", unhex(push.recipient_secrets[d.device_id]));
-    eq(hint.open(store, "enc", d.device_id), { type: "outcome_unknown", taskId: d.facts.task_id, sessionId: d.facts.session_id, sender: d.facts.sender, reason: d.facts.reason });
-    const other = d.device_id === "dev-phone" ? "dev-mac" : "dev-phone";
-    throwsCode(() => hint.open(store, "enc", other), "malformed");
-  });
-});
-check("outcome_unknown hints: refusals, dedup and acks", () => {
-  const sealedTo = (device) => {
-    const store = new m.SoftwareKeyStore();
-    store.insertX25519("enc", unhex(push.recipient_secrets[device]));
-    return store;
-  };
-  for (const c of push.outcome_unknown_invalid) {
-    if (["malformed", "binding", "invalid_times", "skew"].includes(c.code)) {
-      for (const verifier of ["client", "relay"]) {
-        throwsCode(() => m.verifyPushHint(str(c.hint), logL(), NOWP, verifier), c.code);
-      }
-    }
-  }
-  const verified = (h) => m.verifyPushHint(str(h), logL(), NOWP, "client");
-  const book = new m.PushHintBook();
-  eq(book.offer(verified(push.outcome_unknown[0])), "accepted");
-  eq(book.offer(verified(push.outcome_unknown[0])), "idempotent");
-  eq(book.offer(verified(push.outcome_unknown[1])), "accepted");
-  const duplicate = push.outcome_unknown_invalid.find((c) => c.code === "duplicate");
-  throwsCode(() => book.offer(verified(duplicate.hint)), "duplicate");
-  // A swapped sealed part verifies (its body and signature are the host's)
-  // and is refused where the sealed part counts.
-  const swapped = verified(push.outcome_unknown_invalid.find((c) => c.code === "bad_sealed").hint);
-  throwsCode(() => swapped.checkSealed(), "bad_sealed");
-  throwsCode(() => new m.PushHintBook().offer(swapped), "bad_sealed");
-  throwsCode(() => swapped.open(sealedTo("dev-phone"), "enc", "dev-phone"), "open_failed");
-  // Well signed and well sealed, but the sealed facts aren't a delegated
-  // sender's UUID v4 task, or the reason is blank: verified and kept,
-  // refused at open.
-  for (const c of push.outcome_unknown_invalid_facts) {
-    for (const verifier of ["client", "relay"]) m.verifyPushHint(str(c.hint), logL(), NOWP, verifier);
-    const hint = verified(c.hint);
-    hint.checkSealed();
-    throwsCode(() => hint.open(sealedTo(c.device_id), "enc", c.device_id), c.code);
-  }
-  // The ack entries, and an approval hint is no alert.
-  const acks = push.outcome_unknown.map((h) => verified(h).ackJson());
-  eq(m.parsePushAck(m.pushAckMessage(acks)), acks);
-  eq(acks.map((a) => JSON.parse(a)), push.outcome_unknown_acks);
-  throwsCode(() => m.verifyPushHint(str(push.open[0]), logL(), NOWP, "client").alert(), "malformed");
 });
 // The task_status hints (designs/offline-tasks.md §4.4).
 check("task_status hints verify and open for their sender only", () => {
@@ -2534,11 +2473,10 @@ check("task_status hints verify and open for their sender only", () => {
     eq(hint.expiresAt(), h.body.expires_at);
     eq(hint.task(), { accountId: h.body.account_id, genesisHash: h.body.genesis_hash, hostId: h.body.host_id, hostTrustGen: h.body.host_trust_gen, hintId: h.body.hint_id });
     throwsCode(() => hint.approval(), "malformed");
-    throwsCode(() => hint.alert(), "malformed");
     eq(JSON.parse(hint.ackJson()), push.task_status_acks[i]);
     const store = new m.SoftwareKeyStore();
     store.insertX25519("enc", unhex(push.recipient_secrets[d.device_id]));
-    eq(hint.open(store, "enc", d.device_id), { type: "task_status", taskId: d.facts.task_id, state: d.facts.state, detail: d.facts.detail });
+    eq(hint.open(store, "enc", d.device_id), { type: "task_status", taskId: d.facts.task_id, status: d.facts.state, reason: d.facts.detail === "" ? null : m.itemReasonRead(d.facts.state, d.facts.detail) });
     const other = d.device_id === "dev-phone" ? "dev-mac" : "dev-phone";
     throwsCode(() => hint.open(store, "enc", other), "malformed");
   });
@@ -2649,17 +2587,16 @@ check("astation_message hints: refusals, sequences, refused facts, the other kin
     store.insertX25519("enc", unhex(push.recipient_secrets[c.device_id]));
     throwsCode(() => hint.open(store, "enc", c.device_id), c.code);
   }
-  // Each kind's verifier refuses the other kinds' hints (approvals, alerts
-  // and task hints share verifyPushHint).
+  // Each kind's verifier refuses the other kinds' hints (approvals and
+  // task hints share verifyPushHint).
   const verifiers = {
     astation_message: m.verifyAstationMessageHint,
     unlock: m.verifyUnlockHint,
     key: m.verifyKeyHint,
     approval: m.verifyPushHint,
-    alert: m.verifyPushHint,
     task: m.verifyPushHint,
   };
-  eq(push.astation_message_cross_kind.length, 11);
+  eq(push.astation_message_cross_kind.length, 9);
   for (const c of push.astation_message_cross_kind) {
     const hint = c.index === undefined ? push[c.from] : push[c.from][c.index];
     for (const verifier of ["client", "relay"]) {
@@ -2917,7 +2854,7 @@ check("host work: request vectors and result correlation", () => {
     if (!requests.cases.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 60);
+  eq(requests.answers.length, 58);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2929,7 +2866,7 @@ check("host work: request vectors and result correlation", () => {
 // A reply_query of a task (host-work-v1 §4 "Reply"): the request reads and
 // its UUID v5, uppercase, version 3 and variant forms don't; no reply yet and
 // a reply in each state answer it, each with the task's own result_id; another
-// task's reply, the same reply to a work_query and a status to the
+// task's reply, the same reply to a work_query and a task's status to the
 // reply_query answer nothing.
 check("host work: a task's replies answer its reply_query (§4)", () => {
   const named = (list, name) => {
@@ -2970,7 +2907,7 @@ check("host work: a task's replies answer its reply_query (§4)", () => {
   for (const name of [
     "reply_for_another_task_does_not_answer",
     "a_reply_does_not_answer_a_work_query",
-    "a_work_status_does_not_answer_a_reply_query",
+    "an_item_does_not_answer_a_reply_query",
   ]) {
     const c = named("answers", name);
     eq(c.request.data.task_id, task, name);
@@ -3005,30 +2942,20 @@ check("host work: reply results read as the core reads them (§4)", () => {
   eq(moved, 11);
 });
 
-// Every work result of the vectors (results, host-work-v1 §4 "Status")
-// through hostWorkResultAnswers, as the answer to the work_query of its own
-// task (work_query, whose id and host every result names, with the result's
-// task_id): it answers exactly when it is valid. Among them a completed
-// status whose result is the snapshot naming its task's own reply, with the
-// reply's digest and without (designs/task-results.md
-// §1.2, agreed with Astation, #120 7689758065), and every other result
-// snapshot refused.
-check("host work: work results read as the core reads them (task results)", () => {
+// Every item result of the vectors (results,
+// designs/messages-and-tasks.md §4.2) through hostWorkResultAnswers, as the
+// answer to the work_query of its own task (work_query, whose id and host
+// every result names, with the item's id): it answers exactly when it is
+// valid.
+check("host work: item results read as the core reads them", () => {
   const query = requests.cases.find((c) => c.name === "work_query").message;
   eq(m.hostWorkRequestValid(str(query)), true, "work_query");
-  const works = requests.results.filter((c) => c.result.result.kind === "work");
-  eq(works.length, 46);
-  let naming = 0;
-  for (const c of works) {
+  const results = requests.results.filter((c) => c.result.result.kind === "item");
+  eq(results.length, 12);
+  for (const c of results) {
     const request = JSON.parse(str(query));
-    request.data.task_id = c.result.result.work.task_id;
+    request.data.task_id = c.result.result.item.id;
     eq(m.hostWorkResultAnswers(str(request), str(c.result)), c.valid, c.name);
-    const result = c.result.result.work.result;
-    if (c.valid && result && result.kind === "result") naming++;
-  }
-  eq(naming, 4);
-  for (const name of ["work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version"]) {
-    if (!works.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
 });
 
@@ -3067,7 +2994,7 @@ check("host work: workspace results read as the core reads them (host.workspaces
 // 2026-12-15, for Astation's agreement) and every gate case: whether a host
 // whose welcome lists `features` takes the named request, as sendJson checks
 // it before sealing (its op's feature, and each gated form's own: rollback
-// needs host.interrupt_rollback beside host.delegated).
+// needs host.interrupt_rollback beside host.work).
 // hostWorkInterruptRollbackAllowed holds only with both listed.
 check("host work: the gates, work_interrupt's rollback among them", () => {
   const named = (name) => {
@@ -3079,13 +3006,13 @@ check("host work: the gates, work_interrupt's rollback among them", () => {
   for (const name of ["work_interrupt_rollback_of_itself", "work_interrupt_rollback_task_id_must_be_uuid_v4", "work_interrupt_rollback_unknown_field", "work_interrupt_rollback_null"]) {
     eq(named(name).valid, false, name);
   }
-  eq(requests.gates.length, 9);
+  eq(requests.gates.length, 8);
   for (const g of requests.gates) {
     eq(m.hostWorkRequestAvailable(str(named(g.request).message), g.features), g.available, g.name);
   }
-  eq(m.hostWorkRequestAvailable("not json", ["host.delegated"]), false, "not json");
-  eq(m.hostWorkInterruptRollbackAllowed(["host.delegated", "host.interrupt_rollback"]), true, "both features");
-  eq(m.hostWorkInterruptRollbackAllowed(["host.delegated"]), false, "host.delegated alone");
+  eq(m.hostWorkRequestAvailable("not json", ["host.work"]), false, "not json");
+  eq(m.hostWorkInterruptRollbackAllowed(["host.work", "host.interrupt_rollback"]), true, "both features");
+  eq(m.hostWorkInterruptRollbackAllowed(["host.work"]), false, "host.work alone");
   eq(m.hostWorkInterruptRollbackAllowed(["host.interrupt_rollback"]), false, "host.interrupt_rollback alone");
   eq(m.hostWorkInterruptRollbackAllowed([]), false, "none");
 });
@@ -3095,7 +3022,7 @@ check("host work: the gates, work_interrupt's rollback among them", () => {
 // verdict is hostWorkRollbackRefused's (the stop alone would be served), and
 // the host's own reasons are hostWorkRollbackRefusalTexts' after its prefix.
 check("host work: rollback refusals", () => {
-  eq(requests.rollback_refusals.length, 11);
+  eq(requests.rollback_refusals.length, 10);
   for (const c of requests.rollback_refusals) {
     eq(m.hostWorkRollbackRefused(c.detail), c.rollback_refused, c.name);
   }
@@ -3328,7 +3255,7 @@ check("items: work_cancel, work_query, message_query and work_interrupt, answere
   eq(m.itemRequestAvailable(asked, ["host.work", "host.interrupt_rollback"]), true);
   eq(m.itemRequestAvailable(asked, ["host.work"]), false);
   eq(m.itemRequestAvailable(asked, ["host.interrupt_rollback"]), false);
-  eq(m.itemRequestAvailable(asked, ["host.delegated", "host.interrupt_rollback"]), false);
+  eq(m.itemRequestAvailable(asked, ["host.reply", "host.interrupt_rollback"]), false);
   // The answers: the status of the item the request names.
   const answers = items.answers.filter((c) => c.request.data.op in features);
   eq(answers.length, 22);

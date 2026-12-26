@@ -42,8 +42,8 @@
 //! - **Back-pressure** (§3.2): the inbox holds 32 per sending native and
 //!   128 in all ([`Limits`]); an object that doesn't fit is left on the
 //!   Station, charged to its sender's quota, unclaimed and not done, and
-//!   read again once room frees. Every such object holds the native
-//!   mailbox's gate part: each would start or stop a native's work.
+//!   read again once room frees. A stop left there holds the native
+//!   mailbox's gate part; a task starts nothing there and holds none.
 //! - **Admission's side** (designs/offline-tasks.md §3.3 to §3.5; the
 //!   bridge's `admit_native.rs`): the inbox rows read back as their objects
 //!   ([`inbox`]), taken with their decision ([`take_row`]) or held
@@ -158,7 +158,7 @@ pub(crate) const ADMISSION: &str = "
 /// An inbox row of kind `closed` ([`kind::CLOSED`]), its `plain`: what a
 /// closed record of a refused task needs (§3.4, for admission, §8 row 6):
 /// the task's ids as read and the body's `expires_at` ([`NativeClosed`]),
-/// and the refusal's reason (its `detail` is `not admitted: <reason>`).
+/// and the refusal's reason, for the log.
 /// The row's `device_id` and `signed_seq` are its sender's and the head it
 /// signed at, for the sender's standing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,15 +251,9 @@ impl Judge for NativeCx<'_> {
         self.record(tx, &object, bytes, verdict, mailbox_id, entry.position)
     }
 
-    /// Every object a native's mailbox leaves on the Station would start or
-    /// stop a native's work: each holds the gate's part.
-    fn skipped(&self, entry: &MailboxEntry) -> (Option<u64>, bool) {
-        let expires = entry
-            .parse_native_object()
-            .ok()
-            .and_then(|o| NativeBody::from_object(&o).ok())
-            .map(|body| body.fields.expires_at);
-        (expires, true)
+    fn expires_at(&self, entry: &MailboxEntry) -> Option<u64> {
+        let object = entry.parse_native_object().ok()?;
+        Some(NativeBody::from_object(&object).ok()?.fields.expires_at)
     }
 
     fn rejudge(
@@ -385,7 +379,9 @@ impl NativeCx<'_> {
                 Some(decision) => decision,
                 // No room in its sender's share or in all: left on the
                 // Station, unclaimed (ruling R31, §3.2).
-                None if !inbox_room(tx, &book, sender.id)? => Decision::Skipped,
+                None if !inbox_room(tx, &book, sender.id)? => Decision::Skipped {
+                    stop: !matches!(plain, NativePlain::Task { .. }),
+                },
                 None => {
                     claim(tx, &book, &sender)?;
                     let kind = match &plain {
@@ -411,7 +407,7 @@ impl NativeCx<'_> {
                     // A refused task a closed record is made of needs its
                     // inbox row: no room, left on the Station, unclaimed.
                     None if closed.is_some() && !inbox_room(tx, &book, sender.id)? => {
-                        Decision::Skipped
+                        Decision::Skipped { stop: false }
                     }
                     None => {
                         claim(tx, &book, &sender)?;
@@ -479,7 +475,8 @@ pub struct NativeRow {
     /// Its object's `expires_at` (the body's) and `signed_at_head.seq`.
     pub expires_at: u64,
     pub signed_seq: u64,
-    /// Held: a stop waiting for room among its sender's early stops.
+    /// Held: a stop waiting for room among its sender's early stops, or a
+    /// task waiting for room among the unfinished ones.
     pub held: bool,
 }
 
@@ -528,7 +525,8 @@ pub fn take_row(tx: &Transaction, n: i64) -> Result<bool> {
 }
 
 /// Inbox row `n` held: a stop waiting for room among its sender's early
-/// stops, holding that sender's starts as every row does.
+/// stops, holding that sender's starts as every row does, or a task waiting
+/// for room among the unfinished ones, which holds none.
 pub fn hold_row(tx: &Transaction, n: i64) -> Result<()> {
     tx.execute("UPDATE native_mailbox_inbox SET held=1 WHERE n=?1", [n])?;
     Ok(())

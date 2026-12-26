@@ -472,8 +472,7 @@ finds an `oauth` CLI signed out. It fails `sign_in_failed`,
 login` / `codex login`) and launch again"; no login starts that nobody could
 see. (`atem agent launch` takes no profile, so no mode applies to it.) Every
 launch that came over a channel signs in: a native member's, a service's or a
-browser's, a delegated sender's included (a native member's or covered
-service's `host_launch` on a host running `host.delegated`).
+browser's.
 
 A launch waiting on its sign-in is bound to its principal, not the channel it
 came on: it outlives that channel closing (a phone backgrounded mid

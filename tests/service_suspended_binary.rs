@@ -49,8 +49,8 @@ const HOUR: u64 = 3_600_000;
 const TEXT: &str = "service suspended: account disabled at Agora.Build";
 /// What `atem status` shows of it.
 const SHOWN: &str = "service suspended: account disabled at Agora.Build";
-const GATE_CLOSED: &str = "revocations not yet checked";
-const BEHIND: &str = "waiting for an earlier task on this session";
+/// What `atem status` says of the control feeds while the gate is closed.
+const UNCHECKED: &str = "revocations not yet checked";
 /// The connect loop's retry after a failed or suspended connect.
 const RETRY: Duration = Duration::from_secs(30);
 const IDS: HostIds = HostIds {
@@ -371,7 +371,7 @@ impl Rig {
             "mailbox_cursor",
             "mailbox_dones",
             "mail_outbox",
-            "remote_deliveries",
+            "item_envelopes",
         ] {
             let found: i64 = db
                 .query_row(
@@ -426,7 +426,7 @@ impl Rig {
             "mailbox_cursor": rows("SELECT * FROM mailbox_cursor"),
             "mailbox_dones": rows("SELECT * FROM mailbox_dones"),
             "mail_outbox": rows("SELECT * FROM mail_outbox"),
-            "remote_deliveries": rows("SELECT * FROM remote_deliveries"),
+            "item_envelopes": rows("SELECT * FROM item_envelopes"),
         })
     }
 }
@@ -485,7 +485,7 @@ fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
         enqueue(&mut svc, &mut r, t);
     }
     in_turn(&rig, &first["task_id"], "SUSPENDED_FIRST");
-    wait_stored(&rig, &second["task_id"], "blocked", BEHIND);
+    wait_stored(&rig, &second["task_id"], "delivered", "agent working");
     rig.within("the cover's ack", || rig.acks_naming(&cover) == 1);
     let cursor = rig.dump()["station"]["feed"]["synced"]["cursor"].clone();
     let kept = rig.kept();
@@ -501,11 +501,11 @@ fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
     rig.status_line("Relay:", &format!("not connected ({SHOWN}; retrying)"));
     rig.status_line(
         "Control feeds:",
-        &format!("{GATE_CLOSED} ({}: {SHOWN}; retrying)", rig.origin()),
+        &format!("{UNCHECKED} ({}: {SHOWN}; retrying)", rig.origin()),
     );
     // The running turn goes on; nothing was cancelled.
-    assert_eq!(stored(&rig, &first["task_id"])["state"], "submitted");
-    assert_eq!(stored(&rig, &second["task_id"])["state"], "blocked");
+    assert_eq!(stored(&rig, &first["task_id"])["status"], "working");
+    assert_eq!(stored(&rig, &second["task_id"])["status"], "delivered");
     // The service's channel is gone (its router close, or the link's loss
     // right after it: a_router_close_for_a_suspended_service_fences_only_its_channel).
     rig.within("the channels closed", || rig.dump()["channels"] == 0);
@@ -541,7 +541,7 @@ fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
 
     // The turn ends: the next task waits behind the closed gate.
     complete_turn(&rig, &first["task_id"]);
-    wait_stored(&rig, &second["task_id"], "blocked", GATE_CLOSED);
+    wait_stored(&rig, &second["task_id"], "delivered", "host not ready");
     never_ran(&rig, &second["task_id"], "SUSPENDED_SECOND");
 
     // Service returns: routed on the next attempt, the gate's full sync.
@@ -625,7 +625,7 @@ fn the_host_shows_the_text_drops_the_link_after_10_s_and_retries() {
         matches!(rig.relay_event(Duration::from_millis(100)), Some(RelayEvent::Closed(n)) if n == refused)
     });
     rig.status_line("Relay:", &format!("not connected ({SHOWN}; retrying)"));
-    rig.status_line("Control feeds:", GATE_CLOSED);
+    rig.status_line("Control feeds:", UNCHECKED);
     assert_eq!(rig.kept(), kept, "no trust or state change");
     rig.station().restore();
     let link = rig.next_link(refused);

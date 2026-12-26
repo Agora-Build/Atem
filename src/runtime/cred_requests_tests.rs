@@ -210,8 +210,27 @@ fn the_answer_comes_into_the_session_as_atems_line() {
         let chat = &rig.sessions[&rig.sid].chat;
         assert!(chat.retains(&message) && chat.task_mark(&message).is_none());
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::Completed)
+        rig.until(|r| stored_record(r, &task).state.status == Status::Completed)
             .await;
+    });
+}
+
+/// The line is a task of Atem's own: with its turn's end unknown (its agent
+/// exited in it) it is Completed all the same, and nobody has to decide.
+#[test]
+fn a_line_whose_turn_ends_unknown_is_completed() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        lock_rig(&mut rig, root);
+        let id = ask(&mut rig, true, FISH).unwrap();
+        answered(&mut rig, &id, CredAnswer::Session);
+        let task = lines(&rig)[0].task.task_id.clone();
+        let state = |r: &LocalRig| stored_record(r, &task).state;
+        rig.until(|r| state(r).status == Status::Working).await;
+        std::fs::write(rig.fake.join("exit"), "").unwrap();
+        rig.until(|r| state(r).finished()).await;
+        assert_eq!(state(&rig).status, Status::Completed);
+        assert_eq!(rig.bridge.tasks_status().unwrap().undecided, 0);
     });
 }
 

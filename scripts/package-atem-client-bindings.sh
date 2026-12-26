@@ -242,7 +242,7 @@ FILES+=("$FRAMING_HOST_VECTOR")
 CONTROL_VECTOR="atem-client-${VERSION}-r9-vectors-host-work-control.json"
 cp designs/protocol/fixtures/r9-vectors-host-work-control.json "$OUT/$CONTROL_VECTOR"
 FILES+=("$CONTROL_VECTOR")
-# The push hints (approvals and outcome_unknown alerts, R9.9) and the
+# The push hints (R9.9) and the
 # delegated wire shapes (R9.14): apps and relays verify these strictly.
 PUSH_VECTOR="atem-client-${VERSION}-r9-vectors-push-hint.json"
 cp designs/protocol/fixtures/r9-vectors-push-hint.json "$OUT/$PUSH_VECTOR"

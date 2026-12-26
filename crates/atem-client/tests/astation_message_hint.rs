@@ -15,12 +15,12 @@ use atem_client::hpke;
 use atem_client::keys::enc_kid;
 use atem_client::membership::Membership;
 use atem_client::push::{
-    self, ASTATION_MESSAGE_KIND, Accepted, AlertHint, AstationMessageHint, AstationMessagePlain,
-    DeviceClass, Hint, HintBook, Identity, KeyHint, MAX_ASTATION_TEXT_BYTES, Outbox, RecipientInfo,
+    self, ASTATION_MESSAGE_KIND, Accepted, AstationMessageHint, AstationMessagePlain, DeviceClass,
+    Hint, HintBook, Identity, KeyHint, MAX_ASTATION_TEXT_BYTES, Outbox, RecipientInfo,
     Refusal as PushRefusal, RelayLedger, TaskHint, TaskHintKey, TaskPlain, UnlockHint, Verdict,
     Verifier,
 };
-use atem_client::session::host_work::WorkState;
+use atem_client::session::items::Status;
 use atem_client::{KeyId, SignedObject};
 use serde_json::{Value, json};
 use support::*;
@@ -205,8 +205,8 @@ fn task_twin(book: &Book, log: &Membership, h: &VecHint) -> SignedObject {
         &book.public(&format!("{}/enc", h.device)),
         &TaskPlain {
             task_id: h.plain.message_id.clone(),
-            state: WorkState::Queued,
-            detail: String::new(),
+            status: Status::Delivered,
+            reason: None,
         },
         &ikm(h.label),
     )
@@ -747,7 +747,6 @@ fn code_at(
     let client = Verifier::Client;
     match verifier {
         "approval" => Hint::verify(object, log, now, client).err(),
-        "alert" => AlertHint::verify(object, log, now, client).err(),
         "unlock" => UnlockHint::verify(object, log, now, client).err(),
         "task" => TaskHint::verify(object, log, now, client).err(),
         "key" => KeyHint::verify(object, log, now, client).err(),
@@ -766,7 +765,7 @@ fn each_kind_refuses_the_others() {
     let log = log_l(&v);
     let now = now();
     let ours = build(&book, &log, &vec_hints(now)[0]);
-    for verifier in ["approval", "alert", "unlock", "task", "key"] {
+    for verifier in ["approval", "unlock", "task", "key"] {
         assert_eq!(
             code_at(verifier, &ours, &log, now),
             Some("malformed"),
@@ -776,7 +775,6 @@ fn each_kind_refuses_the_others() {
     for other in [
         &file["open"][0],
         &file["resolved"],
-        &file["outcome_unknown"][0],
         &file["unlock_requested"][0],
         &file["task_status"][0],
         &file["key_needed"][0],
@@ -1199,7 +1197,7 @@ fn vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         ),
         (
             "a_task_hints_facts",
-            json!({"detail": "", "state": "queued", "task_id": MESSAGE_ID}),
+            json!({"detail": "", "state": "delivered", "task_id": MESSAGE_ID}),
             "a task hint's facts under this kind",
         ),
     ] {
@@ -1257,13 +1255,11 @@ fn vectors(book: &Book) -> BTreeMap<&'static str, Value> {
     // Each kind's verifier refuses the others' hints.
     let cross = json!([
         {"name": "astation_message_to_the_approval_verifier", "from": "astation_message", "index": 0, "verifier": "approval", "code": "malformed"},
-        {"name": "astation_message_to_the_alert_verifier", "from": "astation_message", "index": 0, "verifier": "alert", "code": "malformed"},
         {"name": "astation_message_to_the_unlock_verifier", "from": "astation_message", "index": 0, "verifier": "unlock", "code": "malformed"},
         {"name": "astation_message_to_the_task_verifier", "from": "astation_message", "index": 0, "verifier": "task", "code": "malformed"},
         {"name": "astation_message_to_the_key_verifier", "from": "astation_message", "index": 0, "verifier": "key", "code": "malformed"},
         {"name": "open_to_the_astation_message_verifier", "from": "open", "index": 0, "verifier": "astation_message", "code": "malformed"},
         {"name": "resolved_to_the_astation_message_verifier", "from": "resolved", "verifier": "astation_message", "code": "malformed"},
-        {"name": "outcome_unknown_to_the_astation_message_verifier", "from": "outcome_unknown", "index": 0, "verifier": "astation_message", "code": "malformed"},
         {"name": "unlock_to_the_astation_message_verifier", "from": "unlock_requested", "index": 0, "verifier": "astation_message", "code": "malformed"},
         {"name": "task_to_the_astation_message_verifier", "from": "task_status", "index": 0, "verifier": "astation_message", "code": "malformed"},
         {"name": "key_to_the_astation_message_verifier", "from": "key_needed", "index": 0, "verifier": "astation_message", "code": "malformed"},
@@ -1291,7 +1287,7 @@ fn vectors(book: &Book) -> BTreeMap<&'static str, Value> {
 }
 
 /// Adds the `astation_message` entries to `r9-vectors-push-hint`: text
-/// insertion before the file's first field (they sort before it), so every
+/// insertion before the cred entries (the file's next field), so every
 /// other byte stays. A file that already has them is rewritten from the
 /// old fields.
 #[test]
@@ -1299,7 +1295,7 @@ fn vectors(book: &Book) -> BTreeMap<&'static str, Value> {
 fn write_astation_message_vectors() {
     let path = fixtures_dir().join("r9-vectors-push-hint.json");
     let mut text = std::fs::read_to_string(&path).unwrap();
-    let anchor = "  \"invalid\": ";
+    let anchor = "  \"cred_cross_kind\": ";
     assert!(text.starts_with("{\n"));
     let end = text.find(anchor).unwrap();
     text.replace_range(2..end, "");

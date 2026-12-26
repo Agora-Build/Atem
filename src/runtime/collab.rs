@@ -6,14 +6,13 @@
 pub mod results;
 
 use super::collab_context::ContextSpec;
-use super::host_work::{Store, WorkRecord};
+use super::host_work::{State, Store, WorkRecord};
 use anyhow::{Result, anyhow, bail};
-use atem_client::host_mail::status::ContextReference;
 use atem_client::host_mail::{HostRef, ItemRequest, SealedTarget};
 use atem_client::session::{
     framing::{Closing, Header, Screenshot, Snapshots, TaskPrompt},
-    host_work::{ContextSnapshot, HostTarget, WorkTask},
-    items::{Aim, Target},
+    host_work::{ContextKind, ContextSnapshot, HostTarget, WorkTask},
+    items::{Aim, Reason, Receipt, Target},
     wire::MAX_PROMPT_BYTES,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -311,7 +310,7 @@ pub(super) fn check_send(
     let in_flight = |field: &str, value: &str| -> Result<u32> {
         Ok(tx.query_row(
             &format!(
-                "SELECT count(*) FROM outbox WHERE state='publishing'
+                "SELECT count(*) FROM outbox WHERE publishing=1
                 AND json_extract(record,'$.{field}')=?1"
             ),
             [value],
@@ -332,9 +331,10 @@ const TASK_CONTROL_CHARACTERS: &str = "context has control characters";
 const TASK_TOO_MANY_SNAPSHOTS: &str = "at most 8 context snapshots";
 const TASK_INVALID: &str = "the task is not valid";
 
-/// Why something is refused for good: never tried again.
+/// Why something is refused for good: never tried again. An item that ends
+/// with it is Cancelled for the reason.
 #[derive(Debug)]
-pub(in crate::runtime) struct ForGood(pub String);
+pub(in crate::runtime) struct ForGood(pub String, pub Reason);
 
 impl std::fmt::Display for ForGood {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -451,13 +451,19 @@ pub struct ItemView {
     pub host_id: String,
     /// The agent it runs on, when that is on this host.
     pub session_id: Option<String>,
-    /// Its task's state on its host once one is known, else how its sending
-    /// stands (`publishing`, `ready`, `sent`, `refused`, `expired`).
-    pub state: String,
-    pub detail: String,
+    pub status: String,
+    pub reason: Option<String>,
     pub reply: Option<ReplyView>,
-    /// The cancels sent to its host.
-    pub cancels: Vec<CancelView>,
+}
+
+impl ItemView {
+    /// Its status, and its reason in brackets.
+    pub fn state(&self) -> String {
+        match &self.reason {
+            Some(reason) => format!("{} ({reason})", self.status),
+            None => self.status.clone(),
+        }
+    }
 }
 
 /// An item's answer.
@@ -465,8 +471,7 @@ pub struct ItemView {
 pub struct ReplyView {
     pub result_id: String,
     pub state: results::ReplyState,
-    /// Why it isn't submitted, or how its delivery into the session that sent
-    /// the item stands.
+    /// Why it isn't submitted.
     pub detail: String,
     pub text: String,
     /// The context it carries once published.
@@ -475,15 +480,17 @@ pub struct ReplyView {
     pub dropped: bool,
 }
 
-/// A cancel this host sent for an item on another host.
+/// One piece of an answer's context, by reference.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CancelView {
-    pub state: String,
-    pub detail: String,
+pub struct ContextReference {
+    pub kind: ContextKind,
+    pub id: String,
+    pub version: u64,
+    pub digest: String,
 }
 
 /// `context` by reference, as a view shows it.
-pub(super) fn references(context: &[ContextSnapshot]) -> Vec<ContextReference> {
+fn references(context: &[ContextSnapshot]) -> Vec<ContextReference> {
     context
         .iter()
         .map(|c| ContextReference {
@@ -495,31 +502,37 @@ pub(super) fn references(context: &[ContextSnapshot]) -> Vec<ContextReference> {
         .collect()
 }
 
-/// `sent`'s row: `publishing` until its context is published, or `accepted`
-/// at once. In the caller's transaction.
-pub(super) fn record(tx: &Transaction<'_>, sent: &Sent, state: &str, detail: &str) -> Result<()> {
+// The outbox: one row per item this host sent. `status`, `reason` and `n` are
+// this host's own record of an item on another host (Sent, Relayed, a
+// Cancelled it recorded itself, or the newest receipt's); an item of this
+// host's has none there once accepted: its task's row has its status.
+
+/// `sent`'s row, Sent; `publishing`: its context still is. In the caller's
+/// transaction.
+pub(super) fn record(tx: &Transaction<'_>, sent: &Sent, publishing: bool) -> Result<()> {
     if super::host_work::open_records(tx, "outbox")? >= super::host_work::MAX_RECORDS {
         bail!("outbox capacity reached");
     }
     tx.execute(
-        "INSERT INTO outbox(id,record,state,detail,next_try_ms,attempts,created_ms)
-        VALUES(?1,?2,?3,?4,0,0,?5)",
+        "INSERT INTO outbox(id,record,status,at_ms,publishing,created_ms)
+        VALUES(?1,?2,'sent',?3,?4,?3)",
         params![
             sent.task_id,
             serde_json::to_string(sent)?,
-            state,
-            detail,
-            sent.created_at
+            sent.created_at,
+            publishing
         ],
     )?;
     Ok(())
 }
 
-/// The published row of `sent` accepted, its context as frozen.
-pub(super) fn published(tx: &Transaction<'_>, sent: &Sent, detail: &str) -> Result<()> {
+/// `sent` accepted, its context as frozen; `own`: a task of this host's,
+/// which has its status from here on.
+pub(super) fn accepted(tx: &Transaction<'_>, sent: &Sent, own: bool) -> Result<()> {
     tx.execute(
-        "UPDATE outbox SET record=?2,state='accepted',detail=?3 WHERE id=?1",
-        params![sent.task_id, serde_json::to_string(sent)?, detail],
+        "UPDATE outbox SET record=?2,publishing=0,status=CASE WHEN ?3 THEN NULL ELSE status END
+        WHERE id=?1",
+        params![sent.task_id, serde_json::to_string(sent)?, own],
     )?;
     Ok(())
 }
@@ -529,7 +542,7 @@ pub(super) fn published(tx: &Transaction<'_>, sent: &Sent, detail: &str) -> Resu
 pub(super) fn context_due(store: &Store, now: u64) -> Result<Vec<(Sent, u32)>> {
     let mut q = store.db.prepare(
         "SELECT record,attempts FROM outbox
-        WHERE state='publishing' AND next_try_ms<=?1 ORDER BY created_ms LIMIT 16",
+        WHERE publishing=1 AND next_try_ms<=?1 ORDER BY created_ms LIMIT 16",
     )?;
     q.query_map([now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
         .map(|r| {
@@ -539,39 +552,115 @@ pub(super) fn context_due(store: &Store, now: u64) -> Result<Vec<(Sent, u32)>> {
         .collect()
 }
 
-/// Its publication failed: refused for good, or (`retry`) tried again then.
-pub(super) fn publication_failed(
-    store: &Store,
-    id: &str,
-    detail: &str,
-    retry: Option<u64>,
-) -> Result<()> {
+/// The publication of `id`'s context failed for now: tried again at
+/// `retry`.
+pub(super) fn publication_failed(store: &Store, id: &str, retry: u64) -> Result<()> {
     store.db.execute(
-        "UPDATE outbox SET state=?2,detail=?3,next_try_ms=?4,attempts=attempts+1 WHERE id=?1",
-        params![
-            id,
-            if retry.is_some() {
-                "publishing"
-            } else {
-                "refused"
-            },
-            detail,
-            retry.unwrap_or(0)
-        ],
+        "UPDATE outbox SET next_try_ms=?2,attempts=attempts+1 WHERE id=?1",
+        params![id, retry],
     )?;
     Ok(())
 }
 
-/// The item `id` this host sent, with its row's state and detail.
-pub(super) fn sent(db: &rusqlite::Connection, id: &str) -> Result<Option<(Sent, String, String)>> {
-    db.query_row(
-        "SELECT record,state,detail FROM outbox WHERE id=?1",
-        [id],
-        |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .optional()?
-    .map(|(record, state, detail)| Ok((serde_json::from_str(&record)?, state, detail)))
-    .transpose()
+/// Station holds `id`'s envelope (its `mailbox_stored`): Relayed, `<host> is
+/// offline` unless its host is `online`. Nothing once a receipt came or this
+/// host ended the item itself (designs/messages-and-tasks.md §7).
+pub(super) fn relayed(tx: &Transaction<'_>, id: &str, online: bool) -> Result<()> {
+    let Some(row) = sent(tx, id)? else {
+        return Ok(());
+    };
+    let reason = (!online).then_some(Reason::HostOffline {
+        host: row.sent.host_id,
+    });
+    tx.execute(
+        "UPDATE outbox SET status='relayed',reason=?2,at_ms=?3
+        WHERE id=?1 AND n=0 AND status IN ('sent','relayed')",
+        params![id, reason.map(|r| r.as_text()), now_ms()],
+    )?;
+    Ok(())
+}
+
+/// `receipt` of an item this host sent: kept when its `n` is higher than the
+/// one held (§7), over what this host recorded itself. Whether it was.
+pub(super) fn received(tx: &Transaction<'_>, receipt: &Receipt) -> Result<bool> {
+    let held: Option<u64> = tx
+        .query_row("SELECT n FROM outbox WHERE id=?1", [receipt.id()], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if !held.is_some_and(|held| atem_client::session::items::replaces(receipt.n(), held)) {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE outbox SET status=?2,reason=?3,n=?4,at_ms=?5 WHERE id=?1",
+        params![
+            receipt.id(),
+            receipt.status().as_str(),
+            receipt.reason().map(Reason::as_text),
+            receipt.n(),
+            receipt.at()
+        ],
+    )?;
+    Ok(true)
+}
+
+/// This host ends an item it sent, for the Cancelled `reason`, unless it is
+/// finished: whether it did.
+pub(super) fn cancelled(tx: &Transaction<'_>, id: &str, reason: &Reason) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE outbox SET status='cancelled',reason=?2,at_ms=?3,publishing=0
+        WHERE id=?1 AND status NOT IN ('completed','cancelled')",
+        params![id, reason.as_text(), now_ms()],
+    )? == 1)
+}
+
+fn now_ms() -> u64 {
+    crate::session_protocol::membership::host_now().wall_ms
+}
+
+/// An item this host sent, as its outbox has it.
+pub(super) struct SentRow {
+    pub sent: Sent,
+    /// None for a task of this host's own, once accepted.
+    pub state: Option<State>,
+    /// Its context is still being published.
+    pub publishing: bool,
+}
+
+fn sent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Option<State>, bool)> {
+    let state = match r.get_ref(1)? {
+        rusqlite::types::ValueRef::Null => None,
+        _ => Some(State::read(r, 1)?),
+    };
+    Ok((r.get(0)?, state, r.get(5)?))
+}
+
+const SENT: &str = "SELECT record,status,reason,n,at_ms,publishing FROM outbox";
+
+/// The item `id` this host sent.
+pub(super) fn sent(db: &rusqlite::Connection, id: &str) -> Result<Option<SentRow>> {
+    db.query_row(&format!("{SENT} WHERE id=?1"), [id], sent_row)
+        .optional()?
+        .map(|(record, state, publishing)| {
+            Ok(SentRow {
+                sent: serde_json::from_str(&record)?,
+                state,
+                publishing,
+            })
+        })
+        .transpose()
+}
+
+/// The items this host sent that aren't finished, those of its own tasks
+/// apart.
+pub(super) fn unfinished(db: &rusqlite::Connection) -> Result<Vec<Sent>> {
+    let mut q = db.prepare(
+        "SELECT record FROM outbox
+        WHERE status IN ('sent','relayed','delivered','consumed','working','paused')",
+    )?;
+    q.query_map([], |r| r.get::<_, String>(0))?
+        .map(|r| Ok(serde_json::from_str(&r?)?))
+        .collect()
 }
 
 /// The id of the one item this host knows whose id is `id` or starts with it
@@ -598,23 +687,25 @@ pub(super) fn item_id(db: &rusqlite::Connection, id: &str) -> Result<String> {
 
 /// The item `id` ([`item_id`]'s): what this host sent, or runs. `me` is this
 /// host's id; `scope` the calling session, which sees what it sent and what
-/// was sent to it; `announced`: this host's puts may go.
-pub(super) fn view(
-    store: &Store,
-    id: &str,
-    me: &str,
-    scope: Option<&str>,
-    announced: bool,
-) -> Result<ItemView> {
+/// was sent to it.
+pub(super) fn view(store: &Store, id: &str, me: &str, scope: Option<&str>) -> Result<ItemView> {
     let sent = sent(&store.db, id)?;
     let work = store.work(id)?;
-    let sender = sent.as_ref().and_then(|(sent, ..)| sent.sender_session());
     if let Some(scope) = scope
-        && sender != Some(scope)
+        && sent.as_ref().and_then(|row| row.sent.sender_session()) != Some(scope)
         && work.as_ref().map(WorkRecord::session_id) != Some(scope)
     {
         bail!("item {id} was neither sent by this session nor to it");
     }
+    let of = |workflow_id, host_id, session_id, state: State, reply| ItemView {
+        task_id: id.to_owned(),
+        workflow_id,
+        host_id,
+        session_id,
+        status: state.status.as_str().to_owned(),
+        reason: state.reason.as_ref().map(Reason::as_text),
+        reply,
+    };
     if let Some(work) = work {
         let reply = results::load(&store.db, id)?.map(|row| ReplyView {
             context: references(&row.reply.context),
@@ -624,46 +715,36 @@ pub(super) fn view(
             text: row.reply.text,
             dropped: row.reply.dropped,
         });
-        return Ok(ItemView {
-            task_id: id.to_owned(),
-            workflow_id: work.task.workflow_id,
-            host_id: me.to_owned(),
-            session_id: work.agent.map(|a| a.session_id),
-            state: state_name(work.status.state),
-            detail: work.status.detail,
+        let session = work.agent.map(|a| a.session_id);
+        return Ok(of(
+            work.task.workflow_id,
+            me.to_owned(),
+            session,
+            work.state,
             reply,
-            cancels: vec![],
-        });
+        ));
     }
-    let to_terminal = sender.is_none();
-    let (sent, state, detail) = sent.ok_or_else(|| anyhow!("not found: {id}"))?;
-    let item = ItemView {
-        task_id: sent.task_id,
-        workflow_id: sent.workflow_id,
-        host_id: sent.host_id,
-        session_id: None,
-        state,
-        detail,
-        reply: None,
-        cancels: vec![],
+    let Some(SentRow {
+        sent,
+        state: Some(state),
+        ..
+    }) = sent
+    else {
+        bail!("not found: {id}");
     };
-    if item.state != "accepted" {
-        return Ok(item);
-    }
-    let mut item = crate::runtime::delegated::results_back::view(&store.db, item, announced)?;
-    // An answer to the owner's terminal is delivered nowhere: it is read here.
-    if to_terminal && let Some(reply) = &mut item.reply {
-        reply.detail.clear();
-    }
-    Ok(item)
-}
-
-/// A task's state by its wire name.
-pub(super) fn state_name(state: atem_client::session::host_work::WorkState) -> String {
-    serde_json::to_value(state)
+    // An answer that doesn't read shows as none.
+    let reply = crate::runtime::delegated::results_back::answer(&store.db, id)
         .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default()
+        .flatten()
+        .map(|reply| ReplyView {
+            context: references(&reply.context),
+            result_id: reply.result_id,
+            state: reply.state,
+            detail: String::new(),
+            text: reply.text,
+            dropped: reply.dropped,
+        });
+    Ok(of(sent.workflow_id, sent.host_id, None, state, reply))
 }
 
 #[cfg(test)]
@@ -731,7 +812,7 @@ mod tests {
             store
                 .db
                 .execute(
-                    "INSERT INTO outbox VALUES(?1,'{}','accepted','',0,0,0)",
+                    "INSERT INTO outbox(id,record,at_ms,publishing,created_ms) VALUES(?1,'{}',0,0,0)",
                     [id],
                 )
                 .unwrap();
@@ -829,36 +910,35 @@ mod tests {
             per_hour: 3,
             per_workflow: 3,
         };
-        let row = |id: &str, from: &str, workflow: &str, state: &str| {
+        let row = |id: &str, from: &str, workflow: &str, publishing: bool| {
             let record = serde_json::json!({"workflow_id": workflow,
                 "origin": {"target": {"session_id": from}}});
             store
                 .db
                 .execute(
-                    "INSERT INTO outbox(id,record,state,detail,next_try_ms,created_ms)
-                    VALUES(?1,?2,?3,'',0,0)",
-                    params![id, record.to_string(), state],
+                    "INSERT INTO outbox(id,record,status,at_ms,publishing,created_ms)
+                    VALUES(?1,?2,'sent',0,?3,0)",
+                    params![id, record.to_string(), publishing],
                 )
                 .unwrap();
         };
-        row("m1", "session", "flow-a", "publishing");
-        row("m2", "session", "flow-b", "publishing");
-        row("m3", "other", "flow-a", "publishing");
-        // A refused row and an accepted one (the counters hold it) are not in
+        row("m1", "session", "flow-a", true);
+        row("m2", "session", "flow-b", true);
+        row("m3", "other", "flow-a", true);
+        // One no longer publishing (the counters hold it, if it went) is not in
         // flight.
-        row("m5", "session", "flow-a", "refused");
-        row("m6", "session", "flow-a", "accepted");
+        row("m5", "session", "flow-a", false);
         check_send(&store, &config, "session", "flow-c", 1_000).unwrap();
         check_send(&store, &config, "session", "flow-a", 1_000).unwrap();
         check_send(&store, &config, "other", "flow-a", 1_000).unwrap();
-        row("m7", "session", "flow-c", "publishing");
+        row("m7", "session", "flow-c", true);
         assert_eq!(
             check_send(&store, &config, "session", "flow-z", 1_000)
                 .unwrap_err()
                 .to_string(),
             "limit: 3 items per hour"
         );
-        row("m8", "another", "flow-a", "publishing");
+        row("m8", "another", "flow-a", true);
         assert_eq!(
             check_send(&store, &config, "other", "flow-a", 1_000)
                 .unwrap_err()
@@ -910,7 +990,6 @@ mod tests {
                 from.map(str::to_string),
                 task,
                 String::new(),
-                "",
             )
         }
     }
