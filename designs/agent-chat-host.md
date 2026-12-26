@@ -1,17 +1,12 @@
 # Agent chat (chat-v1): Atem host side
 
-Status: design approved 2026-10-15; Atem host side built (Claude and Codex
-adapters) and released in Atem v0.8.0 (2026-10-31), where remote clients also reach it over
-atem-session r9 (end-to-end `atem-ch1` channels; chat-v1 runs unchanged
-inside them). atem-session r8 (2026-10-18, implemented) replaces the #75 paging
-(`open{before}`, `status.page`) with history pages in the sequenced stream,
-adds coverage, receipt results, chat Send that acquires the lease and
-lease-free approval answers; this document describes the r8 behaviour (the
-contract is the appendix "r8" of `protocol/atem-session-v1.md`).
-Astation side (browser page, later a mobile app) is the Astation agent's; its
-proposed contract is the starting point (atem memory `mem_b3ccce1f`, project
-github.com/agora-build/atem) and this document lists the changes Atem needs
-(see "Changes to the proposed contract").
+How the Atem host serves chat-v1: the Claude and Codex adapters, an agent's
+status, and approvals. Remote clients reach it over atem-session r9: chat-v1 runs
+inside an end-to-end `atem-ch1` channel. The wire contract is
+[protocol/atem-session-v1.md](protocol/atem-session-v1.md); its appendix "r8"
+defines the history pages, coverage, receipt results, chat Send that takes the
+lease, and approval answers without a lease. A guide for clients is
+[agent-chat-api.md](agent-chat-api.md).
 
 ## Goal
 

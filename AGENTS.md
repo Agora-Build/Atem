@@ -94,7 +94,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Debug-only test hooks | `src/runtime/test_hooks.rs` | |
 | Test support: sandbox, fake Astation, fake Station, r9 clients | `tests/support/`, `tests/r9_runner/` | `protocol/README.md` |
 
-v0.20.0 is being built against four contracts with Astation: `projects.md`, `memory-and-vault-scopes.md`, `messages-and-tasks.md` and `credentials.md`. Where the code and one of them differ, the contract is where the code is going.
+`projects.md`, `memory-and-vault-scopes.md`, `messages-and-tasks.md` and `credentials.md` are contracts with Astation: agree a change to one with Astation first.
 
 Kept but unused, don't build on it: the Agora RTM wrapper (`src/rtm_client.rs`, `native/`, feature `real_rtm`).
 

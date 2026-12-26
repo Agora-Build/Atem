@@ -1,9 +1,5 @@
 # Atem Identity (`instance_id`, `atem_id`, `display_name`)
 
-Status: implemented. `atem_id` ASCII only and `display_name`: owner
-decision 2026-12-16.
-Owner: Brent G
-
 ## Goal
 
 Give every atem install a **stable, unique identity** that the relay can use to

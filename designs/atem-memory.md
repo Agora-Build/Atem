@@ -1,9 +1,11 @@
-# Atem Memory — shared memory and skills for AI coding agents
+# Atem Memory: shared memory and skills for coding agents
 
-Status: built. **Not implemented:** Phases 2–4 ("Phasing") and the two
-"Future" sections.
-Spans two repos: **Atem** (CLI, local store, adapters, sync client) and
-**Astation** (relay-server `/api/memory`, `/api/skills`).
+Facts and skills that one agent saves reach the other agents of the account, on this
+machine and on others. Atem has the commands, the local store, the files agents
+read and the sync; the Station keeps the encrypted rows (`/api/memory`,
+`/api/skills`).
+
+**Not implemented:** phases 2 to 4 of "Phasing", and the two "Future" sections.
 
 The scope of a fact and a skill, its fields on the wire, which hosts are sent
 it, where a host applies it and the flags that give it are the contract
@@ -29,13 +31,8 @@ Machines may be anywhere on the Internet. They need no public IP, no SSH or
 shared LAN, and no overlap in when they're online. They sync through the
 relay-server, and each keeps a local copy so it works offline.
 
-[Agent hosting](agent-hosting.md) adds directed work: an explicit work
-request, which the receiving runtime queues for an authorized agent. Ordinary memory
-adds, sync and managed-block updates do not start agent turns. Local offline
-memory must be published before another machine is notified to act on it.
-The receiving side (directed work) was released in Atem v0.8.2. **Not implemented:** an Atem-side sender and
-Station's publication and replay, so nothing in Atem Memory notifies another
-machine yet.
+Memory never starts an agent's turn: work for an agent is a message or a task
+([messages-and-tasks.md](messages-and-tasks.md)).
 
 ## Non-goals
 
@@ -1019,8 +1016,8 @@ use time with `atem cred run` or `atem cred get`
 
 ## Fact validity
 
-Status: built (phase 1.1). Borrowed from Graphiti's temporal model (see
-"Prior art"). It uses only the time fields, not the graph or the LLM.
+Borrowed from Graphiti's temporal model (see "Prior art"). It uses only the time
+fields, not the graph or the LLM.
 
 Facts go stale. "DialF listens on TCP 8765" was true until the port moved,
 and a stale fact misleads every agent it's injected into. Delete is the
@@ -1109,8 +1106,6 @@ LLM.
 
 ## Search
 
-Status: built (phase 1.1).
-
 Every paired machine already keeps every fact it is sent in
 `knowledge.db`, so search runs **locally**. It works offline, costs nothing,
 and sends nothing to the relay.
@@ -1149,8 +1144,6 @@ facts are dropped silently. With search:
   search as a `memory_search` tool.
 
 ## Skill history and restore
-
-Status: built (phase 1.1).
 
 When two machines push the same skill at once, the later push becomes the
 latest version. The other version is kept on the relay, but there's no way

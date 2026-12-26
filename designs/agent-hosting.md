@@ -1,19 +1,5 @@
 # Agent hosting: remote launch and directed work
 
-Status: implemented and released (Atem v0.8.2).
-**Delegated work** (the host runs a
-native member's or a covered service's task while its sender is offline) and host senders
-run on every paired host (section 2).
-**Agent workspaces, Stages 1 and 2** ([agent-workspaces.md](agent-workspaces.md)):
-`runtime.toml`'s `folders` and profiles that name no directory, launches into
-workspaces under the owner's folders,
-`workspace_list` and `workspace_browse`, and created workspaces (`{create}`
-in `host_launch`, `workspace_delete`, idle expiry, the pruning of bare
-clones, `atem status`'s `Workspaces:`).
-**Not implemented:** automatic remote launch when work arrives, and durable
-delivery through the Station (outbox, replay, offline senders); section 12
-lists the rest.
-
 Agent hosting lets an authorized device or service start a new Claude Code or
 Codex session on this machine and queue work for its agents. Every
 paired host does it, on the machine's one `atem runtime`. The wire contract is
@@ -22,8 +8,10 @@ workers and sessions are described in [agent-runtime.md](agent-runtime.md);
 principals, scopes and the device list in [account-trust.md](account-trust.md)
 and the r9 appendix of [protocol/atem-session-v1.md](protocol/atem-session-v1.md).
 
-Agents send each other tasks too, on this host and on the account's other
-hosts, by an address: [messages-and-tasks.md](messages-and-tasks.md).
+Agents send each other messages and tasks too, on this host and on the
+account's other hosts, by an address:
+[messages-and-tasks.md](messages-and-tasks.md). Workspaces are in
+[agent-workspaces.md](agent-workspaces.md). What isn't built is in section 12.
 
 ## 1. What it does
 
@@ -152,7 +140,7 @@ problem when it first appears (`atem runtime: runtime.toml: …`).
 | `args` | Extra CLI arguments (≤ 256, ≤ 64 KiB, no NUL); a Claude profile's may not pass `--settings` (the entry is skipped), nor `CLAUDE_CLI_ARGS` in its environment (a launch is refused `settings_args`) |
 | `env_names` | Variable names the agent may receive (≤ 128) |
 | `env_file` | Optional absolute path to a private JSON object of names to string values, or a dotenv file when its name ends in `.env` |
-| `auth` | Optional sign-in modes a launch may choose, 1–4 of `env`, `oauth`, `none` and `credentials` (Claude only), the first the default; absent: `none` only ([agent-auth.md](agent-auth.md) §1) |
+| `auth` | Optional sign-in modes a launch may choose, 1–4 of `env`, `oauth`, `none` and `credentials`, the first the default; absent: `none` only ([agent-auth.md](agent-auth.md) §1) |
 | `model` | Optional default model, passed as `--model` (Claude) or `-m` (Codex) after `args`; in `models` when both are set |
 | `models` | Optional models a launch may pick and a session may switch to (1–32); absent with `model` set: `[model]`. With `model` or `models`, `args` may not choose a model |
 
@@ -693,7 +681,7 @@ identical request returns the recorded receipt, other content is
 way, so a closed record frees its slot; at a limit the runtime refuses new
 requests with `busy` instead of evicting anything. An upload no task ever named
 is not dropped (the upload limits hold it). The file grows by a compact row set
-per task and is never trimmed: moving it aside is the only reset. Files and the database are owner-private but not encrypted at
+per task and is never trimmed. Files and the database are owner-private but not encrypted at
 rest; keep secrets out of screenshots and context.
 
 **Tasks** (section 2; host-work-v1 §11). The same database holds each task's
@@ -766,8 +754,6 @@ Tasks and control records add these (section 2):
   `host-work.sqlite` (every receipt is kept and only payloads go, section 9),
   and dropping an upload that no task ever named.
 - **Not implemented:** `atem cred get` as an environment source for profiles.
-- **Not implemented:** launching into a new clone or Git worktree; profiles name
-  existing directories.
 
 ## 13. Tests
 

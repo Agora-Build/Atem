@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_API_URL: &str = "https://api.anthropic.com/v1/messages";
-const DEFAULT_MODEL: &str = "claude-sonnet-4-20250514";
+const DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 
 #[derive(Debug, Clone)]
 pub struct AiClient {
@@ -46,7 +46,7 @@ const SYSTEM_PROMPT: &str = r#"You are an assistant that translates natural lang
 
 Available commands:
 - atem config show                         — Show resolved configuration
-- atem token rtc create [--channel <NAME>] [--uid <ID>] [--role publisher|subscriber] [--expire <SECS>]
+- atem token rtc create [--channel <NAME>] [--rtc-user-id <ID>] [--role publisher|subscriber] [--expire <SECS>]
                                            — Generate an RTC token
 - atem token rtc decode <TOKEN>            — Decode an existing RTC token
 - atem token rtm create [--rtm-user-id <ID>] [--expire <SECS>]
@@ -63,13 +63,13 @@ Do not include any text outside the JSON object."#;
 
 impl AiClient {
     pub fn new() -> Result<Self> {
-        let api_key = std::env::var("ANTHROPIC_API_KEY")
-            .map_err(|_| anyhow!("ANTHROPIC_API_KEY not set. Set it to use AI-powered command interpretation."))?;
+        let api_key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| {
+            anyhow!("ANTHROPIC_API_KEY not set. Set it to use AI-powered command interpretation.")
+        })?;
 
-        let api_url = std::env::var("ATEM_AI_API_URL")
-            .unwrap_or_else(|_| DEFAULT_API_URL.to_string());
-        let model = std::env::var("ATEM_AI_MODEL")
-            .unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+        let api_url =
+            std::env::var("ATEM_AI_API_URL").unwrap_or_else(|_| DEFAULT_API_URL.to_string());
+        let model = std::env::var("ATEM_AI_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
 
         Ok(Self {
             api_key,
@@ -82,7 +82,8 @@ impl AiClient {
     pub async fn interpret_command(&self, user_input: &str) -> Result<CommandIntent> {
         let request = ApiRequest {
             model: self.model.clone(),
-            max_tokens: 256,
+            // The model thinks first, and its thinking counts.
+            max_tokens: 4096,
             system: SYSTEM_PROMPT.to_string(),
             messages: vec![ApiMessage {
                 role: "user".to_string(),
@@ -112,14 +113,18 @@ impl AiClient {
             .await
             .map_err(|e| anyhow!("Failed to parse AI response: {}", e))?;
 
-        let text = api_response
-            .content
-            .first()
-            .and_then(|b| b.text.as_deref())
-            .ok_or_else(|| anyhow!("Empty AI response"))?;
-
-        parse_command_intent(text)
+        parse_command_intent(answer(&api_response)?)
     }
+}
+
+/// The response's text: its first block that has any (a thinking block, which
+/// comes before it, has none).
+fn answer(response: &ApiResponse) -> Result<&str> {
+    response
+        .content
+        .iter()
+        .find_map(|block| block.text.as_deref())
+        .ok_or_else(|| anyhow!("Empty AI response"))
 }
 
 fn parse_command_intent(text: &str) -> Result<CommandIntent> {
@@ -153,6 +158,34 @@ fn parse_command_intent(text: &str) -> Result<CommandIntent> {
 mod tests {
     use super::*;
 
+    /// Every command the prompt offers is one Atem has, with its flags.
+    #[test]
+    fn the_prompts_commands_are_real() {
+        use clap::Parser;
+        let mut seen = 0;
+        for line in SYSTEM_PROMPT.lines().filter_map(|l| l.strip_prefix("- ")) {
+            let command = line.split(" — ").next().unwrap();
+            let args = command
+                .replace(['[', ']'], "")
+                .replace("publisher|subscriber", "publisher")
+                .replace("<SECS>", "60");
+            crate::cli::Cli::try_parse_from(args.split_whitespace())
+                .unwrap_or_else(|e| panic!("{command}: {e}"));
+            seen += 1;
+        }
+        assert_eq!(seen, 5);
+    }
+
+    #[test]
+    fn the_answer_comes_after_the_thinking() {
+        let response = serde_json::from_str(
+            r#"{"content":[{"type":"thinking","thinking":"","signature":"s"},{"type":"text","text":"{}"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(answer(&response).unwrap(), "{}");
+        assert!(answer(&ApiResponse { content: vec![] }).is_err());
+    }
+
     #[test]
     fn parse_valid_intent() {
         let json = r#"{"command": "atem cred list", "explanation": "Lists all credentials"}"#;
@@ -163,7 +196,8 @@ mod tests {
 
     #[test]
     fn parse_intent_with_markdown_fences() {
-        let text = "```json\n{\"command\": \"atem config show\", \"explanation\": \"Shows config\"}\n```";
+        let text =
+            "```json\n{\"command\": \"atem config show\", \"explanation\": \"Shows config\"}\n```";
         let intent = parse_command_intent(text).unwrap();
         assert_eq!(intent.command, "atem config show");
     }

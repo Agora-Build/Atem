@@ -1,11 +1,10 @@
 # atem-core: shared token library (Rust API + C ABI)
 
-Status: built and released (since Atem v0.6.15: the xcframework, header and
-SHA-256 sums are attached to every release). **Not implemented:** the Astation
-integration, which is Astation's work (not tracked in this repo). Approved 2026-10-12/13 (handoff from the Astation agent, saved as the
-"Shared-library handoff" memories in project github.com/agora-build/atem;
-layout and distribution chosen by the user on 2026-10-13). This document is the
-spec the implementation plan argues from.
+Generates and reads Agora RTC and RTM tokens, for the `atem` CLI and, through a C
+ABI, for Swift and other native programs. Every release attaches the macOS
+xcframework, the header and their SHA-256 sums.
+
+**Not implemented:** its use in Astation, which is Astation's work.
 
 ## Why
 

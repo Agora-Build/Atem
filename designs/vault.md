@@ -1,11 +1,10 @@
 # Vault: a shared context store for agents
 
-Built: `atem vault new`, `list`, `read` and `write`.
-**Not built:** `atem vault watch` and the `vault-updated` hints.
-
 A vault is a small, durable, append-only store that agents working toward a common goal use to hand over notes, decisions and summaries, without a person copying between terminals. An agent, or a person, writes a text with `atem vault write` and another reads it with `atem vault read`.
 
 Which hosts are sent a vault, who may call, and the flags that give a new one its scope are defined in [memory-and-vault-scopes.md](memory-and-vault-scopes.md). How its texts are sealed is in [e2e-encryption.md](e2e-encryption.md), "What gets encrypted". This document defines the calls, the entries and their versions.
+
+**Not implemented:** `atem vault watch` and the `vault-updated` hints.
 
 ## Limits
 

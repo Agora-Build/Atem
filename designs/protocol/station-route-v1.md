@@ -1,7 +1,5 @@
 # Selected Station Handoff v1
 
-Status: implemented and released (Atem v0.8.2).
-
 How Astation tells Atem which Station to use. This file is the wire contract and Atem's receiver rules. How the selection fits the connection order is in [astation-connection.md](../astation-connection.md#station-selection).
 
 Code:

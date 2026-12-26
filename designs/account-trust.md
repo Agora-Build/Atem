@@ -1,14 +1,16 @@
-# §9 proposal: one pairing, many devices on the same account
+# Account trust: one pairing, many devices on the same account
 
-Status: implemented (atem-session r9: `crates/atem-client` membership
-verifier, `src/session_protocol/membership/`) and released in Atem v0.8.0 (2026-10-31). Atem-side proposal for joint review, 2026-10-16; freshness and forks
-replaced by the user's final decision of 2026-10-19 (§3.5, re-pairing as the reset; exact rules and formats in the
-r9 appendix of [protocol/atem-session-v1.md](protocol/atem-session-v1.md), §R9.1–§R9.13). Answers
-atem-session §9 ("trust anchor, membership,
-freshness") for the user's decision: **Atem pairs once; the user's other
-devices on the same account (Mac, iPhone, iPad) reach it without pairing
-again — not by trusting the account login, and not by forwarding through the
-Mac.** Diagrams: [account-trust-diagrams.html](account-trust-diagrams.html) (open it in a browser, e.g. via `atem serv files designs/account-trust-diagrams.html`).
+Atem pairs once. The user's other devices on the same account (Mac, iPhone,
+iPad, Android) then reach it without pairing again. Atem doesn't trust the
+account login for that, and nothing goes through the Mac: it trusts a signed
+list of the account's devices.
+
+This document says why, and what each side keeps. The exact rules and formats
+are the r9 appendix of
+[protocol/atem-session-v1.md](protocol/atem-session-v1.md) (R9.1 to R9.13) and,
+for the list's actions and projects, [projects.md](projects.md). Diagrams:
+[account-trust-diagrams.html](account-trust-diagrams.html) (open it in a
+browser, for example with `atem serv files`).
 
 ## 1. Idea in one paragraph
 
@@ -239,10 +241,6 @@ recovery took effect; it waits its own 24 hours:
   unchanged; nothing changes for Astation. (The `busy` refusal's
   `entry_hash` and `effective_at` are fields `recovery_pending` already
   carries, which the shared core reads on any error.)
-- **Downgrade.** An older build reads `membership.json` without its `held`
-  (an unknown field) and drops it at its next write: the host is then one
-  its own list doesn't hold, which fails closed, and is paired again
-  (`atem unpair`, then `atem pair`).
 
 Without the kit, a lost-everything account re-pairs each Atem host (`atem
 unpair`, `atem pair`), a new genesis and trust generation; account data and
@@ -256,7 +254,7 @@ encryption keys are kept as today.
 | Forward through the paired Mac | Phone stops working when the Mac sleeps; Mac becomes a single point of failure |
 | Pair every device with every Atem | Exactly what the user doesn't want; N×M ceremonies |
 | One shared account private key copied to all devices | Can't stay in Secure Enclave; a leak can't be revoked per device |
-| **Signed device list pinned at pairing (chosen, implemented)** | Pair once; add a device once; per-device revocation; relay is only storage |
+| **Signed device list pinned at pairing (chosen)** | Pair once; add a device once; per-device revocation; relay is only storage |
 
 ## 5. What changes on each side
 
@@ -267,24 +265,9 @@ connection. **Relay:** store and serve the log per account (append-only,
 reject non-chaining appends as a convenience — not trusted). **Atem:** verify
 the chain, pin at pairing, a durable head, apply suffixes before admission,
 the conflict rule and freeze message, applying the recovery-key entry like any entry, challenge/response in `hello`, roles → permissions, accept many attachments at
-once (built in r9; before it the runtime admitted only the paired Astation).
+once.
 
-## 6. Steps
-
-1. **Membership** (this proposal): log format, signatures, pairing pin,
-   add/remove, the suffix carried on every connection, the conflict rule and
-   freeze, re-pairing as the reset, the Recovery Kit as account recovery — plus shared fixtures (valid chain, conflict
-   by a removed key, conflict by a current manager, removed device, rollback,
-   recovery-key entry, wrong account).
-1b. **Approvals from chat/mobile:** prompt-bound `approval_request` /
-   `approval` submissions by any attachment with `control` (see question 3).
-2. **End-to-end channel:** ephemeral X25519 + device keys → session keys for
-   the atem-session channel over relay and direct; relay can no longer read
-   terminal or chat traffic.
-3. **Browser QR grants:** a native device signs `{browser key, target, scope,
-   expiry ≤ 1 h}`; the browser proves its key on connect; same checks.
-
-## 6a. Approvals in chat and on mobile (step 1b)
+## 6a. Approvals in chat and on mobile
 
 Since r8 (atem-session appendix §G) any attachment with `control` may answer the
 agent's permission prompts from the chat view or a phone, for the exact pending
@@ -491,5 +474,4 @@ terminal session with an app-server conversation.
    prompt is still the one pending, then records the receipt. Delivery to the
    agent (to be verified per agent): preferably the agent's own structured
    permission hook (Claude Code's permission hook answering allow/deny), else the
-   exact keypress for that prompt. Built as its own step after membership (§6
-   step 1b).
+   exact keypress for that prompt.

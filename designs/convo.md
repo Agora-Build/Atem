@@ -1,6 +1,6 @@
 # ConvoAI: `atem serv convo` and its `--setup` wizard
 
-Status: implemented.
+How Atem runs an Agora ConvoAI voice agent for a test, and the file that configures it.
 
 Code: `src/convo_config.rs` (schema, `/join` body), `src/convo_test_server.rs` (server, page, daemon),
 `src/convo_wizard.rs`, `src/web_server/`, `assets/convo/`. Sample: `configs/convo.example.toml`.

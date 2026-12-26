@@ -1,22 +1,18 @@
 # Agent workspaces: profile and workspace
 
-**Status: Stages 1 and 2 built** (§7, "Stages"): `runtime.toml`'s `folders`
-and profiles without directories, launches into existing workspaces (`{id}`
-or `{root, path}`), local launches inside a root, `workspace_list` and
-`workspace_browse` (feature `host.workspaces`). The Stage 1 wire was agreed
-with Astation on #120 comment 7476817767. Stage 2 adds created workspaces
-(`{create}` in `host_launch`: an empty directory or a worktree of an
-allowed repo), `workspace_delete`, idle expiry, the pruning of bare clones
-and the `Workspaces:` line in `atem status`; its wire still needs
-Astation's agreement before release. Not built: the sandbox (§8). The owner's
-decisions of 2026-12-06 and 2026-12-07 are marked **(owner)**; the wire is
-[protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §3,
-"Workspaces", which marks Atem's readings for Astation.
+An agent works in a workspace: a directory under one of the owner's `folders`
+(`runtime.toml`). A client that launches an agent picks an existing one, or asks
+Atem to make one: an empty directory, or a worktree of a repository the owner
+allows. The owner sets the bounds; the profile says only how the agent runs. The
+wire is [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §3,
+"Workspaces" (feature `host.workspaces`).
+
+**Not implemented:** the sandbox (§8). **(owner)** marks an owner's decision.
 
 Related designs:
 
-- [agent-hosting.md](agent-hosting.md): today's `runtime.toml`, profiles
-  and launches.
+- [agent-hosting.md](agent-hosting.md): `runtime.toml`, profiles and
+  launches.
 - [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md): the wire.
 
 ## 1. Why
@@ -658,59 +654,9 @@ start". A delegated sender's launch is unchanged: it needs no channel.
 | Losing work | Atem never deletes an existing directory, nor a created one that has a live session. It removes uncommitted changes or unpushed commits only on `workspace_delete` with `discard: true`, and logs what it discards first. It never expires a non-Git one. A workspace is removed only when its record, content, identity and the clone's worktree registry agree that Atem made it. |
 | Who did what | `runtime.log` gets a line per workspace created, failed, deleted or expired, naming the workspace, path, repo, ref and principal. |
 
-## 7. Rollout
-
-- **A breaking change, released with Astation**, with no compatibility shim
-  (as with r8's removal) and no migration tool **(owner)**.
-- **Downgrading:** an older build can't read a launch
-  record that carries a `detail` (no backward compatibility): move
-  `runtime/host-work.sqlite` aside to downgrade.
-- **Compatibility of `LaunchStatus.detail`.** There is no gate: Atem and
-  Astation update together (the project's rule of no backward
-  compatibility). A reader built before `detail` (the SDK pin
-  `atem-client-sdk-caa75156e9ad` and earlier) refuses a `failed` launch
-  that carries one and drops the channel. A host of this build writes it
-  on a create's failure (its workspace couldn't be created, wasn't ready
-  by the launch's expiry, its sender wasn't connected then, its sender's
-  control changed meanwhile, or it couldn't start before its expiry), on a launch
-  the runtime refused to start (`launch_refused`: the live-session limit, a
-  restart), on a delegated launch failed before its spawn, and at a
-  start's recovery of a create's launch that was never handed on (its
-  workspace never ready, or ready while it waited). So Astation's SDK must
-  ship from this merge before, or with, a host of this build
-  (host-work-v1 §3, "Compatibility").
-- **The wire needs Astation's agreement before release:** `host_launch`'s
-  required `workspace` field, paths on the wire and the new requests.
-
-### Stages
-
-1. **Existing workspaces and the new file:**
-   - `runtime.toml` without directories in its profiles;
-   - paths and ids on the wire;
-   - `workspace_list` and `workspace_browse`;
-   - `host_launch` with `{"id"}` or `{"root","path"}`;
-   - local launches inside a root.
-2. **Created workspaces (built):**
-   - `host_launch` with `{"create"}`;
-   - `workspace_delete`;
-   - empty directories, bare clones and worktrees;
-   - the agent flags that keep a clone's own configuration out (§5);
-   - idle expiry, the pruning of bare clones and limits;
-   - the `Workspaces:` line in `atem status`.
-3. **Astation's side:** the composer and launcher pick the agent, path or
-   repo, ref and workspace. Astation builds it; Atem provides the SDK pin.
-4. **Later:** a sandbox per workspace (§8).
-
-Each stage gets its plan, reviews and Astation's agreement on its wire before
-it merges.
-
 ## 8. Later: the sandbox
 
 A managed execution environment would attach to a workspace. The agent would
 run confined to the workspace's directory, with the network and the host's
 credentials given only as the owner allows. Keeping the workspace a concept of
 its own now is what lets a sandbox fit in without changing profiles.
-
-## 9. Open questions
-
-None at present. Next is Astation's review of the wire (§4, §7).

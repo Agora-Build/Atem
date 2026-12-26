@@ -1,14 +1,10 @@
-# Task bundle: results at the turn's end, task turns in the history
+# A task's answer, and task turns in the history
 
-Status: built. Agreed with Astation, #120 7689758065 (2026-12-14).
-
-**Owner decisions, 2026-12-13 (#120 7676079373):**
-- A task completes at its turn's end, with the turn's final answer as its
-  result, with no opt-in. The agent needs no `atem message reply`; when it
-  made one, that reply is the answer. Every task with an agent turn follows
-  the rule, whoever sent it, and nobody completes a task from the sender's
-  side (owner decision 2026-12-24, [messages-and-tasks.md](messages-and-tasks.md) §8).
-- Task turns are marked in the history (Astation's ask 2, #120 7670670254).
+A task completes when its agent's turn ends, with the turn's final answer as its
+result. When the agent ran `atem message reply`, that reply is the answer. Every
+task follows the rule, whoever sent it, and nobody completes a task from the
+sender's side. The chat history marks the turns that ran a task
+(`chat.task_turns`).
 
 ## 1. Results at the turn's end
 

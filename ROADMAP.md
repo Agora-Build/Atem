@@ -32,7 +32,7 @@ Built and usable today, but not yet at their best — actively being improved.
 
 ### Astation Integration
 
-[Astation](https://github.com/Agora-Build/Astation) is a macOS menubar hub that coordinates [Chisel](https://github.com/Agora-Build/chisel), atem, and AI agents — it receives annotation tasks from the browser, routes them to the right atem instance, and tracks task status. Atem's side is built: pairing and device verification, one Astation link per profile (`atem runtime`), terminals, chat and approvals over atem-session r8/r9 (v0.8.0), and Chisel/mark tasks with screenshots as directed work (v0.8.2). It keeps maturing alongside Astation's own releases.
+[Astation](https://github.com/Agora-Build/Astation) is a macOS menubar hub that coordinates [Chisel](https://github.com/Agora-Build/chisel), atem, and AI agents — it receives annotation tasks from the browser, routes them to the right atem instance, and tracks task status. Atem's side is built: pairing and device verification, one Astation link per profile (`atem runtime`), terminals, chat and approvals over atem-session r9, and Chisel's mark tasks with screenshots. It keeps maturing alongside Astation's own releases.
 
 ## Under discussion
 
@@ -50,7 +50,7 @@ Recent notable additions (see [releases](https://github.com/Agora-Build/Atem/rel
 
 - Atem Memory (`atem sync`, `atem memory`, `atem skill`) — agents share facts and skills across agents and machines, with fact history and offline search
 - `atem vault` — a shared, versioned context store for handing work between agents
-- Remote agent launch from host-approved profiles, notifications (directed work and messages to agents), Chisel/mark tasks with screenshots (`runtime.toml`, v0.8.2); routes without `principals` default to the paired Astation (v0.8.3)
+- Agents started from Astation in the folders a host names (`runtime.toml`), messages and tasks between agents (`atem message`), Chisel's mark tasks with screenshots
 - Access codes for every `atem serv` page and API (v0.8.1)
 - AI agents (`atem agent launch|attach|list|stop`, v0.8.0) — the original Claude Code and Codex CLIs in Atem terminals that outlive the runtime; Astation, your phone and approved services view, control and chat with them over atem-session r9, and answer their permission prompts
 - MCP server support in `convo.toml` — agents can call tools from MCP servers

@@ -4,16 +4,12 @@ A developer guide for clients of Atem's agent chat: Astation's native chat, a
 mobile app, a Discord-style bot, a headless tool. It tells you what to send,
 what you get back and what to do when something goes wrong.
 
-This is a guide, not the contract. Contracts: `designs/protocol/atem-session-v1.md`
-(r8, its appendix authoritative: revision admission, history pages and
-coverage, receipt results, chat Send that acquires the lease, lease-free
-approval answers; plus sessions, leases, receipts, approvals and Atem session
-rules from r7.x; r9 on every host: the same messages
-inside an end-to-end `atem-ch1` channel, appendix "r9"), `designs/agent-chat-host.md`
-(chat-v1 host side) and `designs/protocol/README.md` (the protocols and where
-their tests run). Field names below were checked against `src/chat/wire.rs`,
-`src/chat/session.rs`, `src/chat/history.rs`, `src/chat/adapter.rs`,
-`src/session_protocol/` and `src/runtime/host_bridge.rs`.
+This is a guide, not the contract. The contracts are
+[protocol/atem-session-v1.md](protocol/atem-session-v1.md) (its appendices "r8"
+and "r9" win over the text before them) and
+[agent-chat-host.md](agent-chat-host.md), the host's side of chat-v1.
+[protocol/README.md](protocol/README.md) lists the protocols and says where their
+tests run. The message types are in `src/chat/wire.rs`.
 
 ## 1. Model
 
@@ -27,8 +23,7 @@ Atem runtime (host) ── Atem's link ── relay or Astation :8080 ── you
 ```
 
 - **Session** = one original agent process the user launched with
-  `atem agent launch` (or a remote launch from a host-approved profile, since
-  v0.8.2). Chat never starts another agent or session. The session
+  `atem agent launch`, or a client launched from one of the host's profiles. Chat never starts another agent or session. The session
   id is `ses-` + 12 base32 characters and is also the chat `agentId`.
 - **Conversation** = a client's view of a session, named by your own
   `conversationId` (1-128 bytes). It holds no state of its own: closing it
