@@ -21,9 +21,11 @@
 //!   project is gone or its `messaging` is off; for a task this host sent to
 //!   an address on itself, the same project entries. For a member device and
 //!   a service: its `remove`, or a `set_roles` that leaves it without what
-//!   the task needs. For a browser grant: its issuer's `remove`, or a
-//!   `set_roles` without `control`. Each entry is judged on the list as of
-//!   that entry, so a later one revives nothing. They are written in one
+//!   the task needs; for a service also a project entry after which its scope
+//!   doesn't cover the task's session. For a browser grant: its issuer's
+//!   `remove`, or a `set_roles` without `control`. A host sender's project
+//!   entry is judged on the list as of that entry, so a later one revives
+//!   nothing. They are written in one
 //!   transaction with host-work's own applied device-list `seq`
 //!   ([`applied_seq`], in `host-work.sqlite`), so a crash between an entry's
 //!   commit and its effects loses none: the next pass, and the start before
@@ -38,7 +40,7 @@ use atem_client::channel::Principal;
 use atem_client::encoding::Hash32;
 use atem_client::membership::entry::{Action, MemberKind, Role, RolesChange};
 use atem_client::membership::projects::Project;
-use atem_client::membership::{HostRecord, ListAsOf, Membership};
+use atem_client::membership::{HostRecord, ListAsOf, Member, Membership};
 use atem_client::principal::Authority;
 use atem_client::session::items::Reason;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -223,7 +225,9 @@ pub fn list_effects(
 ///   has no messaging here, as its start check asks.
 /// - A member device's or a service's: its `remove`, or a `set_roles` after
 ///   which it doesn't hold what the task needs ([`covers`], as the start
-///   check asks, of the member as the entry leaves it).
+///   check asks, of the member as the entry leaves it). A service's too: a
+///   project entry, after which its scope doesn't cover the task (while a
+///   repos document it depends on is still to be read, none).
 /// - A browser grant: its issuer's `remove`, or its `set_roles` without
 ///   `control`.
 fn ended(
@@ -254,7 +258,22 @@ fn ended(
         DelegatedSender::Native { device_id } | DelegatedSender::Service { device_id } => device_id,
         DelegatedSender::Browser { issuer, .. } => issuer,
     };
+    // Whether the service `now` covers it, whatever its expiry (time 0), as
+    // the start check judges.
+    let service_covers = |now: &Member| {
+        let principal = Principal::Service {
+            device_id: member.clone(),
+        };
+        Authority::of_member(&principal, now, this_host, 0).is_ok_and(|authority| {
+            covers(projects, &authority, &StartTask::of(r)) != Err(Event::Narrowed)
+        })
+    };
     let holds = match action {
+        Action::ProjectSet { .. } | Action::ProjectRemove { .. }
+            if matches!(adm.sender, DelegatedSender::Service { .. }) =>
+        {
+            service_covers(&list.member(member)?.member)
+        }
         Action::Remove { device_id } if device_id == member => false,
         Action::SetRoles { device_id, change } if device_id == member => match change {
             RolesChange::Native(roles) => roles.contains(&Role::Control),
@@ -264,13 +283,7 @@ fn ended(
                     scope: scope.clone(),
                     expires_at: *expires_at,
                 };
-                let principal = Principal::Service {
-                    device_id: member.clone(),
-                };
-                // Whatever its expiry (time 0), as the start check judges.
-                Authority::of_member(&principal, &now, this_host, 0).is_ok_and(|authority| {
-                    covers(projects, &authority, &StartTask::of(r)) != Err(Event::Narrowed)
-                })
+                service_covers(&now)
             }
         },
         _ => true,

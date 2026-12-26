@@ -1417,6 +1417,54 @@ fn a_grant_narrowed_to_projects_ends_its_tasks() {
     });
 }
 
+/// designs/messages-and-tasks.md §10: a project entry after which the bot's
+/// scope covers its tasks' session no more (its project removed) ends the
+/// running one, its turn interrupted, and the waiting one, `sender removed`.
+/// An entry of another project ends nothing.
+#[test]
+fn removing_a_services_project_ends_its_tasks() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let bot_expiry = start + 3 * HOUR;
+        let scope = BotScope::Projects;
+        let mut s = delegated_host(&mut rig, root, &os, bot_expiry, scope, &BOT_OPS);
+        let station = document_station(&mut rig, root);
+        let sid = rig.sid.to_string();
+        rig.bridge
+            .repos
+            .session(&sid, Some(BUILD_REPO.into()), None);
+        station.serve(&build_repos(&mut rig, &mut s, "build", &[BUILD_REPO]));
+        session_in(&mut rig, "build").await;
+        let running = bot_task(&mut rig, &s, "PROJECT_RUNNING", start + HOUR);
+        turn_journaled(&mut rig, &running, "PROJECT_RUNNING").await;
+        let waiting = bot_task(&mut rig, &s, "PROJECT_WAITING", start + HOUR);
+        waits(&mut rig, &waiting, "agent working").await;
+
+        s.log.set_project("other", &["host"], false);
+        let other = s.log.entries.last().unwrap().object().to_json();
+        carry(&mut rig, &s.log, other);
+        passes(&mut rig, 3);
+        settle(&mut rig).await;
+        assert_eq!(said(&rig, &running), "working");
+        assert_eq!(escs(&rig), 0);
+
+        let removed = s.log.append(MAC, hs_removed());
+        carry(&mut rig, &s.log, removed);
+        escs_delivered(&mut rig, 1).await;
+        turn_interrupted(&mut rig, &running).await;
+        for task in [&running, &waiting] {
+            rig.until(|r| said(r, task) == "cancelled (sender removed)")
+                .await;
+        }
+        passes(&mut rig, 3);
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 1);
+        assert!(!input(&rig).contains("PROJECT_WAITING"));
+    });
+}
+
 /// The feed the control feeds' tests sign records in: the host's own
 /// Station's.
 const FEED_ID: &str = "22222222-2222-4222-8222-222222222222";

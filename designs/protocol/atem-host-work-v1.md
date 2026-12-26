@@ -6641,7 +6641,9 @@ rules into each host sender's task, and the start check asks them again.
   entries, the rule asked of this host alone. The entries that end a member
   device's or a service's tasks are its removal and a change of its role or
   scope, judged the same way: what its request needed, as the entry leaves
-  it.
+  it. A project entry ends a service's too, when its scope no longer covers
+  the task's session; while the repos document that decides it is still to be
+  read, it ends nothing.
 - **Crash safety.** Host-work keeps its own applied device-list `seq` in
   `host-work.sqlite`, naming its list's genesis, and writes the effects of
   every entry after it with the new `seq` in one transaction, in its own
