@@ -27,6 +27,10 @@ const LISTED_MS: u64 = 30 * PAYLOAD_RETENTION_MS;
 /// The tables whose rows are entries.
 const LISTED: [&str; 2] = ["work", "outbox_hosts"];
 
+/// Whether an entry's item is finished (`Status::finished`).
+const FINISHED: &str = "(status IN ('completed','cancelled')
+    OR (kind='message' AND status='consumed'))";
+
 /// One page: the entries after `?1`, of the project `?2` if any, one more
 /// than a page holds; the row of `work` or, with a host, of `outbox_hosts`.
 const PAGE: &str = "SELECT seq,id,NULL,changed_ms FROM work
@@ -42,18 +46,16 @@ const LAST: &str = "SELECT seq FROM activity_seq";
 const REACHED: &str = "SELECT session FROM work WHERE (message=?1 OR (id=?1 AND kind='task'))
     AND session IS NOT NULL ORDER BY rowid";
 
-/// The items finished (`Status::finished`) in `table` before `?1` leave the
-/// list, looked for among the listed.
+/// The items finished in `table` before `?1` leave the list.
 fn unlist(table: &str) -> String {
     format!(
-        "UPDATE {table} INDEXED BY {table}_seq SET seq=NULL
-        WHERE seq>0 AND changed_ms<=?1 AND (status IN ('completed','cancelled')
-            OR (kind='message' AND status='consumed'))"
+        "UPDATE {table} INDEXED BY {table}_unlisted SET seq=NULL
+        WHERE seq IS NOT NULL AND {FINISHED} AND changed_ms<=?1"
     )
 }
 
-/// The last number, the index of the listed items each table is read by, and
-/// the triggers that number a change.
+/// The last number, the indexes a page and [`Store::unlist`] read by, and the
+/// triggers that number a change.
 pub(crate) fn make_tables(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS activity_seq (
@@ -62,7 +64,9 @@ pub(crate) fn make_tables(db: &Connection) -> Result<()> {
     )?;
     for table in LISTED {
         db.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS {table}_seq ON {table}(seq) WHERE seq IS NOT NULL"
+            "CREATE INDEX IF NOT EXISTS {table}_seq ON {table}(seq) WHERE seq IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS {table}_unlisted ON {table}(changed_ms)
+                WHERE seq IS NOT NULL AND {FINISHED};"
         ))?;
     }
     // The change of the entry `key` names, numbered.

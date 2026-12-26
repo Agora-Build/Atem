@@ -657,9 +657,9 @@ fn steps(store: &Store, sql: &str, params: impl rusqlite::Params) -> i32 {
     q.get_status(StatementStatus::VmStep)
 }
 
-/// A page, a change and the sessions of an entry cost the same among a
-/// hundred items as among thousands: each reads an index from where it
-/// starts. The look for what leaves the list reads the listed items' alone.
+/// A page, a change, the sessions of an entry and a look for what left the
+/// list cost the same among a hundred items as among thousands: each reads
+/// an index from where it starts.
 #[test]
 fn a_page_and_a_change_cost_the_same_among_thousands_of_items() {
     let (_dir, store) = store();
@@ -721,6 +721,7 @@ fn a_page_and_a_change_cost_the_same_among_thousands_of_items() {
             steps(&store, PAGE, params![half, None::<&str>, 65]),
             steps(&store, PAGE, params![half, PROJECT, 65]),
             steps(&store, REACHED, [&template.task.task_id]),
+            steps(&store, &unlisting[1], [0]),
             receipt(),
             receipt(),
         ]
