@@ -13,26 +13,26 @@
 //! to another key), and, made for a later trust generation of the sender
 //! (its re-verified `add_host`), objects of a newer sender generation.
 //! With an encryption key of its own ([`SenderHost::with_enc`], its
-//! `host_enc_key` entry signed into the test's list), it opens the status
-//! objects a receiving host sends back ([`SenderHost::open`]) and checks
+//! `host_enc_key` entry signed into the test's list), it opens the
+//! receipts a receiving host sends back ([`SenderHost::open`]) and checks
 //! them as a sending host does ([`SenderHost::accept`]); playing the host
 //! that ran the work for a runtime that sent it some, it opens that
-//! runtime's envelopes ([`SenderHost::open_envelope`]) and sends statuses
-//! and results back ([`SenderHost::result_of`]).
+//! runtime's envelopes ([`SenderHost::open_envelope`]) and sends receipts
+//! back ([`SenderHost::result_of`]).
 
 use super::r9log::{TestLog, project_id, secret};
 use super::station::FakeStation;
 use atem_client::encoding::{Hash32, b64u_decode};
 use atem_client::host_mail::mailbox::{MailboxPut, MailboxToHost, PutRefusal};
 use atem_client::host_mail::{
-    EnvelopePlain, ExpectedResult, HostRef, ItemRequest, MailFields, MailItem, ResultPlain,
-    ResultVerdict, SealedTarget, VerifiedMail, accept_result, seal_envelope, seal_result,
-    unseal_envelope, unseal_result,
+    EnvelopePlain, ExpectedResult, HostRef, ItemRequest, MailFields, MailItem, ResultVerdict,
+    SealedTarget, VerifiedMail, accept_result, seal_envelope, seal_result, unseal_envelope,
+    unseal_result,
 };
 use atem_client::membership::Head;
 use atem_client::membership::Membership;
 use atem_client::membership::entry::Action;
-use atem_client::session::items::Kind;
+use atem_client::session::items::{Kind, Reason, Receipt, Status};
 use atem_client::{Alg, KeyId, KeyProvider, PublicKey, SignedObject, SoftwareKeys};
 use std::path::Path;
 
@@ -143,7 +143,7 @@ impl SenderHost {
     }
 
     /// With an encryption key (X25519, from `seed`): what its `host_enc_key`
-    /// entry names ([`SenderHost::enc_key_action`]) and statuses are sealed
+    /// entry names ([`SenderHost::enc_key_action`]) and receipts are sealed
     /// to.
     pub fn with_enc(mut self, seed: &[u8; 32]) -> SenderHost {
         self.keys.insert_x25519(Self::enc(), seed);
@@ -256,7 +256,7 @@ impl SenderHost {
     /// A result object a receiving host sent back to this host, verified
     /// with `from` (that host's `host_key`) and opened with this host's
     /// encryption key ([`SenderHost::with_enc`]).
-    pub fn open(&self, object: &SignedObject, from: &PublicKey) -> ResultPlain {
+    pub fn open(&self, object: &SignedObject, from: &PublicKey) -> Receipt {
         let verified = VerifiedMail::verify(object, from).expect("signed by the receiving host");
         unseal_result(&self.keys, &Self::enc(), &verified).expect("sealed to this host")
     }
@@ -269,11 +269,11 @@ impl SenderHost {
         unseal_envelope(&self.keys, &Self::enc(), &verified).expect("sealed to this host")
     }
 
-    /// `plain` (a status, or a task's reply) back to `to`, the host whose
-    /// work this host ran, signed at `signed_at`.
-    pub fn result_of(&self, to: &Receiver, signed_at: Head, plain: &ResultPlain) -> SignedObject {
+    /// `receipt` back to `to`, the host whose work this host ran, signed at
+    /// `signed_at`.
+    pub fn result_of(&self, to: &Receiver, signed_at: Head, receipt: &Receipt) -> SignedObject {
         let fields = self.fields(to, signed_at);
-        seal_result(&self.keys, &Self::key(), &fields, plain, &to.enc_pub).unwrap()
+        seal_result(&self.keys, &Self::key(), &fields, receipt, &to.enc_pub).unwrap()
     }
 
     /// The shared core's check of `object`, a result from the host this
@@ -345,14 +345,25 @@ impl SenderHost {
         self.cancel_of(to, signed_at, &uuid())
     }
 
-    /// A result to `to` (a refusal of one of its objects).
+    /// A result to `to` (the receipt of an item it never sent).
     pub fn result(&self, to: &Receiver, signed_at: Head) -> SignedObject {
         let fields = self.fields(to, signed_at);
-        let plain = ResultPlain::Refusal {
-            object_id: uuid(),
-            refused: "invalid_request".into(),
-        };
-        seal_result(&self.keys, &Self::key(), &fields, &plain, &to.enc_pub).unwrap()
+        let refused = Receipt::new(
+            &uuid(),
+            Status::Cancelled,
+            Some(Reason::NotAccepted),
+            now_ms(),
+            1,
+            None,
+        );
+        seal_result(
+            &self.keys,
+            &Self::key(),
+            &fields,
+            &refused.unwrap(),
+            &to.enc_pub,
+        )
+        .unwrap()
     }
 
     /// A cancel to `to` signed with a key that isn't this host's

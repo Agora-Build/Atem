@@ -13,8 +13,8 @@ use atem_client::custody::unlock::{Ended, UNLOCK_TTL_MS};
 use atem_client::encoding::{Hash32, dec, hex};
 use atem_client::membership::{Entry, HostNow, Membership};
 use atem_client::push::{
-    self, Accepted, AlertHint, DeviceClass, EndReason, EpisodeKey, EpisodeKind, Hint, HintBook,
-    HostUnlock, Identity, Outbox, RecipientInfo, Refusal as PushRefusal, RelayLedger, UnlockHint,
+    self, Accepted, DeviceClass, EndReason, EpisodeKey, EpisodeKind, Hint, HintBook, HostUnlock,
+    Identity, Outbox, RecipientInfo, Refusal as PushRefusal, RelayLedger, UnlockHint,
     UnlockHintState, UnlockPlain, UnlockReason, Verdict, Verifier,
 };
 use atem_client::{KeyId, KeyProvider, SignedObject};
@@ -134,13 +134,7 @@ fn an_unlock_hint_seals_the_request_hash_to_its_custodian() {
     assert_eq!(body["expires_at"], NOW + 300_000);
     assert_eq!(body["recipient"]["device_id"], "dev-phone");
     assert_eq!(body.as_object().unwrap().len(), 13);
-    for absent in [
-        "request_hash",
-        "approval_id",
-        "alert_id",
-        "session_id",
-        "reason",
-    ] {
+    for absent in ["request_hash", "approval_id", "session_id", "reason"] {
         assert!(body.get(absent).is_none(), "{absent} is not in the body");
     }
     assert!(!object.jcs().contains(&plain().request_hash.to_hex()));
@@ -440,10 +434,6 @@ fn an_unlock_hint_is_refused_by_the_first_rule_it_breaks() {
         ("an approval's id beside", &|b: &mut Value| {
             b["approval_id"] = json!(UNLOCK_ID)
         }),
-        ("an alert's id in the unlock's place", &|b: &mut Value| {
-            b.as_object_mut().unwrap().remove("unlock_id");
-            b["alert_id"] = json!(UNLOCK_ID);
-        }),
         ("an unlock_id not a UUID v4", &|b: &mut Value| {
             b["unlock_id"] = json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")
         }),
@@ -606,8 +596,8 @@ fn an_unlock_hint_is_refused_by_the_first_rule_it_breaks() {
     );
 }
 
-/// Each kind has its own verifier: an unlock hint is no approval or alert
-/// hint, and neither of those is an unlock hint, however each is signed.
+/// Each kind has its own verifier: an unlock hint is no approval hint,
+/// and an approval hint no unlock hint, however each is signed.
 #[test]
 fn each_kind_refuses_the_others() {
     let v = Vectors::load();
@@ -621,19 +611,11 @@ fn each_kind_refuses_the_others() {
                 Hint::verify(object, &log, NOW, verifier),
                 Err(PushRefusal::Malformed(_))
             ));
-            assert!(matches!(
-                AlertHint::verify(object, &log, NOW, verifier),
-                Err(PushRefusal::Malformed(_))
-            ));
         }
     }
     let file = load("r9-vectors-push-hint");
     let now = file["verifier_now"].as_u64().unwrap();
-    for wire in [
-        &file["open"][0],
-        &file["resolved"],
-        &file["outcome_unknown"][0],
-    ] {
+    for wire in [&file["open"][0], &file["resolved"]] {
         let object = SignedObject::parse(wire.to_string().as_bytes()).unwrap();
         assert!(matches!(
             UnlockHint::verify(&object, &log, now, Verifier::Client),
@@ -1538,14 +1520,6 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
             "an approval's id beside the unlock's",
         ),
         (
-            "alert_id_instead",
-            edit(&u_phone, &|b| {
-                b.as_object_mut().unwrap().remove("unlock_id");
-                b["alert_id"] = json!(UNLOCK_ID);
-            }),
-            "an alert's `alert_id` where the `unlock_id` belongs",
-        ),
-        (
             "unlock_id_v5",
             edit(&u_phone, &|b| {
                 b["unlock_id"] = json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")
@@ -2363,16 +2337,13 @@ fn unlock_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
     );
 
     // Each kind's verifier refuses the others (`malformed`), at
-    // `verifier_now`: an unlock hint to the approval and alert verifiers,
-    // and theirs to the unlock verifier.
+    // `verifier_now`: an unlock hint to the approval verifier, and
+    // approval hints to the unlock verifier.
     let cross_kind = json!([
         {"name": "unlock_open_to_the_approval_verifier", "from": "unlock_requested", "index": 0, "verifier": "approval", "code": "malformed"},
-        {"name": "unlock_open_to_the_alert_verifier", "from": "unlock_requested", "index": 0, "verifier": "alert", "code": "malformed"},
         {"name": "unlock_resolved_to_the_approval_verifier", "from": "unlock_requested", "index": 5, "verifier": "approval", "code": "malformed"},
-        {"name": "unlock_resolved_to_the_alert_verifier", "from": "unlock_requested", "index": 5, "verifier": "alert", "code": "malformed"},
         {"name": "approval_open_to_the_unlock_verifier", "from": "open", "index": 0, "verifier": "unlock", "code": "malformed"},
         {"name": "approval_resolved_to_the_unlock_verifier", "from": "resolved", "verifier": "unlock", "code": "malformed"},
-        {"name": "alert_to_the_unlock_verifier", "from": "outcome_unknown", "index": 0, "verifier": "unlock", "code": "malformed"},
     ]);
 
     // Ack entries of the kind that don't read (R38: exactly 8 fields for an
@@ -2565,7 +2536,7 @@ fn the_push_hint_files_unlock_vectors() {
         }
         cases += 1;
     }
-    assert!(cases >= 34);
+    assert!(cases >= 33);
 
     for s in file["unlock_requested_sequences"].as_array().unwrap() {
         let mut ledger = RelayLedger::new();
@@ -2663,9 +2634,6 @@ fn the_push_hint_files_unlock_vectors() {
         for verifier in [Verifier::Client, Verifier::Relay] {
             let code = match c["verifier"].as_str().unwrap() {
                 "approval" => Hint::verify(&o, &log, push_now, verifier)
-                    .err()
-                    .map(|r| r.code()),
-                "alert" => AlertHint::verify(&o, &log, push_now, verifier)
                     .err()
                     .map(|r| r.code()),
                 "unlock" => UnlockHint::verify(&o, &log, push_now, verifier)

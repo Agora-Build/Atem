@@ -164,7 +164,12 @@ pub fn harvest_into_store(store: &Store, items: &[Harvested], prefix: &str, atem
             sum.held_back.push(format!("{} — {}", h.origin, why));
             continue;
         }
-        let id = match store.find_live_by_hash(scope, &h.hash)? {
+        // A text every session gets already isn't saved a second time.
+        let held = match store.find_live_by_hash(scope, &h.hash)? {
+            None => store.find_live_by_hash(&Scope::Global, &h.hash)?,
+            held => held,
+        };
+        let id = match held {
             Some(existing) => existing.id,
             None => {
                 let m = Memory {
@@ -2232,6 +2237,20 @@ mod tests {
         let sum = harvest(&s, &[h("a.md", Scope::Global, "prefers  RIPGREP")]);
         assert_eq!(sum.added, 0);
         assert_eq!(s.harvest_get(&format!("{}a.md", P)).unwrap().unwrap().memory_id, "mem_old");
+    }
+
+    /// A note whose text `global` holds isn't saved in the repo's scope too;
+    /// one that only another repo holds is.
+    #[test]
+    fn a_note_global_holds_is_not_saved_again() {
+        let s = Store::open_in_memory().unwrap();
+        for (id, scope, content) in [("mem_all", Scope::Global, "Prefers ripgrep"), ("mem_other", Scope::Repo("github.com/a/other".into()), "Uses tabs")] {
+            s.upsert_memory(&Memory { id: id.into(), scope, content: content.into(), content_hash: content_hash(content), ..Default::default() }).unwrap();
+        }
+        let sum = harvest(&s, &[h("a.md", dialf(), "Prefers ripgrep"), h("b.md", dialf(), "Uses tabs")]);
+        assert_eq!(sum.added, 1);
+        assert_eq!(s.harvest_get(&format!("{}a.md", P)).unwrap().unwrap().memory_id, "mem_all");
+        assert_eq!(s.live_memories().unwrap().iter().filter(|m| m.scope == dialf()).count(), 1);
     }
 
     fn invalidations_queued_for(s: &Store, id: &str) -> usize {

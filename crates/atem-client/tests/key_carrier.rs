@@ -19,8 +19,8 @@ use atem_client::encoding::dec;
 use atem_client::membership::{HostNow, Membership};
 use atem_client::principal::{Authority, Need};
 use atem_client::push::{
-    self, Accepted, AlertHint, DeviceClass, EndReason, EpisodeKey, EpisodeKind, Hint, HintBook,
-    HostKeyNeed, Identity, KeyHint, KeyHintState, KeyPlain, KeyReason, Outbox, RecipientInfo,
+    self, Accepted, DeviceClass, EndReason, EpisodeKey, EpisodeKind, Hint, HintBook, HostKeyNeed,
+    Identity, KeyHint, KeyHintState, KeyPlain, KeyReason, Outbox, RecipientInfo,
     Refusal as PushRefusal, RelayLedger, TaskHint, UnlockHint, Verdict, Verifier,
 };
 use atem_client::session::keys::{
@@ -1142,8 +1142,8 @@ fn a_key_hint_is_refused_by_the_first_rule_it_breaks() {
     );
 }
 
-/// Each kind has its own verifier: a key hint is no approval, alert,
-/// unlock or task hint, and none of those is a key hint.
+/// Each kind has its own verifier: a key hint is no approval, unlock
+/// or task hint, and none of those is a key hint.
 #[test]
 fn each_kind_refuses_the_key_hint_and_back() {
     let chain = KeysChain::build();
@@ -1154,10 +1154,6 @@ fn each_kind_refuses_the_key_hint_and_back() {
         for verifier in [Verifier::Client, Verifier::Relay] {
             assert!(matches!(
                 Hint::verify(object, log, NOW, verifier),
-                Err(PushRefusal::Malformed(_))
-            ));
-            assert!(matches!(
-                AlertHint::verify(object, log, NOW, verifier),
                 Err(PushRefusal::Malformed(_))
             ));
             assert!(matches!(
@@ -1183,7 +1179,6 @@ fn each_kind_refuses_the_key_hint_and_back() {
     for wire in [
         &file["open"][0],
         &file["resolved"],
-        &file["outcome_unknown"][0],
         &file["unlock_requested"][0],
         &file["task_status"][0],
     ] {
@@ -2041,12 +2036,10 @@ fn key_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Val
     ]);
     let cross_kind = json!([
         {"name": "key_open_to_the_approval_verifier", "from": "key_needed", "index": 0, "verifier": "approval", "code": "malformed"},
-        {"name": "key_open_to_the_alert_verifier", "from": "key_needed", "index": 0, "verifier": "alert", "code": "malformed"},
         {"name": "key_open_to_the_unlock_verifier", "from": "key_needed", "index": 0, "verifier": "unlock", "code": "malformed"},
         {"name": "key_open_to_the_task_verifier", "from": "key_needed", "index": 0, "verifier": "task", "code": "malformed"},
         {"name": "key_resolved_to_the_unlock_verifier", "from": "key_needed", "index": 3, "verifier": "unlock", "code": "malformed"},
         {"name": "approval_open_to_the_key_verifier", "from": "open", "index": 0, "verifier": "key", "code": "malformed"},
-        {"name": "alert_to_the_key_verifier", "from": "outcome_unknown", "index": 0, "verifier": "key", "code": "malformed"},
         {"name": "unlock_open_to_the_key_verifier", "from": "unlock_requested", "index": 0, "verifier": "key", "code": "malformed"},
         {"name": "unlock_resolved_to_the_key_verifier", "from": "unlock_requested", "index": 5, "verifier": "key", "code": "malformed"},
         {"name": "task_to_the_key_verifier", "from": "task_status", "index": 0, "verifier": "key", "code": "malformed"},
@@ -2257,9 +2250,6 @@ fn the_push_hint_files_key_vectors() {
         for verifier in [Verifier::Client, Verifier::Relay] {
             let code = match c["verifier"].as_str().unwrap() {
                 "approval" => Hint::verify(&o, &log, now, verifier)
-                    .err()
-                    .map(|r| r.code()),
-                "alert" => AlertHint::verify(&o, &log, now, verifier)
                     .err()
                     .map(|r| r.code()),
                 "unlock" => UnlockHint::verify(&o, &log, now, verifier)

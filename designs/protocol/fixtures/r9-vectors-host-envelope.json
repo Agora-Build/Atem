@@ -699,9 +699,13 @@
         "M12_leave_a"
       ],
       "expect": {
-        "evidence": "ff9ec97c5cbbc57a46b07e1d7f822c9f76720f0d2963a3a6e7b083f5e175ba80",
-        "reason": "no_messaging_project",
-        "verdict": "refused"
+        "object_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
+        "reason": "sender_left_the_project",
+        "sender": {
+          "host_id": "host-a",
+          "host_trust_gen": 1
+        },
+        "verdict": "refused_authenticated"
       },
       "label": "sender_left_the_project",
       "note": "the request that opened at B, once host-a is out of the project",
@@ -730,12 +734,16 @@
         "M12_leave_b"
       ],
       "expect": {
-        "evidence": "ff9ec97c5cbbc57a46b07e1d7f822c9f76720f0d2963a3a6e7b083f5e175ba80",
-        "reason": "no_messaging_project",
-        "verdict": "refused"
+        "object_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
+        "reason": "sender_left_the_project",
+        "sender": {
+          "host_id": "host-a",
+          "host_trust_gen": 1
+        },
+        "verdict": "refused_authenticated"
       },
       "label": "receiver_left_the_project",
-      "note": "the same, once host-b itself is out of the project",
+      "note": "the same, once host-b itself is out of the project: it doesn't hold both hosts",
       "now": 1793620801000,
       "object": "request",
       "receiver": {
@@ -761,9 +769,13 @@
         "M12_messaging_off"
       ],
       "expect": {
-        "evidence": "ff9ec97c5cbbc57a46b07e1d7f822c9f76720f0d2963a3a6e7b083f5e175ba80",
-        "reason": "no_messaging_project",
-        "verdict": "refused"
+        "object_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
+        "reason": "messaging_off",
+        "sender": {
+          "host_id": "host-a",
+          "host_trust_gen": 1
+        },
+        "verdict": "refused_authenticated"
       },
       "label": "messaging_off",
       "note": "the same, once the project's messaging is off",
@@ -792,9 +804,13 @@
         "M12_remove_project"
       ],
       "expect": {
-        "evidence": "ff9ec97c5cbbc57a46b07e1d7f822c9f76720f0d2963a3a6e7b083f5e175ba80",
-        "reason": "no_messaging_project",
-        "verdict": "refused"
+        "object_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
+        "reason": "messaging_off",
+        "sender": {
+          "host_id": "host-a",
+          "host_trust_gen": 1
+        },
+        "verdict": "refused_authenticated"
       },
       "label": "project_removed",
       "note": "the same, once the project is removed",
@@ -822,14 +838,53 @@
         "M11_project"
       ],
       "expect": {
-        "evidence": "3ce47d93409d9070d95f9c89f86c7dfb8a7eb9d4d491adf2d861d8f985ecebf1",
-        "reason": "no_messaging_project",
-        "verdict": "refused"
+        "object_id": "204d3524-4fc6-4550-80fc-7f47eded9ea0",
+        "reason": "messaging_off",
+        "sender": {
+          "host_id": "host-a",
+          "host_trust_gen": 1
+        },
+        "verdict": "refused_authenticated"
       },
       "label": "another_project",
       "note": "the project the envelope names isn't one of the list's, though Mail holds both hosts",
       "now": 1793620801000,
       "object": "another_project",
+      "receiver": {
+        "generated": [
+          "host-b-enc-1",
+          "host-b-enc-2"
+        ],
+        "host_id": "host-b",
+        "host_trust_gen": 1,
+        "keys": [
+          "host-b-enc-1"
+        ]
+      }
+    },
+    {
+      "call": "open_envelope",
+      "chain": [
+        "M7_add_host_b",
+        "M8_enc_a",
+        "M9_enc_b",
+        "M10_add_host_evil",
+        "M11_project",
+        "M12_messaging_off"
+      ],
+      "expect": {
+        "object_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
+        "reason": "expired",
+        "sender": {
+          "host_id": "host-a",
+          "host_trust_gen": 1
+        },
+        "verdict": "refused_authenticated"
+      },
+      "label": "messaging_off_times_first",
+      "note": "the request at its expires_at, once the project's messaging is off: the times come before the project",
+      "now": 1793624400000,
+      "object": "request",
       "receiver": {
         "generated": [
           "host-b-enc-1",
@@ -950,7 +1005,7 @@
         "host_trust_gen": 1,
         "verdict": "pending"
       },
-      "label": "no_messaging_project_head_ahead_pending",
+      "label": "project_left_head_ahead_pending",
       "note": "an envelope of a host out of the project, signed beyond the receiver's head, waits: an entry it lacks may put the host back",
       "now": 1793620801000,
       "object": "removed_head_ahead",
@@ -1872,14 +1927,14 @@
         "M11_project"
       ],
       "expect": {
-        "evidence": "f982d748371567aebb439b6ca7c6c349cf6d6a6928546221d9e060b54fbba56e",
+        "evidence": "4d9e72f6c5e566c6856f2145c0496ce390ff9f545d3973dc52d585ceaddf3c8d",
         "reason": "wrong_kind",
         "verdict": "refused"
       },
       "label": "wrong_kind",
       "note": "a result given to open_envelope",
       "now": 1793620801000,
-      "object": "status",
+      "object": "delivered",
       "receiver": {
         "generated": [
           "host-a-enc-1",
@@ -2027,14 +2082,11 @@
         "sender": "host:host-b",
         "verdict": "accepted"
       },
-      "label": "status_accepted",
+      "label": "delivered_accepted",
       "note": "checks 1 to 6 pass and it answers the row",
       "now": 1793620801000,
-      "object": "status",
+      "object": "delivered",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2066,14 +2118,11 @@
         "sender": "host:host-b",
         "verdict": "accepted"
       },
-      "label": "refusal_accepted",
+      "label": "paused_accepted",
       "note": "checks 1 to 6 pass and it answers the row",
       "now": 1793620801000,
-      "object": "refusal",
+      "object": "paused",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2105,14 +2154,11 @@
         "sender": "host:host-b",
         "verdict": "accepted"
       },
-      "label": "result_accepted",
+      "label": "completed_accepted",
       "note": "checks 1 to 6 pass and it answers the row",
       "now": 1793620801000,
-      "object": "result",
+      "object": "completed",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2144,14 +2190,11 @@
         "sender": "host:host-b",
         "verdict": "accepted"
       },
-      "label": "status_work_accepted",
+      "label": "cancelled_accepted",
       "note": "checks 1 to 6 pass and it answers the row",
       "now": 1793620801000,
-      "object": "status_work",
+      "object": "cancelled",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2183,14 +2226,11 @@
         "sender": "host:host-b",
         "verdict": "accepted"
       },
-      "label": "status_completed_names_reply_accepted",
+      "label": "receipt_unknown_reason_accepted",
       "note": "checks 1 to 6 pass and it answers the row",
       "now": 1793620801000,
-      "object": "status_completed_names_reply",
+      "object": "receipt_unknown_reason",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2219,18 +2259,15 @@
         "M11_project"
       ],
       "expect": {
-        "evidence": "8fe742765625c14569c2b42da7514a84dd2e868bd3ca904d50401bb8dc7f84ff",
+        "evidence": "27c2a7a199fb6fc8cc4875d0f92aa5c3d62a7dc46c611fffcb8074555966f1f7",
         "reason": "not_the_recipient",
         "verdict": "refused"
       },
       "label": "result_from_non_recipient",
       "note": "a result from a host the row didn't go to",
       "now": 1793620801000,
-      "object": "evil_status",
+      "object": "evil_receipt",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2266,11 +2303,8 @@
       "label": "result_new_key_head_ahead_pending",
       "note": "a result sealed to a key host-a made and handed out but hasn't applied: it waits",
       "now": 1793620801000,
-      "object": "status_to_new_key",
+      "object": "receipt_to_new_key",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2306,11 +2340,8 @@
       "label": "result_new_key_accepted",
       "note": "once host-a applies the rotation and lists the key, it is accepted",
       "now": 1793620801000,
-      "object": "status_to_new_key",
+      "object": "receipt_to_new_key",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2340,18 +2371,15 @@
         "M11_project"
       ],
       "expect": {
-        "evidence": "544ad1577de30e2d7e3cda6c8729e9a5cb8944524d70ee0bc2fb1f80bdcf2e47",
+        "evidence": "0b0346f27dd586941f49a93d4a2ff2431064741626c639229e280a4c80e87b91",
         "reason": "enc_key_not_accepted",
         "verdict": "refused"
       },
       "label": "result_never_generated_key_head_ahead",
       "note": "a result sealed to a key host-a never made: refused even beyond its head",
       "now": 1793620801000,
-      "object": "status_to_new_key",
+      "object": "receipt_to_new_key",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2387,11 +2415,8 @@
       "label": "removed_result_head_ahead_pending",
       "note": "a removed host's result signed beyond the receiver's head waits (its signature checked first), to be kept as data",
       "now": 1793620801000,
-      "object": "status_head_ahead",
+      "object": "receipt_head_ahead",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2427,11 +2452,8 @@
       "label": "result_listed_key_not_generated_head_ahead_pending",
       "note": "a result signed beyond the receiver's head, sealed to a key it accepts now, by a receiver whose generated lists nothing: it waits",
       "now": 1793620801000,
-      "object": "status_head_ahead",
+      "object": "receipt_head_ahead",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2465,11 +2487,8 @@
       "label": "result_no_messaging_project",
       "note": "host-b out of the project: verified with its key, kept as data",
       "now": 1793620801000,
-      "object": "status",
+      "object": "delivered",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2506,11 +2525,8 @@
       "label": "result_sender_removed",
       "note": "host-b removed: verified with its last key, kept as data",
       "now": 1793620801000,
-      "object": "status",
+      "object": "delivered",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2539,7 +2555,7 @@
         "M11_project"
       ],
       "expect": {
-        "object_id": "2abc5b68-16a7-4e4d-81e3-24a45350b28b",
+        "object_id": "8a0b5656-4f38-4bb4-b710-6df2197b99d7",
         "reason": "plaintext_malformed",
         "sender": {
           "host_id": "host-b",
@@ -2547,14 +2563,11 @@
         },
         "verdict": "refused_authenticated"
       },
-      "label": "dropped_reply",
-      "note": "a dropped reply isn't a result",
+      "label": "receipt_sent",
+      "note": "not a receipt",
       "now": 1793620801000,
-      "object": "dropped_reply",
+      "object": "receipt_sent",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2583,7 +2596,7 @@
         "M11_project"
       ],
       "expect": {
-        "object_id": "3413a030-10f6-40ba-93ab-dc992bccf8ea",
+        "object_id": "0c8a39c4-867e-4301-8d7d-c2d9d37c0bc4",
         "reason": "plaintext_malformed",
         "sender": {
           "host_id": "host-b",
@@ -2591,14 +2604,11 @@
         },
         "verdict": "refused_authenticated"
       },
-      "label": "status_another_recipient",
-      "note": "a status has one recipient, the item",
+      "label": "receipt_paused_without_a_reason",
+      "note": "not a receipt",
       "now": 1793620801000,
-      "object": "status_another_recipient",
+      "object": "receipt_paused_without_a_reason",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2627,7 +2637,7 @@
         "M11_project"
       ],
       "expect": {
-        "object_id": "0c232ac5-e549-42ae-b10f-f4a7a54e0acb",
+        "object_id": "e868134e-4e0a-4beb-b290-7a38afb93337",
         "reason": "plaintext_malformed",
         "sender": {
           "host_id": "host-b",
@@ -2635,14 +2645,11 @@
         },
         "verdict": "refused_authenticated"
       },
-      "label": "status_stored",
-      "note": "a task is refused or it is work",
+      "label": "receipt_n_zero",
+      "note": "not a receipt",
       "now": 1793620801000,
-      "object": "status_stored",
+      "object": "receipt_n_zero",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2671,7 +2678,7 @@
         "M11_project"
       ],
       "expect": {
-        "object_id": "042a1f98-6951-4292-8dd9-24b0b17f1349",
+        "object_id": "b718c320-e04d-46b1-86e0-254c323c784a",
         "reason": "plaintext_malformed",
         "sender": {
           "host_id": "host-b",
@@ -2679,14 +2686,11 @@
         },
         "verdict": "refused_authenticated"
       },
-      "label": "status_completed_names_another_reply",
-      "note": "a work result naming another task's reply isn't a status plaintext",
+      "label": "receipt_answer_while_working",
+      "note": "not a receipt",
       "now": 1793620801000,
-      "object": "status_completed_names_another_reply",
+      "object": "receipt_answer_while_working",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2715,22 +2719,19 @@
         "M11_project"
       ],
       "expect": {
-        "object_id": "ab027163-acce-4c80-9f86-94293606fbbc",
-        "reason": "result_id_mismatch",
+        "object_id": "7a195f0d-4fb7-4da8-946c-3bfe2472e204",
+        "reason": "plaintext_malformed",
         "sender": {
           "host_id": "host-b",
           "host_trust_gen": 1
         },
         "verdict": "refused_authenticated"
       },
-      "label": "result_id_mismatch",
-      "note": "a result whose reply's result_id isn't the derivation from its task_id (host-work-v1 §11.5, \"result_id\"): refused authenticated, nothing reported back",
+      "label": "receipt_another_tasks_answer",
+      "note": "not a receipt",
       "now": 1793620801000,
-      "object": "result_id_mismatch",
+      "object": "receipt_another_tasks_answer",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -2759,23 +2760,20 @@
         "M11_project"
       ],
       "expect": {
-        "object_id": "ab027163-acce-4c80-9f86-94293606fbbc",
-        "reason": "result_id_mismatch",
+        "object_id": "a169c345-f76f-4776-8c66-81e1a863547c",
+        "reason": "plaintext_malformed",
         "sender": {
           "host_id": "host-b",
           "host_trust_gen": 1
         },
         "verdict": "refused_authenticated"
       },
-      "label": "result_id_mismatch_off_the_row",
-      "note": "a result whose reply's result_id isn't its task's, for another item than the outbox row's: it fails both checks and is refused result_id_mismatch, the check that runs first (with the plaintext, before the row's)",
+      "label": "receipt_dropped_answer",
+      "note": "not a receipt",
       "now": 1793620801000,
-      "object": "result_id_mismatch",
+      "object": "receipt_dropped_answer",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
-        "item_id": "e8ed07b0-8add-4025-8618-c4d56996f9f0",
+        "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
           "host_trust_gen": 1
@@ -2803,7 +2801,7 @@
         "M11_project"
       ],
       "expect": {
-        "object_id": "abfc0bda-2277-440a-b4b9-17fb9782d82a",
+        "object_id": "754d7f21-a580-4ffb-b18f-07ea12840161",
         "reason": "does_not_answer_outbox_row",
         "sender": {
           "host_id": "host-b",
@@ -2812,13 +2810,10 @@
         "verdict": "refused_authenticated"
       },
       "label": "does_not_answer_outbox_row",
-      "note": "a status for another item than the row's",
+      "note": "a receipt for another item than the row's",
       "now": 1793620801000,
-      "object": "status",
+      "object": "delivered",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "dd0fad40-b604-4c5b-af56-5994a27c37bb",
         "recipient": {
           "host_id": "host-b",
@@ -2856,9 +2851,6 @@
       "now": 1793620801000,
       "object": "request",
       "outbox": {
-        "cancel_ids": [
-          "5708ecb4-c190-4bb2-b98d-c3752e859ffd"
-        ],
         "item_id": "24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7",
         "recipient": {
           "host_id": "host-b",
@@ -3434,7 +3426,7 @@
   "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
   "kind": "vectors",
   "name": "r9-vectors-host-envelope",
-  "note": "Envelopes and results between hosts (delegated host-work II.4.2, II.4.4; host-work-v1 §11.5). Each object is {body, sig, enc, ct}: the body signed by the sender's host_key (Ed25519) over enc([\"atem-envelope-v1\" or \"atem-result-v1\", jcs(body)]); the plaintext sealed with RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD, to the recipient's host encryption key, info = enc([\"atem-envelope-seal-v1\" or \"atem-result-seal-v1\", account_id, genesis_hash (32 bytes), sender.host_id, u64(sender.host_trust_gen), recipient.host_id, u64(recipient.host_trust_gen), enc_kid, id, u64(created_at), u64(expires_at)]); sealed_hash = SHA-256(enc([enc, ct])). The sender's ephemeral is DeriveKeyPair(ikmE), ikmE = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Device lists: log L of r9-vectors-membership-log followed by `chain`, labels of `entries` (signed by dev-mac); the objects are signed at B = L + M7..M11 (head 11; M11 is the project that holds the three hosts with messaging on) unless their signed_at_head says otherwise. An envelope's project_id must name a live project with messaging that holds both hosts at the receiver's own head, and a result's hosts share one (designs/projects.md section 6): else an envelope is refused no_messaging_project and a result kept as data. Objects: `signed_with` names the r9-vectors-keys host key whose signature `sig` is; `built` objects are what seal_envelope / seal_result make from the body's fields, `sealed.plaintext` and ikmE; `sealed` gives the seal's inputs and outputs (`plaintext`, or `plaintext_bytes` and `plaintext_sha256` over 4 KiB); `sealed_from` names the object whose sealed part it carries, `edited_from` the object it is after a change made after signing. Checks: `call` (open_envelope, or accept_result with `outbox`, the sending host's row) on L + `chain`, by `receiver` (its host_id, current host_trust_gen, the keys it accepts and every key it made at that generation, `generated`; r9-vectors-keys names), at `now`; `expect` is the verdict: open or accepted (with `sender`; the plaintext is the object's), not_delivered (with `sender` and the return grant's detail as `reason`), pending (the claimed host_id and host_trust_gen), refused (before the copy is shown to be the sender's, signed and intact (step 4): `reason` and `evidence` = SHA-256(enc([jcs(body), sig, enc, ct])), enc and ct empty when absent; it claims no id) or refused_authenticated (after it: the object's id, `reason` and `sender`, the {host_id, host_trust_gen} whose key verified it; it claims the id for that sender, (sender.host_id, id)). A key in neither `keys` nor `generated` is refused enc_key_not_accepted even beyond the receiver's head, after the checks that settle at any head, the times and a known generation's signature; one in `generated` only waits there. A result's reply carries its task's result_id = UUIDv5(NAMESPACE_OID 6ba7b812-9dad-11d1-80b4-00c04fd430c8, \"result:\" + task_id) (host-work-v1 §11.5, \"result_id\"): accept_result refuses another authenticated as result_id_mismatch, after the plaintext's strict reading and before the outbox row, whatever the sender's standing (Atem's reading, host-work-v1 §11.5). An envelope's body also names its item's kind (task or message) and project_id; its plaintext is {kind: request, target: {repo?, session?}, workflow_id, from_session?, text, context, reply_to?} or {kind: cancel, id} (designs/messages-and-tasks.md §4.1), at most 245,760 bytes: a request's body id is the item's, a cancel's its own. A status has one recipient, whose recipient_id (and its work's task_id) is the item's id, `result` omitted while null.",
+  "note": "Envelopes and results between hosts (delegated host-work II.4.2, II.4.4; host-work-v1 §11.5). Each object is {body, sig, enc, ct}: the body signed by the sender's host_key (Ed25519) over enc([\"atem-envelope-v1\" or \"atem-result-v1\", jcs(body)]); the plaintext sealed with RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD, to the recipient's host encryption key, info = enc([\"atem-envelope-seal-v1\" or \"atem-result-seal-v1\", account_id, genesis_hash (32 bytes), sender.host_id, u64(sender.host_trust_gen), recipient.host_id, u64(recipient.host_trust_gen), enc_kid, id, u64(created_at), u64(expires_at)]); sealed_hash = SHA-256(enc([enc, ct])). The sender's ephemeral is DeriveKeyPair(ikmE), ikmE = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Device lists: log L of r9-vectors-membership-log followed by `chain`, labels of `entries` (signed by dev-mac); the objects are signed at B = L + M7..M11 (head 11; M11 is the project that holds the three hosts with messaging on) unless their signed_at_head says otherwise. An envelope's project_id must name a live project with messaging that holds both hosts at the receiver's own head, and a result's hosts share one (designs/projects.md section 6): else an envelope is refused authenticated, messaging_off (no such project, or its messaging is off) or sender_left_the_project (it doesn't hold both hosts), and a result kept as data. Objects: `signed_with` names the r9-vectors-keys host key whose signature `sig` is; `built` objects are what seal_envelope / seal_result make from the body's fields, `sealed.plaintext` and ikmE; `sealed` gives the seal's inputs and outputs (`plaintext`, or `plaintext_bytes` and `plaintext_sha256` over 4 KiB); `sealed_from` names the object whose sealed part it carries, `edited_from` the object it is after a change made after signing. Checks: `call` (open_envelope, or accept_result with `outbox`, the sending host's row) on L + `chain`, by `receiver` (its host_id, current host_trust_gen, the keys it accepts and every key it made at that generation, `generated`; r9-vectors-keys names), at `now`; `expect` is the verdict: open or accepted (with `sender`; the plaintext is the object's), not_delivered (with `sender` and the return grant's detail as `reason`), pending (the claimed host_id and host_trust_gen), refused (before the copy is shown to be the sender's, signed and intact (step 4): `reason` and `evidence` = SHA-256(enc([jcs(body), sig, enc, ct])), enc and ct empty when absent; it claims no id) or refused_authenticated (after it: the object's id, `reason` and `sender`, the {host_id, host_trust_gen} whose key verified it; it claims the id for that sender, (sender.host_id, id)). A key in neither `keys` nor `generated` is refused enc_key_not_accepted even beyond the receiver's head, after the checks that settle at any head, the times and a known generation's signature; one in `generated` only waits there. An envelope's body also names its item's kind (task or message) and project_id; its plaintext is {kind: request, target: {repo?, session?}, workflow_id, from_session?, text, context, reply_to?} or {kind: cancel, id} (designs/messages-and-tasks.md §4.1), at most 245,760 bytes: a request's body id is the item's, a cancel's its own. A result's plaintext is the item's receipt, {kind: receipt, id, status, reason?, at, n, answer?} (designs/messages-and-tasks.md §7; items-v1.json holds the receipt's own vectors): `outbox.item_id` names the item it must be for.",
   "now": 1793620801000,
   "objects": [
     {
@@ -5016,23 +5008,23 @@
     },
     {
       "built": true,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"abfc0bda-2277-440a-b4b9-17fb9782d82a\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"e3326afea64326305754d9fac8fbcb87698eed35580bdaea7ac350ce6bf21711\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"754d7f21-a580-4ffb-b18f-07ea12840161\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"025623a41c3441736b301e74bb9f943e1f28b93a07556807715010393e59aba9\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
       "kind": "result",
-      "label": "status",
-      "note": "host-b's receipt for the request: refused",
+      "label": "delivered",
+      "note": "host-b's first receipt for the request: Delivered, no agent running",
       "object": {
         "body": {
           "account_id": "acct-test-1",
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "abfc0bda-2277-440a-b4b9-17fb9782d82a",
+          "id": "754d7f21-a580-4ffb-b18f-07ea12840161",
           "recipient": {
             "enc_kid": "f7b299b3a3dc69cc",
             "host_id": "host-a",
             "host_trust_gen": 1
           },
-          "sealed_hash": "e3326afea64326305754d9fac8fbcb87698eed35580bdaea7ac350ce6bf21711",
+          "sealed_hash": "025623a41c3441736b301e74bb9f943e1f28b93a07556807715010393e59aba9",
           "sender": {
             "host_id": "host-b",
             "host_trust_gen": 1
@@ -5044,40 +5036,40 @@
           "type": "atem-result",
           "v": 1
         },
-        "ct": "wI1CZl1H3t5co9La3G292owzA3KWS96kDJa8RsGUw1eGVlMmXJsnflkYOq5BjoMBD4UaHThghPujajVagv1M00ILr6vqOaKKAS7BxjSe6mNXgbOa90pBJWvGBf9HOLV4DL3tQz2wlYuXKdSqCz5EGQq3ZRvRPGBN3MkJG6GRoqIh3FzYsIVxlOTo1IOm15MuE-fg1Rg3OLnyIdGXVBE0z99So4DphwMJog3NESYd_0M9mfihQfSsqwW7jUekSPA_5OltMLmPdSBHglPLlss",
-        "enc": "BaMfUULHAgN04bLzNeWHmHXQJl0O5KplFNLFfJOrCBQ",
-        "sig": "0sfnEG1ooDd4mCTxxE8bnex0fLR2t39JlobVR4dJ9WcLmH6f4Z9pd4o6-VgiU8oUCtSqOvBwFxKS8QU9P5bsCw"
+        "ct": "93P_JehKdRn84zuk8WzGpe2JB7kRKzOQk98ITTUMP4WT6fYqUSVzl4e__XVzyGR-idj8tB9LkWlAYJVQCWm2GehW6_0QhEpE7ZDX7c-iSl0IaoZ26GcyEZDE0DftDl4o-xxzLCQtbj5B3_W488hL9cw13vh-yIg9TnNEnQD7vD--KdEl5i42VDMYgsxGfW-MReL37yyFq0o",
+        "enc": "vZ0K7266S8V_7jiSh0h1W_poCfksJ159R6s0465L4zc",
+        "sig": "SAxmAGWVE9ST6kRd7NR6wB-s0xpVi0LaZOF1fe--iAf0wNKmblCpjRwWD1M6i9T48zm-KxowDf4-8O82uX99AA"
       },
       "sealed": {
-        "ikmE_hex": "8e7f298e170c129e8bf173c9ec108b594872a8780b4aef75b6aff209e3a65030",
-        "ikm_label": "host-envelope status",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002461626663306264612d323237372d343430612d623462392d31376662393738326438326100000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"status\",\"message_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"recipients\":[{\"delivery\":{\"code\":\"forbidden\",\"state\":\"refused\"},\"recipient_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}]}",
-        "sealed_hash": "e3326afea64326305754d9fac8fbcb87698eed35580bdaea7ac350ce6bf21711",
+        "ikmE_hex": "806143574baa7dfbab40aa8b51b0909086779670f224552588788fd515e104a4",
+        "ikm_label": "host-envelope delivered",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002437353464376632312d613538302d346666622d623138662d30376561313238343031363100000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"at\":1793620801000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":1,\"reason\":\"no agent running\",\"status\":\"delivered\"}",
+        "sealed_hash": "025623a41c3441736b301e74bb9f943e1f28b93a07556807715010393e59aba9",
         "to": "host-a-enc-1"
       },
       "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2261626663306264612d323237372d343430612d623462392d313766623937383264383261222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2265333332366166656136343332363330353735346439666163386662636238373639386565643335353830626461656137616333353063653662663231373131222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2237353464376632312d613538302d346666622d623138662d303765613132383430313631222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2230323536323361343163333434313733366233303165373462623966393433653166323862393361303735353638303737313530313033393365353961626139222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
     },
     {
       "built": true,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"77634208-fbc6-48b2-938a-ebf04731db03\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"dbe3746e26d2c29f974a5c0eb112ddf00627b4e2fe69060f41783bbd20656289\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"bca7833a-f335-4f50-87c6-6feee8884c44\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"6dd5531f6b112eaf984c48ea5fba95fb14d3c937a981621ab8d4809da2d9397e\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
       "kind": "result",
-      "label": "refusal",
-      "note": "host-b refused the cancel envelope at check 5 or 6",
+      "label": "paused",
+      "note": "its receipt once the turn is over and a person decides",
       "object": {
         "body": {
           "account_id": "acct-test-1",
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "77634208-fbc6-48b2-938a-ebf04731db03",
+          "id": "bca7833a-f335-4f50-87c6-6feee8884c44",
           "recipient": {
             "enc_kid": "f7b299b3a3dc69cc",
             "host_id": "host-a",
             "host_trust_gen": 1
           },
-          "sealed_hash": "dbe3746e26d2c29f974a5c0eb112ddf00627b4e2fe69060f41783bbd20656289",
+          "sealed_hash": "6dd5531f6b112eaf984c48ea5fba95fb14d3c937a981621ab8d4809da2d9397e",
           "sender": {
             "host_id": "host-b",
             "host_trust_gen": 1
@@ -5089,40 +5081,40 @@
           "type": "atem-result",
           "v": 1
         },
-        "ct": "gZbeDU-fCc__WI9Rmb-fyj4K-SRsPAv12ZS-pFwHQ9PrO7vaxAdtjq3zm3g3UmXgWWZ9ptElTDW54niBvuTLTjaiWhaY2z0WCp67jU0NbTnovdUW3lQ8eVxTF7qPDjER-BGQ9HQmD8TRlOtxiEO2Rg",
-        "enc": "8yvZfeGSWBfD_pSOhJimTi1xIfUOz798yraHllij4lA",
-        "sig": "xkH9yHT7Rdf-evcVQk4-mLOee4HLWlc4VKTGtw_LsCxIlXXNEJIMOj_8j3eaPHJt7ssHLt64rEWZICj7IF5jDw"
+        "ct": "qiqos3jtxEQZ4l_4zYaLo1Snii_VJ9RDrCe0wunZa35aoqK0jxao6fk9qCR2NB5lSR7sSRQiIzvcTrFu7XdNoGWS3K-5nHqtUCLVlqQ029yDPOPfhutlybFcZWZRMBRKXK6iyNaN2XLX362HUZbeAwekJRWWEHvM8G4SUj1eP-lPkrYXcXSM8beM7vXyDS5loBjv1jo",
+        "enc": "FF6ra4QJHlQwwAiCQGagE5fQohhoA5on5-lnkW-34Uk",
+        "sig": "95AnZXxN5SThHMIhZf1QPl6-SXjjU1JYzQF2xl63UPkGKW6ro9cEaQHR_wEY-FDVi-4mSzNutBMWJpLK0hfyCA"
       },
       "sealed": {
-        "ikmE_hex": "c2a86bb6fbbb2ccc2bdfc3222967309472d7165b101b58a4b2f05f4e248e227f",
-        "ikm_label": "host-envelope refusal",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002437373633343230382d666263362d343862322d393338612d65626630343733316462303300000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"status\",\"object_id\":\"5708ecb4-c190-4bb2-b98d-c3752e859ffd\",\"refused\":\"invalid_request\"}",
-        "sealed_hash": "dbe3746e26d2c29f974a5c0eb112ddf00627b4e2fe69060f41783bbd20656289",
+        "ikmE_hex": "0cf4143000505fb26b67e7ae8f6517ef73a6185b69632e7b2cd89e7035137cd2",
+        "ikm_label": "host-envelope paused",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002462636137383333612d663333352d346635302d383763362d36666565653838383463343400000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"at\":1793620804000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":4,\"reason\":\"needs a decision\",\"status\":\"paused\"}",
+        "sealed_hash": "6dd5531f6b112eaf984c48ea5fba95fb14d3c937a981621ab8d4809da2d9397e",
         "to": "host-a-enc-1"
       },
       "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2237373633343230382d666263362d343862322d393338612d656266303437333164623033222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2264626533373436653236643263323966393734613563306562313132646466303036323762346532666536393036306634313738336262643230363536323839222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2262636137383333612d663333352d346635302d383763362d366665656538383834633434222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2236646435353331663662313132656166393834633438656135666261393566623134643363393337613938313632316162386434383039646132643933393765222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
     },
     {
       "built": true,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"279abd3e-277d-4e77-836a-573ee79ba077\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"358bb2b5f29ae5989be0e0a3ed07fc840da7ddbf5676db9979c5d3cee54a43d1\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"40773ab4-95cf-44d2-a8df-2abdadcb06ca\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"2b4d765001f2008798638811d6bcd8aeac3ff8f3511e1c87586108a484c193e7\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
       "kind": "result",
-      "label": "result",
-      "note": "the agent's reply to the request's task, as reply_query returns it once submitted; its result_id is the task's, UUIDv5(NAMESPACE_OID, \"result:\" + task_id)",
+      "label": "completed",
+      "note": "its receipt at the turn's end, with the agent's answer as the reply object; the answer's result_id is the task's, UUIDv5(NAMESPACE_OID, \"result:\" + id)",
       "object": {
         "body": {
           "account_id": "acct-test-1",
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "279abd3e-277d-4e77-836a-573ee79ba077",
+          "id": "40773ab4-95cf-44d2-a8df-2abdadcb06ca",
           "recipient": {
             "enc_kid": "f7b299b3a3dc69cc",
             "host_id": "host-a",
             "host_trust_gen": 1
           },
-          "sealed_hash": "358bb2b5f29ae5989be0e0a3ed07fc840da7ddbf5676db9979c5d3cee54a43d1",
+          "sealed_hash": "2b4d765001f2008798638811d6bcd8aeac3ff8f3511e1c87586108a484c193e7",
           "sender": {
             "host_id": "host-b",
             "host_trust_gen": 1
@@ -5134,40 +5126,40 @@
           "type": "atem-result",
           "v": 1
         },
-        "ct": "kSJV0ibHZu87-wtUF2KZUptH8sScfr1zkcA5eE1aJNAzGg__2Af_NM1oQ4tUl1xubw2Ajw9hNBNpr46MDndrUO3Q6JyJzkelnELuOnxW1Rck0svj8UXBT-UT3f3jwqBxjKp9UBAD5Gbsy2InQRiWHb_D77IgmOcD0ANaLTDpOUtlDrNhJ9V15nypt9x2WoB7VTZNSwbqS1LlCC7HQv9lQauhIQW0kRfo-ZWwhk10VQBpFlAfqTFPNYW5G1LShj8nJHgit7Ja6NK-rlQY2v3vdFA_8O6r1-anz6QT4buFHbG-FVLyYYRT0YXj9rBRlWYqDfCtjaUDAoWNf_1MF1uZxWh2gWvgu7CN3mE15qcJz8o5bbpZyQXiCCGQcX38b16ypZUsk9zWQGOa57LpSwaPAv_IN8jTCLh7rhtJAihnS85Ca0lJyJznsI3IABNsRcNUFw",
-        "enc": "bvEv8uDIKYGix5kzCga7uDTqyKxRd0Q03yomnGGZU0s",
-        "sig": "25kIVifDFcKQ62OGnl7_33dp-Z5-6efSx47V-FUSONjMBDgAaJy-cuAmcsReUQpct3CtgaDq5gcBhImAhPJwCg"
+        "ct": "WDCrRpUFupB2vJShoIr1M3MSzAvBwMWpsMTtEki-eqfiX1Tm7NpX0-jMCFuVfcUzTYVP0YMSd4cJCwLIHMJMw0wenr7p851dB1N7fhLpP4h0wMkpSMuyf8SlesKEfYiwMyziM0qpz9Ty8aMFauGzZCLaor5zLXRXjONGhjN_biaGi8NfTM-IsrGOAye-UkAIbZdunHm0qK16muBYO-p6FqWMuzjzl64GHq9A2frhfP4fE8QPMfd65HMd5xBWI-8u8yeqRlTBIFTjRZqbwT-bhq5RyyBeDIdU3l2JnVyaIFJubnqfNdPoet1uBwk2qXR3u5avMQY0ukIX6Mgx6Gczvc4xCtI4tHow-11UsmqK83irvOLwgOLNlWcoJly9P0oxKgQOoY0Bi-do86IxSfzLm8KOpCyU0NBfiVGYDAi18bvcGSBDI1fr-wyod-zRs8pBCG-vVFS2eYnq5kSBbWGocdIY9CvsROGy8QYKTxtVtSqcJMe-n-BFvDV-T94",
+        "enc": "PEHYFa5YP3XIU3-Os3T9o-UQQY9iqguLuQYXYgXjjD4",
+        "sig": "xMiC9UFL-UV7yFRweLkBtK2mXxsi_-AvVTrW6j27SszQtTyjNLeT5moJxXiE2SrsKvsesqC1Gl9SqAzfbuc_Cw"
       },
       "sealed": {
-        "ikmE_hex": "b303a27492afde64d8fd1e26521aff610991dc63977063f8803ac9243aaded9a",
-        "ikm_label": "host-envelope result",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002432373961626433652d323737642d346537372d383336612d35373365653739626130373700000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"result\",\"reply\":{\"context\":[],\"digest\":\"45bb2d26f42e32da03e3d131f18e8ff34dc2af1c13ac2ea9fabff57db6e64724\",\"dropped\":false,\"result_id\":\"8990f733-5d0f-5d5a-8069-907b8e256aae\",\"state\":\"submitted\",\"submitted_at\":1793620860000,\"text\":\"Done: the contract reads well.\"},\"task_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}",
-        "sealed_hash": "358bb2b5f29ae5989be0e0a3ed07fc840da7ddbf5676db9979c5d3cee54a43d1",
+        "ikmE_hex": "a2a5a5c95f0d0195107abb33a70d2f8fa7b7288462a327f00c5826aabdf74edf",
+        "ikm_label": "host-envelope completed",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002434303737336162342d393563662d343464322d613864662d32616264616463623036636100000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"answer\":{\"context\":[],\"digest\":\"45bb2d26f42e32da03e3d131f18e8ff34dc2af1c13ac2ea9fabff57db6e64724\",\"dropped\":false,\"result_id\":\"8990f733-5d0f-5d5a-8069-907b8e256aae\",\"state\":\"submitted\",\"submitted_at\":1793620860000,\"text\":\"Done: the contract reads well.\"},\"at\":1793620804000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":4,\"status\":\"completed\"}",
+        "sealed_hash": "2b4d765001f2008798638811d6bcd8aeac3ff8f3511e1c87586108a484c193e7",
         "to": "host-a-enc-1"
       },
       "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2232373961626433652d323737642d346537372d383336612d353733656537396261303737222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2233353862623262356632396165353938396265306530613365643037666338343064613764646266353637366462393937396335643363656535346134336431222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2234303737336162342d393563662d343464322d613864662d326162646164636230366361222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2232623464373635303031663230303837393836333838313164366263643861656163336666386633353131653163383735383631303861343834633139336537222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
     },
     {
       "built": true,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"ab027163-acce-4c80-9f86-94293606fbbc\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"be6b7bb25e034e35264831fa847173ed69b623b2eb057a356bbe766de1b99b7f\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"b4a613d9-4195-41e3-b0c1-d9ff1fa26771\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"dad272f4809c60f989e56a21c761b33e09fe82af721020cab2841bf707d7b4c7\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
       "kind": "result",
-      "label": "result_id_mismatch",
-      "note": "a reply to the request's task whose result_id is another task's: a builder seals it (the plaintext alone is well formed); the sending host refuses it",
+      "label": "cancelled",
+      "note": "its receipt when it refused the envelope at check 5 or 6",
       "object": {
         "body": {
           "account_id": "acct-test-1",
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "ab027163-acce-4c80-9f86-94293606fbbc",
+          "id": "b4a613d9-4195-41e3-b0c1-d9ff1fa26771",
           "recipient": {
             "enc_kid": "f7b299b3a3dc69cc",
             "host_id": "host-a",
             "host_trust_gen": 1
           },
-          "sealed_hash": "be6b7bb25e034e35264831fa847173ed69b623b2eb057a356bbe766de1b99b7f",
+          "sealed_hash": "dad272f4809c60f989e56a21c761b33e09fe82af721020cab2841bf707d7b4c7",
           "sender": {
             "host_id": "host-b",
             "host_trust_gen": 1
@@ -5179,40 +5171,40 @@
           "type": "atem-result",
           "v": 1
         },
-        "ct": "jwrSbbg-nT6_vPg3ZfrHoxte4HJvpydH3dw8I7Tds_USEvCfFEzNS0P1nDlueUcNPJSM7zXq3xg8FL4jvyndXg3XT5nApdYjA_0DTrwCtNXNa6LBK_VHa1CLtp1MV0QmTTLjY32A3q9rBJJt_OpNuWhWYWHHPg2QJAhd_iUZC8Khq1o_jYuGPR_I5UOiZQIj2EqPlCZW1vd0CLfya5I8k5u0Gzek1xpmkLEewP7YZ1pdjoaodpm6MDNGmQmGR8VdS20iFHIC6ucCKSotbtS1TnDldrI3X1HOzy05ESWnIYWWNJccMZpmLfMEQoSGQb83vgPjC5kcbFjivRLNKQGNXLjFQB9gOZDfTMlXz8u7cogQ7bkzCjW9p3PXGC9FRyldVAirMk8wg7gRVBNEDrMOzGJS8-zsc6pEkOBLIYhppz-pgzGMy5W0_tVbscqQMIZBug",
-        "enc": "11GPb5-oJ5wJmuCMGuIHJNm-5jtkIoxkU3MqqfYeoQ4",
-        "sig": "9TYT6WWhkeQEk9UFCTXFqb4c7MSfxvnR82pVdocWGmDarjaj6EN-L7WUjquZiJLSxI7_59kkEsg3FyaOXjFFAg"
+        "ct": "zJJSlnUiPNhYD0fo0NpnTPsiMCSh4dXKi9k6hWX9yFwygjTG7TMAEfsYS3fA7lpeIuvOLFc0bruDy2GS35R9jR6-Y4s7ZDqnqQ0HzXBj8pNVRjf5puVKOTk4PRPUX06itxZVnfZU_dbb3dK5PobuWJ_hJeKHZugDFacA36zRSs1hzDzjkeN5qyQkVSsHgESpP-9-5g",
+        "enc": "seNO2E1IjqUWGByvgxYbG-ll8orO47UKWKkTL9QbnF8",
+        "sig": "FCmbEaZWbql0YcGgB78IX_r2ZYv7RxkgJbNho9uCE_IT1nBDzSlzPhBx3P1cbSzBdTKXWB-GjYae2ArCOxxzCA"
       },
       "sealed": {
-        "ikmE_hex": "1aa5655fc5bd81bd1e0dc7369e716869287bf0b34fb91fe9e54dbd5c365d356d",
-        "ikm_label": "host-envelope result_id_mismatch",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002461623032373136332d616363652d346338302d396638362d39343239333630366662626300000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"result\",\"reply\":{\"context\":[],\"digest\":\"45bb2d26f42e32da03e3d131f18e8ff34dc2af1c13ac2ea9fabff57db6e64724\",\"dropped\":false,\"result_id\":\"da2d2949-a7cb-556b-82ea-d1dfdbaf340f\",\"state\":\"submitted\",\"submitted_at\":1793620860000,\"text\":\"Done: the contract reads well.\"},\"task_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}",
-        "sealed_hash": "be6b7bb25e034e35264831fa847173ed69b623b2eb057a356bbe766de1b99b7f",
+        "ikmE_hex": "f1529393c189c945e3c563292632d1b8441b946bba9bb1d1ea8779ccdfff8c1d",
+        "ikm_label": "host-envelope cancelled",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002462346136313364392d343139352d343165332d623063312d64396666316661323637373100000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"at\":1793620801000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":1,\"reason\":\"not accepted\",\"status\":\"cancelled\"}",
+        "sealed_hash": "dad272f4809c60f989e56a21c761b33e09fe82af721020cab2841bf707d7b4c7",
         "to": "host-a-enc-1"
       },
       "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2261623032373136332d616363652d346338302d396638362d393432393336303666626263222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2262653662376262323565303334653335323634383331666138343731373365643639623632336232656230353761333536626265373636646531623939623766222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2262346136313364392d343139352d343165332d623063312d643966663166613236373731222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2264616432373266343830396336306639383965353661323163373631623333653039666538326166373231303230636162323834316266373037643762346337222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
     },
     {
       "built": true,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"0ab131e1-d615-40fe-a68d-70eb233f7372\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"de93fd653c6163e9e875b326e68195ebeaa136f7847616e3e33c939ea5f16fc0\",\"sender\":{\"host_id\":\"host-evil\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"e5625297-99d4-4e99-b94d-1a3f9ed8aa99\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"67d7e29fee3faa846568ef856000135fbf2344223285bfa41516d72daee851c2\",\"sender\":{\"host_id\":\"host-evil\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
       "kind": "result",
-      "label": "evil_status",
-      "note": "a status for the request from host-evil, a host of the account the outbox row didn't go to",
+      "label": "evil_receipt",
+      "note": "a receipt for the request from host-evil, a host of the account the outbox row didn't go to",
       "object": {
         "body": {
           "account_id": "acct-test-1",
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "0ab131e1-d615-40fe-a68d-70eb233f7372",
+          "id": "e5625297-99d4-4e99-b94d-1a3f9ed8aa99",
           "recipient": {
             "enc_kid": "f7b299b3a3dc69cc",
             "host_id": "host-a",
             "host_trust_gen": 1
           },
-          "sealed_hash": "de93fd653c6163e9e875b326e68195ebeaa136f7847616e3e33c939ea5f16fc0",
+          "sealed_hash": "67d7e29fee3faa846568ef856000135fbf2344223285bfa41516d72daee851c2",
           "sender": {
             "host_id": "host-evil",
             "host_trust_gen": 1
@@ -5224,40 +5216,40 @@
           "type": "atem-result",
           "v": 1
         },
-        "ct": "X5VFYvOL4-0FSV2ICFOLDLaj98j8kmX04ZZG5fW40Vin4thyYeUeem0qeWdNlW9cbp-YTDCrEZNdFqeb3AWs7rWIt-1_qyMzsCVqRx_OmlvNgDYxleM-At3YjH6L3HmF9pMtKVZTO493phWZbAhYShX1eGWLpwJaU3A2fhlzzQLi8dyd41YcfWyDU3CBca67If8VTmWUVLIEwnT9F8QGOTfFyZmz-GSA9l3GmaUM76eLN6tiCKhS023L54U_BubAUJlbXPVZK091hUUho1c",
-        "enc": "OAPC62vSrHEgYxjCYu1YsClaCPCvu4CMLFEnkNeopns",
-        "sig": "MOFHI2aMFuHqRPq5k24vUFywW6v70I0pLz-iDAoFUmFKlqto4Y194WFWobeF22vWIZNUwqnkmHEjF8PaFLFEDQ"
+        "ct": "tnHQvTRWMFx5zt_JfyyKAfQQ7o1ZmGc8fHUZe9-ppd7BiycYdyujiHeWeQvoMMIHBFoE3UAJ29Hea5MQ6IYi-pRsp8OY11nWsIgcXjt0aJa5SpiAT769q9VbCzRYfzoFEU1MJ9kbhCQosSq5XVkcQ-TgtTkS5LaM0IGnryUois9k2HdhfA-DW6HqkjN4887bBNgchf52SLE",
+        "enc": "dgtt3_w0osyHdXIO3hcP5f64C4ZfICFen5pykb0ckE4",
+        "sig": "Hu4Wh3j6aKbZEiDByhiTXDt4YlqfCZtugZQJdKI5tT5Q9CLM53omYepkIH-VSe8bZ3y-ZbKCP0SSDNzdqpiPCA"
       },
       "sealed": {
-        "ikmE_hex": "610c415e0abaf9a18ac211ad83d9a464d3415471088dc812251f7f03f3877fb4",
-        "ikm_label": "host-envelope evil_status",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000009686f73742d6576696c00000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002430616231333165312d643631352d343066652d613638642d37306562323333663733373200000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"status\",\"message_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"recipients\":[{\"delivery\":{\"code\":\"forbidden\",\"state\":\"refused\"},\"recipient_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}]}",
-        "sealed_hash": "de93fd653c6163e9e875b326e68195ebeaa136f7847616e3e33c939ea5f16fc0",
+        "ikmE_hex": "7827b83eddb13f34cbc6bbc3300c0effa84788726c098b65f73548fd22307e1a",
+        "ikm_label": "host-envelope evil_receipt",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000009686f73742d6576696c00000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002465353632353239372d393964342d346539392d623934642d31613366396564386161393900000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"at\":1793620801000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":1,\"reason\":\"no agent running\",\"status\":\"delivered\"}",
+        "sealed_hash": "67d7e29fee3faa846568ef856000135fbf2344223285bfa41516d72daee851c2",
         "to": "host-a-enc-1"
       },
       "signed_with": "host-evil",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002277b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2230616231333165312d643631352d343066652d613638642d373065623233336637333732222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2264653933666436353363363136336539653837356233323665363831393565626561613133366637383437363136653365333363393339656135663136666330222c2273656e646572223a7b22686f73745f6964223a22686f73742d6576696c222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002277b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2265353632353239372d393964342d346539392d623934642d316133663965643861613939222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2236376437653239666565336661613834363536386566383536303030313335666266323334343232333238356266613431353136643732646165653835316332222c2273656e646572223a7b22686f73745f6964223a22686f73742d6576696c222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
     },
     {
       "built": true,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"73d496ef-480b-4049-b898-56c4321d8ca7\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"66dcb3c262ff6a9006982563c3e1f743e8b7900e5b428d8fd4d695d3d21c379d\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"0d2b01935b0a72f221c55301a83ccc8b60ab265c1c23646859a7f191cf733269\",\"seq\":13},\"type\":\"atem-result\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"dfbf8e27-13d4-4132-88fb-beafa51638c5\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"d31638a8c2d8e773587c43679bc782ac23c8074f41cd9f0353ddffaf290a4371\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"0d2b01935b0a72f221c55301a83ccc8b60ab265c1c23646859a7f191cf733269\",\"seq\":13},\"type\":\"atem-result\",\"v\":1}",
       "kind": "result",
-      "label": "status_head_ahead",
-      "note": "host-b's status for the request, signed at the head of B + M12_leave_a + M13_rejoin_a (seq 13)",
+      "label": "receipt_head_ahead",
+      "note": "host-b's receipt for the request, signed at the head of B + M12_leave_a + M13_rejoin_a (seq 13)",
       "object": {
         "body": {
           "account_id": "acct-test-1",
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "73d496ef-480b-4049-b898-56c4321d8ca7",
+          "id": "dfbf8e27-13d4-4132-88fb-beafa51638c5",
           "recipient": {
             "enc_kid": "f7b299b3a3dc69cc",
             "host_id": "host-a",
             "host_trust_gen": 1
           },
-          "sealed_hash": "66dcb3c262ff6a9006982563c3e1f743e8b7900e5b428d8fd4d695d3d21c379d",
+          "sealed_hash": "d31638a8c2d8e773587c43679bc782ac23c8074f41cd9f0353ddffaf290a4371",
           "sender": {
             "host_id": "host-b",
             "host_trust_gen": 1
@@ -5269,26 +5261,26 @@
           "type": "atem-result",
           "v": 1
         },
-        "ct": "nTeRLQQjXI_XMvNKr8ajTHe12dI4aVj8OMbq9OyWBTZ7zOmnh3OWZXiSpE3x7-_rbWzpwO0VeErkkyMlvIgmseE35WkXxYZF9NtghXq6Aa_d6MAYTs1QM3yejMYU6IZL515islfa4meiUO0CztZT0O48U1sJLyOLF_IbRwzg3h6aALu5O3jl7wifDzckh-RV3FQvAoryUxmzCpo6MAloJDYJJZCeydl0MnndZTVlhJp4hkFyvJBJv4ID6_IuqHRlE6gUyGzXqtHOjuas3PI",
-        "enc": "_OzD6LUkO3LGQZ9gB7gmMM80vw5a_wFsf4mkVhZnbxM",
-        "sig": "QsfFtmhHL1Ky6E1I8Yh_Xw0pfi_Nbfvh7EnLGMnsfsEXG7av3Dg6ncqbw_ZLgrdquz0r1yJ96GZh0JF6vqOcBQ"
+        "ct": "-bBP9fT_siH0VmfRiFyl5OaKi_AjsuY2S9tiC5Wsz0PhRQsSfKqUBncd-hx9RIv2iYOkpUQwVsf9tAtjZphs7_bk0v3HmngBNEq7HUHSaHIZ8LQjvUPYleSBMOkIdT6uwl-B_-aFTY--tTvAuNa-GYm2GIycEzsWUP-7Vq3slACPnxlsqPeu-s0xmKLbYnngQGAq5ZbLS0U",
+        "enc": "T_nR9ZlQHR-dv7P-UHZ6-6zDawHaq3XGy-daeoGthh0",
+        "sig": "bpaLS8FmC6WLtdo-Rvh5gxuaQQk5z7P-xvQ_KiGgSde3i_SsSAAakCTicMfCMy7fRyoJ71NvfW5qnP7thxHeCw"
       },
       "sealed": {
-        "ikmE_hex": "e6ed1ba3936bcc7628c8a0fb7422ff53bcc4353ab5a9e88fcbc53bc2875b8222",
-        "ikm_label": "host-envelope status_head_ahead",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002437336434393665662d343830622d343034392d623839382d35366334333231643863613700000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"status\",\"message_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"recipients\":[{\"delivery\":{\"code\":\"forbidden\",\"state\":\"refused\"},\"recipient_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}]}",
-        "sealed_hash": "66dcb3c262ff6a9006982563c3e1f743e8b7900e5b428d8fd4d695d3d21c379d",
+        "ikmE_hex": "9fcba840f45bc3b097116036fadfdcfb7b1c9e468fabca0d256ef28e22f35be9",
+        "ikm_label": "host-envelope receipt_head_ahead",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002464666266386532372d313364342d343133322d383866622d62656166613531363338633500000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"at\":1793620801000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":1,\"reason\":\"no agent running\",\"status\":\"delivered\"}",
+        "sealed_hash": "d31638a8c2d8e773587c43679bc782ac23c8074f41cd9f0353ddffaf290a4371",
         "to": "host-a-enc-1"
       },
       "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2237336434393665662d343830622d343034392d623839382d353663343332316438636137222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2236366463623363323632666636613930303639383235363363336531663734336538623739303065356234323864386664346436393564336432316333373964222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2230643262303139333562306137326632323163353533303161383363636338623630616232363563316332333634363835396137663139316366373333323639222c22736571223a31337d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2264666266386532372d313364342d343133322d383866622d626561666135313633386335222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2264333136333861386332643865373733353837633433363739626337383261633233633830373466343163643966303335336464666661663239306134333731222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2230643262303139333562306137326632323163353533303161383363636338623630616232363563316332333634363835396137663139316366373333323639222c22736571223a31337d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
     },
     {
       "built": true,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"93017237-cc6b-49dc-8f50-52cca6bf5cdd\",\"recipient\":{\"enc_kid\":\"b6da7dfb852a178f\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"69b2c511cba05396f3d21ca88fd8107deff8616088da7fcfd669a45819d66984\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"6952e2397ef07dd93bf3f80a6778542fbb69efdd01ced1a45f4fe351b21ffb44\",\"seq\":12},\"type\":\"atem-result\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"6c55c133-f887-4f41-8b28-6bff8cd97991\",\"recipient\":{\"enc_kid\":\"b6da7dfb852a178f\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"a1b583c804f225aadc7a3a375d7c9830ab459bd7266a8931e3b32d1960384d7a\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"6952e2397ef07dd93bf3f80a6778542fbb69efdd01ced1a45f4fe351b21ffb44\",\"seq\":12},\"type\":\"atem-result\",\"v\":1}",
       "kind": "result",
-      "label": "status_to_new_key",
+      "label": "receipt_to_new_key",
       "note": "host-b's receipt for the request, sealed to host-a's new key host-a-enc-2, signed at the head of B + M12_rotate_a (seq 12), where host-b's list has the rotation",
       "object": {
         "body": {
@@ -5296,13 +5288,13 @@
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "93017237-cc6b-49dc-8f50-52cca6bf5cdd",
+          "id": "6c55c133-f887-4f41-8b28-6bff8cd97991",
           "recipient": {
             "enc_kid": "b6da7dfb852a178f",
             "host_id": "host-a",
             "host_trust_gen": 1
           },
-          "sealed_hash": "69b2c511cba05396f3d21ca88fd8107deff8616088da7fcfd669a45819d66984",
+          "sealed_hash": "a1b583c804f225aadc7a3a375d7c9830ab459bd7266a8931e3b32d1960384d7a",
           "sender": {
             "host_id": "host-b",
             "host_trust_gen": 1
@@ -5314,40 +5306,40 @@
           "type": "atem-result",
           "v": 1
         },
-        "ct": "RfNzH2ZghpV_p_gexPbJieDddjvdWhWizBkvqfDkG-9zlkZd30WIP1A88KDhOXmbFbSWEU1ThNR_XA8vAvHl2Sft1XBY98_F_lK5yfrZYX7Og7GuZ4HT2XwSSTzij31DV3rgl_iW2JMbtgi7KrU2UjF77J2kCkzDjoQ4dSMWTQbGQDph0fc3IK3ushfr-JbS8S3u6CNblgMTwu1KBALHuvBB3FsHvfe-R2EfghXTXvBA81t7ac1OaVsc9YRIIENxsgC1IGJXGhPHw6UcD4E",
-        "enc": "Y25G2ttyPSWQ8zUFT0z_8SBRyDza7ba-oBNohvFK3wk",
-        "sig": "hPAPtop_SBx3LZ53p_7cmqWKEi8W9Bm9NgNbNDkt3HYF3zCYfFvD13A56Sn55wpfDxDnNHv3qZ3covyrgNJUDw"
+        "ct": "g1jE-4WcjXm3T9NCIFqu0cvQxIMR2or6sDxgWAEmfmfSDzx12Aty0BxQQgLTJ2xc7nYAlOkSrHb1vdosnMZUzLsNUcG_1ub79EyEEO6yB_7dGZSXfOv9rQZhkBcWt996yypegwS5IWHO6fAk9rhbJ8yZhK7NwRZYrby8_gFHt1Q-M5FNpD_mt5Rl9oQ41HJ_6WEWkLh_-NE",
+        "enc": "jiApcQjhdiI6CivCnRyClvk2PHH7ArOIl4bsQfnajUY",
+        "sig": "XF2iXGH40RUrJTVI7xPAeIOfshW3W0MssFtyeU9OOSdmTICQO--2_fYvr8UpVwl1HfMX3viNsC0RV477LmMVAw"
       },
       "sealed": {
-        "ikmE_hex": "d44366b14fae50984bfc63e27f8a54184d00fbe3a1789588a802f9d1de78bbfb",
-        "ikm_label": "host-envelope status_to_new_key",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010623664613764666238353261313738660000002439333031373233372d636336622d343964632d386635302d35326363613662663563646400000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"status\",\"message_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"recipients\":[{\"delivery\":{\"code\":\"forbidden\",\"state\":\"refused\"},\"recipient_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}]}",
-        "sealed_hash": "69b2c511cba05396f3d21ca88fd8107deff8616088da7fcfd669a45819d66984",
+        "ikmE_hex": "eebb8c14659f180c8ab0b58d9e630ee6a8e49e436b1b8a9f992b18d4fd2cccd7",
+        "ikm_label": "host-envelope receipt_to_new_key",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010623664613764666238353261313738660000002436633535633133332d663838372d346634312d386232382d36626666386364393739393100000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"at\":1793620801000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":1,\"reason\":\"no agent running\",\"status\":\"delivered\"}",
+        "sealed_hash": "a1b583c804f225aadc7a3a375d7c9830ab459bd7266a8931e3b32d1960384d7a",
         "to": "host-a-enc-2"
       },
       "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2239333031373233372d636336622d343964632d386635302d353263636136626635636464222c22726563697069656e74223a7b22656e635f6b6964223a2262366461376466623835326131373866222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2236396232633531316362613035333936663364323163613838666438313037646566663836313630383864613766636664363639613435383139643636393834222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2236393532653233393765663037646439336266336638306136373738353432666262363965666464303163656431613435663466653335316232316666623434222c22736571223a31327d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2236633535633133332d663838372d346634312d386232382d366266663863643937393931222c22726563697069656e74223a7b22656e635f6b6964223a2262366461376466623835326131373866222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2261316235383363383034663232356161646337613361333735643763393833306162343539626437323636613839333165336233326431393630333834643761222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2236393532653233393765663037646439336266336638306136373738353432666262363965666464303163656431613435663466653335316232316666623434222c22736571223a31327d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
     },
     {
       "built": false,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"2abc5b68-16a7-4e4d-81e3-24a45350b28b\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"6dd441fc318ef956d5f76bd5b523f7afa241e6e8a8b905fa4d87ff0980595be9\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"47f73230-2702-4427-a6ba-038f15672894\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"65327d108c90796285a2d445ba4a71cc233cc735e5ccd254009c2d2b74642106\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
       "kind": "result",
-      "label": "dropped_reply",
-      "note": "a result whose reply the host dropped (no text left); no builder seals it",
+      "label": "receipt_unknown_reason",
+      "note": "a reason the reader doesn't know: the status reads, the reason as its text; no builder seals it",
       "object": {
         "body": {
           "account_id": "acct-test-1",
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "2abc5b68-16a7-4e4d-81e3-24a45350b28b",
+          "id": "47f73230-2702-4427-a6ba-038f15672894",
           "recipient": {
             "enc_kid": "f7b299b3a3dc69cc",
             "host_id": "host-a",
             "host_trust_gen": 1
           },
-          "sealed_hash": "6dd441fc318ef956d5f76bd5b523f7afa241e6e8a8b905fa4d87ff0980595be9",
+          "sealed_hash": "65327d108c90796285a2d445ba4a71cc233cc735e5ccd254009c2d2b74642106",
           "sender": {
             "host_id": "host-b",
             "host_trust_gen": 1
@@ -5359,130 +5351,40 @@
           "type": "atem-result",
           "v": 1
         },
-        "ct": "u2CV2OHJc1FWxabJBBZqVm0j6EE_qM9eVqBQjR-mVHwvl5aivz5iL24antnyID-2mWs_uw7pGI_nMi7Iisjt_AyRNKUNxlw_sqhSgTMSOXcUZEpgFiBVTBbtgplSXWmElKEXozRUVnbDcPj0I6IT3vi-rCQmOk12lNr-zMf6WcY56YHvJj62dQp-ROC9cIEhd9bLKeEfGZ8YBiyjZisCCoS488uxb3znLm3hbL-Oa7SVSbSZ0026xs0Xp2fm5DYorxYhtH8N-oh9ebK-mwupV1NxaJKnL4rl5bdftgv5kS2gNWWWpSWSCEEtBZGHtrJPv1Ara5iY2WuA5JiwJoMpLaWsso5yQKK0Ql9oo5JsI-EQSQxG-wFE7sU50VZJWKlmI7MBFoZ0LcKZO53RaQAYciWu",
-        "enc": "q9dyb6RAkYatppktE-tHYdGYOVQuzYazNcqRnQCD1E4",
-        "sig": "4xkpM73kFM30z1Zw_Eh05d0jXrpmz8hpeia_jLRi58SWFshCpM7uosFRNT31gLOr2yvjVNImoL-UDjo_Q0DMDw"
+        "ct": "VosAXOoax7BerobUtBS8tgYUceDqUs_iSIb_ZRtYlq9q_9IZX2fXKyg87X3aD2XjNJ-aGKfQKdCHMVc8knMKy3GhHPbMDBwlRcwOgPdDWj4d83GSbYtBjDXC4LEyjxNDHUGc6KEgJToHoIQ_KLxaZ7_dVV8vcBx0OeK7e0WIjVSExZRZdnZ-huE54ZawkbiBgnA24Wln_2qE",
+        "enc": "j3AEv13GkK2kdRbS7et8CbZIW2ZCDHz2HiBXRy0AIhg",
+        "sig": "1LO_IEeE49SBCIfPT3mgVShXu1rnBN64XwfPhSly3MGvabaIAIOhz7uZru1lo0ThRWHLM2ESCD_uF7uAGTo9CA"
       },
       "sealed": {
-        "ikmE_hex": "13c95cc987bd9ddcfce377ea86ea569856544b518c4db50f97a93680e18d713a",
-        "ikm_label": "host-envelope dropped_reply",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002432616263356236382d313661372d346534642d383165332d32346134353335306232386200000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"result\",\"reply\":{\"context\":[],\"digest\":\"45bb2d26f42e32da03e3d131f18e8ff34dc2af1c13ac2ea9fabff57db6e64724\",\"dropped\":true,\"result_id\":\"8990f733-5d0f-5d5a-8069-907b8e256aae\",\"state\":\"submitted\",\"submitted_at\":1793620860000,\"text\":\"\"},\"task_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}",
-        "sealed_hash": "6dd441fc318ef956d5f76bd5b523f7afa241e6e8a8b905fa4d87ff0980595be9",
+        "ikmE_hex": "07114d9d69f3374891e5126126aad84aa6b4148243f40adb07ee330d8b4bc202",
+        "ikm_label": "host-envelope receipt_unknown_reason",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002434376637333233302d323730322d343432372d613662612d30333866313536373238393400000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"at\":1793620800000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":4,\"reason\":\"waiting for the moon\",\"status\":\"paused\"}",
+        "sealed_hash": "65327d108c90796285a2d445ba4a71cc233cc735e5ccd254009c2d2b74642106",
         "to": "host-a-enc-1"
       },
       "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2232616263356236382d313661372d346534642d383165332d323461343533353062323862222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2236646434343166633331386566393536643566373662643562353233663761666132343165366538613862393035666134643837666630393830353935626539222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
-    },
-    {
-      "built": true,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"39e29b0f-9310-4611-ad0d-a65d1a8233dc\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"87fe09ef89d4050c899ed107795ab31eb3f98ff672d7edc6717ddc9a5658848d\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
-      "kind": "result",
-      "label": "status_work",
-      "note": "host-b's status of the request's task: one recipient, whose id is the item's",
-      "object": {
-        "body": {
-          "account_id": "acct-test-1",
-          "created_at": 1793620800000,
-          "expires_at": 1793624400000,
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "39e29b0f-9310-4611-ad0d-a65d1a8233dc",
-          "recipient": {
-            "enc_kid": "f7b299b3a3dc69cc",
-            "host_id": "host-a",
-            "host_trust_gen": 1
-          },
-          "sealed_hash": "87fe09ef89d4050c899ed107795ab31eb3f98ff672d7edc6717ddc9a5658848d",
-          "sender": {
-            "host_id": "host-b",
-            "host_trust_gen": 1
-          },
-          "signed_at_head": {
-            "hash": "b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a",
-            "seq": 11
-          },
-          "type": "atem-result",
-          "v": 1
-        },
-        "ct": "A7VQDxByCX8NTF-NUAsrxnOMttOHXvKhfPiu3KGFYXHfa1J7r8X-mVpFRM2fdz42Vo_B5Ty7AxWPE0PNWDPlo5kXQO9ppRj8hSdJvipYEGi0wFyKRMHIsRHCCVghdre1W51rfaSSmD_WqvvKJhK0Rpnq_Ddm7oSyByAJdBYSv47IcLupPG08-OmaOT0KbBXmMWsXYU63yUnheYG0faa3Um_m7ysnT1yJp-IYx0m60zfiYxEiUeHWxwv_s_bXcRHCzXIBOiJJK1RCepMNURaoauyHOyAZOusILWiq3Q27QDMmJxgQ2FjlD_h9-0_ZfifFbFwcXEax-7P_KJ2YRndv0A27XRcaouuK39D1qMmDwOCnVfz0PsHIPoNApKNZZLNAMSGar334Mx3nO2ozGsQietvIRUl__srxm8NwQ0I46DbT2gfO3Ad4aqK2TggMgXYReI5hZ7dda6iTPC2l",
-        "enc": "6CYFoinxjhOtfzfxpHPFiNzMEYk7W5QvtivUIH3n_Qo",
-        "sig": "OBmwRJpX7wPJT-yTTItUjuFX_eLntc98RmQ5AWFzsEKZYu6Hc0FPbHHQ8oH6uioWIOzoF6szTOIcKLAAn4sjAg"
-      },
-      "sealed": {
-        "ikmE_hex": "1aca3b5c2cd2fe72200b9edcc8ea373f7c1b776c8472bec359f1b0ffa32fcd4f",
-        "ikm_label": "host-envelope status_work",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002433396532396230662d393331302d343631312d616430642d61363564316138323333646300000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"status\",\"message_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"recipients\":[{\"delivery\":{\"state\":\"work\",\"work\":{\"detail\":\"waiting for a ready agent\",\"receipt_id\":\"79404b10-9aa1-4764-b3a2-b76e12f0af8c\",\"state\":\"queued\",\"task_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}},\"recipient_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}]}",
-        "sealed_hash": "87fe09ef89d4050c899ed107795ab31eb3f98ff672d7edc6717ddc9a5658848d",
-        "to": "host-a-enc-1"
-      },
-      "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2233396532396230662d393331302d343631312d616430642d613635643161383233336463222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2238376665303965663839643430353063383939656431303737393561623331656233663938666636373264376564633637313764646339613536353838343864222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
-    },
-    {
-      "built": true,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"eaf54f68-66f6-4d28-8890-a74ec38d407c\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"d5211b29253ddefcf946e2d0836e655502fe819a5cee66cb2f2b0852af8c1c51\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
-      "kind": "result",
-      "label": "status_completed_names_reply",
-      "note": "host-b's status of the task completed: the work result's reference is the task's own reply (kind result, id result:<result_id>)",
-      "object": {
-        "body": {
-          "account_id": "acct-test-1",
-          "created_at": 1793620800000,
-          "expires_at": 1793624400000,
-          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "eaf54f68-66f6-4d28-8890-a74ec38d407c",
-          "recipient": {
-            "enc_kid": "f7b299b3a3dc69cc",
-            "host_id": "host-a",
-            "host_trust_gen": 1
-          },
-          "sealed_hash": "d5211b29253ddefcf946e2d0836e655502fe819a5cee66cb2f2b0852af8c1c51",
-          "sender": {
-            "host_id": "host-b",
-            "host_trust_gen": 1
-          },
-          "signed_at_head": {
-            "hash": "b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a",
-            "seq": 11
-          },
-          "type": "atem-result",
-          "v": 1
-        },
-        "ct": "JAL62VFv2qmDZ-awVVlWSq_m_YCqRBCL1x7sK8UWwzuup700Iyd7ZDPPbFZKKZMr412vzXC10dDrJGwwHak6kq8qIcY6jt2azjiNzve2a9UBuffsyKf39FSdMnGvQGE7ag8Pvp5vX6U3PTNk0Vef4M_S4z2MVflhMn_-wlhymDzSgx93SkqjZAHTgLIvnEy2DzN3diAtcCc0wHtmyA3gofTDny1FIvKkuSKXN6XJJsjEIcTZLEfPMB4BtvlcV-Y47-AHx0WX0CEUuIylrqPMS5UzDtxIRnpoEU6_Spx7tg1PpXceng6O2tU_2TkOw5sRFrb-iSD24zI7hXUHzpVmYx5kKVf3jJy1FNP_-LsIewVV6wKZV1_3fmKGAbB9o-3vEDtmMovM_F_9BcoRBK1D31mMWyuEY0wRDH1vIVXMvtfHQzo0CRiiahw4WFt7FkqaAu9arqekZHTs4jmAB1YO1lSkBv0euzcK3yugXHh6QX_QWpI7uz6HtFgyu64ZN50wj05RdXbvUQrhh_QvSZgVRY93eTyvoWS35rCndtxBcn0U3wmCTGSiQlIhaLkiUq36eUVEw3bZ7y1Aih8C-lnZpzDUZtFSUCLFGLle_ocb-_Ls5t3rCWsIYukGSnlrw8H8em7Z0KaNBZZ1VPCWn8hj5YtTa1SVt941JQmwd_NDM9O-5U3ITYmk0OjnwKVqEwlu",
-        "enc": "--IXOvKrlS8m3wSh3TLxcXc2qaK7KF0yCNbKb-q9bQ0",
-        "sig": "BCdNMLlgtUdVyhKh3lWPVr36GlLF44ANYfwBgEK0wLn4-8EtjYh4s82INFJY3FYLc41uqyL59-gjJ9XEG2OpAA"
-      },
-      "sealed": {
-        "ikmE_hex": "a9c277391a27c787b0252805a2eed7e389905707b808816243560d0fe0490d74",
-        "ikm_label": "host-envelope status_completed_names_reply",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002465616635346636382d363666362d346432382d383839302d61373465633338643430376300000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"status\",\"message_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"recipients\":[{\"delivery\":{\"state\":\"work\",\"work\":{\"detail\":\"explicit correlated result published\",\"receipt_id\":\"79404b10-9aa1-4764-b3a2-b76e12f0af8c\",\"result\":{\"digest\":\"fb45b234b72c5683cd6eb6be2221844d68ecf794ec7640925eb88839fe1f7210\",\"id\":\"result:8990f733-5d0f-5d5a-8069-907b8e256aae\",\"kind\":\"result\",\"version\":1},\"state\":\"completed\",\"task_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}},\"recipient_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}]}",
-        "sealed_hash": "d5211b29253ddefcf946e2d0836e655502fe819a5cee66cb2f2b0852af8c1c51",
-        "to": "host-a-enc-1"
-      },
-      "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2265616635346636382d363666362d346432382d383839302d613734656333386434303763222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2264353231316232393235336464656663663934366532643038333665363535353032666538313961356365653636636232663262303835326166386331633531222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2234376637333233302d323730322d343432372d613662612d303338663135363732383934222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2236353332376431303863393037393632383561326434343562613461373163633233336363373335653563636432353430303963326432623734363432313036222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
     },
     {
       "built": false,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"3413a030-10f6-40ba-93ab-dc992bccf8ea\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"32ebd1c98026419387622e96d6f75bdca05428e9e849c4f4142e06d6b3a6b1ca\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"8a0b5656-4f38-4bb4-b710-6df2197b99d7\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"5e5ae15d688eb1ab8cf2bebe61e8f023f45867cd46272b126b245e441b2a6cd1\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
       "kind": "result",
-      "label": "status_another_recipient",
-      "note": "a status whose recipient isn't the item; no builder seals it",
+      "label": "receipt_sent",
+      "note": "a status no receipt carries (only a sender's own); no builder seals it",
       "object": {
         "body": {
           "account_id": "acct-test-1",
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "3413a030-10f6-40ba-93ab-dc992bccf8ea",
+          "id": "8a0b5656-4f38-4bb4-b710-6df2197b99d7",
           "recipient": {
             "enc_kid": "f7b299b3a3dc69cc",
             "host_id": "host-a",
             "host_trust_gen": 1
           },
-          "sealed_hash": "32ebd1c98026419387622e96d6f75bdca05428e9e849c4f4142e06d6b3a6b1ca",
+          "sealed_hash": "5e5ae15d688eb1ab8cf2bebe61e8f023f45867cd46272b126b245e441b2a6cd1",
           "sender": {
             "host_id": "host-b",
             "host_trust_gen": 1
@@ -5494,40 +5396,40 @@
           "type": "atem-result",
           "v": 1
         },
-        "ct": "yzDAjlLlczCcVVfYKjOADL-cZmZxAbxF1ytvm3WGH6HInOluwRpuYNQwJVAKjCycaM7jVmsvHT3LBJwRNPaLAe-pH97zv2JobgxpTAY1ybRwWTIC1rV9QlYppvl9USRU95nV24jFAXQAOEbsfx8W2rrbAZ8GIDDTaKXAacIt_NUwXO7fAOZrvOqmupew_FeEatMzLGStLzbkRGUp9Np4pjJdc8KA_pWD6VX-Vwh2dUd5pOJv1Tni-4sJvrOK_efjkqcvLgpjErKW_SnH6VuJgeuGUTRJYE1LLQanxoFvH7ToTFFxrS4HEpOMOcbmMWUA18LQj3nedwrvVuU30EKXRcCa2Fq5g2JwB3mEph_mrMRD91lj4k0u0peP7nbEhcYNEkViotfmuffWc1TaiaCjzyO4Wb8DQntKwKhiMp58BaQy5VCS68jKJi_m906-EUKuITYwFSo7BKDalWhn",
-        "enc": "2ELm09sNUXds92k4czIlD6-R-pyi7mwpSBsthK24Gxw",
-        "sig": "GcCc2mWf0TPFEb8JFmVM4tSqQHwT5zSBzZceki2HEUHPm9H1L6dg_f4k38cp9RcmslTYZa88-mgZ7FNz3g1yBA"
+        "ct": "fw20o6ok8pZBb_CYvlXleHET9uLSiwz8En4iloVKPpj3x38p_y_QvZ-8bG3VY8f06tH9Tse3kNpgl7AZkMb4JBfA678E7xLVVD_sfNvRfx68LMX-KYpiA63yEspsvQ9EmYgHZD2GX1GiaKWX-NtPIboUs5ICd_M",
+        "enc": "Po2sd-p5FQZChciovW8rxveeRr6xS444phh-pVP3qGw",
+        "sig": "Hz4Omdq6fg72otTN4Aoan04BbvIyROHQa8R4TpxbUedYcTwlZgaaOOblKsc4PQQTdLN67w9NhCkGvLb9h34QDA"
       },
       "sealed": {
-        "ikmE_hex": "0aa827ef66e47468815faf1b2801acb8bf956c1ab1d81d2246195fb9dc7adc67",
-        "ikm_label": "host-envelope status_another_recipient",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002433343133613033302d313066362d343062612d393361622d64633939326263636638656100000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"status\",\"message_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"recipients\":[{\"delivery\":{\"state\":\"work\",\"work\":{\"detail\":\"waiting for a ready agent\",\"receipt_id\":\"79404b10-9aa1-4764-b3a2-b76e12f0af8c\",\"state\":\"queued\",\"task_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}},\"recipient_id\":\"e8ed07b0-8add-4025-8618-c4d56996f9f0\"}]}",
-        "sealed_hash": "32ebd1c98026419387622e96d6f75bdca05428e9e849c4f4142e06d6b3a6b1ca",
+        "ikmE_hex": "86d9fa267f007513fea43054a67eb6251962a7b3da1cd2ae4e3897d28381d2ce",
+        "ikm_label": "host-envelope receipt_sent",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002438613062353635362d346633382d346262342d623731302d36646632313937623939643700000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"at\":1793620800000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":1,\"status\":\"sent\"}",
+        "sealed_hash": "5e5ae15d688eb1ab8cf2bebe61e8f023f45867cd46272b126b245e441b2a6cd1",
         "to": "host-a-enc-1"
       },
       "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2233343133613033302d313066362d343062612d393361622d646339393262636366386561222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2233326562643163393830323634313933383736323265393664366637356264636130353432386539653834396334663431343265303664366233613662316361222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2238613062353635362d346633382d346262342d623731302d366466323139376239396437222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2235653561653135643638386562316162386366326265626536316538663032336634353836376364343632373262313236623234356534343162326136636431222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
     },
     {
       "built": false,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"0c232ac5-e549-42ae-b10f-f4a7a54e0acb\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"84887dabef43c95d715f8a424fb08c7e50b9244441f6b6a57d21b31acc02a7a9\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"0c8a39c4-867e-4301-8d7d-c2d9d37c0bc4\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"e3d8d32e554c0a34299b4eb50ead4ac414aeb719500411f0afe10440168da84c\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
       "kind": "result",
-      "label": "status_stored",
-      "note": "a status in a state no item has; no builder seals it",
+      "label": "receipt_paused_without_a_reason",
+      "note": "Paused always carries a reason; no builder seals it",
       "object": {
         "body": {
           "account_id": "acct-test-1",
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "0c232ac5-e549-42ae-b10f-f4a7a54e0acb",
+          "id": "0c8a39c4-867e-4301-8d7d-c2d9d37c0bc4",
           "recipient": {
             "enc_kid": "f7b299b3a3dc69cc",
             "host_id": "host-a",
             "host_trust_gen": 1
           },
-          "sealed_hash": "84887dabef43c95d715f8a424fb08c7e50b9244441f6b6a57d21b31acc02a7a9",
+          "sealed_hash": "e3d8d32e554c0a34299b4eb50ead4ac414aeb719500411f0afe10440168da84c",
           "sender": {
             "host_id": "host-b",
             "host_trust_gen": 1
@@ -5539,40 +5441,40 @@
           "type": "atem-result",
           "v": 1
         },
-        "ct": "HcvyLzOExgkcLdAsa_tJpeAs9Q_q5HsXp4hHKr9Cb1Mzfy4yqVIhZNh0cgalmNvLM9nwu_9LkMt0d_1ClesYF-4scRzT2VIIIdRqWinfTDy15e2DU3SQZYnCvYDmMibg-eedYkS0l9bM56R919M8Yo6MNvaioXTdSTUeIV4M64fc_-JUEV_83zcdi7hLiXmCxNsAsKCP4amuFc7WG7K0CdQ78Hpwj-4nh7vYihwpdIn9azR_5gCgON4_",
-        "enc": "peDM1Ft7sXkAB1t5ffbCL1tITQiBvVBHGdhVVOIfvzA",
-        "sig": "vrpQARWBprYj47AlNNwHrBIqwpJuEHnlbZiBpzUJXp_uKPz4eKDWlGW7vTHcvYVR1OgXRAzDMpXpg2jDZP8uAA"
+        "ct": "_OMRr0SsCn1bpUoYWGZXJFhaURLE0kqoCSoewZWp8v-gj4XW0UkqaLoqShyeA6_sNdECAiR_YTooaQdhmKHdZhgn6wjm6m_DpIblMFDVkTK2zsndArViCV62JqBZjo5sp9kGiyqDQ8zyCxbayTUAY--r1dZ3wVkxWA",
+        "enc": "ww_LiO5U9RxTsJL3kmVRIrSQS_bPdooqXIzlNbPTVBc",
+        "sig": "4sRyyzkOm_ogtvL7u6hxys01El9xCu-lAuXJxHrzhZYssSL3rmnuk_1siZtLPIFHsoAjfE2H5AvJVQF5UVqhAg"
       },
       "sealed": {
-        "ikmE_hex": "776e5b77ccaf072e0b84400186f1f4eb48163ec4c36aa43b0b6838d481e50682",
-        "ikm_label": "host-envelope status_stored",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002430633233326163352d653534392d343261652d623130662d66346137613534653061636200000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"status\",\"message_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"recipients\":[{\"delivery\":{\"state\":\"stored\"},\"recipient_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}]}",
-        "sealed_hash": "84887dabef43c95d715f8a424fb08c7e50b9244441f6b6a57d21b31acc02a7a9",
+        "ikmE_hex": "c31821f7b589537d594cf09e431a61d488d2eb5ac3e25fa1e08f47dd7de999d5",
+        "ikm_label": "host-envelope receipt_paused_without_a_reason",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002430633861333963342d383637652d343330312d386437642d63326439643337633062633400000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"at\":1793620800000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":4,\"status\":\"paused\"}",
+        "sealed_hash": "e3d8d32e554c0a34299b4eb50ead4ac414aeb719500411f0afe10440168da84c",
         "to": "host-a-enc-1"
       },
       "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2230633233326163352d653534392d343261652d623130662d663461376135346530616362222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2238343838376461626566343363393564373135663861343234666230386337653530623932343434343166366236613537643231623331616363303261376139222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2230633861333963342d383637652d343330312d386437642d633264396433376330626334222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2265336438643332653535346330613334323939623465623530656164346163343134616562373139353030343131663061666531303434303136386461383463222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
     },
     {
       "built": false,
-      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"042a1f98-6951-4292-8dd9-24b0b17f1349\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"3f18534d81d1cdfd0375fe4c53b22e084ef741ad8f5437d70aa76067ff0192c0\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"e868134e-4e0a-4beb-b290-7a38afb93337\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"f9ae3069050975ee1ee5f85c9596d8d72b4f7a83d94ebdaf48ae537a8c7dd872\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
       "kind": "result",
-      "label": "status_completed_names_another_reply",
-      "note": "a completed task whose work result's reference names another task's reply; no builder seals it",
+      "label": "receipt_n_zero",
+      "note": "a receipt's n counts from 1; no builder seals it",
       "object": {
         "body": {
           "account_id": "acct-test-1",
           "created_at": 1793620800000,
           "expires_at": 1793624400000,
           "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
-          "id": "042a1f98-6951-4292-8dd9-24b0b17f1349",
+          "id": "e868134e-4e0a-4beb-b290-7a38afb93337",
           "recipient": {
             "enc_kid": "f7b299b3a3dc69cc",
             "host_id": "host-a",
             "host_trust_gen": 1
           },
-          "sealed_hash": "3f18534d81d1cdfd0375fe4c53b22e084ef741ad8f5437d70aa76067ff0192c0",
+          "sealed_hash": "f9ae3069050975ee1ee5f85c9596d8d72b4f7a83d94ebdaf48ae537a8c7dd872",
           "sender": {
             "host_id": "host-b",
             "host_trust_gen": 1
@@ -5584,20 +5486,155 @@
           "type": "atem-result",
           "v": 1
         },
-        "ct": "sfdclc87CMVYxMf7PNTeEs-0enXC832iv3O1E6_mM0oJ_2MkTc5pHKdvHJWKCUh6QX8d2galDILFCRGkXDtC7iolUtSrDrotJHh4LaEsTlqL5pOdo7OJnPrLb0cpblTJLTC3KJ2UNnAlgnKqPLZM_KDAvJdf0mMeQVptEWsoGSZ-KWXwYlbTtaHiibNlOeo9xWDpCQXc92SwF20UBnQCL9khcIhl3JLgR0tkmG9nSYzgjWxmQA6HbLwarUU7eWSAbCdIBwjjKPprmndRYT2u8Z35q56iLpsof2jdbFfXydiFAGebWIGOf6fUOSTd8OlSXYHu2fuLzoiIXLIdVUqjbHBJLCtZ6H2Ac9sg2MoQWosEWuQO23DGW7b44qj5DmaVr42QNLw7BtLCiZ7CH6YG55We57YRy_9KuMz231hBTQYtpuftsI-UGlZnXTJDmdWCcdUHEaRppTf6f3kMR1eFSSxDpby-RfWFNkX2eiFQUgSlaPnFkpsmiW-olv2_M5pZiUlk3n8erVi10oNO5AuKV5lebVSni8DclSm3I19RmMDtPdgqRXPs_oFA3g9YRzyaQOTfuQMvW5uSQl-cPzmEshYsSnxc-SPHSId1JKA31KDQX82E1A50DypY92WR1hHu3fA4VFTw0o7aIUQGbg-Ll0gpwvQB4MgNXo3F2b0LXhEp49Xirs-PgtmLpHB3cpPH",
-        "enc": "CNH0woAUVIEuVcBv_hndS6E8iYYax4f0tb0cZoGRiX0",
-        "sig": "av2WZZPBJrHAKEjQS0DB1qBL1gDadZb8VBXzvgrKke50OQ0kTz97HnbZdYOW5UPmCEUBDIpVOT0YMvvT7sX-DA"
+        "ct": "7csE7Hh71ldR8PtTT3bUc7e63R3LWX5K6CUTvAMJQ7O4JsnqJ6hBFOwJsk1FUSEj738Yd1_yj9EG3_oxVyD_Sg_sJeaayndc3Ux_0sj9bs483T_TMEAahBsUB6uj865b60tV7fTQmR5UK-P722XVu-Nx5YOlIzoZ9kpdNQ",
+        "enc": "YoFXSx6agaCtNiqSV0hmsHOp3fV5Ob0zuyM9xC1rBSw",
+        "sig": "Afehq8UvxicuCQBNwEU6fUVkZ0xaeI2V3OEkylijuaO0kxlwGWahnH-X9W9KwNDWmpe_IaBqtagw-OB5tjP2BA"
       },
       "sealed": {
-        "ikmE_hex": "f21d23f587adef62c057632fd4980a87f2f3661cf83f1ecbb769a00b0eee6ded",
-        "ikm_label": "host-envelope status_completed_names_another_reply",
-        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002430343261316639382d363935312d343239322d386464392d32346230623137663133343900000008000001a19c21720000000008000001a19c586080",
-        "plaintext": "{\"kind\":\"status\",\"message_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"recipients\":[{\"delivery\":{\"state\":\"work\",\"work\":{\"detail\":\"explicit correlated result published\",\"receipt_id\":\"79404b10-9aa1-4764-b3a2-b76e12f0af8c\",\"result\":{\"digest\":\"045df861f2bba536a5d249a0ba79ddc93234f08635d2467e78c6179a2c6308b9\",\"id\":\"result:da2d2949-a7cb-556b-82ea-d1dfdbaf340f\",\"kind\":\"result\",\"version\":1},\"state\":\"completed\",\"task_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}},\"recipient_id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\"}]}",
-        "sealed_hash": "3f18534d81d1cdfd0375fe4c53b22e084ef741ad8f5437d70aa76067ff0192c0",
+        "ikmE_hex": "6aa1a2eb170bbea41ef7ca3252c1927165fb0ee60ecc0a67409c2e47d3e444ab",
+        "ikm_label": "host-envelope receipt_n_zero",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002465383638313334652d346530612d346265622d623239302d37613338616662393333333700000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"at\":1793620800000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":0,\"status\":\"delivered\"}",
+        "sealed_hash": "f9ae3069050975ee1ee5f85c9596d8d72b4f7a83d94ebdaf48ae537a8c7dd872",
         "to": "host-a-enc-1"
       },
       "signed_with": "host-b",
-      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2230343261316639382d363935312d343239322d386464392d323462306231376631333439222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2233663138353334643831643163646664303337356665346335336232326530383465663734316164386635343337643730616137363036376666303139326330222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2265383638313334652d346530612d346265622d623239302d376133386166623933333337222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2266396165333036393035303937356565316565356638356339353936643864373262346637613833643934656264616634386165353337613863376464383732222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+    },
+    {
+      "built": false,
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"b718c320-e04d-46b1-86e0-254c323c784a\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"9754aa9d6f8f2b703a2b9bd56bb41413039fc2a48ace34eadf439f61b2d40502\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "kind": "result",
+      "label": "receipt_answer_while_working",
+      "note": "an answer comes only with completed; no builder seals it",
+      "object": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793620800000,
+          "expires_at": 1793624400000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "id": "b718c320-e04d-46b1-86e0-254c323c784a",
+          "recipient": {
+            "enc_kid": "f7b299b3a3dc69cc",
+            "host_id": "host-a",
+            "host_trust_gen": 1
+          },
+          "sealed_hash": "9754aa9d6f8f2b703a2b9bd56bb41413039fc2a48ace34eadf439f61b2d40502",
+          "sender": {
+            "host_id": "host-b",
+            "host_trust_gen": 1
+          },
+          "signed_at_head": {
+            "hash": "b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a",
+            "seq": 11
+          },
+          "type": "atem-result",
+          "v": 1
+        },
+        "ct": "k2q2o85L1LZ54X01t4fMdJTLqYyHvxU-A8ODufx4Ofe8iEPdcgAooPuI9HY_IfKpEZxmSZrB7bf2kLQcbqm5ZEatM6z2ZtERKS9NKcHK5Ik3nPM7PYKnj0wNG3_pf83TFKPRiMaxCAAM1IJ5nFoHu_r6n8gpMSEOJDfylEyuxVIdZgI-1d1BJaH6ReI8UrWhgJA9OiCSFSdt_90fpkeC1gd7zbn7cM6BG-a-xcGY-gNn1VszH4h9Oq57zAPdXmFWZUA8KF--BEnDzYudYWvzqy2bTKorw6VRKeJPWNNnW2sv63ZNvGnSBTQ0xP2_rlCadJY2RN8uGPrhSAqKHMeH3RyXbpSVPU5twywN0jxNd86eyrqLOInDw8OeXDrYGr5tHhMxexgP7SQMv_R9zzQwpLrSPpfxR9Y0l5HF-86TDtlAlWJ9l2kBAozlAejw4O0c5nfYfWsYh-LeBToSdnuw_8Vulwz1exUXBMyfeSENo1ui1cVHlqcZrYm_",
+        "enc": "SZK2xEEwZ7nNQEodIU_zAZcnSp9jnOk5agRQt58L7Xs",
+        "sig": "atmc5EiC2Tunn5hLjgXcLG9rin4bjc2F-tUIDxm6CarzohAHF0NVf9B3NSnCTStdyJwQzknT_Cg8dPjBDh7NDw"
+      },
+      "sealed": {
+        "ikmE_hex": "163d70324e1b2e6aca32f7208ce76cb3ba0e2736821c6a7eb2685cb38824ac19",
+        "ikm_label": "host-envelope receipt_answer_while_working",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002462373138633332302d653034642d343662312d383665302d32353463333233633738346100000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"answer\":{\"context\":[],\"digest\":\"45bb2d26f42e32da03e3d131f18e8ff34dc2af1c13ac2ea9fabff57db6e64724\",\"dropped\":false,\"result_id\":\"8990f733-5d0f-5d5a-8069-907b8e256aae\",\"state\":\"submitted\",\"submitted_at\":1793620860000,\"text\":\"Done: the contract reads well.\"},\"at\":1793620800000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":3,\"status\":\"working\"}",
+        "sealed_hash": "9754aa9d6f8f2b703a2b9bd56bb41413039fc2a48ace34eadf439f61b2d40502",
+        "to": "host-a-enc-1"
+      },
+      "signed_with": "host-b",
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2262373138633332302d653034642d343662312d383665302d323534633332336337383461222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2239373534616139643666386632623730336132623962643536626234313431333033396663326134386163653334656164663433396636316232643430353032222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+    },
+    {
+      "built": false,
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"7a195f0d-4fb7-4da8-946c-3bfe2472e204\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"f45d37f6f352b245f7f5322c5782d5e27e584d6647f1ee4c4187f2fe33f4b038\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "kind": "result",
+      "label": "receipt_another_tasks_answer",
+      "note": "an answer whose result_id is another task's; no builder seals it",
+      "object": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793620800000,
+          "expires_at": 1793624400000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "id": "7a195f0d-4fb7-4da8-946c-3bfe2472e204",
+          "recipient": {
+            "enc_kid": "f7b299b3a3dc69cc",
+            "host_id": "host-a",
+            "host_trust_gen": 1
+          },
+          "sealed_hash": "f45d37f6f352b245f7f5322c5782d5e27e584d6647f1ee4c4187f2fe33f4b038",
+          "sender": {
+            "host_id": "host-b",
+            "host_trust_gen": 1
+          },
+          "signed_at_head": {
+            "hash": "b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a",
+            "seq": 11
+          },
+          "type": "atem-result",
+          "v": 1
+        },
+        "ct": "lY7qqrXTWFpi8gdkDNfTT3vz0QheZT2xgpQJmJBdtSCGSLyJk-UOMA_rS6TGIYbX9rAX63WbW0UxWPPFPmjCHhIQSV1_WJChgHDBlro8uMw7KE3mYA47CmaR51rMKFZl0RLUZ7m8UgGEm81vLWSr4jlSZYhwnc7lMFobj1GEEu5d17Nn5riTR3s1AWuRj7PvMUd6G59moW8KJBw7FzPujyx7RTdRBIDR2ghwfjNk7_Cq5Kxa9WVZ0yWrHi-ULmDoqArEaXNmPsr7z86B_J3iGPHB4cmFihE1MnimFiFYMSR2s__FesUFJSz0PKnrUtAtKVUWZkrnY3m84jKoz0tAEO-Qb_YXD7lyWfPe8eGCTXApOugQE2Bxh6_PadwP4IrwxV9-8dIhNgh96irk2ZD-wwqGInZmKlwRQXCT_o6hl_X81xyXrFFULsFVszjOV34lajfnnV6LZT_bAF3Hcvf6a7KnUWfwYaMX37F6xfJRra_PiIY0MKxBTIKiYLI",
+        "enc": "DGvRveLUbicEqZM2_RlFQsUux3Hp9yI9APzxOvKf1UU",
+        "sig": "NLW97xNko3xwMnC9tNX6m55ehn1nNP6ODS9ijPFG5rRtrf-ndC5Xp_gSO3mqLxiI668eaS57Jjdjf9BMdoc-Cw"
+      },
+      "sealed": {
+        "ikmE_hex": "ed3d1673759e658033e61706c1d0b4d30b8ac711f3dbc3df2eea0ae336150d6f",
+        "ikm_label": "host-envelope receipt_another_tasks_answer",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002437613139356630642d346662372d346461382d393436632d33626665323437326532303400000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"answer\":{\"context\":[],\"digest\":\"45bb2d26f42e32da03e3d131f18e8ff34dc2af1c13ac2ea9fabff57db6e64724\",\"dropped\":false,\"result_id\":\"da2d2949-a7cb-556b-82ea-d1dfdbaf340f\",\"state\":\"submitted\",\"submitted_at\":1793620860000,\"text\":\"Done: the contract reads well.\"},\"at\":1793620800000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":4,\"status\":\"completed\"}",
+        "sealed_hash": "f45d37f6f352b245f7f5322c5782d5e27e584d6647f1ee4c4187f2fe33f4b038",
+        "to": "host-a-enc-1"
+      },
+      "signed_with": "host-b",
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2237613139356630642d346662372d346461382d393436632d336266653234373265323034222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2266343564333766366633353262323435663766353332326335373832643565323765353834643636343766316565346334313837663266653333663462303338222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
+    },
+    {
+      "built": false,
+      "jcs": "{\"account_id\":\"acct-test-1\",\"created_at\":1793620800000,\"expires_at\":1793624400000,\"genesis_hash\":\"93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89\",\"id\":\"a169c345-f76f-4776-8c66-81e1a863547c\",\"recipient\":{\"enc_kid\":\"f7b299b3a3dc69cc\",\"host_id\":\"host-a\",\"host_trust_gen\":1},\"sealed_hash\":\"f84db9fbf8637a3af6e61259813876809b93f08a9cab7806bcb2cf9446750595\",\"sender\":{\"host_id\":\"host-b\",\"host_trust_gen\":1},\"signed_at_head\":{\"hash\":\"b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a\",\"seq\":11},\"type\":\"atem-result\",\"v\":1}",
+      "kind": "result",
+      "label": "receipt_dropped_answer",
+      "note": "an answer whose text the host dropped; no builder seals it",
+      "object": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793620800000,
+          "expires_at": 1793624400000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "id": "a169c345-f76f-4776-8c66-81e1a863547c",
+          "recipient": {
+            "enc_kid": "f7b299b3a3dc69cc",
+            "host_id": "host-a",
+            "host_trust_gen": 1
+          },
+          "sealed_hash": "f84db9fbf8637a3af6e61259813876809b93f08a9cab7806bcb2cf9446750595",
+          "sender": {
+            "host_id": "host-b",
+            "host_trust_gen": 1
+          },
+          "signed_at_head": {
+            "hash": "b8041ec1bf2f47da35346e57a8416536ed360fd4d76ef6ad44648b312c68122a",
+            "seq": 11
+          },
+          "type": "atem-result",
+          "v": 1
+        },
+        "ct": "UVz_1qtabzjl0XLQegWiAZiS7ihqSuPxaj3Rl7wijob660wzIz2PPzdeLac6j7uTd-GvEsiCUEbliiApT8390pKYJy29SAzBQLeLKAJeWuS15FCbqDPPAnMO90hpujLm8yzkP-1oWJrcIpRrd1DKAn0vWpRy8CBY6RfOmzYa4m7Mc8a_2VhcxByK_ejmocDHr-TUwEZTr6b551P3q0aZyBhs_eMjT-NgNy2fqXZFwBaQdsNRgEhvDSn-lZZ3gkgJToyuFytqnHOl3kfjwc5xd21QA34XdTpZ5bnSHce3ay4Uoo0AAC-QzTaNBJhLxZZ6FjTsbfSPFiHVwoPPqPL6LSjroAJs0NbswJPXCjDRpv5x7-RGjjUaDgQLu0ErKfVLjLzwkSiFSOgRySaxTkgPPY1zLMxCryDKuMTEWkFkEHyP7GpNuJzM8CLbkpOFMHIO2HuMwbW3gBO9K2e__w",
+        "enc": "9CfHn4OXGXMW3jl45bqgo4kfi2HUIhbeuiIEjGTeMxY",
+        "sig": "MdOTdlPBci983-i-9OMfMdSMd7rSZZVBsWTK3Gr2rY67tWZTMMaJlQo4cJI2dIJC_UdGZw_U-PClG3zSGfm2Bg"
+      },
+      "sealed": {
+        "ikmE_hex": "ecd50b493843d5409085b505a599992031dddc5775ad72923c1202eb22f21370",
+        "ikm_label": "host-envelope receipt_dropped_answer",
+        "info_hex": "000000136174656d2d726573756c742d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d6200000008000000000000000100000006686f73742d6100000008000000000000000100000010663762323939623361336463363963630000002461313639633334352d663736662d343737362d386336362d38316531613836333534376300000008000001a19c21720000000008000001a19c586080",
+        "plaintext": "{\"answer\":{\"context\":[],\"digest\":\"45bb2d26f42e32da03e3d131f18e8ff34dc2af1c13ac2ea9fabff57db6e64724\",\"dropped\":true,\"result_id\":\"8990f733-5d0f-5d5a-8069-907b8e256aae\",\"state\":\"submitted\",\"submitted_at\":1793620860000,\"text\":\"\"},\"at\":1793620800000,\"id\":\"24fcff6b-c10f-47e2-ba6b-b2dd08bf02f7\",\"kind\":\"receipt\",\"n\":4,\"status\":\"completed\"}",
+        "sealed_hash": "f84db9fbf8637a3af6e61259813876809b93f08a9cab7806bcb2cf9446750595",
+        "to": "host-a-enc-1"
+      },
+      "signed_with": "host-b",
+      "signing_input_hex": "0000000e6174656d2d726573756c742d7631000002247b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333632303830303030302c22657870697265735f6174223a313739333632343430303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c226964223a2261313639633334352d663736662d343737362d386336362d383165316138363335343763222c22726563697069656e74223a7b22656e635f6b6964223a2266376232393962336133646336396363222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a317d2c227365616c65645f68617368223a2266383464623966626638363337613361663665363132353938313338373638303962393366303861396361623738303662636232636639343436373530353935222c2273656e646572223a7b22686f73745f6964223a22686f73742d62222c22686f73745f74727573745f67656e223a317d2c227369676e65645f61745f68656164223a7b2268617368223a2262383034316563316266326634376461333533343665353761383431363533366564333630666434643736656636616434343634386233313263363831323261222c22736571223a31317d2c2274797065223a226174656d2d726573756c74222c2276223a317d"
     }
   ],
   "requires": "r9"

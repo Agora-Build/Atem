@@ -4,12 +4,15 @@
 //! of `skills-wire/` through the same reader and writer.
 #![cfg(feature = "test-vectors")]
 
+use std::collections::HashMap;
+
 use atem_client::canonical::sha256_hex;
 use atem_client::field_seal::{open_field, seal_field_with_nonce};
+use atem_client::rows::reseal::{self, EntryRow, FactRow, Resealed, SkillRow, VaultRow};
 use atem_client::rows::scope::RowScope;
 use atem_client::rows::skill::{FILES_ENCODING, SealedFiles, SkillFile};
 use atem_client::rows::{RowRefusal, directory, fact, skill, vault};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const BAD_ROW: &str = "bad_row";
 
@@ -277,6 +280,131 @@ fn a_text_that_does_not_open_says_why() {
         };
         assert_refused(got, s(&c["code"]), &c["name"]);
     }
+}
+
+/// `body`'s sealed texts, opened under the current key, in place of them.
+fn opened(file: &Value, kind: &str, row: &Value, body: &Value) -> Value {
+    let (kid, key) = current(file);
+    let key_of = |k: &str| (k == kid).then_some(&key);
+    let mut plain = body.clone();
+    match kind {
+        "facts" => {
+            let text = fact::open(key_of, s(&row["id"]), s(&body["content"]));
+            plain["content"] = text.unwrap().as_str().into();
+        }
+        "skills" => {
+            let (name, version) = (s(&body["name"]), body["version"].as_u64().unwrap());
+            let files = read_files(&body["files"]).unwrap();
+            let files = skill::open(key_of, &scope(body), name, version, &files).unwrap();
+            let files = files.iter().map(|f| json!([*f.path, *f.bytes]));
+            plain["files"] = files.collect();
+        }
+        _ => {
+            let id = s(&row["id"]);
+            let text = vault::open_summary(key_of, id, s(&body["summary"]));
+            plain["summary"] = text.unwrap().as_str().into();
+            for entry in plain["entries"].as_array_mut().unwrap() {
+                let text = vault::open_entry(key_of, id, s(&entry["content"]));
+                entry["content"] = text.unwrap().as_str().into();
+            }
+        }
+    }
+    plain
+}
+
+#[test]
+fn a_stored_row_is_sealed_again_under_a_new_key() {
+    let file = file();
+    let (kid, key) = current(&file);
+    let cases = &file["reseal"];
+    let kids = list(&cases["kids"]).iter().map(s);
+    let held: HashMap<&str, [u8; 32]> = kids.map(|kid| (kid, k(&file, kid))).collect();
+    let key_of = |kid: &str| held.get(kid);
+    let repo_keys: Vec<&str> = list(&cases["repo_keys"]).iter().map(s).collect();
+    let mut given = Vec::new();
+    for kind in ["facts", "skills", "vaults"] {
+        for c in list(&cases[kind]) {
+            let row = &c["row"];
+            let (id, row_scope) = (row["id"].as_str().unwrap_or_default(), scope(&row["scope"]));
+            let content_hash = row["content_hash"].as_str().unwrap_or_default();
+            let got = match kind {
+                "facts" => {
+                    let row = FactRow {
+                        id,
+                        scope: &row_scope,
+                        content: s(&row["content"]),
+                        content_hash,
+                    };
+                    reseal::fact(key_of, &kid, &repo_keys, &row)
+                }
+                "skills" => {
+                    let row = SkillRow {
+                        scope: &row_scope,
+                        name: s(&row["skill"]),
+                        version: row["version"].as_u64().unwrap(),
+                        files: &read_files(&row["files"]).unwrap(),
+                        content_hash,
+                    };
+                    reseal::skill(key_of, &kid, &repo_keys, &row)
+                }
+                _ => {
+                    let number = |v: &Value| v.as_u64().unwrap() as u32;
+                    let entries: Vec<EntryRow> = list(&row["entries"])
+                        .iter()
+                        .map(|entry| EntryRow {
+                            entry_no: number(&entry["entry_no"]),
+                            version: number(&entry["version"]),
+                            content: s(&entry["content"]),
+                        })
+                        .collect();
+                    let row = VaultRow {
+                        id,
+                        scope: &row_scope,
+                        summary: s(&row["summary"]),
+                        entries: &entries,
+                    };
+                    reseal::vault(key_of, &kid, &repo_keys, &row)
+                }
+            };
+            let gives = s(&c["gives"]);
+            given.push(gives);
+            match gives {
+                "refused" => assert_refused(got, s(&c["code"]), &c["name"]),
+                "unchanged" => assert_eq!(got, Ok(Resealed::Unchanged), "{}", c["name"]),
+                "unnamed_repo" => assert_eq!(got, Ok(Resealed::UnnamedRepo), "{}", c["name"]),
+                _ => {
+                    let Ok(Resealed::Rewrite(body)) = got else {
+                        panic!("{}: {got:?}", c["name"])
+                    };
+                    let (got, want) = (
+                        opened(&file, kind, row, &body),
+                        opened(&file, kind, row, &c["body"]),
+                    );
+                    assert_eq!(got, want, "{}", c["name"]);
+                    // Nothing sealed under an older key is left in it.
+                    let sealed = body.to_string().replace(&format!("e1.{kid}."), "");
+                    assert!(!sealed.contains("e1."), "{}", c["name"]);
+                }
+            }
+        }
+    }
+    let count = |gives: &str| given.iter().filter(|given| **given == gives).count();
+    let counts = ["rewrite", "unchanged", "unnamed_repo", "refused"].map(count);
+    assert_eq!(counts, [14, 5, 3, 6]);
+
+    // The new kid is one a sealed text can name, and its key is given.
+    let row = &list(&cases["facts"])[1]["row"];
+    let row = FactRow {
+        id: s(&row["id"]),
+        scope: &scope(&row["scope"]),
+        content: s(&row["content"]),
+        content_hash: "",
+    };
+    let with_k1 = |kid: &str| (kid == "K1").then_some(&key).or(held.get(kid));
+    let got = reseal::fact(with_k1, "K1", &repo_keys, &row);
+    assert_refused(got, "bad_kid", &"bad_kid".into());
+    let got = reseal::fact(key_of, "0123abcd", &repo_keys, &row);
+    assert_refused(got, "unavailable_kid", &"no new key".into());
 }
 
 fn skills_wire(name: &str) -> Value {

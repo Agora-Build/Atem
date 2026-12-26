@@ -16,10 +16,9 @@
 //!   session and the owner's terminal ask on the host's own socket
 //!   (`collab_bridge.rs`).
 //! - **The owner** ([`Caller::Owner`]): a native member holding `control`
-//!   at the host's current head, under its own key. It reads any
-//!   task, a revoked or removed sender's included (Decision 15); what it may
-//!   do beyond reading is the bridge's (`work_query`, `reply_query`,
-//!   `work_resolve` and `work_interrupt` here).
+//!   at the host's current head, under its own key. It reads, cancels and
+//!   interrupts any task, a revoked or removed sender's included
+//!   (Decision 15; designs/messages-and-tasks.md §9).
 //! - **`work_interrupt`** ([`interrupter`], host-work-v1 §11.2): the same
 //!   rule, and the sender's current grant also holds `interrupt`; the
 //!   owner needs nothing more (`control` holds it).

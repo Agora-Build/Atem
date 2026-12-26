@@ -13,6 +13,7 @@ fn text(markdown: &str) -> LogItem {
         },
         turn_id: "t".into(),
         created_at_ms: 0,
+        error: false,
     }
 }
 
@@ -93,6 +94,7 @@ fn the_chat_sets_on_the_line_and_clears_on_any_other_answer() {
         },
         turn_id: "t".into(),
         created_at_ms: 0,
+        error: false,
     };
     assert_eq!(SignInWatch::chat(&tool), Some(false));
     let prompt = LogItem::UserMessage {

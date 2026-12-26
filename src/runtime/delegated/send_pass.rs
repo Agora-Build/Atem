@@ -13,6 +13,7 @@
 //! client's rule: the control feeds loaded for the committed device list
 //! and the host's identity).
 use super::*;
+use crate::runtime::collab;
 use crate::runtime::delegated::outbox;
 use crate::runtime::delegated::puts::{Answer, MAX_LIVE_PUTS};
 use crate::runtime::delegated::remote_send::{self, Sealer};
@@ -20,23 +21,18 @@ use crate::runtime::delegated::send_plan::Me;
 use crate::runtime::delegated::station::Call;
 use anyhow::{Result, bail};
 use atem_client::host_mail::HostRef;
-use atem_client::host_mail::mailbox::MailboxToHost;
+use atem_client::host_mail::mailbox::{MailboxToHost, PutRefusal};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Why an item's envelope can't be sealed now (no committed device
 /// list or host key): a send is refused with it; a publication that
-/// completed waits and is tried again ([`OUTBOX_UNAVAILABLE`]).
+/// completed waits and is tried again.
 pub(crate) const SEAL_UNAVAILABLE: &str =
     "host senders' outbox unavailable (no device list or host key); see `atem status`";
 
 /// Why nothing goes to another host while the store isn't this identity's.
 pub(crate) const STORE_UNAVAILABLE: &str =
     "host senders' outbox unavailable (the control feeds aren't loaded); see `atem status`";
-
-/// The publication's state while its envelope can't be sealed yet: it
-/// waits and is tried again.
-pub(crate) const OUTBOX_UNAVAILABLE: &str =
-    "host senders' outbox unavailable; publication will retry";
 
 impl HostBridge {
     /// The committed device list, when it serves.
@@ -50,8 +46,7 @@ impl HostBridge {
 
     /// The envelope of `sent` (accepted, its context frozen), sealed and
     /// enqueued in the accepting transaction `tx`. With no committed list or
-    /// host key, [`SEAL_UNAVAILABLE`] (a send refused; a publication waiting,
-    /// [`OUTBOX_UNAVAILABLE`]).
+    /// host key, [`SEAL_UNAVAILABLE`].
     pub(super) fn remote_seal(
         &self,
         tx: &rusqlite::Transaction,
@@ -84,7 +79,9 @@ impl HostBridge {
     }
 
     /// The pass's tick: a put unanswered for 35 s retired; rows past their
-    /// expiry on `D` expired, and final rows' bytes pruned once a minute.
+    /// expiry on `D` expired, an item with no receipt by then Cancelled,
+    /// `expired` (designs/messages-and-tasks.md §10), and final rows' bytes
+    /// pruned once a minute.
     pub(crate) fn outbox_tick(&mut self, now_mono: u64) {
         if let Some(station) = self.station.as_mut() {
             station.puts.tick(now_mono);
@@ -99,12 +96,17 @@ impl HostBridge {
         let Some(store) = self.outbox_store() else {
             return;
         };
-        let written = outbox::expire(store, now).and_then(|_| {
+        let written = (|| -> Result<()> {
+            let tx = store.db.unchecked_transaction()?;
+            for n in outbox::expire(&tx, now)? {
+                item_ends(&tx, n, &Reason::Expired)?;
+            }
+            tx.commit()?;
             if prune {
                 outbox::prune(store, now)?;
             }
             Ok(())
-        });
+        })();
         if prune {
             self.work.outbox_pruned_at = Some(std::time::Instant::now());
         }
@@ -155,7 +157,14 @@ impl HostBridge {
         let unreadable = station.puts.take_unreadable();
         if let Some(store) = self.outbox_store() {
             for n in unreadable {
-                if let Err(error) = outbox::unreadable(store, n) {
+                let written = (|| -> Result<()> {
+                    let tx = store.immediate()?;
+                    if outbox::unreadable(&tx, n)? {
+                        item_ends(&tx, n, &Reason::NotAccepted)?;
+                    }
+                    Ok(tx.commit()?)
+                })();
+                if let Err(error) = written {
                     outbox_fault(error);
                 }
             }
@@ -173,7 +182,8 @@ impl HostBridge {
 
     /// The Station's answer to a put: written to its row when it answers a
     /// live put, on `D` (with no reading, or a write that fails, the row
-    /// stays due: put again, harmless).
+    /// stays due: put again, harmless), with what it says of the item: Relayed
+    /// once stored; Cancelled when it never takes the envelope.
     pub(crate) fn outbox_answer(&mut self, answer: MailboxToHost) {
         let Some(station) = self.station.as_mut() else {
             return;
@@ -197,14 +207,40 @@ impl HostBridge {
         let Some(store) = self.outbox_store() else {
             return;
         };
-        let written = match code {
-            None => outbox::stored(store, n, now),
-            Some(code) => outbox::refused(store, n, code, now, place),
-        };
+        let written = (|| -> Result<()> {
+            let tx = store.immediate()?;
+            match (&answer, code) {
+                (MailboxToHost::Stored(stored), _) => {
+                    outbox::stored(&tx, n, now)?;
+                    if let Some(id) = remote_send::item_of(&tx, n)? {
+                        collab::relayed(&tx, &id, stored.online)?;
+                    }
+                }
+                (_, Some(code)) if outbox::refused(&tx, n, code, now, place)? => {
+                    let reason = match code {
+                        PutRefusal::Expired => Reason::Expired,
+                        _ => Reason::NotAccepted,
+                    };
+                    item_ends(&tx, n, &reason)?;
+                }
+                _ => {}
+            }
+            Ok(tx.commit()?)
+        })();
         if let Err(error) = written {
             outbox_fault(error);
         }
     }
+}
+
+/// The envelope of the engine's row `n` never reaches its host any more: when
+/// it is an item's request, the item is Cancelled for `reason`.
+fn item_ends(tx: &rusqlite::Transaction, n: i64, reason: &Reason) -> Result<()> {
+    if let Some(id) = remote_send::item_of(tx, n)? {
+        collab::cancelled(tx, &id, reason)?;
+        remote_send::settle(tx, &id, true)?;
+    }
+    Ok(())
 }
 
 /// A runtime.log line for an outbox write that failed: the first, then at

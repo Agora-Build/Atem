@@ -47,7 +47,6 @@ use super::workspace_bridge::{
     PROJECT_UNREAD, READING_PROJECT, RECORDS_UNAVAILABLE, busy, forbidden,
 };
 use super::*;
-use crate::runtime::broker::SessionState;
 use crate::runtime::protocol::WorkspacesStatus;
 use crate::runtime::workspaces::git::Git;
 use crate::runtime::workspaces::lifecycle::{
@@ -230,8 +229,7 @@ impl HostBridge {
     }
 
     /// The sessions a removal must not run under (`lifecycle::holds_session`):
-    /// each running, or whose worker can't be trusted (its agent may still
-    /// run), or interrupted while its worker or agent isn't confirmed gone
+    /// each whose agent may still run
     /// (`BrokerSession::may_still_run`), each remote launch handed on and
     /// not yet a session, and each launch waiting for the workspace it
     /// creates (its directory once ready, else where it goes). The local
@@ -242,11 +240,7 @@ impl HostBridge {
     ) -> Vec<LiveSession> {
         let mut live: Vec<LiveSession> = sessions
             .values()
-            .filter(|s| match s.state {
-                SessionState::Exited => false,
-                SessionState::Interrupted => s.may_still_run(),
-                SessionState::Running | SessionState::RecoveryRequired => true,
-            })
+            .filter(|s| s.may_still_run())
             .map(|s| LiveSession {
                 workspace_id: s.workspace_id.clone(),
                 cwd: s.cwd.clone(),

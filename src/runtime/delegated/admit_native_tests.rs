@@ -8,7 +8,6 @@
 // mailbox's tests, whose rig and helpers it shares; every name here starts
 // with `an_`.
 
-use crate::runtime::delegated::start::CANCELLED_BEFORE_SUBMISSION;
 use atem_client::host_mail::NativePlain;
 
 /// The phone's device id.
@@ -225,9 +224,10 @@ fn an_record(rig: &LocalRig, task_id: &str) -> Option<WorkRecord> {
         .unwrap()
 }
 
-/// A record as stored, to compare.
+/// A task as stored, its status with it, to compare.
 fn an_json(r: &WorkRecord) -> Value {
-    serde_json::to_value(r).unwrap()
+    let state = &r.state;
+    json!([r, state.to_string(), state.n, state.at])
 }
 
 /// The early stops kept: `(device, task, kind)`.
@@ -294,7 +294,7 @@ fn an_sealed(
 /// native mailbox becomes its delegated task, as its channel's
 /// `work_enqueue` of the same request would: principal `member:dev-phone`,
 /// that request's digest, an admission record built from the committed
-/// list (`Admission::for_native`) with the object it came in, `queued`;
+/// list (`Admission::for_native`) with the object it came in, Delivered;
 /// the row goes with it. The phone reads it over a channel, and it runs to
 /// its turn's end, completed with its answer.
 #[test]
@@ -338,20 +338,14 @@ fn an_a_mailbox_task_is_the_phones_delegated_task() {
                 }
             )
         );
-        assert_eq!(
-            (r.status.state, r.status.detail.as_str()),
-            (WorkState::Queued, "waiting for a ready agent")
-        );
+        assert_eq!(r.state.to_string(), "delivered");
         assert_eq!(an_refusal(&rig, &row), None);
         assert_eq!(
             status(ask(&mut rig, &host.s.phone, Q::Query(&task))),
-            r.status
+            r.state
         );
         run(&mut rig, &task, "AN_RUNS").await;
-        assert_eq!(
-            stored_record(&rig, &task).status.state,
-            WorkState::Completed
-        );
+        assert_eq!(said(&rig, &task), "completed");
     });
 }
 
@@ -402,7 +396,7 @@ fn an_the_senders_standing_comes_before_any_record() {
         let entry = host.s.log.set_native_roles(AN_PHONE, &["view"]);
         an_carry(&mut rig, &host, entry);
         let task_row = an_inbox_from(&rig, AN_PHONE, &queued, start + HOUR, Some(signed));
-        // Its deadline passed: a closed `expired` record if it stood.
+        // Its deadline passed: a closed record, `expired`, if it stood.
         let late_row = an_row(
             &rig,
             AN_PHONE,
@@ -441,16 +435,13 @@ fn an_the_senders_standing_comes_before_any_record() {
         let fresh = an_inbox(&rig, &now, start + HOUR);
         an_admit(&mut rig);
         assert_eq!(an_refusal(&rig, &fresh), None);
-        assert_eq!(
-            stored_record(&rig, now.task_id()).status.state,
-            WorkState::Queued
-        );
+        assert_eq!(said(&rig, now.task_id()), "delivered");
     });
 }
 
 /// §3.3 step 3, §3.4: a task whose deadline passed on `D` before admission
-/// took it is a closed record, `expired`, `expired before the host took
-/// it`, its deadline the envelope's (the row's `expires_at`, here not the
+/// took it is a closed record, Cancelled, `expired`, its deadline the
+/// envelope's (the row's `expires_at`, here not the
 /// plaintext's, which a real object can't differ from), delegated with its
 /// provenance, so the phone's `work_query` finds it; no reply. Not judged
 /// expired under a pending clock anchor.
@@ -475,20 +466,14 @@ fn an_a_task_past_its_deadline_is_a_closed_expired_record() {
         rig.bridge.take_reading();
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Expired, details::EXPIRED_BEFORE_TAKEN.into())
-        );
+        assert_eq!(said(&rig, &task), "cancelled (expired)");
         let r = stored_record(&rig, &task);
         assert_eq!(r.task.expires_at, start + 1_000, "the envelope's deadline");
         assert_eq!(r.principal, PHONE);
         assert_eq!(r.delegated.mailbox.unwrap().object_id, row.id);
         assert_eq!(an_refusal(&rig, &row), None);
         let read = status(ask(&mut rig, &host.s.phone, Q::Query(&task)));
-        assert_eq!(
-            (read.state, read.detail.as_str()),
-            (WorkState::Expired, details::EXPIRED_BEFORE_TAKEN)
-        );
+        assert_eq!(read.to_string(), "cancelled (expired)");
         assert_eq!(
             ask(&mut rig, &host.s.phone, Q::Reply(&task)),
             Ok(ResultBody::Reply { reply: None })
@@ -496,19 +481,20 @@ fn an_a_task_past_its_deadline_is_a_closed_expired_record() {
     });
 }
 
-/// §3.3 step 4 (owner decision 2026-12-14): a target session the host
-/// doesn't have, of another process generation, or no longer running is a
-/// closed record, `failed`, `not admitted: target session ended`. One whose
-/// project is still being read waits in the inbox (no record, no failure
-/// counted) and is admitted once it is known.
+/// designs/messages-and-tasks.md §6: a target session the host doesn't have,
+/// of another process generation, or no longer running keeps the task
+/// Delivered, `no agent running`, as a channel's. One whose project is still
+/// being read waits in the inbox (no record, no failure counted) and is
+/// admitted once it is known.
 #[test]
-fn an_a_target_session_that_ended_closes_the_task() {
+fn an_ended_target_session_leaves_the_task_delivered() {
     use crate::runtime::broker::SessionState;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let _host = mb_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
         let (base, _) = an_task(&rig, "AN_TARGET", start + HOUR);
         let agent = rig.agent();
         let fresh = |edit: &dyn Fn(&mut hw::WorkTask)| {
@@ -523,24 +509,17 @@ fn an_a_target_session_that_ended_closes_the_task() {
         let other_gen = fresh(&|task| {
             task.target = an_target(&agent, |t| t.process_gen = uuid::Uuid::new_v4().to_string());
         });
-        for plain in [&unknown, &other_gen] {
+        let exited = fresh(&|_| {});
+        for plain in [&unknown, &other_gen, &exited] {
             an_inbox(&rig, plain, start + HOUR);
         }
-        an_admit(&mut rig);
-        let ended = (
-            WorkState::Failed,
-            details::NOT_ADMITTED_TARGET_ENDED.to_string(),
-        );
-        assert_eq!(settled(&rig, unknown.task_id()), ended);
-        assert_eq!(settled(&rig, other_gen.task_id()), ended);
-        assert_eq!(stored_record(&rig, unknown.task_id()).agent, None);
-        // The session exited.
-        let exited = fresh(&|_| {});
-        an_inbox(&rig, &exited, start + HOUR);
         rig.sessions.get_mut(&rig.sid).unwrap().state = SessionState::Exited;
-        an_admit(&mut rig);
+        passes(&mut rig, 2);
+        for plain in [&unknown, &other_gen, &exited] {
+            let task = plain.task_id();
+            assert_eq!(said(&rig, task), "delivered (no agent running)");
+        }
         rig.sessions.get_mut(&rig.sid).unwrap().state = SessionState::Running;
-        assert_eq!(settled(&rig, exited.task_id()), ended);
         // Its project still being read: the row waits.
         let sid = rig.sid.to_string();
         let key = rig.bridge.repos.key_of(&sid).map(String::from);
@@ -558,19 +537,15 @@ fn an_a_target_session_that_ended_closes_the_task() {
         rig.bridge.repos.session(&sid, key, None);
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
-        assert_eq!(
-            stored_record(&rig, reading.task_id()).status.state,
-            WorkState::Queued
-        );
+        assert_eq!(said(&rig, reading.task_id()), "delivered");
     });
 }
 
-/// §3.3 step 5: the phone's 64 unresolved outcomes close a new task
-/// `not admitted: too many unresolved outcomes`; the 256 unfinished tasks
-/// close one `not admitted: the host is at capacity`, stored all the same
-/// (a closed record takes no queue slot).
+/// §3.3 step 5, designs/messages-and-tasks.md §13: with the host's 256
+/// unfinished tasks a task waits in the inbox, holding no start of the
+/// phone's, until there is room. A cancel kept for it meanwhile ends it there.
 #[test]
-fn an_the_limits_close_the_task_with_their_text() {
+fn an_a_task_waits_in_the_inbox_while_the_host_is_full() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -580,48 +555,49 @@ fn an_the_limits_close_the_task_with_their_text() {
         an_inbox(&rig, &first, start + HOUR);
         an_admit(&mut rig);
         let template = stored_record(&rig, first.task_id());
-        let unknown = unknown_outcomes(&rig, &template, PHONE, 64);
-        let (over, _) = an_task(&rig, "AN_UNRESOLVED", start + HOUR);
-        an_inbox(&rig, &over, start + HOUR);
-        an_admit(&mut rig);
-        assert_eq!(
-            settled(&rig, over.task_id()),
-            (WorkState::Failed, details::NOT_ADMITTED_UNRESOLVED.into())
-        );
-        for id in &unknown {
-            end_alert(&rig, id);
-        }
-        // The host's 256 unfinished tasks.
         let store = rig.bridge.work.store.as_ref().unwrap();
         for _ in 1..crate::runtime::host_work::MAX_QUEUED {
             let mut r = template.clone();
-            let id = uuid::Uuid::new_v4().to_string();
-            r.task.task_id = id.clone();
-            r.status.task_id = id;
+            r.task.task_id = uuid::Uuid::new_v4().to_string();
             assert!(store.enqueue(&r).unwrap());
         }
         let (full, _) = an_task(&rig, "AN_FULL", start + HOUR);
+        let (cancelled, _) = an_task(&rig, "AN_FULL_CANCELLED", start + HOUR);
         an_inbox(&rig, &full, start + HOUR);
+        an_inbox(&rig, &cancelled, start + HOUR);
         an_admit(&mut rig);
-        assert_eq!(
-            settled(&rig, full.task_id()),
-            (WorkState::Failed, details::NOT_ADMITTED_AT_CAPACITY.into())
-        );
+        assert_eq!(an_inbox_rows(&rig), 2, "they wait");
+        assert!(an_record(&rig, full.task_id()).is_none());
+        assert!(nm_store(&rig).undecided.is_empty(), "holding no start");
+        // A cancel ends the waiting one without room.
+        an_inbox(&rig, &an_cancel(cancelled.task_id()), start + HOUR);
+        an_admit(&mut rig);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 1);
+        assert_eq!(said(&rig, cancelled.task_id()), "cancelled (by sender)");
+        // Room: one of the 256 ends.
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        let mut r = stored_record(&rig, first.task_id());
+        r.state.set(Reason::BySender);
+        store.save_work(&mut r).unwrap();
+        rig.bridge.clock.skip(10_000);
+        an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
+        assert_eq!(said(&rig, full.task_id()), "delivered");
     });
 }
 
 /// §3.4: a task the native mailbox refused after its copy proved the
 /// phone's, for what it says (`invalid_task`), kept as a `closed` row,
 /// becomes a closed record after its dedup and the phone's standing:
-/// `failed`, `not admitted: invalid_task`, its ids as read, its deadline
+/// Cancelled, `not accepted`, its ids as read, its deadline
 /// the envelope's, nothing else of the task (no prompt). The same refusal
 /// again (a copy sealed again) is nothing more; another of that task id is
 /// `request_id_reused` (a runtime.log line: the row's refusal row is the
 /// mailbox's, which keeps its first reason), no record; so is the phone's
 /// channel `work_enqueue` of that id.
 #[test]
-fn an_a_refused_tasks_closed_row_becomes_not_admitted() {
+fn an_a_refused_tasks_closed_row_becomes_not_accepted() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -631,10 +607,7 @@ fn an_a_refused_tasks_closed_row_becomes_not_admitted() {
         let row = an_closed(&rig, &task, start + HOUR, "invalid_task");
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Failed, details::NOT_ADMITTED_INVALID_TASK.into())
-        );
+        assert_eq!(said(&rig, &task), "cancelled (not accepted)");
         let r = stored_record(&rig, &task);
         assert_eq!(r.task.expires_at, start + HOUR);
         assert!(r.task.prompt.is_empty() && r.task.context.is_empty());
@@ -644,9 +617,9 @@ fn an_a_refused_tasks_closed_row_becomes_not_admitted() {
         let shown = rig.bridge.collab_status(None, &task).unwrap();
         assert_eq!((r.agent, shown.session_id), (None, None));
         let read = status(ask(&mut rig, &host.s.phone, Q::Query(&task)));
-        assert_eq!(read.detail, details::NOT_ADMITTED_INVALID_TASK);
+        assert_eq!(read.to_string(), "cancelled (not accepted)");
         // The same refusal again: nothing more.
-        let mut kept = an_record(&rig, &task).unwrap();
+        let kept = an_record(&rig, &task).unwrap();
         let db = &rig.bridge.work.store.as_ref().unwrap().db;
         let workflow: String = db
             .query_row(
@@ -669,7 +642,6 @@ fn an_a_refused_tasks_closed_row_becomes_not_admitted() {
             Some("invalid_task"),
             "the mailbox's own, nothing more"
         );
-        kept.status.receipt_id = an_record(&rig, &task).unwrap().status.receipt_id;
         assert_eq!(
             an_json(&an_record(&rig, &task).unwrap()),
             an_json(&kept),
@@ -743,7 +715,7 @@ fn an_one_task_whichever_transport_comes_first() {
         let before = stored_record(&rig, &task);
         assert_eq!(
             status(as_phone(&mut rig, &host.s.phone, &req)),
-            before.status
+            before.state
         );
         assert_eq!(
             an_json(&stored_record(&rig, &task)),
@@ -770,7 +742,7 @@ fn an_one_task_whichever_transport_comes_first() {
         // A channel cancel, then the mailbox's.
         status(ask(&mut rig, &host.s.phone, Q::Cancel(&task)));
         let cancelled = stored_record(&rig, &task);
-        assert_eq!(cancelled.status.state, WorkState::Cancelled);
+        assert_eq!(cancelled.state.to_string(), "cancelled (by sender)");
         let cancel = an_inbox(&rig, &an_cancel(&task), start + HOUR);
         an_admit(&mut rig);
         assert_eq!(an_refusal(&rig, &cancel), None);
@@ -779,11 +751,10 @@ fn an_one_task_whichever_transport_comes_first() {
     });
 }
 
-/// §3.5, `cancel`: `work_cancel`'s delegated rule on the phone's own task.
-/// Queued (behind another turn): `cancelled before submission`. Its attempt
-/// waiting `accepted`: the durable cancel mark (`cancel_id`, the stop's
-/// object id) in the row's transaction, then its withdrawal: the task
-/// settles `cancelled`, never written. Running: nothing. Another native's
+/// §3.5, `cancel`: `work_cancel`'s delegated rule on the phone's own task,
+/// Cancelled `by sender`. Waiting behind another turn: at once. Its attempt
+/// waiting `accepted`: withdrawn after the row's commit, never written.
+/// Running: its turn is interrupted, and it ends with it. Another native's
 /// cancel of the phone's task: nothing, no refusal.
 #[test]
 fn an_cancel_follows_work_cancels_delegated_rule() {
@@ -796,56 +767,50 @@ fn an_cancel_follows_work_cancels_delegated_rule() {
         let phone = host.s.phone.clone();
         let running = phone_task(&mut rig, &phone, "AN_C_RUN", start + 3 * HOUR);
         turn_journaled(&mut rig, &running, "AN_C_RUN").await;
-        let behind = "waiting for an earlier task on this session";
         let queued = phone_task(&mut rig, &phone, "AN_C_QUEUED", start + 3 * HOUR);
-        blocked(&mut rig, &queued, behind).await;
+        waits(&mut rig, &queued, "agent working").await;
         an_inbox(&rig, &an_cancel(&queued), start + HOUR);
         an_admit(&mut rig);
-        assert_eq!(
-            settled(&rig, &queued),
-            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
-        );
+        assert_eq!(said(&rig, &queued), "cancelled (by sender)");
         // Its attempt waits `accepted` behind the turn.
         let accepted = phone_task(&mut rig, &phone, "AN_C_ACCEPTED", start + 3 * HOUR);
-        blocked(&mut rig, &accepted, behind).await;
+        waits(&mut rig, &accepted, "agent working").await;
         let attempt = attempt_behind_the_turn(&mut rig, &accepted, "AN_C_ACCEPTED");
-        let row = an_inbox(&rig, &an_cancel(&accepted), start + HOUR);
+        an_inbox(&rig, &an_cancel(&accepted), start + HOUR);
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
-        assert_eq!(stored_record(&rig, &accepted).cancel_id, Some(row.id));
-        rig.until(|r| stored_record(r, &accepted).status.state == WorkState::Cancelled)
-            .await;
+        assert_eq!(said(&rig, &accepted), "cancelled (by sender)");
         let receipt = rig
             .bridge
             .host
             .attempt_receipt(&attempt, &accepted)
             .unwrap();
         assert_eq!(receipt.state, wire::ReceiptState::Rejected);
-        // Running: nothing.
-        let before = stored_record(&rig, &running).status;
-        let row = an_inbox(&rig, &an_cancel(&running), start + HOUR);
-        an_admit(&mut rig);
-        assert_eq!(stored_record(&rig, &running).status, before);
-        assert_eq!(an_refusal(&rig, &row), None);
         // Another native's cancel of the phone's task.
         an_tablet(&mut rig, &mut host);
-        let fourth = phone_task(&mut rig, &phone, "AN_C_THEIRS", start + 3 * HOUR);
-        blocked(&mut rig, &fourth, behind).await;
-        let theirs = an_inbox_from(&rig, AN_TABLET, &an_cancel(&fourth), start + HOUR, None);
+        let before = stored(&rig, &running);
+        let theirs = an_inbox_from(&rig, AN_TABLET, &an_cancel(&running), start + HOUR, None);
         an_admit(&mut rig);
-        assert_eq!(
-            stored_record(&rig, &fourth).status.state,
-            WorkState::Blocked
-        );
+        assert_eq!(stored(&rig, &running), before);
+        assert!(intent(&rig, &running).is_none());
         assert_eq!(an_refusal(&rig, &theirs), None);
+        // Running: interrupted.
+        let row = an_inbox(&rig, &an_cancel(&running), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(stored(&rig, &running), before, "until its turn ends");
+        assert_eq!(an_refusal(&rig, &row), None);
+        escs_delivered(&mut rig, 1).await;
+        turn_interrupted(&mut rig, &running).await;
+        rig.until(|r| said(r, &running) == "cancelled (by sender)")
+            .await;
         assert!(!input(&rig).contains("AN_C_QUEUED") && !input(&rig).contains("AN_C_ACCEPTED"));
     });
 }
 
 /// §3.5, `interrupt` (no `rollback`): `work_interrupt`'s rule. The phone's
 /// running task's turn gets one Esc, written once the row's removal
-/// commits (no intent: one-shot); the turn ends interrupted and the task
-/// fails with it. Another interrupt of the ended task does nothing; nor
+/// commits (no intent: one-shot); the turn ends interrupted and the task is
+/// Paused, `interrupted`. Another interrupt of it does nothing; nor
 /// does one of a task not running yet.
 #[test]
 fn an_interrupt_stops_a_running_turn_once() {
@@ -858,14 +823,9 @@ fn an_interrupt_stops_a_running_turn_once() {
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_I_RUN", start + 3 * HOUR);
         turn_journaled(&mut rig, &task, "AN_I_RUN").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         let waiting = phone_task(&mut rig, &phone, "AN_I_WAIT", start + 3 * HOUR);
-        blocked(
-            &mut rig,
-            &waiting,
-            "waiting for an earlier task on this session",
-        )
-        .await;
+        waits(&mut rig, &waiting, "agent working").await;
         an_inbox(&rig, &an_interrupt(&waiting, None), start + HOUR);
         an_inbox(&rig, &an_interrupt(&task, None), start + HOUR);
         an_admit(&mut rig);
@@ -873,20 +833,17 @@ fn an_interrupt_stops_a_running_turn_once() {
         assert!(pending_write(&rig, &attempt).is_some(), "the Esc");
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
-        assert!(intents(&rig, &task).is_empty(), "one-shot");
-        assert!(intents(&rig, &waiting).is_empty());
+        assert!(intent(&rig, &task).is_none(), "one-shot");
+        assert!(intent(&rig, &waiting).is_none());
         turn_interrupted(&mut rig, &task).await;
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::Failed)
+        rig.until(|r| said(r, &task) == "paused (interrupted)")
             .await;
         an_inbox(&rig, &an_interrupt(&task, None), start + HOUR);
         an_admit(&mut rig);
         settle(&mut rig).await;
         passes(&mut rig, 2);
-        assert_eq!(escs(&rig), 1, "nothing for an ended task");
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Failed, TURN_INTERRUPTED.into())
-        );
+        assert_eq!(escs(&rig), 1, "nothing for a turn that is over");
+        assert_eq!(said(&rig, &task), "paused (interrupted)");
     });
 }
 
@@ -909,7 +866,7 @@ fn an_interrupt_with_rollback_stops_and_queues_the_rollback() {
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RB_RUN", start + 3 * HOUR);
         turn_journaled(&mut rig, &task, "AN_RB_RUN").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         let rb = rollback_id();
         let row = an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
         an_admit(&mut rig);
@@ -920,12 +877,7 @@ fn an_interrupt_with_rollback_stops_and_queues_the_rollback() {
         assert_eq!(r.rollback_of.clone().unwrap().task_id, task);
         assert_eq!(r.task.prompt, framing::rollback_line(&task, false));
         assert_eq!(r.delegated.mailbox.unwrap().object_id, row.id);
-        let stops = intents(&rig, &task);
-        assert_eq!(stops.len(), 1, "{stops:?}");
-        assert_eq!(
-            (&stops[0].attempt_id, &stops[0].reason),
-            (&attempt, &IntentReason::Stop)
-        );
+        assert_eq!(intent(&rig, &task), Some(false));
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
         // The same request again: a plain interrupt.
@@ -945,10 +897,7 @@ fn an_interrupt_with_rollback_stops_and_queues_the_rollback() {
         turn_journaled(&mut rig, &rb, &framing::rollback_line(&task, true)).await;
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Failed, TURN_INTERRUPTED.into())
-        );
+        assert_eq!(said(&rig, &task), "paused (interrupted)");
     });
 }
 
@@ -969,14 +918,9 @@ fn an_rollback_when_the_turn_isnt_shown_ended_or_never_started() {
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RB_SHOWN", start + 3 * HOUR);
         turn_journaled(&mut rig, &task, "AN_RB_SHOWN").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         let waiting = phone_task(&mut rig, &phone, "AN_RB_NEVER", start + 3 * HOUR);
-        blocked(
-            &mut rig,
-            &waiting,
-            "waiting for an earlier task on this session",
-        )
-        .await;
+        waits(&mut rig, &waiting, "agent working").await;
         let never = rollback_id();
         an_inbox(&rig, &an_interrupt(&waiting, Some(&never)), start + HOUR);
         rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = false;
@@ -987,7 +931,7 @@ fn an_rollback_when_the_turn_isnt_shown_ended_or_never_started() {
         assert!(rollback_record(&rig, &never).is_none(), "never started");
         assert_eq!(pending_write(&rig, &attempt), None, "no Esc yet");
         assert!(rollback_record(&rig, &rb).is_some());
-        assert_eq!(intents(&rig, &task)[0].reason, IntentReason::Stop);
+        assert_eq!(intent(&rig, &task), Some(false));
         rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = true;
         rig.until(|r| escs(r) == 1).await;
         turn_interrupted(&mut rig, &task).await;
@@ -1000,7 +944,7 @@ fn an_rollback_when_the_turn_isnt_shown_ended_or_never_started() {
         an_admit(&mut rig);
         let r = rollback_record(&rig, &ended).expect("queued");
         assert_eq!(r.rollback_of.unwrap().task_id, waiting);
-        assert!(intents(&rig, &waiting).is_empty(), "nothing to stop");
+        assert!(intent(&rig, &waiting).is_none(), "nothing to stop");
         turn_journaled(&mut rig, &ended, &framing::rollback_line(&waiting, true)).await;
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1, "never an Esc for an ended task");
@@ -1010,7 +954,7 @@ fn an_rollback_when_the_turn_isnt_shown_ended_or_never_started() {
 /// The coordinator's ruling on row 8: a plain `interrupt` of a turn not
 /// shown running yet (`AttemptNow::NotShown`: here the chat withheld, as
 /// for a prompt just pasted) is never lost. The row settles at once with
-/// the durable stop intent (#265's `IntentReason::Stop`, no rollback task),
+/// a durable stop intent (no rollback task),
 /// and no Esc goes yet; once the turn shows, the intent writes exactly one
 /// Esc. A second task's plain `interrupt` in the same window, whose attempt
 /// then ends without the turn ever showing (the agent exits): the intent
@@ -1027,18 +971,13 @@ fn an_a_plain_interrupt_of_a_turn_not_shown_keeps_a_durable_stop() {
         // Shown later: one Esc.
         let task = phone_task(&mut rig, &phone, "AN_NOT_SHOWN", start + 3 * HOUR);
         turn_journaled(&mut rig, &task, "AN_NOT_SHOWN").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = false;
         let row = an_inbox(&rig, &an_interrupt(&task, None), start + HOUR);
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0, "settled at once");
         assert_eq!(an_refusal(&rig, &row), None);
-        let stops = intents(&rig, &task);
-        assert_eq!(stops.len(), 1);
-        assert_eq!(
-            (&stops[0].attempt_id, &stops[0].reason, stops[0].done_ms),
-            (&attempt, &IntentReason::Stop, None)
-        );
+        assert_eq!(intent(&rig, &task), Some(false));
         assert!(
             rig.bridge
                 .work
@@ -1057,7 +996,7 @@ fn an_a_plain_interrupt_of_a_turn_not_shown_keeps_a_durable_stop() {
         rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = true;
         rig.until(|r| escs(r) == 1).await;
         turn_interrupted(&mut rig, &task).await;
-        rig.until(|r| intents(r, &task)[0].done_ms.is_some()).await;
+        rig.until(|r| intent(r, &task) == Some(true)).await;
         passes(&mut rig, 3);
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1, "exactly one Esc");
@@ -1065,14 +1004,14 @@ fn an_a_plain_interrupt_of_a_turn_not_shown_keeps_a_durable_stop() {
         // Never shown: the attempt ends first.
         let other = phone_task(&mut rig, &phone, "AN_NEVER_SHOWN", start + 3 * HOUR);
         turn_journaled(&mut rig, &other, "AN_NEVER_SHOWN").await;
-        let attempt = stored_record(&rig, &other).status.receipt_id;
+        let attempt = stored_record(&rig, &other).attempt_id.clone().unwrap();
         rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = false;
         an_inbox(&rig, &an_interrupt(&other, None), start + HOUR);
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0, "settled at once");
-        assert_eq!(intents(&rig, &other).len(), 1);
+        assert_eq!(intent(&rig, &other), Some(false));
         std::fs::write(rig.fake.join("exit"), "").unwrap();
-        rig.until(|r| intents(r, &other)[0].done_ms.is_some()).await;
+        rig.until(|r| intent(r, &other) == Some(true)).await;
         assert_ne!(
             rig.bridge
                 .host
@@ -1090,10 +1029,10 @@ fn an_a_plain_interrupt_of_a_turn_not_shown_keeps_a_durable_stop() {
 /// §3.5's early stops: a stop whose task isn't here yet is kept, bound to
 /// its sender. The task's admission from the mailbox takes it in its own
 /// transaction: a `cancel` cancels it; an `interrupt` (with or without
-/// rollback) finds it not running, so the task is queued as it came. A
+/// rollback) finds it not running, so the task is taken as it came. A
 /// channel `work_enqueue` of
 /// the task by the same native takes it too (item 7's reading): the reply
-/// says `cancelled`. Another native's stop of that task id changes nothing
+/// says so. Another native's stop of that task id changes nothing
 /// of the phone's task and stays its own.
 #[test]
 fn an_early_stops_wait_for_their_task_whichever_transport_brings_it() {
@@ -1114,10 +1053,7 @@ fn an_early_stops_wait_for_their_task_whichever_transport_brings_it() {
         );
         an_inbox(&rig, &plain, start + HOUR);
         an_admit(&mut rig);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
-        );
+        assert_eq!(said(&rig, &task), "cancelled (by sender)");
         assert!(an_stops(&rig).is_empty(), "taken");
         // By a channel.
         let (_, req) = an_task(&rig, "AN_EARLY_CHANNEL", start + HOUR);
@@ -1125,10 +1061,7 @@ fn an_early_stops_wait_for_their_task_whichever_transport_brings_it() {
         an_inbox(&rig, &an_cancel(&task), start + HOUR);
         an_admit(&mut rig);
         let answer = status(as_phone(&mut rig, &host.s.phone, &req));
-        assert_eq!(
-            (answer.state, answer.detail.as_str()),
-            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION)
-        );
+        assert_eq!(answer.to_string(), "cancelled (by sender)");
         assert!(an_stops(&rig).is_empty());
         // An interrupt: taken, nothing changed.
         let (plain, _) = an_task(&rig, "AN_EARLY_OTHERS", start + HOUR);
@@ -1139,7 +1072,7 @@ fn an_early_stops_wait_for_their_task_whichever_transport_brings_it() {
         assert_eq!(an_stops(&rig).len(), 1);
         an_inbox(&rig, &plain, start + HOUR);
         an_admit(&mut rig);
-        assert_eq!(stored_record(&rig, &task).status.state, WorkState::Queued);
+        assert_eq!(said(&rig, &task), "delivered");
         assert!(an_stops(&rig).is_empty());
         assert!(rollback_record(&rig, &rb).is_none());
         // Another native's cancel of a task id the phone then sends.
@@ -1150,7 +1083,7 @@ fn an_early_stops_wait_for_their_task_whichever_transport_brings_it() {
         an_admit(&mut rig);
         an_inbox(&rig, &plain, start + HOUR);
         an_admit(&mut rig);
-        assert_eq!(stored_record(&rig, &task).status.state, WorkState::Queued);
+        assert_eq!(said(&rig, &task), "delivered");
         assert_eq!(
             an_stops(&rig),
             [(AN_TABLET.into(), task.clone(), "cancel".into())]
@@ -1181,8 +1114,8 @@ fn an_an_early_stop_that_no_longer_holds_cancels_nothing() {
         an_inbox(&rig, &lapsed, start + HOUR);
         an_admit(&mut rig);
         assert_eq!(
-            stored_record(&rig, lapsed.task_id()).status.state,
-            WorkState::Queued,
+            said(&rig, lapsed.task_id()),
+            "delivered",
             "signed before control lapsed"
         );
         // Expired before its task came.
@@ -1194,10 +1127,7 @@ fn an_an_early_stop_that_no_longer_holds_cancels_nothing() {
         rig.bridge.take_reading();
         an_inbox(&rig, &late, start + HOUR);
         an_admit(&mut rig);
-        assert_eq!(
-            stored_record(&rig, late.task_id()).status.state,
-            WorkState::Queued
-        );
+        assert_eq!(said(&rig, late.task_id()), "delivered");
         // One kept past its expiry: pruned.
         let (gone, _) = an_task(&rig, "AN_EARLY_PRUNED", start + HOUR);
         an_inbox(&rig, &an_cancel(gone.task_id()), start + 3_000);
@@ -1287,10 +1217,7 @@ fn an_the_33rd_early_stop_stays_held_in_the_inbox() {
         assert!(held(&rig));
         an_inbox(&rig, &first, start + HOUR);
         an_admit(&mut rig);
-        assert_eq!(
-            settled(&rig, first.task_id()),
-            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
-        );
+        assert_eq!(said(&rig, first.task_id()), "cancelled (by sender)");
         assert_eq!(an_inbox_rows(&rig), 1);
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
@@ -1384,10 +1311,7 @@ fn an_a_rows_admission_and_its_removal_commit_together() {
         db(&rig, "DROP TRIGGER an_keep");
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
-        assert_eq!(
-            stored_record(&rig, plain.task_id()).status.state,
-            WorkState::Queued
-        );
+        assert_eq!(said(&rig, plain.task_id()), "delivered");
     });
 }
 
@@ -1434,16 +1358,8 @@ fn an_only_the_sending_phones_mail_stops_its_tasks() {
         let running = phone_task(&mut rig, &phone, "AN_O_RUN", start + 3 * HOUR);
         turn_journaled(&mut rig, &running, "AN_O_RUN").await;
         let queued = phone_task(&mut rig, &phone, "AN_O_QUEUED", start + 3 * HOUR);
-        blocked(
-            &mut rig,
-            &queued,
-            "waiting for an earlier task on this session",
-        )
-        .await;
-        let before = (
-            stored_record(&rig, &running).status,
-            stored_record(&rig, &queued).status,
-        );
+        waits(&mut rig, &queued, "agent working").await;
+        let before = (stored(&rig, &running), stored(&rig, &queued));
         let tasks = task_count(&rig);
         let rb = rollback_id();
         let rows = [
@@ -1473,13 +1389,7 @@ fn an_only_the_sending_phones_mail_stops_its_tasks() {
         passes(&mut rig, 2);
         assert_eq!(escs(&rig), 0, "no Esc");
         assert_eq!(task_count(&rig), tasks, "no rollback task");
-        assert_eq!(
-            (
-                stored_record(&rig, &running).status,
-                stored_record(&rig, &queued).status,
-            ),
-            before
-        );
+        assert_eq!((stored(&rig, &running), stored(&rig, &queued)), before);
     });
 }
 
@@ -1512,58 +1422,6 @@ fn an_a_request_naming_an_older_generation_is_stale() {
             assert_eq!(answer, Err("stale_target".into()));
         }
         assert!(an_record(&rig, &enqueued(&req)).is_none());
-    });
-}
-
-/// §3.3's order among steps 3 to 5 (review M7): a task failing two of them
-/// gets the first one's text. Past its deadline, to a session that ended:
-/// `expired before the host took it`. At the limits, to a session that
-/// ended: `target session ended`.
-#[test]
-fn an_steps_three_to_five_come_in_their_order() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let _host = mb_host(&mut rig, root, &os);
-        let (base, _) = an_task(&rig, "AN_ORDER", start + HOUR);
-        let agent = rig.agent();
-        let ended = || {
-            an_edit(&base, |task| {
-                task.task_id = uuid::Uuid::new_v4().to_string();
-                task.target = an_target(&agent, |t| t.session_id = SessionId::new().to_string());
-            })
-        };
-        // Step 3 before step 4.
-        let late = ended();
-        an_row(
-            &rig,
-            AN_PHONE,
-            "task",
-            &late.to_bytes().unwrap(),
-            start + 1_000,
-            None,
-        );
-        os.pass(2_000);
-        rig.bridge.take_reading();
-        an_admit(&mut rig);
-        assert_eq!(
-            settled(&rig, late.task_id()),
-            (WorkState::Expired, details::EXPIRED_BEFORE_TAKEN.into())
-        );
-        // Step 4 before step 5.
-        let (first, _) = an_task(&rig, "AN_ORDER_FIRST", start + HOUR);
-        an_inbox(&rig, &first, start + HOUR);
-        an_admit(&mut rig);
-        let template = stored_record(&rig, first.task_id());
-        unknown_outcomes(&rig, &template, PHONE, 64);
-        let full = ended();
-        an_inbox(&rig, &full, start + HOUR);
-        an_admit(&mut rig);
-        assert_eq!(
-            settled(&rig, full.task_id()),
-            (WorkState::Failed, details::NOT_ADMITTED_TARGET_ENDED.into())
-        );
     });
 }
 
@@ -1617,7 +1475,7 @@ fn an_interrupt_is_one_across_transports() {
         // The channel's interrupt with rollback first.
         let one = phone_task(&mut rig, &phone, "AN_X_ONE", start + 3 * HOUR);
         turn_journaled(&mut rig, &one, "AN_X_ONE").await;
-        let attempt = stored_record(&rig, &one).status.receipt_id;
+        let attempt = stored_record(&rig, &one).attempt_id.clone().unwrap();
         let rb = rollback_id();
         status(ask(&mut rig, &phone, Q::InterruptRollback(&one, &rb)));
         let seq = pending_write(&rig, &attempt).expect("the Esc");
@@ -1636,7 +1494,7 @@ fn an_interrupt_is_one_across_transports() {
         // The mailbox's first.
         let two = phone_task(&mut rig, &phone, "AN_X_TWO", start + 3 * HOUR);
         turn_journaled(&mut rig, &two, "AN_X_TWO").await;
-        let attempt = stored_record(&rig, &two).status.receipt_id;
+        let attempt = stored_record(&rig, &two).attempt_id.clone().unwrap();
         let rb2 = rollback_id();
         an_inbox(&rig, &an_interrupt(&two, Some(&rb2)), start + HOUR);
         an_admit(&mut rig);
@@ -1655,16 +1513,15 @@ fn an_interrupt_is_one_across_transports() {
     });
 }
 
-/// Review M1: a fault while the rollback part is checked is no verdict. A
-/// store read that fails (the unresolved outcomes can't be counted): the
-/// row stays, a failing row counted (settled only after 8 tries and a
+/// Review M1: a fault while the stop is decided is no verdict. A
+/// store write that fails (its intent can't be stored): the row stays, a failing row counted (settled only after 8 tries and a
 /// minute), nothing written and no Esc. The task's session whose launch
 /// project isn't read yet (as after a restart; final review M3): the row
 /// waits uncounted, as a task's does at step 4, so it is never settled for
 /// it (which would lose the stop's Esc too). Once each clears, the stop and
 /// its rollback go.
 #[test]
-fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
+fn an_a_fault_in_a_stop_with_rollback_waits_and_is_tried_again() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -1674,7 +1531,7 @@ fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_FAULT", start + 3 * HOUR);
         turn_journaled(&mut rig, &task, "AN_FAULT").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         let db = |rig: &LocalRig, sql: &str| {
             rig.bridge
                 .work
@@ -1699,14 +1556,14 @@ fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
                 .collect();
             assert_eq!(counts, tries, "failures counted");
         };
-        // A store read that fails.
-        db(&rig, "ALTER TABLE alerts RENAME TO an_alerts_away");
+        // A store write that fails.
+        db(&rig, AN_NO_INTENT);
         let rb = rollback_id();
         let row = an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
         an_admit(&mut rig);
         an_admit(&mut rig);
         waits(&rig, &row, &rb, &[2]);
-        db(&rig, "ALTER TABLE an_alerts_away RENAME TO alerts");
+        db(&rig, "DROP TRIGGER an_no_intent");
         // The session's launch project not read yet: uncounted, past a
         // minute too.
         let sid = rig.sid.to_string();
@@ -1727,6 +1584,10 @@ fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
     });
 }
 
+/// No intent can be stored, until the trigger is dropped.
+const AN_NO_INTENT: &str = "CREATE TRIGGER an_no_intent BEFORE INSERT ON intents
+    BEGIN SELECT RAISE(ABORT, 'blocked'); END;";
+
 /// Review M3: a plain `interrupt` of a running turn while the session
 /// journal is halted can't write its Esc, and nothing durable would carry
 /// it: the row waits, uncounted (a halt ends only with a restart, so
@@ -1734,8 +1595,7 @@ fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
 /// no Esc goes. The restart decides it as the channel's `work_interrupt`
 /// would be decided then (row 6 re-review, Minor 1): the turn, reconciled
 /// with its adopted worker's chat, still runs, so the Esc goes once; with
-/// the worker gone the turn is `outcome_unknown`, the row goes and no Esc
-/// is written. Either way the row never outlives the restart.
+/// the worker gone the turn is over, the row goes and no Esc is written. Either way the row never outlives the restart.
 #[test]
 fn an_a_plain_interrupt_waits_while_the_journal_is_halted() {
     an_halted_interrupt(false);
@@ -1760,7 +1620,7 @@ fn an_halted_interrupt(gone: bool) {
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_HALTED", start + 3 * HOUR);
         turn_journaled(&mut rig, &task, "AN_HALTED").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         rig.bridge.host.journal_mut().fail_append_of(1, false);
         let effects = rig.bridge.host.fence_principal("service:other", 0);
         rig.bridge.exec(
@@ -1825,8 +1685,8 @@ fn an_a_plain_interrupt_waits_while_its_turn_is_reconciled() {
 
 /// [`an_a_plain_interrupt_waits_while_its_turn_is_reconciled`], the chat
 /// never arriving: the wait is bounded by the reconciliation's own
-/// `RECONCILE_MS`, after which the turn is `outcome_unknown` (`outcome
-/// could not be established`) and the row goes with nothing written.
+/// `RECONCILE_MS`, after which the turn is over (what it did can't be told)
+/// and the row goes with nothing written.
 #[test]
 fn an_a_plain_interrupt_waits_no_longer_than_the_reconciliation() {
     an_reconciling_interrupt(true);
@@ -1846,7 +1706,7 @@ fn an_reconciling_interrupt(expire: bool) {
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RECONCILING", start + 3 * HOUR);
         turn_journaled(&mut rig, &task, "AN_RECONCILING").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         // A restart; the adopted worker's chat hasn't reached the new
         // broker yet.
         rig.sessions.get_mut(&rig.sid).unwrap().chat_synced = false;
@@ -1896,50 +1756,13 @@ fn an_reconciling_interrupt(expire: bool) {
     });
 }
 
-/// Review M5: a mailbox stop finds an `outcome_unknown` task as the
-/// channel's ops would, reconciled from its receipt first: a task recorded
-/// `outcome_unknown` whose turn's receipt shows it ended, its reply's
-/// context still publishing (so it awaits its result), is written
-/// `awaiting_result` by the mailbox's `cancel`, which doesn't reach it (it
-/// started).
-#[test]
-fn an_a_stop_reconciles_an_outcome_unknown_task_first() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let host = mb_host(&mut rig, root, &os);
-        r9_link_up(&mut rig);
-        let phone = host.s.phone.clone();
-        let task = phone_task(&mut rig, &phone, "AN_RECONCILE", start + 3 * HOUR);
-        run_awaiting(&mut rig, &task, "AN_RECONCILE", "the answer").await;
-        let mut r = stored_record(&rig, &task);
-        r.status.state = WorkState::OutcomeUnknown;
-        r.status.detail = details::AGENT_EXITED.into();
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .save_work(&r)
-            .unwrap();
-        an_inbox(&rig, &an_cancel(&task), start + HOUR);
-        an_admit(&mut rig);
-        assert_eq!(an_inbox_rows(&rig), 0);
-        assert_eq!(
-            stored_record(&rig, &task).status.state,
-            WorkState::AwaitingResult
-        );
-    });
-}
-
 /// Final review I1: a rollback task takes the early stops its native's
 /// mailbox kept for its id, as any new task of theirs does
 /// (`take_native_stops` in `store_stop`). The owner stops running task T
-/// with rollback R, then cancels R; the interrupt's row fails for a fault
-/// (a store read) while `cancel(R)`, after it, is kept as an early stop.
-/// Once the fault clears, T gets its Esc and R is stored `cancelled before
-/// submission`: it never runs.
+/// with rollback R, then cancels R; the interrupt's row fails for a store
+/// fault while `cancel(R)`, after it, is kept as an early stop.
+/// Once the fault clears, T gets its Esc and R is stored Cancelled: it never
+/// runs.
 #[test]
 fn an_a_rollback_task_takes_a_cancel_kept_before_it() {
     use atem_client::session::framing;
@@ -1952,7 +1775,7 @@ fn an_a_rollback_task_takes_a_cancel_kept_before_it() {
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RB_CANCEL", start + 3 * HOUR);
         turn_journaled(&mut rig, &task, "AN_RB_CANCEL").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         let db = |rig: &LocalRig, sql: &str| {
             rig.bridge
                 .work
@@ -1963,7 +1786,7 @@ fn an_a_rollback_task_takes_a_cancel_kept_before_it() {
                 .execute_batch(sql)
                 .unwrap()
         };
-        db(&rig, "ALTER TABLE alerts RENAME TO an_alerts_away");
+        db(&rig, AN_NO_INTENT);
         let rb = rollback_id();
         an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
         an_inbox(&rig, &an_cancel(&rb), start + HOUR);
@@ -1974,14 +1797,11 @@ fn an_a_rollback_task_takes_a_cancel_kept_before_it() {
             [(AN_PHONE.into(), rb.clone(), "cancel".into())],
             "cancel(R) kept"
         );
-        db(&rig, "ALTER TABLE an_alerts_away RENAME TO alerts");
+        db(&rig, "DROP TRIGGER an_no_intent");
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
         assert!(an_stops(&rig).is_empty(), "taken by R");
-        assert_eq!(
-            settled(&rig, &rb),
-            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
-        );
+        assert_eq!(said(&rig, &rb), "cancelled (by sender)");
         assert!(
             pending_write(&rig, &attempt).is_some(),
             "T's Esc all the same"
@@ -2000,7 +1820,7 @@ fn an_a_rollback_task_takes_a_cancel_kept_before_it() {
 
 /// Final review I1, the Station reordering the two objects: `cancel(R)`
 /// read before `interrupt(T, R)` is an early stop, and R, stored by the
-/// interrupt after it, takes it: `cancelled before submission`.
+/// interrupt after it, takes it: Cancelled, `by sender`.
 #[test]
 fn an_a_cancel_of_a_rollback_read_first_still_cancels_it() {
     local_test(async |root| {
@@ -2019,17 +1839,13 @@ fn an_a_cancel_of_a_rollback_read_first_still_cancels_it() {
         an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
         an_admit(&mut rig);
         assert!(an_stops(&rig).is_empty());
-        assert_eq!(
-            settled(&rig, &rb),
-            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
-        );
+        assert_eq!(said(&rig, &rb), "cancelled (by sender)");
     });
 }
 
 /// Final review I1 on the channel: the mailbox's `cancel(R)` kept as an
 /// early stop, then the phone's channel `work_interrupt` of T with
-/// rollback R (its re-send): R is stored `cancelled before submission`,
-/// T still gets its Esc.
+/// rollback R (its re-send): R is stored Cancelled, T still gets its Esc.
 #[test]
 fn an_a_channel_rollback_takes_the_mailboxs_early_cancel() {
     local_test(async |root| {
@@ -2041,7 +1857,7 @@ fn an_a_channel_rollback_takes_the_mailboxs_early_cancel() {
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RB_CHANNEL", start + 3 * HOUR);
         turn_journaled(&mut rig, &task, "AN_RB_CHANNEL").await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.clone().unwrap();
         let rb = rollback_id();
         an_inbox(&rig, &an_cancel(&rb), start + HOUR);
         an_admit(&mut rig);
@@ -2049,10 +1865,7 @@ fn an_a_channel_rollback_takes_the_mailboxs_early_cancel() {
         status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
         assert!(pending_write(&rig, &attempt).is_some(), "the Esc");
         assert!(an_stops(&rig).is_empty());
-        assert_eq!(
-            settled(&rig, &rb),
-            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
-        );
+        assert_eq!(said(&rig, &rb), "cancelled (by sender)");
     });
 }
 

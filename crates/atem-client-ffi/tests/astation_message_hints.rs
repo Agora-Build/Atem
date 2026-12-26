@@ -395,7 +395,7 @@ fn each_kind_refuses_the_others() {
     let log = log_l();
     let now = u(&f["verifier_now"]);
     let cases = f["astation_message_cross_kind"].as_array().unwrap();
-    assert_eq!(cases.len(), 11);
+    assert_eq!(cases.len(), 9);
     for c in cases {
         let source = &f[s(&c["from"])];
         let hint = match c.get("index") {
@@ -413,11 +413,8 @@ fn each_kind_refuses_the_others() {
                     .err()
                     .map(code),
                 "key" => verify_key_hint(text, log.clone(), now, v).err().map(code),
-                // The bindings' one entry point for approvals, alerts and
-                // task hints.
-                "approval" | "alert" | "task" => {
-                    verify_push_hint(text, log.clone(), now, v).err().map(code)
-                }
+                // The bindings' one entry point for approvals and task hints.
+                "approval" | "task" => verify_push_hint(text, log.clone(), now, v).err().map(code),
                 other => panic!("{other}"),
             };
             assert_eq!(

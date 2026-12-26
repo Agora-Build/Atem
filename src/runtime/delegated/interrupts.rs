@@ -1,14 +1,13 @@
-//! The bridge's side of interrupt intents (design I.4.4, I.5.7, I.6.2 step
-//! 3; session-v1 R9.14 item 5): the deadline's intent is written, and every
-//! pending intent's decision ([`intents_pass`]) is carried out through the
-//! bridge's own entries, so the chat's half of the turn check always runs
-//! (Task 15's rulings T15a, T15c).
+//! The bridge's side of what stops a task (design I.4.4, I.5.7, I.6.2 step
+//! 3; session-v1 R9.14 item 5): a task's end written, and every pending
+//! intent's decision ([`decide`]) carried out through the bridge's own
+//! entries, so the chat's half of the turn check always runs (Task 15's
+//! rulings T15a, T15c).
 //!
-//! - **The deadline** (I.4.4): a task whose attempt waits to start
-//!   or runs (`submitting`, `submitted`) when the delegated clock's `D`
-//!   reaches its deadline gets an intent with reason `deadline` for its
-//!   current attempt, committed in its own `BEGIN IMMEDIATE` transaction
-//!   before the pass carries it out.
+//! - **What ends a task** ([`HostBridge::stop_task`]): its sender's or its
+//!   owner's cancel, and its expiry on the delegated clock's `D` (I.4.4);
+//!   a control record's and a device-list entry's are written in those
+//!   records' own transactions (`effects`, `host_senders`).
 //! - **Each scheduling pass** (after the task loop, so the records it acts
 //!   on are fresh) and the start's recovery, step 3, carry out the pending
 //!   intents, after the session host's `advance` (a lease past its deadline
@@ -21,50 +20,40 @@
 //!   - `RevokeOnly`: `host_interrupt_revoke_lease`, nothing written;
 //!   - `Withdraw`: the attempt is withdrawn in the session host (`accepted`)
 //!     or ended from its receipt (`rejected`) or its absence (never
-//!     admitted), and the task takes the intent's state (`expired before
-//!     submission`, or `sender revoked`) in one `BEGIN IMMEDIATE`
-//!     transaction with the attempt's end; a withdrawal that found it
-//!     started, or couldn't be recorded (the journal halted), leaves the
-//!     intent pending;
+//!     admitted), and the task ends in one `BEGIN IMMEDIATE` transaction
+//!     with the attempt's end; a withdrawal that found it started, or
+//!     couldn't be recorded (the journal halted), leaves the intent pending;
 //!   - `Done`: `done_ms` written; `Wait`: nothing.
 //! - **Without a pinned device list** (hosting is on whenever one is
 //!   pinned; this is a host whose list stopped opening while it ran;
 //!   ruling T26a): the stops still run (`stops_without_a_list`), on the
 //!   scheduling pass's 100 ms cadence, once the store was recovered and
-//!   with no receipt-database fault. Each such pass takes a fresh `D`,
-//!   writes the deadline's intents, ends the tasks that wait past their
-//!   deadline and carries every pending intent out. A
-//!   deadline interrupt only takes execution away (a stop always wins,
-//!   ruling T4d), and the turn's own lease goes on renewing meanwhile.
-//!   Nothing else of the scheduling pass runs: nothing is dispatched,
-//!   reconciled or launched, so host-work starts nothing new. The records a
-//!   deadline changes: a task that waits expires (`expired before
-//!   submission`), and so does one whose attempt still waits `accepted`,
-//!   which is withdrawn. An attempt already `accepted` behind another turn
-//!   follows the session host's queue and its start check (PR 8 review
-//!   n2). No request is served meanwhile (no channel is open without a
-//!   pinned list), and both mailboxes' stops wait: no list says who sent
-//!   them. Two residuals:
+//!   with no receipt-database fault. Each such pass takes a fresh `D`, ends
+//!   the tasks past their expiry and carries every pending intent out: a
+//!   stop only takes execution away (ruling T4d), and the turn's own lease
+//!   goes on renewing meanwhile. Nothing else of the scheduling pass runs:
+//!   nothing is dispatched, reconciled or launched, so host-work starts
+//!   nothing new. No request is served meanwhile (no channel is open
+//!   without a pinned list), and both mailboxes' stops wait: no list says
+//!   who sent them. Two residuals:
 //!   - a **receipt-database fault** holds the intents in that database
 //!     until the restart it asks for (`atem runtime restart`); recovery's
-//!     step 3 and the first pass's deadline sweep carry them out then;
+//!     step 3 and the first pass carry them out then;
 //!   - a **runtime started without a pinned list** opens and recovers its
 //!     store only once one is pinned: its pending intents (step 3) and
 //!     deadlines wait for that.
-//! - **The reports** of host interrupt writes are taken at the start of
-//!   every scheduling pass (`take_interrupt_reports`, so a turn the Esc
-//!   ended reads `interrupted at deadline` in the pass that reconciles it),
-//!   again by `carry_out_intents`, and by `work_interrupt` before it
-//!   decides (Task 27 review m3): the stream never grows. The drive
-//!   hook reads a copy of its own (Task 16b review m7).
-//! - **`work_interrupt`** (feature `host.delegated`; design I.4.5; host-work-v1
-//!   §11.2): the task's sender holding `interrupt`, or the owner, interrupts a
-//!   task's turn while it is the session's current turn, through the same
-//!   entries and the same record of this run's writes (`Runs`), so a turn gets
-//!   one Esc from it and a pending intent together (ruling T27a: one Esc per
-//!   attempt and turn, from any source). A one-shot request: no intent, nothing
-//!   repeated, and the turn it ends reads `turn interrupted`. Not served after
-//!   a receipt-database fault or with the session journal halted (`busy`).
+//! - **The reports** of host interrupt writes are taken by
+//!   `carry_out_intents`, and by `work_interrupt` before it decides (Task 27
+//!   review m3): the stream never grows. The drive hook reads a copy of its
+//!   own (Task 16b review m7).
+//! - **`work_interrupt`** (design I.4.5; host-work-v1 §11.2): the task's
+//!   sender holding `interrupt`, or the owner, interrupts a task's turn while
+//!   it is the session's current turn, through the same entries and the same
+//!   record of this run's writes (`Runs`), so a turn gets one Esc from it and
+//!   a pending intent together (ruling T27a: one Esc per attempt and turn,
+//!   from any source). A one-shot request: no intent, nothing repeated, and
+//!   the task whose turn it ends is Paused, `interrupted`. Not served after a
+//!   receipt-database fault or with the session journal halted (`busy`).
 //! - **`work_interrupt` with `rollback`** (feature `host.interrupt_rollback`;
 //!   owner decision 2026-12-15, for Astation's agreement; host-work-v1
 //!   §11.2): a task that started gets, besides the Esc of a turn still
@@ -83,38 +72,12 @@
 //!   running yet gets that durable stop intent too (`InterruptPlan::stop`):
 //!   a mailbox object can't be asked again. Its answer goes nowhere
 //!   (`admit_native.rs`).
-use super::delegated_recovery::unstarted;
 use super::*;
-use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
+use crate::runtime::delegated::attempts::AttemptEnd;
 use crate::runtime::delegated::authority::interrupter;
-use crate::runtime::delegated::intents::{
-    AttemptNow, Decision, Intent, IntentReason, intents_pass,
-};
-use crate::runtime::delegated::start::Event;
-use crate::session_protocol::host::{HostInterrupt, Immutable, Withdrawal};
-
-/// Design I.4.4: the task `r` waits to start or runs
-/// (`submitting`, `submitted`: an attempt `accepted`, or its turn) at its
-/// deadline on `D` (`now_d`; none: no reading, nothing compared).
-pub(super) fn past_deadline(r: &WorkRecord, now_d: Option<u64>) -> bool {
-    matches!(r.status.state, WorkState::Submitting | WorkState::Submitted)
-        && now_d.is_some_and(|d| d >= r.task.expires_at)
-}
-
-/// Host-work-v1 §11.2: a `work_interrupt` that found the task's turn not
-/// the session's current turn answers the task's status as it is, `detail`
-/// `not running` in this one result (never stored).
-fn not_running(status: WorkStatus) -> ResultBody {
-    ResultBody::Work {
-        work: not_running_status(status),
-    }
-}
-
-/// [`not_running`]'s status.
-fn not_running_status(mut status: WorkStatus) -> WorkStatus {
-    status.detail = details::NOT_RUNNING.into();
-    status
-}
+use crate::runtime::delegated::effects::Followup;
+use crate::runtime::delegated::intents::{AttemptNow, Decision, Intent, decide};
+use crate::session_protocol::host::HostInterrupt;
 
 /// Why a rollback task found no room: the open records' capacity or the
 /// unfinished tasks' bound (`busy`).
@@ -149,9 +112,8 @@ fn rollback_refused_for(code: &'static str, why: &'static str) -> HostWorkError 
 // the request is carried out.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Interrupt {
-    /// Nothing to do: the task's status, answered `not running` (with
-    /// `rollback`, a task that never started).
-    NotRunning(WorkStatus),
+    /// Nothing to do: with `rollback`, a task that never started.
+    NotRunning,
     /// Carried out as [`InterruptPlan`] says.
     Go(InterruptPlan),
 }
@@ -187,15 +149,14 @@ impl From<&'static str> for PlanRefused {
 /// A `work_interrupt` its checks passed, nothing written yet.
 pub(super) struct InterruptPlan {
     pub(super) task_id: String,
-    /// The task's current attempt and status, as read.
+    /// The task's current attempt, as read.
     pub(super) attempt: String,
-    pub(super) status: WorkStatus,
     /// The attempt now, and its session (its receipt's).
     pub(super) now: AttemptNow,
     pub(super) sid: Option<String>,
     /// The rollback task to store.
     pub(super) rollback: Option<WorkRecord>,
-    /// Whether the durable stop intent ([`IntentReason::Stop`]) is stored
+    /// Whether the durable stop intent is stored
     /// with it ([`HostBridge::store_stop`]): a rollback's while its attempt
     /// executes, and a native's plain mailbox `interrupt` of a turn not
     /// shown running yet (its caller sets it, `admit_native.rs`).
@@ -215,29 +176,16 @@ fn rollback_digest(host: &HostTarget, task_id: &str, rollback: &hw::Rollback) ->
 
 impl HostBridge {
     /// The reports of host interrupt writes since the last call, taken into
-    /// this run's intents (a delivery's turn stored as `delivered_turn`)
-    /// before the scheduling pass reconciles any receipt, so a turn the
-    /// deadline's Esc ended is known as the deadline's in that pass (Task 26
-    /// review M1).
-    pub(super) fn take_interrupt_reports(&mut self) -> anyhow::Result<()> {
+    /// this run's record of them.
+    pub(super) fn take_interrupt_reports(&mut self) {
         let reports = self.host_interrupt_reports();
-        if reports.is_empty() {
-            return Ok(());
-        }
-        let now = self.clock.now();
-        let work = &mut self.work;
-        let Some(store) = work.store.as_ref() else {
-            return Ok(());
-        };
-        work.intents.reported(store, &reports, now)
+        self.work.intents.reported(&reports, self.clock.now());
     }
 
     /// Ruling T26a: the host's device list stopped being pinned while it
-    /// ran, and the stops still run (see the module doc):
-    /// a fresh `D`, the deadline's intents of tasks past it, a task that
-    /// waits past its deadline settled (`expired`), every pending
-    /// intent carried out. Only once the store was recovered, with no
-    /// receipt-database fault; on the
+    /// ran, and the stops still run (see the module doc): a fresh `D`, every
+    /// task past its expiry stopped, every pending intent carried out. Only
+    /// once the store was recovered, with no receipt-database fault; on the
     /// scheduling pass's cadence, whose time the caller took.
     pub(super) fn stops_without_a_list(&mut self, cx: &mut Cx) {
         if self.work.error
@@ -255,11 +203,8 @@ impl HostBridge {
         let now_d = self.take_reading();
         let stopped = (|| -> anyhow::Result<()> {
             for mut r in self.work.store.as_ref().unwrap().active_tasks()? {
-                if past_deadline(&r, now_d) {
-                    self.deadline_intent(&r)?;
-                } else if unstarted(&r) && now_d.is_some_and(|d| d >= r.task.expires_at) {
-                    let (state, detail) = Event::Expired.outcome();
-                    self.settle_task(&mut r, state, detail)?;
+                if r.ending.is_none() && now_d.is_some_and(|d| d >= r.task.expires_at) {
+                    self.stop_task(&mut r, Reason::Expired)?;
                 }
             }
             self.carry_out_intents(cx).map(|_| ())
@@ -269,20 +214,18 @@ impl HostBridge {
         }
     }
 
-    /// Design I.4.4: the task `r`, unstarted or running
-    /// (`submitting`, `submitted`), reached its deadline on `D`: an
-    /// interrupt intent with reason `deadline` for its current attempt
-    /// (`receipt_id`), committed before anything acts on it. Once per
-    /// attempt (a read first, so a pass after it writes nothing).
-    pub(super) fn deadline_intent(&self, r: &WorkRecord) -> anyhow::Result<()> {
+    /// Ends `r` for the Cancelled `reason` in its own `BEGIN IMMEDIATE`
+    /// transaction (`Store::stop_task`): at once, or once its attempt or its
+    /// turn has stopped, which the session host's start check knows from
+    /// here on and the next [`HostBridge::carry_out_intents`] carries out.
+    pub(super) fn stop_task(&self, r: &mut WorkRecord, reason: Reason) -> anyhow::Result<()> {
         let store = self.work.store.as_ref().unwrap();
-        let (task, attempt) = (&r.task.task_id, &r.status.receipt_id);
-        if store.has_intent(task, attempt, &IntentReason::Deadline)? {
-            return Ok(());
-        }
         let tx = store.immediate()?;
-        store.write_intent(&tx, task, attempt, IntentReason::Deadline)?;
+        let stopping = store.stop_task(&tx, r, reason)?;
         tx.commit()?;
+        if let Some(Followup::Stop { attempt_id, reason }) = stopping {
+            self.start_view().stop(&attempt_id, reason);
+        }
         Ok(())
     }
 
@@ -290,37 +233,14 @@ impl HostBridge {
     /// task ids of the intents it looked at, oldest first. The reports of
     /// host interrupt writes are taken whatever the store holds.
     pub(super) fn carry_out_intents(&mut self, cx: &mut Cx) -> anyhow::Result<Vec<String>> {
-        let reports = self.host_interrupt_reports();
+        self.take_interrupt_reports();
         let now = self.clock.now();
-        let mut runs = std::mem::take(&mut self.work.intents);
-        let decided = {
-            let store = self.work.store.as_ref().unwrap();
-            let mut failed = None;
-            let decided = intents_pass(
-                store,
-                &mut |i| match self.attempt_now(i, cx) {
-                    Ok(now) => now,
-                    Err(e) => {
-                        failed.get_or_insert(e);
-                        AttemptNow::NotShown
-                    }
-                },
-                &reports,
-                &mut runs,
-                now,
-            );
-            match (decided, failed) {
-                (Ok(decided), None) => Ok(decided),
-                (Err(e), _) | (_, Some(e)) => Err(e),
-            }
-        };
-        let decided = match decided {
-            Ok(decided) => decided,
-            Err(e) => {
-                self.work.intents = runs;
-                return Err(e);
-            }
-        };
+        let mut decided = Vec::new();
+        for intent in self.work.store.as_ref().unwrap().pending_intents()? {
+            let state = self.attempt_state(&intent.task_id, &intent.attempt_id, cx)?;
+            let decision = decide(&intent.attempt_id, state, &self.work.intents, now);
+            decided.push((intent, decision));
+        }
         // What acts on the session host runs after its `advance` (Task 15
         // review M6: a lease past its deadline ends `expired`, not
         // `revoked`); each action checks the turn again itself.
@@ -334,23 +254,18 @@ impl HostBridge {
             self.exec(effects, cx);
         }
         let mut looked = Vec::new();
-        let mut result = Ok(());
         for (intent, decision) in decided {
-            looked.push(intent.task_id.clone());
-            if let Err(e) = self.carry_out(&intent, decision, &mut runs, cx) {
-                result = Err(e);
-                break;
-            }
+            self.carry_out(&intent, decision, cx)?;
+            looked.push(intent.task_id);
         }
-        // `work_interrupt`'s record of a turn goes once its attempt no
-        // longer executes (ruling T27a: one Esc per attempt and turn).
-        runs.prune(&mut |task, attempt| {
-            self.host
-                .attempt_receipt(attempt, task)
+        // This run's record of a turn's Esc goes once its attempt no longer
+        // executes (ruling T27a: one Esc per attempt and turn).
+        let host = &self.host;
+        self.work.intents.prune(&mut |task, attempt| {
+            host.attempt_receipt(attempt, task)
                 .is_some_and(|rc| rc.state == ReceiptState::Executing)
         });
-        self.work.intents = runs;
-        result.map(|()| looked)
+        Ok(looked)
     }
 
     /// Carries out `decision` for `intent`.
@@ -358,48 +273,32 @@ impl HostBridge {
         &mut self,
         intent: &Intent,
         decision: Decision,
-        runs: &mut crate::runtime::delegated::intents::Runs,
         cx: &mut Cx,
     ) -> anyhow::Result<()> {
-        let attempt = intent.attempt_id.as_str();
-        match decision {
-            Decision::Wait => {}
-            Decision::Done => {
-                self.work.store.as_ref().unwrap().intent_done(intent.id)?;
-                runs.forget(attempt);
-            }
-            Decision::Deliver { turn } => {
-                if let Some(sid) = self.intent_session(intent)
-                    && self.host_interrupt(&sid, attempt, cx) == Interrupted::Written
-                {
-                    runs.written(attempt, &turn, intent.id);
+        let Intent {
+            task_id,
+            attempt_id: attempt,
+        } = intent;
+        let session = self
+            .host
+            .attempt_receipt(attempt, task_id)
+            .map(|r| r.target.session_id);
+        match (decision, session) {
+            (Decision::Deliver { turn }, Some(sid)) => {
+                if self.host_interrupt(&sid, attempt, cx) == Interrupted::Written {
+                    self.work.intents.written(task_id, attempt, &turn);
                 }
             }
-            Decision::RevokeOnly => {
-                if let Some(sid) = self.intent_session(intent) {
-                    let _ = self.host_interrupt_revoke_lease(&sid, attempt, cx);
-                }
+            (Decision::RevokeOnly, Some(sid)) => {
+                let _ = self.host_interrupt_revoke_lease(&sid, attempt, cx);
             }
-            Decision::Withdraw => {
-                if self.withdraw_for_intent(intent, cx)? {
-                    self.work.store.as_ref().unwrap().intent_done(intent.id)?;
-                    runs.forget(attempt);
-                }
+            (Decision::Withdraw, _) if !self.withdraw_for_intent(intent, cx)? => {}
+            (Decision::Withdraw | Decision::Done, _) => {
+                self.work.store.as_ref().unwrap().intent_done(attempt)?;
             }
+            _ => {}
         }
         Ok(())
-    }
-
-    /// The session of `intent`'s attempt, as its receipt names it.
-    fn intent_session(&self, intent: &Intent) -> Option<String> {
-        self.host
-            .attempt_receipt(&intent.attempt_id, &intent.task_id)
-            .map(|r| r.target.session_id)
-    }
-
-    /// What `intent`'s attempt is now ([`HostBridge::attempt_state`]).
-    fn attempt_now(&self, intent: &Intent, cx: &mut Cx) -> anyhow::Result<AttemptNow> {
-        self.attempt_state(&intent.task_id, &intent.attempt_id, cx)
     }
 
     /// What attempt `attempt` of `task` is now: its receipt (host-work's
@@ -440,8 +339,7 @@ impl HostBridge {
         })
     }
 
-    /// `work_interrupt` of `task_id` from `a` (feature `host.delegated`; design
-    /// I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only the task's
+    /// `work_interrupt` of `task_id` from `a` (design I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only the task's
     /// sender holding `interrupt` with current authority or the owner
     /// ([`interrupter`]): anything else is `forbidden` (a task the host doesn't
     /// have, `local`), or `busy` while the rule can't be decided yet (a service
@@ -449,37 +347,32 @@ impl HostBridge {
     /// comparison not made yet, its launch project registered first, ruling
     /// T20c), as for the task's other requests.
     ///
-    /// When the task's current attempt (`receipt_id`) runs the session's
-    /// current turn (`attempt_state`'s `Running`: executing, rebound, and
-    /// shown running by the chat), the turn is interrupted with host
-    /// authority after the session host's `advance`: the bridge's
-    /// `host_interrupt`, whose turn check runs again. The result is the
-    /// task's status as it stood before (§11.2). One Esc per attempt and
-    /// turn, from host-work's own sources (`work_interrupt` and the
-    /// intents; ruling T27a): the write goes into this run's
-    /// record (`Runs::requested`), shared with the intents, and when that
-    /// record says the turn already got its interrupt, or one is in flight
-    /// (`Runs::running`, after the reports that came since the last pass
-    /// are taken in: Task 27 review m3), nothing is written: only another
-    /// controller's lease is revoked, once, and the result is the task's
-    /// status as it is (its own detail: the turn is current, so not `not
-    /// running`). A report that can't be taken in is a receipt-database
-    /// fault: `busy`. An Esc host-work didn't write isn't counted: a
-    /// principal holding `control` (a takeover, then its own session-v1
-    /// `interrupt`) or the person at the terminal can still send its own, as
-    /// the session host allows today.
+    /// When the task's current attempt runs the session's current turn
+    /// (`attempt_state`'s `Running`: executing, rebound, and shown running by
+    /// the chat), the turn is interrupted with host authority after the
+    /// session host's `advance`: the bridge's `host_interrupt`, whose turn
+    /// check runs again. The task is Paused, `interrupted`, once it has
+    /// stopped. One Esc per attempt and turn, from host-work's own sources
+    /// (`work_interrupt` and the intents; ruling T27a): the write goes into
+    /// this run's record (`Runs::written`), shared with the intents, and when
+    /// that record says the turn already got its interrupt, or one is in
+    /// flight (`Runs::running`, after the reports that came since the last
+    /// pass are taken in: Task 27 review m3), nothing is written: only another
+    /// controller's lease is revoked, once. An Esc host-work didn't write
+    /// isn't counted: a principal holding `control` (a takeover, then its own
+    /// session-v1 `interrupt`) or the person at the terminal can still send
+    /// its own, as the session host allows today.
     ///
-    /// Otherwise (queued, an attempt not executing, its turn not shown
+    /// Otherwise (it waits, an attempt not executing, its turn not shown
     /// running or still being reconciled after a restart, or ended) nothing
-    /// happens: the status as it is, with `detail` `not running` in this
-    /// result only, never stored. A halted session journal is `busy`: the
-    /// turn may be current, and nothing passes until the restart. So is a
-    /// receipt-database fault, before anything is read.
+    /// happens. The answer is always the task's status as it is. A halted
+    /// session journal is `busy`: the turn may be current, and nothing passes
+    /// until the restart. So is a receipt-database fault, before anything is
+    /// read.
     ///
     /// With `rollback` (`host.interrupt_rollback`; owner decision
     /// 2026-12-15, for Astation's agreement), after the same checks. The
-    /// answer is always what the same request without `rollback` answers;
-    /// it doesn't say whether a rollback task was queued (the client asks
+    /// answer doesn't say whether a rollback task was queued (the client asks
     /// `work_query` of its id). Every refusal of the rollback part alone
     /// has the detail `rollback task refused: <why>` (the shared core's
     /// contract texts, agreed with Astation, #120 7808168877), which tells
@@ -494,12 +387,10 @@ impl HostBridge {
     /// - **The same request again** (a rollback task of that id, from the
     ///   same requester, for this task, of this request's digest) is a
     ///   plain `work_interrupt`: the Esc if the turn runs and hasn't had one
-    ///   in this run (`Runs`), never a second task; its answer the task's
-    ///   current status, as `work_enqueue`'s retry answers. Any other
+    ///   in this run (`Runs`), never a second task. Any other
     ///   request naming that id is `request_id_reused`, nothing written.
     /// - **A task that never started** (no attempt of it reached
-    ///   `executing`: queued, blocked, an attempt waiting `accepted`) gets
-    ///   nothing: `not running`, as without `rollback`; no task is stored.
+    ///   `executing`) gets nothing; no task is stored.
     /// - **A task that started** gets a rollback task, which runs next on
     ///   its session, after the stopped turn and ahead of the tasks queued
     ///   there (`schedule_work`'s order): checked first as a `work_enqueue`
@@ -507,7 +398,7 @@ impl HostBridge {
     ///   refuses the whole request before anything is written, `rollback
     ///   task refused: <why>`), then the Esc of a turn shown running, as
     ///   above, then stored in one transaction with, while its attempt
-    ///   executes, a durable interrupt intent ([`IntentReason::Stop`]): the
+    ///   executes, a durable interrupt intent: the
     ///   stop lands even when the turn isn't shown yet (its prompt just
     ///   pasted) or is being rebound after a restart, and is written again
     ///   if an Esc wrote nothing.
@@ -521,8 +412,7 @@ impl HostBridge {
         cx: &mut Cx,
     ) -> Result<ResultBody, HostWorkError> {
         // A receipt-database fault (§11.2, "Still `busy`"), also one earlier
-        // in the request batch: a report it lost could make this a second
-        // Esc (Task 27 re-review N2).
+        // in the request batch.
         if self.work.error {
             return Err("busy".into());
         }
@@ -534,14 +424,15 @@ impl HostBridge {
             .work(task_id)
             .map_err(crate::runtime::store_busy::store_busy("work"))?
             .ok_or("forbidden")?;
+        let answer = item(task_id, &r.state)?;
         let plan = match self
             .interrupt_plan(a, host, r, rollback, wall, cx)
             .map_err(|refused| refused.error)?
         {
-            Interrupt::NotRunning(status) => return Ok(not_running(status)),
+            Interrupt::NotRunning => return Ok(answer),
             Interrupt::Go(plan) => plan,
         };
-        let answer = self.interrupt_now(&plan, cx)?;
+        self.interrupt_now(&plan, cx)?;
         if plan.rollback.is_some() {
             let store = self.work.store.as_ref().ok_or("busy")?;
             let stored = (|| -> anyhow::Result<()> {
@@ -555,7 +446,7 @@ impl HostBridge {
             // place on the next admission pass.
             self.work.native_held_due = true;
         }
-        Ok(ResultBody::Work { work: answer })
+        Ok(answer)
     }
 
     /// `work_interrupt`'s checks of `a`'s request about the task `r` (its
@@ -564,8 +455,8 @@ impl HostBridge {
     /// them, before anything is written: the rule (`interrupter`'s code, `busy`
     /// while it can't be decided yet, ruling T32b), a rollback of a rollback
     /// task, the same request again (a plain interrupt then), one rollback task
-    /// per task, the attempt now, a task that never started (answered `not
-    /// running`, nothing done: [`Interrupt::NotRunning`]), and the rollback
+    /// per task, the attempt now, a task that never started (nothing done:
+    /// [`Interrupt::NotRunning`]), and the rollback
     /// task checked as a `work_enqueue` of `a` ([`HostBridge::rollback_task`])
     /// with room for it. Shared by a channel's `work_interrupt` and a native's
     /// `interrupt` from its native mailbox (designs/offline-tasks.md §3.5),
@@ -617,8 +508,10 @@ impl HostBridge {
             }
             None => None,
         };
-        let status = r.status.clone();
-        let attempt = status.receipt_id.clone();
+        // A task with no attempt never started: nothing to stop.
+        let Some(attempt) = r.attempt_id.clone() else {
+            return Ok(Interrupt::NotRunning);
+        };
         let now = self
             .attempt_state(&task_id, &attempt, cx)
             .map_err(crate::runtime::store_busy::store_busy("attempt state"))?;
@@ -628,7 +521,7 @@ impl HostBridge {
         let planned = match rollback {
             Some((rb, digest)) => {
                 if !self.task_started(&task_id, &now)? {
-                    return Ok(Interrupt::NotRunning(status));
+                    return Ok(Interrupt::NotRunning);
                 }
                 // Refused, it is the rollback's (`rollback task refused:
                 // <why>`); a fault of the check (a store that can't be
@@ -677,7 +570,6 @@ impl HostBridge {
         Ok(Interrupt::Go(InterruptPlan {
             task_id,
             attempt,
-            status,
             now,
             sid,
             rollback,
@@ -702,29 +594,41 @@ impl HostBridge {
             })
     }
 
-    /// `plan`'s Esc, when its turn runs as the session's current turn
-    /// ([`HostBridge::interrupt_turn`]); else nothing: the task's status,
-    /// `not running` in this answer only.
+    /// `plan`'s Esc, when its turn runs as the session's current turn, as
+    /// [`HostBridge::work_interrupt`] writes it: the reports since the last
+    /// pass first, the session host's `advance`, then the write or, when this
+    /// run's record says the turn had its interrupt or one is in flight, only
+    /// the revocation of another controller's lease; else nothing. `busy`
+    /// with the journal halted.
     pub(super) fn interrupt_now(
         &mut self,
         plan: &InterruptPlan,
         cx: &mut Cx,
-    ) -> Result<WorkStatus, HostWorkError> {
-        match (&plan.now, &plan.sid) {
-            (AttemptNow::Running { turn }, Some(sid)) => self.interrupt_turn(
-                &plan.task_id,
-                &plan.attempt,
-                turn,
-                sid,
-                plan.status.clone(),
-                cx,
-            ),
-            _ => Ok(not_running_status(plan.status.clone())),
+    ) -> Result<(), HostWorkError> {
+        let (AttemptNow::Running { turn }, Some(sid)) = (&plan.now, &plan.sid) else {
+            return Ok(());
+        };
+        let attempt = &plan.attempt;
+        // The reports that came since the last pass first (Task 27 review
+        // m3): a write that wrote nothing frees the turn now, so this
+        // request isn't lost as a revoke-only answer.
+        self.take_interrupt_reports();
+        // Task 15 review M6: a lease past its deadline ends `expired`.
+        let effects = self.host.advance(self.clock.now());
+        self.exec(effects, cx);
+        let done = match self.work.intents.running(attempt, turn, self.clock.now()) {
+            Decision::Deliver { .. } => self.host_interrupt(sid, attempt, cx),
+            _ => self.host_interrupt_revoke_lease(sid, attempt, cx),
+        };
+        match done {
+            Interrupted::Written => self.work.intents.written(&plan.task_id, attempt, turn),
+            Interrupted::Refused(HostInterrupt::Halted) => return Err("busy".into()),
+            Interrupted::Revoked | Interrupted::Refused(_) => {}
         }
+        Ok(())
     }
 
-    /// `plan`'s durable stop intent ([`IntentReason::Stop`], when
-    /// `plan.stop`: its attempt executes) and its rollback task, if any,
+    /// `plan`'s durable stop intent (when `plan.stop`: its attempt executes) and its rollback task, if any,
     /// stored in `tx` with a native's early stops kept for it taken first
     /// (`take_native_stops`): nothing without either. The one writer of a stop
     /// intent, for a rollback (#265) and a native's plain mailbox
@@ -743,7 +647,7 @@ impl HostBridge {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no host-work store"))?;
         if plan.stop {
-            store.write_intent(tx, &plan.task_id, &plan.attempt, IntentReason::Stop)?;
+            store.write_intent(tx, &plan.task_id, &plan.attempt)?;
         }
         if let Some(record) = &plan.rollback {
             // A native's early stops kept for the rollback task's id (a
@@ -757,48 +661,6 @@ impl HostBridge {
             store.enqueue(&record)?;
         }
         Ok(())
-    }
-
-    /// The Esc of `task_id`'s running turn `turn` (its current attempt
-    /// `attempt`, on session `sid`), as [`HostBridge::work_interrupt`]
-    /// writes it: the reports since the last pass first, the session
-    /// host's `advance`, then the write or, when this run's record says the
-    /// turn had its interrupt or one is in flight, only the revocation of
-    /// another controller's lease. The answer: `status` as it stood, or
-    /// with `not running` when the turn check refused; `busy` with the
-    /// journal halted or a report that can't be taken in.
-    fn interrupt_turn(
-        &mut self,
-        task_id: &str,
-        attempt: &str,
-        turn: &str,
-        sid: &str,
-        status: WorkStatus,
-        cx: &mut Cx,
-    ) -> Result<WorkStatus, HostWorkError> {
-        // The reports that came since the last pass first (Task 27 review
-        // m3): a write that wrote nothing frees the turn now, so this
-        // request isn't lost as a revoke-only answer.
-        if self.take_interrupt_reports().is_err() {
-            self.work_fail();
-            return Err("busy".into());
-        }
-        // Task 15 review M6: a lease past its deadline ends `expired`.
-        let effects = self.host.advance(self.clock.now());
-        self.exec(effects, cx);
-        let done = match self.work.intents.running(attempt, turn, self.clock.now()) {
-            Decision::Deliver { .. } => self.host_interrupt(sid, attempt, cx),
-            _ => self.host_interrupt_revoke_lease(sid, attempt, cx),
-        };
-        match done {
-            Interrupted::Written => {
-                self.work.intents.requested(task_id, attempt, turn);
-                Ok(status)
-            }
-            Interrupted::Revoked => Ok(status),
-            Interrupted::Refused(HostInterrupt::Halted) => Err("busy".into()),
-            Interrupted::Refused(_) => Ok(not_running_status(status)),
-        }
     }
 
     /// Whether a `work_interrupt` with `rollback` `rb` of `task_id` was
@@ -834,8 +696,8 @@ impl HostBridge {
     /// Whether `task_id` started: an attempt of it reached `executing`
     /// (its row ended `started`), or its current attempt is past
     /// `accepted` now (`now`: running, shown or not, reconciled after a
-    /// restart, or its receipt ended). A queued or blocked task, and one
-    /// whose attempt waits `accepted`, never did.
+    /// restart, or its receipt ended). A task that waits, and one whose
+    /// attempt waits `accepted`, never did.
     fn task_started(&self, task_id: &str, now: &AttemptNow) -> Result<bool, HostWorkError> {
         if matches!(
             now,
@@ -904,10 +766,8 @@ impl HostBridge {
     /// Withdraws `intent`'s unstarted attempt (design I.5.7): an `accepted`
     /// one in the session host (`withdrawn by the host`); a `rejected` one
     /// ends from its receipt; one absent from the recovered journal was
-    /// never admitted. The task takes the state of the device-list stop on
-    /// its record (`WorkRecord::list_stop`), else the intent's, with the
-    /// attempt's end (`end_attempt`: one `BEGIN IMMEDIATE` transaction, the
-    /// state first). True when the intent is done: the attempt ended (here or
+    /// never admitted. The task ends for its reason (`WorkRecord::ending`)
+    /// with it. True when the intent is done: the attempt ended (here or
     /// already); false when the withdrawal found it started (the next pass
     /// interrupts it) or couldn't be recorded (the journal halted: nothing
     /// starts until the restart, which withdraws it).
@@ -923,38 +783,15 @@ impl HostBridge {
         else {
             return Ok(true);
         };
-        let end = match self.host.attempt_receipt(attempt, task) {
-            // Absent from the recovered journal: never admitted (I.6.3).
-            None => AttemptEnd::NotAdmitted,
-            Some(rc) if rc.state == ReceiptState::Rejected => attempt_end(
-                SessionAnswer::Receipt(rc.state, rc.detail.as_deref()),
-                false,
-            )
-            .unwrap_or(AttemptEnd::Rejected),
-            Some(_) => {
-                // In the journal (`accepted`): the withdrawal finds it by
-                // its id, so these values go nowhere.
-                let immutable = Immutable {
-                    target: r.attempted_at()?,
-                    payload_digest: String::new(),
-                    provenance: self.provenance(&r),
-                };
-                let withdrawal = self.host.withdraw(attempt, &immutable);
-                let effects = self.host.take_effects();
-                self.exec(effects, cx);
-                match withdrawal {
-                    Withdrawal::Started | Withdrawal::Halted => return Ok(false),
-                    w => attempt_end(SessionAnswer::Withdrawal(w), false)
-                        .unwrap_or(AttemptEnd::Withdrawn { counted: true }),
-                }
+        // A person's stop (`work_interrupt`), when nothing ends the task.
+        let next = Some(Reason::Interrupted);
+        let receipt = self.host.attempt_receipt(attempt, task);
+        match AttemptEnd::of(receipt.map(|rc| rc.state)) {
+            Some(AttemptEnd::NotStarted) => {
+                self.end_attempt(&mut r, &a, AttemptEnd::NotStarted, next)?;
+                Ok(true)
             }
-        };
-        // A device-list entry's stop on the record is the task's outcome
-        // (its first stop); else the intent's own.
-        let next = r
-            .list_stop
-            .map_or_else(|| intent.reason.withdrawn(), |stop| stop.event.outcome());
-        self.end_attempt(&mut r, &a, end, next)?;
-        Ok(true)
+            _ => self.withdraw_attempt(&mut r, &a, next, cx),
+        }
     }
 }

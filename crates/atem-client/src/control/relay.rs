@@ -287,6 +287,11 @@ impl<'a> Fields<'a> {
         self.get(key)?.as_u64().ok_or(RelayError::Malformed(key))
     }
 
+    /// A flag: `true` or `false`.
+    pub(crate) fn flag(&self, key: &'static str) -> Result<bool> {
+        self.get(key)?.as_bool().ok_or(RelayError::Malformed(key))
+    }
+
     /// An array of at most `max` items: over it is `TooLarge`, before any
     /// item is read.
     pub(crate) fn array(&self, key: &'static str, max: usize) -> Result<&'a [Value]> {

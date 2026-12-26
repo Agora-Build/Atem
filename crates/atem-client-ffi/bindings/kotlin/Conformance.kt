@@ -2424,7 +2424,7 @@ fun main(args: Array<String>) {
         r["host_id"].s(), r["host_trust_gen"].l().toULong(), r["keys"].arr().map { MailKeyData(it.s(), encKid(encKey(it.s()))) },
         r["generated"].arr().map { encKid(encKey(it.s())) })
     fun mailOutbox(o: Any?) = MailOutboxData(
-        mailHost(o["recipient"]), o["item_id"].s(), o["cancel_ids"].arr().map { it.s() })
+        mailHost(o["recipient"]), o["item_id"].s())
     fun sha256(text: String) = hex(java.security.MessageDigest.getInstance("SHA-256").digest(utf8(text)))
     // A verdict as `expect` writes it; an open's plaintext against the object's.
     fun mailExpect(c: Any?, verdict: Map<String, Any?>, plain: String?) {
@@ -2485,14 +2485,14 @@ fun main(args: Array<String>) {
         val loose = mailObject.getValue("plaintext_not_canonical")
         val canonical = sealEnvelope(store, "host-a", mailFields(loose["object"]["body"]), loose["sealed"]["plaintext"].s(), encKey("host-b-enc-1"))
         eq((openEnvelope(canonical, mailList(b), toB, store, mailNow) as EnvelopeVerdictInfo.Open).plainJson, canonicalJson(loose["sealed"]["plaintext"].s()))
-        val status = mailObject.getValue("status")
-        val freshResult = sealResult(store, "host-b", mailFields(status["object"]["body"]), status["sealed"]["plaintext"].s(), encKey("host-a-enc-1"))
+        val receipt = mailObject.getValue("delivered")
+        val freshResult = sealResult(store, "host-b", mailFields(receipt["object"]["body"]), receipt["sealed"]["plaintext"].s(), encKey("host-a-enc-1"))
         val toA = MailRecipientData("host-a", 1uL, listOf(MailKeyData("host-a-enc-1", encKid(encKey("host-a-enc-1")))), listOf(encKid(encKey("host-a-enc-1"))))
-        val row = mailOutbox(mail["checks"].arr().first { it["label"] == "status_accepted" }["outbox"])
+        val row = mailOutbox(mail["checks"].arr().first { it["label"] == "delivered_accepted" }["outbox"])
         check(acceptResult(freshResult, mailList(b), toA, row, store, mailNow) is ResultVerdictInfo.Accepted) { "a fresh result is accepted" }
         val nul = mailObject.getValue("plaintext_null")
         throwsCode("null_value") { sealEnvelope(store, "host-a", mailFields(nul["object"]["body"]), nul["sealed"]["plaintext"].s(), encKey("host-b-enc-1")) }
-        val dropped = mailObject.getValue("dropped_reply")
+        val dropped = mailObject.getValue("receipt_dropped_answer")
         throwsCode("malformed") { sealResult(store, "host-b", mailFields(dropped["object"]["body"]), dropped["sealed"]["plaintext"].s(), encKey("host-a-enc-1")) }
         // The enc_kid names the key sealed to.
         throwsCode("malformed") { sealEnvelope(store, "host-a", mailFields(req["object"]["body"]), plain, encKey("host-a-enc-1")) }
@@ -2908,75 +2908,7 @@ fun main(args: Array<String>) {
             eq(hint.open(keysJdk, "enc", device), HintContent.Approval(plain["tool"].s(), plain["summary"].s()))
             val other = if (device == "dev-phone") "dev-mac" else "dev-phone"
             throwsCode("malformed") { hint.open(keysJdk, "enc", other) }
-            throwsCode("malformed") { hint.alert() }
         }
-    }
-    check("outcome_unknown hints verify and open for their device only") {
-        push["outcome_unknown"].arr().forEachIndexed { i, h ->
-            val d = push["outcome_unknown_details"][i]
-            val hint = verifyPushHint(Json.write(h), logL(), nowP, PushVerifier.CLIENT)
-            eq(hint.state(), HintStateInfo.OutcomeUnknown(d["device_id"].s(), d["enc_kid"].s(), d["sealed_hash"].s()))
-            eq(hex(signedObjectInfo(Json.write(h)).signingInput), d["signing_input_hex"])
-            hint.checkSealed()
-            eq(hint.createdAt(), h["body"]["created_at"].l().toULong())
-            eq(hint.expiresAt(), h["body"]["expires_at"].l().toULong())
-            val b = h["body"]
-            eq(hint.alert(), AlertRef(b["account_id"].s(), b["genesis_hash"].s(), b["host_id"].s(), b["host_trust_gen"].l().toULong(), b["alert_id"].s()))
-            throwsCode("malformed") { hint.approval() }
-            eq(Json.parse(hint.ackJson()), push["outcome_unknown_acks"][i])
-            val device = d["device_id"].s()
-            val keysJdk = JdkKeys()
-            keysJdk.addX25519("enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
-            val f = d["facts"]
-            eq(hint.open(keysJdk, "enc", device), HintContent.OutcomeUnknown(f["task_id"].s(), f["session_id"].s(), f["sender"].s(), f["reason"].s()))
-            val other = if (device == "dev-phone") "dev-mac" else "dev-phone"
-            throwsCode("malformed") { hint.open(keysJdk, "enc", other) }
-        }
-    }
-    check("outcome_unknown hints: refusals, dedup and acks") {
-        for (c in push["outcome_unknown_invalid"].arr()) {
-            val code = c["code"].s()
-            if (code in listOf("malformed", "binding", "invalid_times", "skew")) {
-                for (verifier in listOf(PushVerifier.CLIENT, PushVerifier.RELAY)) {
-                    throwsCode(code) { verifyPushHint(Json.write(c["hint"]), logL(), nowP, verifier) }
-                }
-            }
-        }
-        fun verified(h: Any?) = verifyPushHint(Json.write(h), logL(), nowP, PushVerifier.CLIENT)
-        val book = PushHintBook()
-        eq(book.offer(verified(push["outcome_unknown"][0])), HintOffer.ACCEPTED)
-        eq(book.offer(verified(push["outcome_unknown"][0])), HintOffer.IDEMPOTENT)
-        eq(book.offer(verified(push["outcome_unknown"][1])), HintOffer.ACCEPTED)
-        val cases = push["outcome_unknown_invalid"].arr()
-        val duplicate = cases.first { it["code"].s() == "duplicate" }
-        throwsCode("duplicate") { book.offer(verified(duplicate["hint"])) }
-        // A swapped sealed part verifies (its body and signature are the
-        // host's) and is refused where the sealed part counts.
-        val swapped = verified(cases.first { it["code"].s() == "bad_sealed" }["hint"])
-        throwsCode("bad_sealed") { swapped.checkSealed() }
-        throwsCode("bad_sealed") { PushHintBook().offer(swapped) }
-        val keysJdk = JdkKeys()
-        keysJdk.addX25519("enc", unhex(push["recipient_secrets"]["dev-phone"].s()), unhex(keys["dev-phone"]["enc"]["pub_hex"].s()))
-        throwsCode("open_failed") { swapped.open(keysJdk, "enc", "dev-phone") }
-        // Well signed and well sealed, but the sealed facts aren't a
-        // delegated sender's UUID v4 task, or the reason is blank: verified
-        // and kept, refused at open.
-        for (c in push["outcome_unknown_invalid_facts"].arr()) {
-            for (verifier in listOf(PushVerifier.CLIENT, PushVerifier.RELAY)) {
-                verifyPushHint(Json.write(c["hint"]), logL(), nowP, verifier)
-            }
-            val hint = verified(c["hint"])
-            hint.checkSealed()
-            val device = c["device_id"].s()
-            val keysFor = JdkKeys()
-            keysFor.addX25519("enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
-            throwsCode(c["code"].s()) { hint.open(keysFor, "enc", device) }
-        }
-        // The ack entries, and an approval hint is no alert.
-        val acks = push["outcome_unknown"].arr().map { verified(it).ackJson() }
-        eq(parsePushAck(pushAckMessage(acks)), acks)
-        eq(acks.map { Json.parse(it) }, push["outcome_unknown_acks"].arr())
-        throwsCode("malformed") { verified(push["open"][0]).alert() }
     }
     // The task_status hints (designs/offline-tasks.md §4.4).
     check("task_status hints verify and open for their sender only") {
@@ -2991,13 +2923,14 @@ fun main(args: Array<String>) {
             val b = h["body"]
             eq(hint.task(), TaskHintRef(b["account_id"].s(), b["genesis_hash"].s(), b["host_id"].s(), b["host_trust_gen"].l().toULong(), b["hint_id"].s()))
             throwsCode("malformed") { hint.approval() }
-            throwsCode("malformed") { hint.alert() }
             eq(Json.parse(hint.ackJson()), push["task_status_acks"][i])
             val device = d["device_id"].s()
             val keysJdk = JdkKeys()
             keysJdk.addX25519("enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
             val f = d["facts"]
-            eq(hint.open(keysJdk, "enc", device), HintContent.TaskStatus(f["task_id"].s(), f["state"].s(), f["detail"].s()))
+            val status = itemStatusRead(f["state"].s())!!
+            val reason = if (f["detail"].s() == "") null else itemReasonRead(status, f["detail"].s())!!
+            eq(hint.open(keysJdk, "enc", device), HintContent.TaskStatus(f["task_id"].s(), status, reason))
             val other = if (device == "dev-phone") "dev-mac" else "dev-phone"
             throwsCode("malformed") { hint.open(keysJdk, "enc", other) }
         }
@@ -3138,10 +3071,10 @@ fun main(args: Array<String>) {
             keysFor.addX25519("enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
             throwsCode(c["code"].s()) { hint.open(keysFor, "enc", device) }
         }
-        // Each kind's verifier refuses the other kinds' hints (approvals,
-        // alerts and task hints share verifyPushHint).
+        // Each kind's verifier refuses the other kinds' hints (approvals
+        // and task hints share verifyPushHint).
         val crossKind = push["astation_message_cross_kind"].arr()
-        eq(crossKind.size, 11)
+        eq(crossKind.size, 9)
         for (c in crossKind) {
             val source = push[c["from"].s()]
             val hint = Json.write(if (c["index"] != null) source[(c["index"] as Long).toInt()] else source)
@@ -3442,7 +3375,7 @@ fun main(args: Array<String>) {
         }
         eq(hostWorkRequestValid("not json"), false)
         val answers = requests["answers"].arr()
-        eq(answers.size, 60)
+        eq(answers.size, 58)
         for (c in answers) {
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
         }
@@ -3457,7 +3390,7 @@ fun main(args: Array<String>) {
     // and its UUID v5, uppercase, version 3 and variant forms don't; no reply
     // yet and a reply in each state answer it, each with the task's own
     // result_id; another task's reply, the same reply to a work_query and a
-    // status to the reply_query answer nothing.
+    // task's status to the reply_query answer nothing.
     check("host work: a task's replies answer its reply_query (§4)") {
         fun named(list: String, name: String) =
             requests[list].arr().firstOrNull { it["name"] == name } ?: throw AssertionError("$name missing")
@@ -3495,7 +3428,7 @@ fun main(args: Array<String>) {
         for (name in listOf(
             "reply_for_another_task_does_not_answer",
             "a_reply_does_not_answer_a_work_query",
-            "a_work_status_does_not_answer_a_reply_query",
+            "an_item_does_not_answer_a_reply_query",
         )) {
             val c = named("answers", name)
             eq(c["request"]["data"]["task_id"], task, name)
@@ -3532,33 +3465,21 @@ fun main(args: Array<String>) {
         eq(moved, 11)
     }
 
-    // Every work result of the vectors (results, host-work-v1 §4 "Status")
-    // through hostWorkResultAnswers, as the answer to the work_query of its
-    // own task (work_query, whose id and host every result names, with the
-    // result's task_id): it answers exactly when it is valid. Among them a
-    // completed status whose result is the snapshot naming its task's own
-    // reply, with the reply's digest and without
-    // (designs/task-results.md §1.2, agreed with Astation, #120 7689758065),
-    // and every other result snapshot refused.
-    check("host work: work results read as the core reads them (task results)") {
+    // Every item result of the vectors (results,
+    // designs/messages-and-tasks.md §4.2) through hostWorkResultAnswers, as
+    // the answer to the work_query of its own task (work_query, whose id and
+    // host every result names, with the item's id): it answers exactly when
+    // it is valid.
+    check("host work: item results read as the core reads them") {
         val query = Json.write(requests["cases"].arr().first { it["name"] == "work_query" }["message"])
         eq(hostWorkRequestValid(query), true, "work_query")
         val asked = "\"task_id\":\"22222222-2222-4222-8222-222222222222\""
         eq(query.contains(asked), true, "work_query's task")
-        val works = requests["results"].arr().filter { it["result"]["result"]["kind"] == "work" }
-        eq(works.size, 46)
-        var naming = 0
-        for (c in works) {
-            val valid = c["valid"] as Boolean
-            val work = c["result"]["result"]["work"]
-            val request = query.replace(asked, "\"task_id\":\"${work["task_id"].s()}\"")
-            eq(hostWorkResultAnswers(request, Json.write(c["result"])), valid, c["name"].s())
-            val result = work["result"]
-            if (valid && result != null && result["kind"] == "result") naming++
-        }
-        eq(naming, 4)
-        for (name in listOf("work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version")) {
-            eq(works.any { it["name"] == name && it["valid"] == false }, true, name)
+        val results = requests["results"].arr().filter { it["result"]["result"]["kind"] == "item" }
+        eq(results.size, 12)
+        for (c in results) {
+            val request = query.replace(asked, "\"task_id\":\"${c["result"]["result"]["item"]["id"].s()}\"")
+            eq(hostWorkResultAnswers(request, Json.write(c["result"])), c["valid"] as Boolean, c["name"].s())
         }
     }
 
@@ -3604,7 +3525,7 @@ fun main(args: Array<String>) {
     // host whose welcome lists `features` takes the named request, as
     // sendJson checks it before sealing (its op's feature, and each gated
     // form's own: rollback needs host.interrupt_rollback beside
-    // host.delegated). hostWorkInterruptRollbackAllowed holds only with both
+    // host.work). hostWorkInterruptRollbackAllowed holds only with both
     // listed.
     check("host work: the gates, work_interrupt's rollback among them") {
         val cases = requests["cases"].arr()
@@ -3614,14 +3535,14 @@ fun main(args: Array<String>) {
             eq(named(name)["valid"], false, name)
         }
         val gates = requests["gates"].arr()
-        eq(gates.size, 9)
+        eq(gates.size, 8)
         for (g in gates) {
             val features = g["features"].arr().map { it.s() }
             eq(hostWorkRequestAvailable(Json.write(named(g["request"].s())["message"]), features), g["available"] as Boolean, g["name"].s())
         }
-        eq(hostWorkRequestAvailable("not json", listOf("host.delegated")), false, "not json")
-        eq(hostWorkInterruptRollbackAllowed(listOf("host.delegated", "host.interrupt_rollback")), true, "both features")
-        eq(hostWorkInterruptRollbackAllowed(listOf("host.delegated")), false, "host.delegated alone")
+        eq(hostWorkRequestAvailable("not json", listOf("host.work")), false, "not json")
+        eq(hostWorkInterruptRollbackAllowed(listOf("host.work", "host.interrupt_rollback")), true, "both features")
+        eq(hostWorkInterruptRollbackAllowed(listOf("host.work")), false, "host.work alone")
         eq(hostWorkInterruptRollbackAllowed(listOf("host.interrupt_rollback")), false, "host.interrupt_rollback alone")
         eq(hostWorkInterruptRollbackAllowed(listOf()), false, "none")
     }
@@ -3633,7 +3554,7 @@ fun main(args: Array<String>) {
     // prefix.
     check("host work: rollback refusals") {
         val refusals = requests["rollback_refusals"].arr()
-        eq(refusals.size, 11)
+        eq(refusals.size, 10)
         for (c in refusals) {
             eq(hostWorkRollbackRefused(c["detail"].s()), c["rollback_refused"] as Boolean, c["name"].s())
         }
@@ -3931,7 +3852,7 @@ fun main(args: Array<String>) {
         eq(itemRequestAvailable(asked, listOf("host.work", "host.interrupt_rollback")), true)
         eq(itemRequestAvailable(asked, listOf("host.work")), false)
         eq(itemRequestAvailable(asked, listOf("host.interrupt_rollback")), false)
-        eq(itemRequestAvailable(asked, listOf("host.delegated", "host.interrupt_rollback")), false)
+        eq(itemRequestAvailable(asked, listOf("host.reply", "host.interrupt_rollback")), false)
         // The answers: the status of the item the request names.
         val answers = items["answers"].arr().filter { it["request"]["data"]["op"].s() in features }
         eq(answers.size, 22)
@@ -5974,6 +5895,70 @@ fun main(args: Array<String>) {
                 }
             }
             eq(code, c["code"], c["name"].s())
+        }
+    }
+    check("rows: a stored row, sealed again under a new account key") {
+        val cases = rw["reseal"]
+        val held = cases["kids"].arr().map { AccountKey(it.s(), rwK(it.s())) }
+        val repoKeys = cases["repo_keys"].arr().map { it.s() }
+        fun reseal(kind: String, row: Any?, keys: List<AccountKey>): ResealedRowData {
+            val scope = rowScope(row["scope"])
+            return when (kind) {
+                "facts" -> {
+                    val fact = StoredFactData(row["id"].s(), scope, row["content"].s(), row["content_hash"].s())
+                    factReseal(keys, rwKid, repoKeys, fact)
+                }
+                "skills" -> {
+                    val version = row["version"].l().toULong()
+                    val skill = StoredSkillData(scope, row["skill"].s(), version, textMap(row["files"]), row["content_hash"].s())
+                    skillReseal(keys, rwKid, repoKeys, skill)
+                }
+                else -> {
+                    val entries = row["entries"].arr().map {
+                        StoredVaultEntryData(it["entry_no"].l().toUInt(), it["version"].l().toUInt(), it["content"].s())
+                    }
+                    vaultReseal(keys, rwKid, repoKeys, StoredVaultData(row["id"].s(), scope, row["summary"].s(), entries))
+                }
+            }
+        }
+        // A body's sealed texts, opened, in place of them.
+        fun opened(kind: String, row: Any?, body: Any?): Map<String, Any?> = body.obj() + when (kind) {
+            "facts" -> mapOf("content" to factOpen(rwKid, rwK(), row["id"].s(), body["content"].s()))
+            "skills" -> {
+                val version = body["version"].l().toULong()
+                val files = skillOpen(rwKid, rwK(), rowScope(body), body["name"].s(), version, textMap(body["files"]))
+                mapOf("files" to files.map { it.path to hex(it.bytes) })
+            }
+            else -> mapOf(
+                "summary" to vaultSummaryOpen(rwKid, rwK(), row["id"].s(), body["summary"].s()),
+                "entries" to body["entries"].arr().map {
+                    it.obj() + ("content" to vaultEntryOpen(rwKid, rwK(), row["id"].s(), it["content"].s()))
+                },
+            )
+        }
+        for (kind in listOf("facts", "skills", "vaults")) {
+            for (c in cases[kind].arr()) {
+                val name = c["name"].s()
+                if (c["gives"] == "refused") {
+                    eq(fieldCode { reseal(kind, c["row"], held) }, c["code"], name)
+                    continue
+                }
+                when (val got = reseal(kind, c["row"], held)) {
+                    is ResealedRowData.Unchanged -> eq("unchanged", c["gives"], name)
+                    is ResealedRowData.UnnamedRepo -> eq("unnamed_repo", c["gives"], name)
+                    is ResealedRowData.Rewrite -> {
+                        eq("rewrite", c["gives"], name)
+                        eq(opened(kind, c["row"], Json.parse(got.body)), opened(kind, c["row"], c["body"]), name)
+                    }
+                }
+            }
+            for ((keys, code) in listOf(
+                held + AccountKey("0123abcd", ByteArray(31)) to "bad_key",
+                held + AccountKey(held[0].kid, ByteArray(32)) to "key_conflict",
+                held.filter { it.kid != rwKid } to "unavailable_kid",
+            )) {
+                eq(fieldCode { reseal(kind, cases[kind].arr()[0]["row"], keys) }, code, kind)
+            }
         }
     }
 

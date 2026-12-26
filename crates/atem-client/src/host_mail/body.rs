@@ -11,7 +11,6 @@ use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use super::MAX_PLAINTEXT_BYTES;
-use super::status::{RecipientReceipt, receipt_valid};
 use crate::canonical::{self, MAX_SAFE_INTEGER, Numbers, jcs};
 use crate::domain::{self, SignLabel};
 use crate::encoding::{Hash32, hex_decode_array};
@@ -19,22 +18,11 @@ use crate::error::{Error, Result};
 use crate::host_principal::host_principal;
 use crate::membership::Head;
 use crate::membership::entry::id_ok;
-use crate::session::host_work::{ContextSnapshot, HostTarget, ReplyState, ResultReply, WorkTask};
+use crate::session::host_work::{ContextSnapshot, HostTarget, WorkTask};
 use crate::session::items::{Aim, Content, Kind, Target, repo_part_ok};
 use crate::session::wire::{is_session_id, is_uuid_v4};
 use crate::signed::SealedPart;
 use crate::signed::SignedObject;
-
-/// host-work-v1 §7's error codes: the only ones a refusal names (new
-/// `detail` texts, never new codes).
-pub const REFUSAL_CODES: [&str; 6] = [
-    "forbidden",
-    "unauthorized",
-    "stale_target",
-    "invalid_request",
-    "request_id_reused",
-    "busy",
-];
 
 /// Which of the two objects: they differ in direction, so they differ in `type`, signing label and seal label (III.1): an object of
 /// one direction can't be taken for the other.
@@ -42,7 +30,8 @@ pub const REFUSAL_CODES: [&str; 6] = [
 pub enum MailKind {
     /// `atem-envelope`: the sender asks (request, cancel).
     Envelope,
-    /// `atem-result`: the host that ran the work answers (status, result).
+    /// `atem-result`: the host that took the item tells its status there
+    /// ([`crate::session::items::Receipt`]).
     Result,
 }
 
@@ -645,121 +634,6 @@ impl EnvelopePlain {
     }
 }
 
-/// The plaintext of a result (II.4.4): `{"kind":"status","message_id":…,
-/// "recipients":[…]}`, `{"kind":"status","object_id":…,"refused":…}` or
-/// `{"kind":"result","task_id":…,"reply":…}`, as `jcs`.
-///
-/// These reuse host-work-v1's own wire shapes, which write `null` for an
-/// absent `Option` (`work.result: null`); the plaintext, strict like every new
-/// object (R9.1), leaves such members out and reads a missing one as `None`.
-/// The whole plaintext is at most [`MAX_PLAINTEXT_BYTES`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResultPlain {
-    /// This host's receipt for the item `message_id`, at acceptance and at
-    /// each later change of its task's state: one recipient, whose id is the
-    /// item's ([`receipt_valid`]).
-    Status {
-        message_id: String,
-        recipients: Vec<RecipientReceipt>,
-    },
-    /// An authenticated object this host refused at II.4.2's checks 5 or 6:
-    /// one of host-work-v1 §7's codes ([`REFUSAL_CODES`]).
-    Refusal { object_id: String, refused: String },
-    /// The agent's reply, as `reply_query` returns it once `submitted`.
-    Result { task_id: String, reply: ResultReply },
-}
-
-impl ResultPlain {
-    fn check(&self) -> Result<()> {
-        let ok = match self {
-            ResultPlain::Status {
-                message_id,
-                recipients,
-            } => receipt_valid(message_id, recipients),
-            ResultPlain::Refusal { object_id, refused } => {
-                is_uuid_v4(object_id) && REFUSAL_CODES.contains(&refused.as_str())
-            }
-            // The reply as `reply_query` returns it once `submitted`, and
-            // still kept: a reply the host dropped has no text or context
-            // left, so it would deliver an empty result.
-            ResultPlain::Result { task_id, reply } => {
-                is_uuid_v4(task_id)
-                    && reply.valid()
-                    && reply.state == ReplyState::Submitted
-                    && !reply.dropped
-            }
-        };
-        if ok {
-            Ok(())
-        } else {
-            Err(Error::Malformed("result"))
-        }
-    }
-
-    fn to_value(&self) -> Result<Value> {
-        Ok(match self {
-            ResultPlain::Status {
-                message_id,
-                recipients,
-            } => json!({"kind": "status", "message_id": message_id,
-                        "recipients": value_of(recipients)?}),
-            ResultPlain::Refusal { object_id, refused } => {
-                json!({"kind": "status", "object_id": object_id, "refused": refused})
-            }
-            ResultPlain::Result { task_id, reply } => {
-                json!({"kind": "result", "task_id": task_id, "reply": value_of(reply)?})
-            }
-        })
-    }
-
-    /// `jcs` of the plaintext without `null` members, wiped when dropped;
-    /// `TooLarge` beyond [`MAX_PLAINTEXT_BYTES`].
-    pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
-        self.check()?;
-        let bytes = plain_bytes(self.to_value()?)?;
-        if bytes.len() > MAX_PLAINTEXT_BYTES {
-            return Err(Error::TooLarge);
-        }
-        Ok(bytes)
-    }
-
-    /// Exactly what [`to_bytes`](Self::to_bytes) writes (II.4.2 step 6 for
-    /// the receiver of a result): at most [`MAX_PLAINTEXT_BYTES`], no `null`,
-    /// the two `status` shapes told apart by their fields, and nothing but
-    /// the canonical form.
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let mut o = plain_object(bytes, MAX_PLAINTEXT_BYTES)?;
-        let kind = str_of(&o, "kind")?.to_owned();
-        let plain = match kind.as_str() {
-            "status" if o.contains_key("object_id") => {
-                exact(&o, &["kind", "object_id", "refused"])?;
-                ResultPlain::Refusal {
-                    object_id: take(&mut o, "object_id")?,
-                    refused: take(&mut o, "refused")?,
-                }
-            }
-            "status" => {
-                exact(&o, &["kind", "message_id", "recipients"])?;
-                ResultPlain::Status {
-                    message_id: take(&mut o, "message_id")?,
-                    recipients: take(&mut o, "recipients")?,
-                }
-            }
-            "result" => {
-                exact(&o, &["kind", "task_id", "reply"])?;
-                ResultPlain::Result {
-                    task_id: take(&mut o, "task_id")?,
-                    reply: take(&mut o, "reply")?,
-                }
-            }
-            _ => return Err(Error::Malformed("kind")),
-        };
-        plain.check()?;
-        canonical_only(bytes, &plain.to_bytes()?)?;
-        Ok(plain)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -768,9 +642,7 @@ mod tests {
     use crate::canonical::jcs;
     use crate::encoding::{Hash32, b64u};
     use crate::error::Error;
-    use crate::host_mail::status::{Delivery, WorkProgress};
     use crate::host_mail::test_support::*;
-    use crate::session::host_work::ReplyState;
     use crate::signed::SignedObject;
 
     /// A well-formed envelope body, as the wire object a parser sees.
@@ -845,7 +717,7 @@ mod tests {
             ),
             (
                 "project not a v4",
-                Box::new(|v| v["body"]["project_id"] = json!(REPLY_ID)),
+                Box::new(|v| v["body"]["project_id"] = json!(V5)),
             ),
             (
                 "no id",
@@ -886,10 +758,7 @@ mod tests {
                 "short sealed_hash",
                 Box::new(|v| v["body"]["sealed_hash"] = json!("aa")),
             ),
-            (
-                "id not a v4",
-                Box::new(|v| v["body"]["id"] = json!(REPLY_ID)),
-            ),
+            ("id not a v4", Box::new(|v| v["body"]["id"] = json!(V5))),
             (
                 "generation 0",
                 Box::new(|v| v["body"]["sender"]["host_trust_gen"] = json!(0)),
@@ -1051,7 +920,7 @@ mod tests {
                 format!(r#"{{"kind":"status","message_id":"{ID}","recipients":[]}}"#),
             ),
             ("id not a uuid", cancel("").replace(ID2, "task-1")),
-            ("id not a v4", cancel("").replace(ID2, REPLY_ID)),
+            ("id not a v4", cancel("").replace(ID2, V5)),
             ("null id", r#"{"id":null,"kind":"cancel"}"#.to_string()),
             ("request with nothing", r#"{"kind":"request"}"#.into()),
             ("request without a target", removed("target")),
@@ -1075,10 +944,7 @@ mod tests {
                 "a sending session that isn't a session id",
                 request(&|v| v["from_session"] = json!("ses-1")),
             ),
-            (
-                "a reply to no v4",
-                request(&|v| v["reply_to"] = json!(REPLY_ID)),
-            ),
+            ("a reply to no v4", request(&|v| v["reply_to"] = json!(V5))),
             ("not JSON", "cancel".into()),
             ("two values", format!("{}{}", cancel(""), cancel(""))),
             ("a float", cancel("").replace(ID2, "1.5")),
@@ -1155,180 +1021,6 @@ mod tests {
         }
     }
 
-    fn receipt(id: &str, delivery: Delivery) -> RecipientReceipt {
-        RecipientReceipt {
-            recipient_id: id.into(),
-            delivery,
-        }
-    }
-
-    fn result_plains() -> Vec<ResultPlain> {
-        vec![
-            ResultPlain::Status {
-                message_id: ID.into(),
-                recipients: vec![receipt(
-                    ID,
-                    Delivery::Refused {
-                        code: "forbidden".into(),
-                    },
-                )],
-            },
-            ResultPlain::Status {
-                message_id: ID.into(),
-                recipients: vec![receipt(
-                    ID,
-                    Delivery::Work {
-                        work: WorkProgress {
-                            task_id: ID.into(),
-                            receipt_id: ID2.into(),
-                            state: crate::session::host_work::WorkState::Queued,
-                            detail: "waiting for a ready agent".into(),
-                            result: None,
-                        },
-                    },
-                )],
-            },
-            ResultPlain::Refusal {
-                object_id: ID.into(),
-                refused: "invalid_request".into(),
-            },
-            ResultPlain::Result {
-                task_id: ID2.into(),
-                reply: reply(0),
-            },
-            ResultPlain::Result {
-                task_id: ID.into(),
-                reply: reply(1),
-            },
-        ]
-    }
-
-    #[test]
-    fn result_plaintexts_are_jcs_and_read_back_exactly() {
-        for plain in result_plains() {
-            let bytes = plain.to_bytes().unwrap();
-            let value: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(jcs(&value).unwrap().as_bytes(), &bytes[..]);
-            assert_eq!(ResultPlain::parse(&bytes).unwrap(), plain);
-        }
-        // The design's two status shapes share `kind: "status"`.
-        let refusal = ResultPlain::Refusal {
-            object_id: ID.into(),
-            refused: "invalid_request".into(),
-        };
-        assert_eq!(
-            &refusal.to_bytes().unwrap()[..],
-            format!(r#"{{"kind":"status","object_id":"{ID}","refused":"invalid_request"}}"#)
-                .as_bytes()
-        );
-    }
-
-    #[test]
-    fn result_plaintexts_are_read_strictly() {
-        let refusal =
-            |code: &str| format!(r#"{{"kind":"status","object_id":"{ID}","refused":"{code}"}}"#);
-        // Only host-work-v1 section 7's codes.
-        for code in [
-            "forbidden",
-            "unauthorized",
-            "stale_target",
-            "invalid_request",
-            "request_id_reused",
-            "busy",
-        ] {
-            assert!(
-                ResultPlain::parse(refusal(code).as_bytes()).is_ok(),
-                "{code}"
-            );
-        }
-        for code in ["", "denied", "Invalid_request", "invalid_request "] {
-            assert!(
-                ResultPlain::parse(refusal(code).as_bytes()).is_err(),
-                "{code:?}"
-            );
-        }
-        let status = |recipients: Value| {
-            jcs(&json!({"kind": "status", "message_id": ID, "recipients": recipients})).unwrap()
-        };
-        let refused = |id: &str, code: &str| {
-            receipt(
-                id,
-                Delivery::Refused {
-                    code: code.to_owned(),
-                },
-            )
-        };
-        let list = |receipts: &[RecipientReceipt]| serde_json::to_value(receipts).unwrap();
-        let ok = list(&[refused(ID, "forbidden")]);
-        assert!(ResultPlain::parse(status(ok.clone()).as_bytes()).is_ok());
-        for (name, recipients) in [
-            ("no recipients", json!([])),
-            (
-                "two recipients",
-                list(&[refused(ID, "forbidden"), refused(ID, "forbidden")]),
-            ),
-            (
-                "a recipient that isn't the item",
-                list(&[refused(ID2, "forbidden")]),
-            ),
-            ("a code a receipt can't carry", list(&[refused(ID, "busy")])),
-            (
-                "a state no item has",
-                json!([{"recipient_id": ID, "delivery": {"state": "stored"}}]),
-            ),
-        ] {
-            let got = ResultPlain::parse(status(recipients).as_bytes());
-            assert!(got.is_err(), "{name}: {got:?}");
-        }
-        // Both shapes at once, or neither.
-        let both = jcs(&json!({"kind":"status","message_id":ID,"recipients":ok,"object_id":ID,"refused":"busy"})).unwrap();
-        assert!(ResultPlain::parse(both.as_bytes()).is_err());
-        assert!(ResultPlain::parse(br#"{"kind":"status"}"#).is_err());
-        assert!(
-            ResultPlain::parse(br#"{"kind":"status","object_id":"x","refused":"busy"}"#).is_err()
-        );
-
-        // A result: only a submitted, valid reply.
-        let result =
-            |reply: Value| jcs(&json!({"kind": "result", "task_id": ID2, "reply": reply})).unwrap();
-        let good = serde_json::to_value(reply(0)).unwrap();
-        assert!(ResultPlain::parse(result(good.clone()).as_bytes()).is_ok());
-        let mut publishing = reply(0);
-        publishing.state = ReplyState::Publishing;
-        publishing.submitted_at = None;
-        let mut bad_digest = good.clone();
-        bad_digest["digest"] = json!("zz");
-        let mut extra = good.clone();
-        extra["x"] = json!(1);
-        for (name, reply) in [
-            (
-                "a reply not yet submitted",
-                serde_json::to_value(&publishing).unwrap(),
-            ),
-            ("a bad digest", bad_digest),
-            ("an extra field", extra),
-        ] {
-            let got = ResultPlain::parse(result(reply).as_bytes());
-            assert!(got.is_err(), "{name}: {got:?}");
-        }
-        assert!(
-            ResultPlain::Result {
-                task_id: "t".into(),
-                reply: reply(0)
-            }
-            .to_bytes()
-            .is_err()
-        );
-        assert!(
-            ResultPlain::Result {
-                task_id: ID2.into(),
-                reply: publishing
-            }
-            .to_bytes()
-            .is_err()
-        );
-    }
-
     /// No `null` anywhere in `value`.
     fn nullless(value: &Value) -> bool {
         match value {
@@ -1341,19 +1033,6 @@ mod tests {
 
     #[test]
     fn sealed_plaintexts_have_no_null() {
-        // The receipts' wire type writes `"result":null`; the sealed
-        // plaintext leaves the member out, and a missing member reads as
-        // `None` again.
-        let plain = result_plains().remove(1);
-        let bytes = plain.to_bytes().unwrap();
-        let value: Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(nullless(&value), "{}", String::from_utf8_lossy(&bytes));
-        assert!(!String::from_utf8_lossy(&bytes).contains("\"result\""));
-        assert_eq!(ResultPlain::parse(&bytes).unwrap(), plain);
-        for plain in result_plains() {
-            let value: Value = serde_json::from_slice(&plain.to_bytes().unwrap()).unwrap();
-            assert!(nullless(&value));
-        }
         for plain in envelope_plains() {
             let value: Value = serde_json::from_slice(&plain.to_bytes().unwrap()).unwrap();
             assert!(nullless(&value));
@@ -1376,44 +1055,17 @@ mod tests {
 
     #[test]
     fn a_plaintext_with_a_null_is_refused_at_parse() {
-        let status = result_plains().remove(1);
-        // The status written as the wire type writes it, `"result":null`
-        // included: canonical JSON otherwise, but not strict.
-        let mut value: Value = serde_json::from_slice(&status.to_bytes().unwrap()).unwrap();
-        value["recipients"][0]["delivery"]["work"]["result"] = Value::Null;
-        let with_null = jcs(&value).unwrap();
-        assert!(with_null.contains(r#""result":null"#));
-        assert_eq!(
-            ResultPlain::parse(with_null.as_bytes()),
-            Err(Error::NullValue)
-        );
-        // Anywhere: a member, an array item, a required field.
-        let cancel = |extra: &str| format!(r#"{{"id":"{ID2}","kind":"cancel"{extra}}}"#);
+        // Anywhere: a member, a required field.
         for text in [
-            cancel(r#","x":null"#),
+            format!(r#"{{"id":"{ID2}","kind":"cancel","x":null}}"#),
             r#"{"id":null,"kind":"cancel"}"#.to_string(),
-            format!(r#"{{"kind":"status","message_id":"{ID}","recipients":[null]}}"#),
-            format!(r#"{{"kind":"status","object_id":"{ID}","refused":null}}"#),
         ] {
             assert_eq!(
-                EnvelopePlain::parse(text.as_bytes())
-                    .err()
-                    .or(ResultPlain::parse(text.as_bytes()).err()),
-                Some(Error::NullValue),
+                EnvelopePlain::parse(text.as_bytes()),
+                Err(Error::NullValue),
                 "{text}"
             );
         }
-        assert_eq!(
-            EnvelopePlain::parse(cancel(r#","x":null"#).as_bytes()),
-            Err(Error::NullValue)
-        );
-        assert_eq!(
-            ResultPlain::parse(
-                format!(r#"{{"kind":"status","message_id":"{ID}","recipients":[null]}}"#)
-                    .as_bytes()
-            ),
-            Err(Error::NullValue)
-        );
         // An optional member of a request is omitted, never `null`.
         let mut value = serde_json::to_value(request()).unwrap();
         value["kind"] = json!("request");
@@ -1436,38 +1088,5 @@ mod tests {
         let mut padded = bytes.to_vec();
         padded.push(b' ');
         assert_eq!(EnvelopePlain::parse(&padded), Err(Error::TooLarge));
-    }
-
-    #[test]
-    fn a_dropped_reply_is_no_result() {
-        // A reply the host no longer keeps (text and context gone, the
-        // digest kept) is a valid reply but carries nothing to deliver.
-        let mut dropped = reply(0);
-        dropped.text.clear();
-        dropped.dropped = true;
-        assert!(dropped.valid());
-        let plain = ResultPlain::Result {
-            task_id: ID2.into(),
-            reply: dropped.clone(),
-        };
-        assert_eq!(plain.to_bytes(), Err(Error::Malformed("result")));
-        let raw = jcs(&json!({"kind": "result", "task_id": ID2,
-                              "reply": serde_json::to_value(&dropped).unwrap()}))
-        .unwrap();
-        assert_eq!(
-            ResultPlain::parse(raw.as_bytes()),
-            Err(Error::Malformed("result"))
-        );
-        // The same reply, kept.
-        let mut kept = dropped;
-        kept.dropped = false;
-        let plain = ResultPlain::Result {
-            task_id: ID2.into(),
-            reply: kept,
-        };
-        assert_eq!(
-            ResultPlain::parse(&plain.to_bytes().unwrap()).unwrap(),
-            plain
-        );
     }
 }

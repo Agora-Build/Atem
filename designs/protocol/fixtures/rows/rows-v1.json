@@ -1,5 +1,5 @@
 {
-  "comment": "Memory, skill and vault rows (designs/memory-and-vault-scopes.md). Made by scripts/gen-row-vectors.py. Every key is a test key, never a real one. Each sealed text is written out with its record, field, plain bytes and nonce. What names no kid is under `inputs.kid`; what is refused with no code given is refused `bad_row`.",
+  "comment": "Memory, skill and vault rows (designs/memory-and-vault-scopes.md). Made by scripts/gen-row-vectors.py. Every key is a test key, never a real one. Each sealed text is written out with its record, field, plain bytes and nonce. What names no kid is under `inputs.kid`; what is refused with no code given is refused `bad_row`. `reseal` holds stored rows sealed again under `inputs.kid` by an app that holds the keys of `kids`: a `rewrite`'s `body` carries its sealed texts under fixed nonces, so compare what they open to.",
   "inputs": {
     "keys_note": "SHA-256(enc([\"atem-r9-test-key\", label])), as keys/keys-v1.json publishes them",
     "k": {
@@ -10,6 +10,10 @@
       "b982533d": {
         "label": "K-gen-2",
         "secret": "b4de934ef65d84d7d59aaa8ac52cae52637309d16a45d3deacf1d65f9960ff1c"
+      },
+      "5d1f0c24": {
+        "label": "K-gen-4",
+        "secret": "bd84f61bb457df43328392061c9853bddf60d589b41eedafa6f326548de085e1"
       }
     },
     "kid": "7a3c9e10"
@@ -735,5 +739,820 @@
       "text": "e1.7a3c9e10.3OQxYXU5fn7OHtKVtKOFEC1pSM8O/pShApiNHBhp/7MgHaZjxVmADoqEGaI3ZtcBwjYXdHVx86hhky637EODSMi2",
       "code": "unavailable_kid"
     }
-  ]
+  ],
+  "reseal": {
+    "kids": [
+      "5d1f0c24",
+      "b982533d",
+      "7a3c9e10"
+    ],
+    "repo_keys": [
+      "gitlab.example/tools/build",
+      "github.com/agora-build/atem"
+    ],
+    "facts": [
+      {
+        "name": "of_a_repo",
+        "row": {
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
+          },
+          "content": "e1.b982533d.t597U0MCDWgDqRMA6XJgye3F59n51O4d5SrNTubrU8kEfmHuh96HRLuvl12yXs2jiWqSkda5NaJm5LpDuiOWgCWA3thItom8B2oHxtMnoDo7Tww=",
+          "content_hash": "h1.b982533d.aa5349ea12d3c876e17865afe7c01eb602e09c8b99513501a435f3ba7f4b8747"
+        },
+        "gives": "rewrite",
+        "body": {
+          "op": "rewrite",
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "content": "e1.7a3c9e10.+DvmjLcbm7On5D7Mvr1YEN4EzHLrnhJfHCgXgDbsinAIbpXV0FQIXMst+uyM7bo417v0oNFP1ryBMW06ofdadS/rI6P642S7KlrELd16tcQb6ew=",
+          "content_hash": "h1.7a3c9e10.74eda0fd4c3f6fc5aacebdf71a6b283764877bad16385fdb9250788b7d89d5cd"
+        }
+      },
+      {
+        "name": "of_a_project",
+        "row": {
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "scope": {
+            "scope": "project",
+            "host": "",
+            "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+            "repo": ""
+          },
+          "content": "e1.b982533d.raiX1HHIQy1u5RSa9QimagD8G/ZWP0KIOhd4N56+H8kx0SREL0PI+seAINQAy1Sty4HDDaf4QDuVFG00o29vH9DHoq1IMMkkJWI7T5SrqCrBS2E=",
+          "content_hash": "h1.b982533d.aa5349ea12d3c876e17865afe7c01eb602e09c8b99513501a435f3ba7f4b8747"
+        },
+        "gives": "rewrite",
+        "body": {
+          "op": "rewrite",
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "repo": "",
+          "content": "e1.7a3c9e10.DlOsCQWbZypW1BHtmys1bxRRQqPP7CDV3Wft6liml4VduK/l1JIneTHqsW1i+0WpRJzib1uHARubpU5lmGrLFdDTbMziCGS2vQ6iakSNKKgYvzQ=",
+          "content_hash": "h1.7a3c9e10.74eda0fd4c3f6fc5aacebdf71a6b283764877bad16385fdb9250788b7d89d5cd"
+        }
+      },
+      {
+        "name": "deleted_of_a_repo",
+        "row": {
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
+          },
+          "content": "",
+          "content_hash": ""
+        },
+        "gives": "rewrite",
+        "body": {
+          "op": "rewrite",
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "content": "",
+          "content_hash": ""
+        }
+      },
+      {
+        "name": "deleted_of_a_project",
+        "row": {
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "scope": {
+            "scope": "project",
+            "host": "",
+            "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+            "repo": ""
+          },
+          "content": "",
+          "content_hash": ""
+        },
+        "gives": "unchanged"
+      },
+      {
+        "name": "under_the_new_key",
+        "row": {
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
+          },
+          "content": "e1.7a3c9e10.vE2vIfJT5MDmLeUecJBIacIrroZJnoEU3O8rx6KCERD3erWNzez9nlkl0X6OeTo6Ut7xAhzO357lLWfi3BU19UBbfOUMTpl8ioEwa3ejHMFEZGk=",
+          "content_hash": "h1.7a3c9e10.74eda0fd4c3f6fc5aacebdf71a6b283764877bad16385fdb9250788b7d89d5cd"
+        },
+        "gives": "unchanged"
+      },
+      {
+        "name": "of_a_repo_no_key_names",
+        "row": {
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.b982533d.e990be02e6d2406cff5f644d5dc1b5ca9014fcc7ced490a967949287b8fa5a85"
+          },
+          "content": "e1.b982533d.dd9LEbOfAQIP2beKvV/wG5PgMZjhKTHh6JBNVyll4jI+TevsjUxeoMt3d4hbXF8RCYybw+jT+fCKGO0QSSSnxWA5n3iP3VpRoUgGHnYG/VpnKAE=",
+          "content_hash": "h1.b982533d.aa5349ea12d3c876e17865afe7c01eb602e09c8b99513501a435f3ba7f4b8747"
+        },
+        "gives": "unnamed_repo"
+      },
+      {
+        "name": "under_a_key_not_held",
+        "row": {
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "scope": {
+            "scope": "global",
+            "host": "",
+            "project": "",
+            "repo": ""
+          },
+          "content": "e1.0123abcd.Af2CerPHDhRHnVkrTQ8Ad1Va+iiYNolJBDPbGa2nnsfj07+L/54itxYPi4CyY1GY5IKRgG1Og/qq1RWv7gjBhm/5rNV8rnGNnCgInTZszStdYh0=",
+          "content_hash": "h1.b982533d.aa5349ea12d3c876e17865afe7c01eb602e09c8b99513501a435f3ba7f4b8747"
+        },
+        "gives": "refused",
+        "code": "unavailable_kid"
+      },
+      {
+        "name": "of_a_repo_under_a_key_not_held",
+        "row": {
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.0123abcd.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
+          },
+          "content": "e1.b982533d.XHRoC0L6hxYXt7hnKChuP7V6GGJuoN2C3AqkZPTqs0ekXz/n2AOjd8afw2eh8N3gHg/C93u/5cG29D577jwUT7V4WD/v3wTh63GruPHwYlE5mdk=",
+          "content_hash": "h1.b982533d.aa5349ea12d3c876e17865afe7c01eb602e09c8b99513501a435f3ba7f4b8747"
+        },
+        "gives": "refused",
+        "code": "unavailable_kid"
+      },
+      {
+        "name": "of_another_id",
+        "row": {
+          "id": "mem_e07c2a1b4d5f46988b3d6a9f10c2e574",
+          "scope": {
+            "scope": "global",
+            "host": "",
+            "project": "",
+            "repo": ""
+          },
+          "content": "e1.b982533d.deknSNRRKnAj3c3K36xWV3NarRx7364/cD9jsqjtFaPwAI0SsBPte6rwjjbNx2+qTnroybGeO+yIaHbMuEpGEu7fIAkxeT4Z6Cdys0d2As268gc=",
+          "content_hash": "h1.b982533d.aa5349ea12d3c876e17865afe7c01eb602e09c8b99513501a435f3ba7f4b8747"
+        },
+        "gives": "refused",
+        "code": "auth_failed"
+      },
+      {
+        "name": "not_sealed",
+        "row": {
+          "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+          "scope": {
+            "scope": "global",
+            "host": "",
+            "project": "",
+            "repo": ""
+          },
+          "content": "Run the checks before a release → always.",
+          "content_hash": "h1.b982533d.aa5349ea12d3c876e17865afe7c01eb602e09c8b99513501a435f3ba7f4b8747"
+        },
+        "gives": "refused",
+        "code": "malformed"
+      }
+    ],
+    "skills": [
+      {
+        "name": "of_a_repo",
+        "row": {
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
+          },
+          "skill": "deploy",
+          "version": 2,
+          "files": {
+            "e1.b982533d.PvLTzFISWiPMpcPHZoparzdWohxHpd0G2OXnu+JQ3zRNsr6ru++7+ZTDIebUAnD8": "e1.b982533d.9RVQ7nSpEDljLJ86GcbRWI3st4vIxPlx4NBHSGZEBpX8IPmC0FR4V77AJACKK4EF/g==",
+            "e1.b982533d.isB+50Ic6fNDf45x/PvLKe6W0B9snbNrPpLilXOYwJzAje3V7uoqpl/G1tyOpZ/ZSXU45YG9m/O4lA==": ""
+          },
+          "content_hash": "h1.b982533d.78c6b95459663bec39667a75f7e2b72b7547a9f56cc3b7dcc2e02b78ddc5490e"
+        },
+        "gives": "rewrite",
+        "body": {
+          "op": "rewrite",
+          "scope": "repo",
+          "host": "",
+          "project": "",
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "old_repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293",
+          "name": "deploy",
+          "version": 2,
+          "files_encoding": "e1-text",
+          "files": {
+            "e1.7a3c9e10.E7/oVvLry3ZK+6Ce6EbZi/geLUeITvBhXouF1xp5OO9IpUzlHszwBnolSizGjLRz": "e1.7a3c9e10.Pw8AHrJYl8MhEzxLkSbe5fOY+ZZl6+Qmt2cpxgldphpTB0ih9sObJ9pW6oGR6Ip5bg==",
+            "e1.7a3c9e10.28NK6mhhjg/POWwJ9VuzwhfksLkkUs2AkY5M2lTRI3NhoeGCYN5GGG0mPzFDxb9Cyv6pS0A/lkWquQ==": ""
+          },
+          "content_hash": "h1.7a3c9e10.5aa7de3a76425ae9a77b4b69af5943fd7be99c664686e9f61c8ececc89fe5b97"
+        }
+      },
+      {
+        "name": "of_a_host",
+        "row": {
+          "scope": {
+            "scope": "host",
+            "host": "Genie-dc1649f-956631ec",
+            "project": "",
+            "repo": ""
+          },
+          "skill": "deploy",
+          "version": 2,
+          "files": {
+            "e1.b982533d.HmE0D617v89Pv4CEFW7uXK6FcfsEzRls//u9jo9FKK5CIrPhdPGEO8M4DQswA0r3": "e1.b982533d.lekZv30KvofD+l/Cz0biaGnCPLZjsiHx9IF3yTRUlAMAa6Rxv5pMIVBUTjTz9raIEA==",
+            "e1.b982533d.0dhPk3rTHm3WMY1oaxWgxE9/CX+AO2LqhpRYckS9O9Mn3YDSraLKUl96eaQJEKbsov2OlrrTgWsVFw==": ""
+          },
+          "content_hash": "h1.b982533d.78c6b95459663bec39667a75f7e2b72b7547a9f56cc3b7dcc2e02b78ddc5490e"
+        },
+        "gives": "rewrite",
+        "body": {
+          "op": "rewrite",
+          "scope": "host",
+          "host": "Genie-dc1649f-956631ec",
+          "project": "",
+          "repo": "",
+          "old_repo": "",
+          "name": "deploy",
+          "version": 2,
+          "files_encoding": "e1-text",
+          "files": {
+            "e1.7a3c9e10.s8YF7AKgzw6BOkQZbVQdtVxq/9fGALQeMz4bx6xr386HCVMB6nOq3/uMAGfBWLfw": "e1.7a3c9e10.Pz6t3mKVJMWrJ804/idzQGXQ+sCK78/Hdt97kGky8BRtviFr2RloIKwyzbxBT/tBsQ==",
+            "e1.7a3c9e10.O3NvWu4LlsxyGYVrQbWM1kP2ubTWWpJPal6/pl0gQeZHoxlDL+L0diGbd51uVj08bsQbBa8hEvmMqA==": ""
+          },
+          "content_hash": "h1.7a3c9e10.5aa7de3a76425ae9a77b4b69af5943fd7be99c664686e9f61c8ececc89fe5b97"
+        }
+      },
+      {
+        "name": "deleted_of_a_repo",
+        "row": {
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
+          },
+          "skill": "deploy",
+          "version": 2,
+          "files": {},
+          "content_hash": ""
+        },
+        "gives": "rewrite",
+        "body": {
+          "op": "rewrite",
+          "scope": "repo",
+          "host": "",
+          "project": "",
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "old_repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293",
+          "name": "deploy",
+          "version": 2,
+          "files_encoding": "e1-text",
+          "files": {},
+          "content_hash": "h1.7a3c9e10.d5e2f0cf152ab3e6ec1758a0b173540c14ce40587647f9f216c93963e971336b"
+        }
+      },
+      {
+        "name": "deleted_of_a_project",
+        "row": {
+          "scope": {
+            "scope": "project",
+            "host": "",
+            "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+            "repo": ""
+          },
+          "skill": "deploy",
+          "version": 2,
+          "files": {},
+          "content_hash": ""
+        },
+        "gives": "unchanged"
+      },
+      {
+        "name": "under_the_new_key",
+        "row": {
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
+          },
+          "skill": "deploy",
+          "version": 2,
+          "files": {
+            "e1.7a3c9e10.NjA3E72GTC7lRKSb/Beeb8uZYUkMdFBsyateIbVnpyfCSIOvlQW0/fBxRFxsJIlA": "e1.7a3c9e10.Ng/dcgEZ9AuWsM0iHS6uSQI4WsmyxQ4zICTfr5s29QlIaC4/UZgIAVpVgzSDBkG2ww==",
+            "e1.7a3c9e10.as6xDsMW1DQmERqXgg8MDCw73GlhUMPHYANYwhpJudL4tnf8T6RY8XMnHImRInkk7n49v5QmCzOKKQ==": ""
+          },
+          "content_hash": "h1.7a3c9e10.5aa7de3a76425ae9a77b4b69af5943fd7be99c664686e9f61c8ececc89fe5b97"
+        },
+        "gives": "unchanged"
+      },
+      {
+        "name": "of_a_repo_no_key_names",
+        "row": {
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.b982533d.e990be02e6d2406cff5f644d5dc1b5ca9014fcc7ced490a967949287b8fa5a85"
+          },
+          "skill": "deploy",
+          "version": 2,
+          "files": {
+            "e1.b982533d.PaAYEAt8H41LkvLMY4t1EbpEcPBFFzyhOKSQQoGMqR5UrYhHmL8spJH3FpzuBirF": "e1.b982533d.Uw8qkDwHnXMObsO0onR6Sa/rG3n1sNi2fbobLBzJVSk+k+P8jGskLSlO3pTajsVLcQ==",
+            "e1.b982533d.Igq1JqF9UUqWmXG57TNpE1eibPj0Z1TRiOUy93paUcTO49w9+e32D/qImBq3ANZZs+J+L2jC4wD50g==": ""
+          },
+          "content_hash": "h1.b982533d.78c6b95459663bec39667a75f7e2b72b7547a9f56cc3b7dcc2e02b78ddc5490e"
+        },
+        "gives": "unnamed_repo"
+      },
+      {
+        "name": "of_another_version",
+        "row": {
+          "scope": {
+            "scope": "global",
+            "host": "",
+            "project": "",
+            "repo": ""
+          },
+          "skill": "deploy",
+          "version": 3,
+          "files": {
+            "e1.b982533d.usi7t97w7b8O2ITFTCF9YQRu0n+2YNa2Wz8e+cFKFHP9L7kof4fR223N7wBp/HCI": "e1.b982533d.QSMURg7ZoNdVJoh2jNFhvBe9eCQek+A7zo/zdD160Ke9Q6Jdavq3y40Kne5yXTRKgg==",
+            "e1.b982533d.+/cAjsFONO6lCX/m4/N/GZsmUsu8n0vD0KM6pmlb0sKd9BZRxiwQJJhjHiTv1tJ/0l+NcaMcZSp5wA==": ""
+          },
+          "content_hash": "h1.b982533d.78c6b95459663bec39667a75f7e2b72b7547a9f56cc3b7dcc2e02b78ddc5490e"
+        },
+        "gives": "refused",
+        "code": "auth_failed"
+      }
+    ],
+    "vaults": [
+      {
+        "name": "of_a_repo",
+        "row": {
+          "id": "v-8ut37j7X",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
+          },
+          "summary": "e1.b982533d.mc4JWPu36nXFkMW06sDZVcEFfGs7HTg/BbgwOArwhS+zhgbqlkhqGZrpGc/zJUF4qzK5F9k=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.b982533d.ZgU4Yd8mYAtxoc/gUrWcY/CoTvd+iXWkfDLDqjxZ9Ac01zPuUxXlneaEzh4G1l7CU5zug+W8j6S2y8r+r3Wb7Uv/"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.b982533d.hOJL0gZgSPcAKJTO/dsBaS8f36RxmqYurY+NP03OZIN7UJfA5o3Tjjkb4lGqA2PVKZBa4C2ZNA=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.b982533d.W1ZVPfiiu5OO/QEyU3JE9pU46myqkmiWNWLVlXwvcaAZhGp2nKryl1NrlN3zrvy5tYbryfhgAKOPdV+QUfxLhv2qhQdg3HHC"
+            }
+          ]
+        },
+        "gives": "rewrite",
+        "body": {
+          "summary": "e1.7a3c9e10.hbt83yKzJet0NtHGBuqGnIXxjf8Vse3fnSlE29QEIe9ef0wZ5Y8vofLXXNXlSQFhz5cXhrU=",
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.7a3c9e10.b+Z37WoewbPRbQdVKf+ji1JlIhgoUrX1m3lPMRAPxpHLiphgRtN5cCkToKIzAGOVt+SQYdzKenI00IbgcUzYwvXU"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.7a3c9e10.lyDiHw04NjdgWRp5SabbHSxkrWEmUJGXI+9KNtnwtXnEFQqHsG6NSWji/ZwTaI7G47/mGVdDJA=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.7a3c9e10.AlPsfvl16gDxnCUfOblHavKYZy32Ty/aDaoom1JJula+gMXSYdUEiCOr2MbNyOEoBrCGgbE1u4aCKnxtNVos+41Tiv86zamx"
+            }
+          ]
+        }
+      },
+      {
+        "name": "of_a_project",
+        "row": {
+          "id": "v-8ut37j7X",
+          "scope": {
+            "scope": "project",
+            "host": "",
+            "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+            "repo": ""
+          },
+          "summary": "e1.b982533d.zhdphvwWR8+Yviib7lfSJqlrr0TA6jg8KKi/xjyiMN/TtFw8UdjCBTAy7Z5eTYUECV0i9Yg=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.b982533d./lLCR8nDXO2N8sV1JJ284/vqXyLmEZRk2Vu75f0R8IYQix9IVSeknAy71o6Vvtm1DhVKe0B9F6ewV3qzd/b3cdy7"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.b982533d.keNuAMtjpsMEhXNGfVF2dGe5IvDRnPcJ4RfMJaD043REEQ644TNmWRUNDTbsmYUmQK9U6Jeubg=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.b982533d.tTFnbs1S4m3bD6e06dNwNfwhwnx39BssrKsHVoP0zOxpxPf+aAcselR13kifpJo/G/tHhMSFIjkMHdDGpgvRWAn9bBffrzMr"
+            }
+          ]
+        },
+        "gives": "rewrite",
+        "body": {
+          "summary": "e1.7a3c9e10.nZ5lOCFI6jLVw7MeiIAarO9RMnlGLacSaxP4WxU7RdLr4N87k6s2sM+VyDNZjcos+99u/ic=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.7a3c9e10.dyv/CrH21gqJrHLdvpKGMZ5gBbs5wXJgMDyHWQ85+7wCQ+fLLzJ+ZGvcSZm786sXL0/89GBfPMlHYLGPJzrQzV6M"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.7a3c9e10.kdB73dd71hzRvl5uGxlHLj3DxFDrFfGn+tk7hVn5gjTtYnUn4hmcVq/A97ss9/IkaRrhHaw0/Q=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.7a3c9e10.zYMXwSIChvlzF+NIVJZFeb1MM4uaX/KaBJYJBa83ZG2jgk4YHHMcKn2KXYA01+1Z9tL5U3a/fzRVUS6TEdELElqMlFpSWi/4"
+            }
+          ]
+        }
+      },
+      {
+        "name": "in_part_under_the_new_key",
+        "row": {
+          "id": "v-8ut37j7X",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
+          },
+          "summary": "e1.7a3c9e10.AwOIc5xad7cCljf/uHaO4Iu4zx4fRwQlJyFuPLt2STNVL6bVfC4X91zbinHcT9LGdBSnX1g=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.b982533d.gaMvKAMAnPg7effhkpiLa6+zSWVhgXtvNctQlNKA8SN/i5wRE4KdeIvk61WEeULbTou9cBbTwSY6jxtqckdgFPRC"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.b982533d.xQSIdGy9rKcfCXSFqc9B1oSUb4twLPZqJSyKisLTzSBROHNBf0mcMUfSF+DYWQgmvebEecZTtw=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.7a3c9e10.eD2y8NwU2UnzNs7pOUWFHyvqVg21rCqB7peGeOY+1qDQJs55inavzRIqSak="
+            }
+          ]
+        },
+        "gives": "rewrite",
+        "body": {
+          "summary": "e1.7a3c9e10.Mfu0SBX2YhLfZEz/K5OZLtR9o0j0/mhKFT0SXOW4fDXrUrw0lVLNC6A3ARcy++YpZzRRJnA=",
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.7a3c9e10.OAtcrcwYKKoBPUf7SArbW6tN1uiBUP2rbgZGFNC3/0VO5H37Jw5myLuDcjj0ZK2cGqk4nURMj/P+YSpJvVQK2u2H"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.7a3c9e10.9XCvxBuiXX70Xmpec5LaG/pQNAD2VQH2ZJ7zDYZU42TgNoEVmlqbBAtE2aQEOdksGhbUBgnzPA=="
+            }
+          ]
+        }
+      },
+      {
+        "name": "with_only_its_summary_left",
+        "row": {
+          "id": "v-8ut37j7X",
+          "scope": {
+            "scope": "global",
+            "host": "",
+            "project": "",
+            "repo": ""
+          },
+          "summary": "e1.b982533d.z0nb5zib1fW5O91iqFlIIHACNQVLt0MzTAJ7TktKkQLi7YU5zLND+t5ki3u4CxVnkgijSss=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.7a3c9e10.AzDSPmAng2sZe6gu2TElo4qiT2OD1SMd6WiMtMV9YCQjqzbGasxElHQ+EEE="
+            }
+          ]
+        },
+        "gives": "rewrite",
+        "body": {
+          "summary": "e1.7a3c9e10.Q4/QZVHDF3D0Tf9mywxC9lsfwM8hOgEDoQ+9XewO0eBs/0ES3Xu8XiqsVeXeLK8wgOn4Ors=",
+          "entries": []
+        }
+      },
+      {
+        "name": "without_a_summary",
+        "row": {
+          "id": "v-8ut37j7X",
+          "scope": {
+            "scope": "global",
+            "host": "",
+            "project": "",
+            "repo": ""
+          },
+          "summary": "",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.b982533d.SHjL6qWXtEtwO9g5l6OlxrKKIIep8e0sjaxqZu8LRw114Kk9V8MCabWrcyw6Blj/nnZnHRlH31u7f4nKXI9VRBbB"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.b982533d.RLHmZJ1qUjFCegFg5WF+MUTg2XA70jgt7a3Df0THNRKOMEi9ABhCtdtxaLBH5e6K3voVN8DYgA=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.b982533d.6i7KKPr2wcD7oBBQzo6nsi4bzpYI1o0xHW308xnl2Qnjl0WEzCiZadeV9g9EP8lyYxvz2uE3yNo7FRR7Joz8UTeVPYJVpx0F"
+            }
+          ]
+        },
+        "gives": "rewrite",
+        "body": {
+          "summary": "",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.7a3c9e10.rrWEgs09pudYptEQpXBr/FIpce1mJ+DtxK9Q9Ss5b5QtJTQacdJWYVjGFwHvKxw9kCVTdsJ5M9Xa18f8Q5jfgQS0"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.7a3c9e10.kovmAhAg7FPsSF/tsEFkNtqF0RAMti4sVEXyk/3Bgf5dVsFBzZTmhSpPt9IIDyAZSZtfoSiNUg=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.7a3c9e10.mhVMrox/xvMBPhhJuE9gjW6tgMW5pHVQXbBJeGiS1VKspj2PA5/EHkueG3lOIc3aHuRcSkviT7uJFOfTcMlFIjgPH934hocT"
+            }
+          ]
+        }
+      },
+      {
+        "name": "the_directory_of_repo_names",
+        "row": {
+          "id": "v-r3p0sDir",
+          "scope": {
+            "scope": "global",
+            "host": "",
+            "project": "",
+            "repo": ""
+          },
+          "summary": "e1.b982533d.NUcst/RgZsjKVZQ/t7Im1oe1N71MIA4iXuh3H/Owqflu2Xz2iXN4+fxOU5X9aUuk+pg=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.b982533d.J6NrvmoFPBPsoZMpn/lFEW1nXTc67573oHh7QF2BgB5vPQ7F9ErPeJ0USOlKfMe6hMhk07RFfKlEjpxco+7qfEdQ"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.7a3c9e10.Rre1CZC9lgFB05DI5wCx95VhX3l6QXBlHpyQOf4egOD2VnqtNiYiREojeO1utyvqx4OFEaAwZky5IfEqwBHrPnUF3A=="
+            }
+          ]
+        },
+        "gives": "rewrite",
+        "body": {
+          "summary": "e1.7a3c9e10.9iLPyI0zIwqymrPFG9UUF0aUTiHOjEZE5g+jVRSlqqV/YOwJ3yoRjQf7NRsU5fv7utQ=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.7a3c9e10.8zvpfHW15XMfpGfHkRI4J7lCVfreLriD/2JnF0OVRvgVfaK4jvVHdhF2/9WuZubyADaqVTQmq1f1wnfnAnU1TIOF"
+            }
+          ]
+        }
+      },
+      {
+        "name": "under_the_new_key",
+        "row": {
+          "id": "v-8ut37j7X",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
+          },
+          "summary": "e1.7a3c9e10.k92hTacL9uUGzhQVhonYuiKfyO+S27Nmr7N92rDtXH1NCGPge0JYYhN1YenSggIuUdTpz9k=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.7a3c9e10.wL3e52aRiT3yHUZgYiWM/YdsLwIZMVh66/59jPwz9xEpIBfjchZKHqjUYZs="
+            }
+          ]
+        },
+        "gives": "unchanged"
+      },
+      {
+        "name": "of_a_repo_no_key_names",
+        "row": {
+          "id": "v-8ut37j7X",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.b982533d.e990be02e6d2406cff5f644d5dc1b5ca9014fcc7ced490a967949287b8fa5a85"
+          },
+          "summary": "e1.b982533d.xbbFS3wViIyb+sRkiQt0PCObmnabN6/lqwgW/bRQDHvNCNy4K9D5PA/vH1KUn3Kr/s8ALNQ=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.b982533d.TSawdimdZVzgE0bLrFjwKjsHNrslDpfHjeOrjFfuQ2hJ9xkJc+OHIgbzJaBYq+2JlRH+/Ae67izLHuvI1qI0QRfp"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.b982533d.egDfnPMvnxqRaBFPZj9c0S5mLkg1AJE6juZJfIFfGrR0hk11+iSI4zqDFMjnHCbg2vzn6zLaQg=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.b982533d.+DjCnwioEHNHRh/eVwV7TnHt7hMukjeBHF9IIy/ag5RXjW+JA26xLegzdMJ8fB6AUZ/wE8qQC+7MP0Q1P0l4+o7MeEUqx3Qv"
+            }
+          ]
+        },
+        "gives": "unnamed_repo"
+      },
+      {
+        "name": "of_another_id",
+        "row": {
+          "id": "v-2kd91mQa",
+          "scope": {
+            "scope": "global",
+            "host": "",
+            "project": "",
+            "repo": ""
+          },
+          "summary": "",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.b982533d.9cMz6OCnGVAsOi2+EeVt+Lm2NL0/GOADJy9BOmdXzGYC5cklZ4aA8PHE1ecY6rUy5PjuhKwJmV+P3fnDjGiJM2Lh"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.b982533d.Rf4BQGi+GsfeKPsuD9nEljP85KH00pF6Gn8gDsU2p8JMTOm0z/lkqIODoCWN/bpi7uMC7M7MEg=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.b982533d.49ec7xE61uoP4f6GU6b5VVvWmFsPa+IF4QoJVPB6FsM2w/cR0ztQajXpOJmrZ5IAhDeilQ3Gsbqq7asIiBgrohNVsOfxNXJf"
+            }
+          ]
+        },
+        "gives": "refused",
+        "code": "auth_failed"
+      },
+      {
+        "name": "of_a_repo_hashed_under_an_older_key",
+        "row": {
+          "id": "v-8ut37j7X",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.5d1f0c24.bd885b037a0331780d688d0c4fb6027c1eacaf85c14f6a4fda54174c8d28ab5c"
+          },
+          "summary": "e1.b982533d.bJqztVS6txeT+n9wWoWgbYAw0ZPs6Wi9o+4BhgXTC/ihlmHCzk30A3mYIXVO1uGUIjDAAHk=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.b982533d.YUtXpXfijL/hSxu+0wYYOi3AqzpFO0u5m5GoD+5VycDdvfsD3VvQ8CxEYSjmEDsSb3bdwVmDWjF2v/+Q8FCZZDbB"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.b982533d.ZZwMxtyICFKdDbaF6Em4PUbg8rgR6b2MkHy36MYJALQkrrcmt9nZ8RTQ6Ds86/qMQFuzA1Rm+g=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.b982533d.gq+rxJxleoMLdJ1yt3RF5K4/XjEU4hVlBx4CaEMeUW8aZ/l/maMe4KaKZbKhRfQjw9hsjV8Bw4Pq8HOdEQEV4Lp/z50hecaQ"
+            }
+          ]
+        },
+        "gives": "rewrite",
+        "body": {
+          "summary": "e1.7a3c9e10.8MO4tvI6prepnkIxcA4nSNWVNFY11V5k+kuUFF+6/5yej3s+cFhc0ZSJv9ijiagUu9/sAVo=",
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.7a3c9e10.AVJHxSnv11MaGS9ji54vFYF27cgHNAC0Vo3K3gy0uVrIejBYBWCA4wTwbYTUSH4o8ZP9cF9PCS7tQkxk6SRrXhbS"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.7a3c9e10.t4PazUW0w4SIN6hNg0DVDNp2VKsDViwIST5HAmZxYBa+oR4uwF+5eUijJAFz4g3QPr7H4/Ym0A=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.7a3c9e10.nACHTl0K9AeqrQHCKH3z/Nr9wlOQ+c6NBvhGgr9ifItCPhMTFveaPFVfhfJPnVxdj2/szbjX4Z4yLl+2whdehFmFMY2JQGNK"
+            }
+          ]
+        }
+      },
+      {
+        "name": "with_entries_under_two_older_keys",
+        "row": {
+          "id": "v-8ut37j7X",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
+          },
+          "summary": "e1.b982533d.rEoa9FfEmK+z3q9joKNVTDRiiVN0cQk9CO2BVkbvwc1516kA8AWt02BZIFwtGAGP8ArlMLE=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.5d1f0c24.B9i5nppgFxv3eChhJS3jdVMGZUPJwBN8oBtAA9TezSuHG3BnMEA4mBhhe94JbGLQeEr9uYzgKJ4="
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.b982533d.+NgT6/hElxP5jcK9/PYj+pr8gX8G3r+cf2KjYedm5xXZgWi3PPGT1380/MVrYGPgbn9t+zjyjg=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.b982533d.lbInCEuXHfJkwEDUfhJNoDstqnVQfQXXi5zwfCWSuNSczhzk5+OYooYHvfU569sJUmIptIDzuKkpI8Jqw0s6j18DL8NioVvX"
+            }
+          ]
+        },
+        "gives": "rewrite",
+        "body": {
+          "summary": "e1.7a3c9e10.UN2FW30oJ2j1453Xscgz5d/1rH9U28VghyzoHnSrV0MmihsCJZU7X3hhO6CCBs5SVW/5thM=",
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.7a3c9e10.U43SYWurG3qeePXOd9KxvOvDEwsW7U4ZP+/8uQiKui4V20H2UTXTgd0fjVZ9TMWaJRuBO7xEMDc="
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.7a3c9e10.BS+FG0ojrnvyMXigZp97gC55+O72AxsLqDsE/Ha+166/o6IOvH4me9q0RxvhjWZLotavB6OG5g=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.7a3c9e10.T+GSk972ENrxYwwDw+lly/8VSezlXH5obcBX8KOAyNo8nul2um+MnFmc19t6brCbuVODWsM7zfCHvoTF6cI8o/IzjVHyujLn"
+            }
+          ]
+        }
+      }
+    ]
+  }
 }

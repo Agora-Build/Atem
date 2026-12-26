@@ -732,8 +732,9 @@ fn never_read(rig: &Rig) -> Option<bool> {
 /// Every build, no setting: a paired host reads its Station's control feed
 /// in full (a `control_sync`) and its native mailbox once it announced both
 /// names (once, the exact bytes) after its verified proof. Its welcome lists
-/// `host.delegated`, `host.senders`, `host.native_mail` and
-/// `host.task_hints`, and `host_senders_status` answers `enabled`. The host
+/// what every paired host does (designs/messages-and-tasks.md §4.2) and no
+/// feature a task's older states had, and `host_senders_status` answers
+/// `enabled`. The host
 /// encryption key, made at its start (pinned before the key existed), goes
 /// to a manager asking for it (its `enc_sig` verified with the host's
 /// `host_key`), and `atem status` shows it as `Host key:`. A restart keeps
@@ -798,15 +799,20 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
         assert!(features.iter().any(|f| f == FEATURE), "{features:?}");
         for feature in [
             "host.work",
-            "host.delegated",
-            "host.senders",
+            "host.reply",
+            "host.attachments",
+            "host.interrupt_rollback",
             "host.native_mail",
             "host.task_hints",
+            "host.senders",
         ] {
             assert!(
                 features.iter().any(|f| f == feature),
                 "{feature}: {features:?}"
             );
+        }
+        for gone in ["host.delegated", "host.turn_results", "host.alerts"] {
+            assert!(!features.iter().any(|f| f == gone), "{gone}: {features:?}");
         }
         let (id, frame) = manager.host_senders_status(client_ms()).unwrap();
         let events = router.round("status", &mut manager, &frame).unwrap();
@@ -859,7 +865,7 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
 /// others start and end with no channel of the Mac open, the Station online
 /// opening the gate, the runtime restarted while the third runs. Each ran
 /// once, on one attempt, and completed at its turn's end
-/// (designs/task-results.md §1.4).
+/// (designs/messages-and-tasks.md §8).
 #[test]
 fn a_native_members_tasks_run_with_its_channel_closed() {
     let mut rig = Rig::start(Via::Relay);
@@ -879,7 +885,7 @@ fn a_native_members_tasks_run_with_its_channel_closed() {
     ]
     .map(|prompt| (prompt, task(IDS, &launch, prompt, 3_600_000)));
     for (_, t) in &tasks {
-        assert_eq!(enqueue(&mut mac, &mut router, t)["state"], "queued");
+        assert_eq!(enqueue(&mut mac, &mut router, t)["status"], "delivered");
         assert!(
             record(&rig, &t["task_id"])["delegated"].is_object(),
             "a delegated task"
@@ -903,7 +909,7 @@ fn a_native_members_tasks_run_with_its_channel_closed() {
             .map(|(_, end)| end)
             .collect();
         assert_eq!(ends, [Some("started".to_string())]);
-        assert_eq!(stored(&rig, &t["task_id"])["state"], "completed");
+        assert_eq!(stored(&rig, &t["task_id"])["status"], "completed");
     }
 }
 

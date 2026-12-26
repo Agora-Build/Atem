@@ -643,7 +643,6 @@ impl HostBridge {
             // can no longer come (review M1: here, never under an anchor).
             MailboxKind::Host => mailbox_store::prune(store, now_ms)
                 .and_then(|_| crate::runtime::delegated::admit::prune_stops(&store.db, now_ms))
-                .and_then(|_| crate::runtime::delegated::admit::prune_refusals(&store.db, now_ms))
                 .and_then(|_| {
                     crate::runtime::delegated::results_back::prune_replies(&store.db, now_ms)
                 })

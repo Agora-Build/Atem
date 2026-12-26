@@ -145,8 +145,8 @@ mod tests {
     use crate::error::Error;
     use crate::host_mail::test_support::*;
     use crate::host_mail::{
-        EnvelopePlain, MailKind, ResultPlain, parse_object, seal_envelope, seal_result,
-        unseal_envelope, unseal_result,
+        EnvelopePlain, MailKind, parse_object, seal_envelope, seal_result, unseal_envelope,
+        unseal_result,
     };
     use crate::keys::Alg;
     use crate::provider::KeyId;
@@ -183,15 +183,12 @@ mod tests {
             EnvelopePlain::Request(crate::host_mail::test_support::request())
         );
 
-        let status = ResultPlain::Refusal {
-            object_id: ID2.into(),
-            refused: "invalid_request".into(),
-        };
+        let receipt = delivered(ID2);
         let result = seal_result(
             &r.sender,
             &r.host_key,
             &r.result_fields(),
-            &status,
+            &receipt,
             &r.enc_pub,
         )
         .unwrap();
@@ -199,7 +196,7 @@ mod tests {
         assert_eq!(verified.kind(), MailKind::Result);
         assert_eq!(
             unseal_result(&r.receiver, &r.enc_key, &verified).unwrap(),
-            status
+            receipt
         );
     }
 

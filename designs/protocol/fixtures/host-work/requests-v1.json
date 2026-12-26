@@ -332,34 +332,6 @@
       }
     },
     {
-      "name": "work_resolve_done_naming_its_reply",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "done",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
       "name": "work_interrupt",
       "valid": true,
       "message": {
@@ -465,28 +437,6 @@
           "op": "work_interrupt",
           "task_id": "22222222-2222-4222-8222-222222222222",
           "reason": "deadline"
-        }
-      }
-    },
-    {
-      "name": "work_interrupt_has_no_resolution",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_interrupt",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "failed",
-            "detail": "agent exited"
-          }
         }
       }
     },
@@ -683,450 +633,6 @@
       "name": "work_interrupt_rollback_task_id_twice",
       "valid": false,
       "raw": "{\"type\":\"session\",\"data\":{\"v\":1,\"id\":\"11111111-1111-4111-8111-111111111111\",\"host\":{\"account_id\":\"account\",\"atem_device_id\":\"host\",\"host_trust_gen\":1},\"op\":\"work_interrupt\",\"task_id\":\"22222222-2222-4222-8222-222222222222\",\"rollback\":{\"task_id\":\"7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d\",\"task_id\":\"7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d\"}}}"
-    },
-    {
-      "name": "work_resolve_failed",
-      "valid": true,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "failed",
-            "detail": "agent exited"
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_done",
-      "valid": true,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "done",
-            "result": {
-              "kind": "vault",
-              "id": "api-contract",
-              "version": 1,
-              "text": "API contract v1",
-              "digest": "5e83f35f11a945cffed09c9e294f34db55544884095050fba43b3525f7574523"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_without_resolution",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222"
-        }
-      }
-    },
-    {
-      "name": "work_resolve_unknown_kind",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "cancelled",
-            "detail": "agent exited"
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_failed_needs_detail",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "failed"
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_failed_detail_not_empty",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "failed",
-            "detail": ""
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_failed_detail_not_blank",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "failed",
-            "detail": "   "
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_failed_detail_without_cf",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "failed",
-            "detail": "agent\u200bexited"
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_failed_detail_kept_as_given",
-      "valid": true,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "failed",
-            "detail": "  agent exited "
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_failed_detail_too_long",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "failed",
-            "detail": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_failed_with_result",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "failed",
-            "detail": "agent exited",
-            "result": {
-              "kind": "vault",
-              "id": "api-contract",
-              "version": 1,
-              "text": "API contract v1",
-              "digest": "5e83f35f11a945cffed09c9e294f34db55544884095050fba43b3525f7574523"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_done_needs_result",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "done"
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_done_with_detail",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "done",
-            "result": {
-              "kind": "vault",
-              "id": "api-contract",
-              "version": 1,
-              "text": "API contract v1",
-              "digest": "5e83f35f11a945cffed09c9e294f34db55544884095050fba43b3525f7574523"
-            },
-            "detail": "agent exited"
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_done_digest_mismatch",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "done",
-            "result": {
-              "kind": "vault",
-              "id": "api-contract",
-              "version": 1,
-              "text": "API contract v1",
-              "digest": "d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_done_result_kind_is_local_only",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "22222222-2222-4222-8222-222222222222",
-          "resolution": {
-            "kind": "done",
-            "result": {
-              "kind": "result",
-              "id": "api-contract",
-              "version": 1,
-              "text": "API contract v1",
-              "digest": "5e83f35f11a945cffed09c9e294f34db55544884095050fba43b3525f7574523"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_task_id_version_5",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "80160896-4fcd-5e6e-adac-98bac5497321",
-          "resolution": {
-            "kind": "failed",
-            "detail": "agent exited"
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_task_id_upper_case",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "2F1C2A4E-3B7D-4E8A-9C01-2D5F7A9B3C4E",
-          "resolution": {
-            "kind": "failed",
-            "detail": "agent exited"
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_task_id_version_3",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "80160896-4fcd-3e6e-adac-98bac5497321",
-          "resolution": {
-            "kind": "failed",
-            "detail": "agent exited"
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolve_task_id_variant",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_resolve",
-          "task_id": "80160896-4fcd-5e6e-cdac-98bac5497321",
-          "resolution": {
-            "kind": "failed",
-            "detail": "agent exited"
-          }
-        }
-      }
     },
     {
       "name": "no_remote_environment_without_workspace",
@@ -2186,181 +1692,6 @@
           },
           "offset": 0,
           "data": ""
-        }
-      }
-    },
-    {
-      "name": "alert_list_first_page",
-      "valid": true,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "alert_list"
-        }
-      }
-    },
-    {
-      "name": "alert_list_after",
-      "valid": true,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "alert_list",
-          "after": "5e2a7c91-3b4d-4f68-a1c9-0d8e6f7a2b34"
-        }
-      }
-    },
-    {
-      "name": "alert_list_after_must_be_uuid_v4",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "alert_list",
-          "after": "6ba7b810-9dad-51d1-80b4-00c04fd430c8"
-        }
-      }
-    },
-    {
-      "name": "alert_list_after_not_an_id",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "alert_list",
-          "after": "not-an-alert"
-        }
-      }
-    },
-    {
-      "name": "alert_list_after_null",
-      "valid": false,
-      "raw": "{\"type\": \"session\", \"data\": {\"v\": 1, \"id\": \"11111111-1111-4111-8111-111111111111\", \"host\": {\"account_id\": \"account\", \"atem_device_id\": \"host\", \"host_trust_gen\": 1}, \"op\": \"alert_list\", \"after\": null}}"
-    },
-    {
-      "name": "alert_list_after_empty",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "alert_list",
-          "after": ""
-        }
-      }
-    },
-    {
-      "name": "alert_list_unknown_field",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "alert_list",
-          "limit": 10
-        }
-      }
-    },
-    {
-      "name": "alert_list_host_must_be_valid",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": -1
-          },
-          "op": "alert_list"
-        }
-      }
-    },
-    {
-      "name": "alert_list_needs_a_host",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "op": "alert_list"
-        }
-      }
-    },
-    {
-      "name": "alert_list_version",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 2,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "alert_list"
-        }
-      }
-    },
-    {
-      "name": "alert_list_id_must_be_uuid_v4",
-      "valid": false,
-      "message": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "x",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "alert_list"
         }
       }
     },
@@ -8587,7 +7918,7 @@
       }
     },
     {
-      "name": "work_status",
+      "name": "item_delivered",
       "valid": true,
       "result": {
         "v": 1,
@@ -8602,19 +7933,20 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "submitted",
-            "detail": "the agent is working",
-            "result": null
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "delivered",
+            "reason": "agent working",
+            "n": 1,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "work_status_second_attempt",
+      "name": "item_working",
       "valid": true,
       "result": {
         "v": 1,
@@ -8629,127 +7961,19 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "66666666-6666-4666-8666-666666666666",
-            "state": "queued",
-            "detail": "waiting for a ready agent",
-            "result": null
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "working",
+            "n": 3,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "work_status_task_id_version_5",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "80160896-4fcd-5e6e-adac-98bac5497321",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "submitted",
-            "detail": "the agent is working",
-            "result": null
-          }
-        }
-      }
-    },
-    {
-      "name": "work_status_task_id_upper_case",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "2F1C2A4E-3B7D-4E8A-9C01-2D5F7A9B3C4E",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "submitted",
-            "detail": "the agent is working",
-            "result": null
-          }
-        }
-      }
-    },
-    {
-      "name": "work_status_task_id_version_3",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "80160896-4fcd-3e6e-adac-98bac5497321",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "submitted",
-            "detail": "the agent is working",
-            "result": null
-          }
-        }
-      }
-    },
-    {
-      "name": "work_status_task_id_variant",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "80160896-4fcd-5e6e-cdac-98bac5497321",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "submitted",
-            "detail": "the agent is working",
-            "result": null
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolved_failed",
+      "name": "item_completed",
       "valid": true,
       "result": {
         "v": 1,
@@ -8764,23 +7988,19 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "member:dev-phone",
-              "at": 1793620800000
-            }
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "completed",
+            "n": 4,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "work_resolved_done",
+      "name": "item_with_a_reason_the_reader_does_not_know",
       "valid": true,
       "result": {
         "v": 1,
@@ -8795,122 +8015,20 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "resolved by the owner",
-            "result": {
-              "kind": "vault",
-              "id": "api-contract",
-              "version": 1,
-              "text": "API contract v1",
-              "digest": "5e83f35f11a945cffed09c9e294f34db55544884095050fba43b3525f7574523"
-            },
-            "resolved": {
-              "by": "member:dev-phone",
-              "at": 1793620800000
-            }
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "delivered",
+            "reason": "waiting for the moon",
+            "n": 1,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "work_resolved_by_local",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "local",
-              "at": 1793620800000
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolved_by_member_with_a_128_byte_id",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "member:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-              "at": 1793620800000
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolved_by_service",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "service:svc-bot",
-              "at": 1793620800000
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolved_not_by_a_browser_grant",
+      "name": "item_id_version_5",
       "valid": false,
       "result": {
         "v": 1,
@@ -8925,23 +8043,19 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "browser:grant-1",
-              "at": 1793620800000
-            }
+          "kind": "item",
+          "item": {
+            "id": "80160896-4fcd-5e6e-adac-98bac5497321",
+            "kind": "task",
+            "status": "delivered",
+            "n": 1,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "work_resolved_by_a_bare_id",
+      "name": "item_id_upper_case",
       "valid": false,
       "result": {
         "v": 1,
@@ -8956,23 +8070,19 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "x",
-              "at": 1793620800000
-            }
+          "kind": "item",
+          "item": {
+            "id": "2F1C2A4E-3B7D-4E8A-9C01-2D5F7A9B3C4E",
+            "kind": "task",
+            "status": "delivered",
+            "n": 1,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "work_resolved_by_a_prefix_without_an_id",
+      "name": "item_id_version_3",
       "valid": false,
       "result": {
         "v": 1,
@@ -8987,23 +8097,19 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "member:",
-              "at": 1793620800000
-            }
+          "kind": "item",
+          "item": {
+            "id": "80160896-4fcd-3e6e-adac-98bac5497321",
+            "kind": "task",
+            "status": "delivered",
+            "n": 1,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "work_resolved_by_an_id_over_128_bytes",
+      "name": "item_id_variant",
       "valid": false,
       "result": {
         "v": 1,
@@ -9018,23 +8124,19 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "member:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-              "at": 1793620800000
-            }
+          "kind": "item",
+          "item": {
+            "id": "80160896-4fcd-5e6e-cdac-98bac5497321",
+            "kind": "task",
+            "status": "delivered",
+            "n": 1,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "work_resolved_by_an_unknown_prefix",
+      "name": "item_status_unknown",
       "valid": false,
       "result": {
         "v": 1,
@@ -9049,23 +8151,19 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "whatever:y",
-              "at": 1793620800000
-            }
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "submitted",
+            "n": 2,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "work_resolved_by_a_host_sender",
+      "name": "item_cancelled_without_a_reason",
       "valid": false,
       "result": {
         "v": 1,
@@ -9080,23 +8178,19 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "host:host-a",
-              "at": 1793620800000
-            }
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "cancelled",
+            "n": 2,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "work_resolved_null",
+      "name": "item_reason_null",
       "valid": false,
       "result": {
         "v": 1,
@@ -9111,20 +8205,20 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": null
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "working",
+            "n": 3,
+            "at": 1793620800000,
+            "reason": null
           }
         }
       }
     },
     {
-      "name": "work_resolved_needs_a_resolver",
+      "name": "item_unknown_field",
       "valid": false,
       "result": {
         "v": 1,
@@ -9139,2106 +8233,15 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "at": 1793620800000
-            }
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "working",
+            "n": 3,
+            "at": 1793620800000,
+            "detail": "the agent is working"
           }
-        }
-      }
-    },
-    {
-      "name": "work_resolved_needs_a_time",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "member:dev-phone"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolved_unknown_field",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "member:dev-phone",
-              "at": 1793620800000,
-              "extra": 1
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolved_empty_resolver",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "",
-              "at": 1793620800000
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolved_only_when_settled",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "queued",
-            "detail": "waiting for a ready agent",
-            "result": null,
-            "resolved": {
-              "by": "member:dev-phone",
-              "at": 1793620800000
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_resolved_not_while_outcome_unknown",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "outcome_unknown",
-            "detail": "agent exited",
-            "result": null,
-            "resolved": {
-              "by": "member:dev-phone",
-              "at": 1793620800000
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_receipt_id_must_be_uuid_v4",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "not-a-uuid",
-            "state": "submitted",
-            "detail": "the agent is working",
-            "result": null
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_its_reply",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_its_reply_cut",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply, cut to 16 KiB",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_no_reply",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done without an answer",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "91d2d521f429d1ff0dc9e4344fee83eca99a8925352d6784f931fdf738dcdeaf",
-              "text": "{\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_no_reply_unreadable",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its answer could not be read",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "91d2d521f429d1ff0dc9e4344fee83eca99a8925352d6784f931fdf738dcdeaf",
-              "text": "{\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_another_tasks_reply",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:93b9153f-66c8-5f5c-9bde-ae10e92b59fa",
-              "version": 1,
-              "digest": "a35ddcc6ac21f9d8152bc25ef99956ba28ac47c2f86ae6edf73a1ade9afa04ce",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"93b9153f-66c8-5f5c-9bde-ae10e92b59fa\",\"task_id\":\"33333333-3333-4333-8333-333333333333\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_another_tasks_reply_under_its_id",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "a35ddcc6ac21f9d8152bc25ef99956ba28ac47c2f86ae6edf73a1ade9afa04ce",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"93b9153f-66c8-5f5c-9bde-ae10e92b59fa\",\"task_id\":\"33333333-3333-4333-8333-333333333333\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_another_result_id",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "64a23e634a7d2c9d7f736b9adc3bed4a62b910d636c93f027a37e836f79836cd",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"93b9153f-66c8-5f5c-9bde-ae10e92b59fa\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_result_copies_the_reply",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941",
-              "text": "Done: /v2/orders is live"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_another_version",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 2,
-              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_not_canonical",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "5fa5d9d88a51ae322d3b5ba8403bf703b26ddd0a82475be144309c64cd01d45c",
-              "text": "{\"task_id\":\"22222222-2222-4222-8222-222222222222\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_with_spaces",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "429d02b7234040a90bfcfc9633c7c2e0687a09d8eebdbcc65a0d524deff05aad",
-              "text": "{\"digest\": \"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\", \"result_id\": \"005c9723-949b-57f6-bfb1-db9b896dcfed\", \"task_id\": \"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_an_extra_member",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "57cd44eefc3357e5f609aa63d412c0999b391dee0af2fa00ffc2cb3eef30d159",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"state\":\"submitted\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_digest_upper_case",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "b0a97b8f817d2de466a2ac103f4aac6738305a9c67a24810776fcb85c246da4f",
-              "text": "{\"digest\":\"2384BD5D46EEE434F1FFCC9FA1A0C3D5B9F26554C1120D37814E88778CD81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_digest_null",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done without an answer",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "235fc2069da44a6beddd393e8ba721e12bbf3e6721742ce160bbc1bfbe04f0aa",
-              "text": "{\"digest\":null,\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_id_is_the_task_id",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:22222222-2222-4222-8222-222222222222",
-              "version": 1,
-              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_digest_mismatch",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "f41f3fa625ff120ddca7ef456bf66371ecea23c129f4e4c32367101edb516cf8",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_naming_unknown_field",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}",
-              "reply": "2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_result_kind_under_another_id",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "fact",
-              "version": 1,
-              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_awaiting_result_with_the_naming_result",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "awaiting_result",
-            "detail": "reply received; publishing its context",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_failed_with_the_naming_result",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "failed",
-            "detail": "turn interrupted",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "work_completed_without_a_result",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done without an answer",
-            "result": null
-          }
-        }
-      }
-    },
-    {
-      "name": "alerts_empty",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alerts_page",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1793264006000
-            },
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 2,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1793264006000
-            },
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000003",
-              "seq": 3,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000003",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1793264007000
-            }
-          ],
-          "more": true
-        }
-      }
-    },
-    {
-      "name": "alerts_senders",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "member:dev-phone",
-              "reason": "write interrupted",
-              "created_at": 1
-            },
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000004",
-              "seq": 2,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000004",
-              "sender": "host:host-b",
-              "reason": "agent exited",
-              "created_at": 2
-            },
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000005",
-              "seq": 3,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000005",
-              "sender": "service:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-              "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-              "created_at": 3
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alerts_more_needs_an_alert",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [],
-          "more": true
-        }
-      }
-    },
-    {
-      "name": "alerts_more_missing",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ]
-        }
-      }
-    },
-    {
-      "name": "alerts_more_null",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": null
-        }
-      }
-    },
-    {
-      "name": "alerts_unknown_result_field",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false,
-          "next": "x"
-        }
-      }
-    },
-    {
-      "name": "alerts_unknown_alert_field",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1,
-              "task": "x"
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_needs_a_reason",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_kind_is_outcome_unknown",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "expired",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_reason_not_empty",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_reason_at_most_256_bytes",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_reason_without_control_characters",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "a\nb",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_reason_without_cf",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "service:svc-1",
-              "reason": "agent\u202eexited",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_reason_all_blank",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "service:svc-1",
-              "reason": "   ",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_reason_all_unicode_space",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "service:svc-1",
-              "reason": "\u00a0\u2003\u3000",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_sender_is_a_principal",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "phone",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_sender_has_an_id",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "member:",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_sender_unknown_kind",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "admin:x",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_sender_not_local",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "local",
-              "reason": "write interrupted",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_sender_browser_grant",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "browser:grant-1",
-              "reason": "write interrupted",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_task_id_is_a_uuid",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "task-1",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_task_id_is_uuid_v4",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
-              "sender": "service:svc-1",
-              "reason": "write interrupted",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_id_is_uuid_v4",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_session_id",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-A",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_is_this_hosts",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "other-host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_time_is_a_safe_integer",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 9007199254740992
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_seq_from_one",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 0,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "service:svc-1",
-              "reason": "write interrupted",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_needs_a_seq",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "service:svc-1",
-              "reason": "write interrupted",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alert_seq_is_a_safe_integer",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 9007199254740992,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "service:svc-1",
-              "reason": "write interrupted",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alerts_in_order",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 2,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            },
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alerts_by_seq_even_when_time_ascends",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 2,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            },
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 2
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alerts_by_seq_not_time",
-      "valid": true,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 2
-            },
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000002",
-              "seq": 2,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000002",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false
-        }
-      }
-    },
-    {
-      "name": "alerts_never_repeat",
-      "valid": false,
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel-1",
-        "result": {
-          "kind": "alerts",
-          "alerts": [
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            },
-            {
-              "alert_id": "aaaaaaaa-0000-4000-8000-000000000001",
-              "seq": 1,
-              "kind": "outcome_unknown",
-              "host_id": "host",
-              "session_id": "ses-aaaaaaaaaaaa",
-              "task_id": "bbbbbbbb-0000-4000-8000-000000000001",
-              "sender": "service:svc-1",
-              "reason": "agent exited",
-              "created_at": 1
-            }
-          ],
-          "more": false
         }
       }
     },
@@ -40366,7 +37369,7 @@
       }
     },
     {
-      "name": "work_status_answers_its_task",
+      "name": "item_answers_its_task",
       "answers": true,
       "request": {
         "type": "session",
@@ -40395,19 +37398,19 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "submitted",
-            "detail": "the agent is working",
-            "result": null
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "working",
+            "n": 3,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "another_tasks_status_does_not_answer",
+      "name": "another_tasks_item_does_not_answer",
       "answers": false,
       "request": {
         "type": "session",
@@ -40436,13 +37439,13 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "2f1c2a4e-3b7d-4e8a-9c01-2d5f7a9b3c4e",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "submitted",
-            "detail": "the agent is working",
-            "result": null
+          "kind": "item",
+          "item": {
+            "id": "2f1c2a4e-3b7d-4e8a-9c01-2d5f7a9b3c4e",
+            "kind": "task",
+            "status": "working",
+            "n": 3,
+            "at": 1793620800000
           }
         }
       }
@@ -40679,7 +37682,7 @@
       }
     },
     {
-      "name": "a_work_status_does_not_answer_a_reply_query",
+      "name": "an_item_does_not_answer_a_reply_query",
       "answers": false,
       "request": {
         "type": "session",
@@ -40708,13 +37711,13 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "submitted",
-            "detail": "the agent is working",
-            "result": null
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "working",
+            "n": 3,
+            "at": 1793620800000
           }
         }
       }
@@ -47806,101 +44809,7 @@
       }
     },
     {
-      "name": "a_status_naming_its_reply_answers_its_work_query",
-      "answers": true,
-      "request": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_query",
-          "task_id": "22222222-2222-4222-8222-222222222222"
-        }
-      },
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done; its final answer is the reply",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
-              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "a_status_naming_no_reply_answers_its_work_query",
-      "answers": true,
-      "request": {
-        "type": "session",
-        "data": {
-          "v": 1,
-          "id": "11111111-1111-4111-8111-111111111111",
-          "host": {
-            "account_id": "account",
-            "atem_device_id": "host",
-            "host_trust_gen": 1
-          },
-          "op": "work_query",
-          "task_id": "22222222-2222-4222-8222-222222222222"
-        }
-      },
-      "result": {
-        "v": 1,
-        "op": "host_work_result",
-        "id": "33333333-3333-4333-8333-333333333333",
-        "re": "11111111-1111-4111-8111-111111111111",
-        "host": {
-          "account_id": "account",
-          "atem_device_id": "host",
-          "host_trust_gen": 1
-        },
-        "attachment_gen": "44444444-4444-4444-8444-444444444444",
-        "channel_id": "channel",
-        "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "completed",
-            "detail": "turn done without an answer",
-            "result": {
-              "kind": "result",
-              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
-              "version": 1,
-              "digest": "91d2d521f429d1ff0dc9e4344fee83eca99a8925352d6784f931fdf738dcdeaf",
-              "text": "{\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
-            }
-          }
-        }
-      }
-    },
-    {
-      "name": "the_interrupted_tasks_status_answers_an_interrupt_with_rollback",
+      "name": "the_interrupted_tasks_item_answers_an_interrupt_with_rollback",
       "answers": true,
       "request": {
         "type": "session",
@@ -47932,19 +44841,19 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "submitted",
-            "detail": "in the agent's turn",
-            "result": null
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "working",
+            "n": 3,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "not_running_answers_an_interrupt_with_rollback",
+      "name": "a_finished_tasks_item_answers_an_interrupt_with_rollback",
       "answers": true,
       "request": {
         "type": "session",
@@ -47976,19 +44885,19 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "22222222-2222-4222-8222-222222222222",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "awaiting_result",
-            "detail": "not running",
-            "result": null
+          "kind": "item",
+          "item": {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "kind": "task",
+            "status": "completed",
+            "n": 4,
+            "at": 1793620800000
           }
         }
       }
     },
     {
-      "name": "the_rollback_tasks_status_does_not_answer_its_interrupt",
+      "name": "the_rollback_tasks_item_does_not_answer_its_interrupt",
       "answers": false,
       "request": {
         "type": "session",
@@ -48020,13 +44929,14 @@
         "attachment_gen": "44444444-4444-4444-8444-444444444444",
         "channel_id": "channel",
         "result": {
-          "kind": "work",
-          "work": {
-            "task_id": "7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d",
-            "receipt_id": "55555555-5555-4555-8555-555555555555",
-            "state": "queued",
-            "detail": "waiting for a ready agent",
-            "result": null
+          "kind": "item",
+          "item": {
+            "id": "7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d",
+            "kind": "task",
+            "status": "delivered",
+            "reason": "agent working",
+            "n": 1,
+            "at": 1793620800000
           }
         }
       }
@@ -48034,27 +44944,18 @@
   ],
   "gates": [
     {
-      "name": "an_interrupt_needs_host_delegated",
+      "name": "an_interrupt_needs_host_work",
       "request": "work_interrupt",
       "features": [
-        "host.work"
+        "host.interrupt_rollback"
       ],
       "available": false
     },
     {
-      "name": "an_interrupt_with_host_delegated",
+      "name": "an_interrupt_with_host_work",
       "request": "work_interrupt",
       "features": [
-        "host.delegated"
-      ],
-      "available": true
-    },
-    {
-      "name": "an_interrupt_without_rollback_needs_no_more",
-      "request": "work_interrupt",
-      "features": [
-        "host.delegated",
-        "host.interrupt_rollback"
+        "host.work"
       ],
       "available": true
     },
@@ -48062,16 +44963,14 @@
       "name": "a_rollback_needs_host_interrupt_rollback",
       "request": "work_interrupt_with_rollback",
       "features": [
-        "host.work",
-        "host.delegated"
+        "host.work"
       ],
       "available": false
     },
     {
-      "name": "a_rollback_needs_host_delegated_too",
+      "name": "a_rollback_needs_host_work_too",
       "request": "work_interrupt_with_rollback",
       "features": [
-        "host.work",
         "host.interrupt_rollback"
       ],
       "available": false
@@ -48080,7 +44979,7 @@
       "name": "a_rollback_with_both",
       "request": "work_interrupt_with_rollback",
       "features": [
-        "host.delegated",
+        "host.work",
         "host.interrupt_rollback"
       ],
       "available": true
@@ -48106,82 +45005,9 @@
       "name": "work_query_needs_host_work",
       "request": "work_query",
       "features": [
-        "host.delegated",
         "host.interrupt_rollback"
       ],
       "available": false
-    }
-  ],
-  "turn_end_details": [
-    {
-      "name": "turn_interrupted",
-      "case": "Esc, a denial at the agent's prompt, another viewer's interrupt, session-v1 interrupt or work_interrupt ends a task's turn",
-      "state": "failed",
-      "detail": "turn interrupted"
-    },
-    {
-      "name": "interrupted_at_deadline",
-      "case": "The deadline's interrupt ends a delegated task's turn",
-      "state": "expired",
-      "detail": "interrupted at deadline"
-    },
-    {
-      "name": "turn_done_without_an_answer",
-      "case": "A turn done with no assistant text",
-      "state": "completed",
-      "detail": "turn done without an answer",
-      "reply": null
-    },
-    {
-      "name": "answer_unreadable",
-      "case": "A turn done whose answer can't be read from the retained history",
-      "state": "completed",
-      "detail": "turn done; its answer could not be read",
-      "reply": null
-    },
-    {
-      "name": "answer_cut",
-      "case": "A turn done with an answer over 16 KiB, stored cut",
-      "state": "completed",
-      "detail": "turn done; its final answer is the reply, cut to 16 KiB"
-    },
-    {
-      "name": "reading_its_answer",
-      "case": "The capture wait: the turn ended, its answer not yet read or stored",
-      "state": "submitted",
-      "detail": "turn ended; reading its answer"
-    }
-  ],
-  "wait_details": [
-    {
-      "name": "native_mailbox_part_closed",
-      "case": "A native's task held only by the native mailbox's part of its gate (a Station mailbox fault, refusal or reset; the native mailbox not read to its head; an object left on the Station for want of room; whether one is announced not known on the live Station link), its Station's gate or its own caught-up channel open",
-      "state": "blocked",
-      "detail": "waiting for the Station's mailbox"
-    },
-    {
-      "name": "native_own_inbox_row",
-      "case": "A native's task held by a native mailbox inbox row of its own sender waiting for admission",
-      "state": "blocked",
-      "detail": "waiting for the Station's mailbox"
-    },
-    {
-      "name": "native_station_part_closed_too",
-      "case": "The same with the gate's feed or device-list part closed too, and no caught-up channel of the native's",
-      "state": "blocked",
-      "detail": "revocations not yet checked"
-    },
-    {
-      "name": "host_sender_mailbox_part",
-      "case": "A host sender's task held by its mailbox part (host senders' mailbox not read to its head, or its own inbox row waiting for admission)",
-      "state": "blocked",
-      "detail": "revocations not yet checked"
-    },
-    {
-      "name": "native_behind_its_caught_up_channel",
-      "case": "A native's task behind its own caught-up channel, the gate's feed or device-list part closed, the native mailbox's part closed: the channel stands in for those parts, so only the mailbox holds it (Atem's reading, agreed with Astation, #120 7808168877)",
-      "state": "blocked",
-      "detail": "waiting for the Station's mailbox"
     }
   ],
   "rollback_refusals": [
@@ -48211,13 +45037,6 @@
       "case": "The rollback task refused by a work_enqueue check with no detail of its own (the requester's scope, the session gone): its code",
       "code": "forbidden",
       "detail": "rollback task refused: forbidden",
-      "rollback_refused": true
-    },
-    {
-      "name": "too_many_unresolved_outcomes",
-      "case": "The rollback task refused by the unresolved-outcomes limit",
-      "code": "busy",
-      "detail": "rollback task refused: too many unresolved outcomes",
       "rollback_refused": true
     },
     {

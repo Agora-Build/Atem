@@ -181,7 +181,7 @@ its order.
 ([memory-and-vault-scopes.md](../memory-and-vault-scopes.md)), written by
 `scripts/gen-row-vectors.py`: atem-client's and atem-client-ffi's
 `tests/rows.rs` run its scopes, fact, skill version, vault, directory of repo
-names and refusals.
+names and refusals, and the stored rows sealed again under a new account key.
 Atem and Astation share the fixtures, so a
 change needs both sides. When code and a fixture disagree, the fixture
 wins, unless it contradicts the contract text: then stop and report.

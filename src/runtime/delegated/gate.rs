@@ -25,7 +25,7 @@
 //!
 //! - **A host sender** waits for the host's own Station's gate and, with
 //!   it, the gate's mailbox part (design II.5): the host's own mailbox read
-//!   and committed up to the announced head, nothing left for want of room
+//!   and committed up to the announced head, no stop left for want of room
 //!   ([`super::mailbox::MailboxClient::open`], [`Gates::set_mailbox`]), and
 //!   none of its own inbox rows waiting for admission
 //!   ([`Gates::set_mailbox_undecided`]): a committed row holds its own
@@ -72,12 +72,12 @@ pub trait GateView {
 pub enum GateWait {
     /// Its Station's gate (the feed and device-list parts) and no channel
     /// of its opens it, or, for a host sender, its mailbox part or its own
-    /// inbox rows (design II.5): `revocations not yet checked`.
+    /// inbox rows (design II.5).
     Station,
     /// A native's Station's gate or caught-up channel opens it, and only
     /// the native mailbox's part holds it (designs/offline-tasks.md §3.7):
     /// the part closed, or the native's own inbox rows waiting for
-    /// admission. `waiting for the Station's mailbox`.
+    /// admission. A launch doesn't wait for it.
     Mailbox,
 }
 
@@ -96,7 +96,7 @@ pub enum NativeMail {
     /// nothing waiting for room.
     Open,
     /// The native mailbox announced and not read to its head (a refusal,
-    /// fault or reset waiting, an object left on the Station for want of
+    /// fault or reset waiting, a stop left on the Station for want of
     /// room), or whether one is announced isn't known on the live link (no
     /// `heads` yet, an identity change, a suspension, this host's
     /// announcement not yet told): every native waits. The default: closed
@@ -121,7 +121,7 @@ pub struct Gates {
     /// (`R9Host::native_caught_up`).
     caught_up: BTreeSet<String>,
     /// The mailbox part, host senders' only (design II.5): what holds every
-    /// host sender (the mailbox not read to its head, a reset, an object
+    /// host sender (the mailbox not read to its head, a reset, a stop
     /// left for want of room: nobody knows whose it is yet).
     mailbox: bool,
     /// The host senders (`host_id`) with committed inbox rows not yet
@@ -429,8 +429,7 @@ mod tests {
     /// the link, or the live link's `heads` told none: the caught-up channel
     /// alone opens it then); closed (announced and not read to its head, or
     /// not known on the live link), every native waits. Which part holds it is
-    /// the wait's: the Station's or channel's first (`revocations not yet
-    /// checked`), then the mailbox's (`waiting for the Station's mailbox`).
+    /// the wait's: the Station's or channel's first, then the mailbox's.
     /// Every combination.
     #[test]
     fn a_natives_gate_needs_the_native_mailbox_part_too() {

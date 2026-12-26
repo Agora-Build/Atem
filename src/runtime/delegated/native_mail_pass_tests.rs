@@ -1119,6 +1119,7 @@ fn a_puts_answer_on_a_native_only_host_is_counted_unsolicited() {
         let stored = atem_client::host_mail::mailbox::MailboxStored {
             request_id: "55aa5bab-e253-4b6c-a83f-c86e6b028aa1".into(),
             id: uuid::Uuid::new_v4().to_string(),
+            online: true,
         }
         .to_json()
         .unwrap()

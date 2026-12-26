@@ -104,7 +104,8 @@
 //!   accepted for a signed project entry;
 //! - [`rows`]: the memory, skill and vault rows
 //!   (designs/memory-and-vault-scopes.md): their scope fields, a fact, a
-//!   skill version, a vault and the directory of repo names;
+//!   skill version, a vault and the directory of repo names, and a stored
+//!   row sealed again when the account key changes;
 //! - [`host_work`]: a task's `result_id` (host-work-v1 §11.5), the
 //!   derivation the connection checks a `reply_query`'s reply against, and
 //!   the request reader and result correlation the connection applies;

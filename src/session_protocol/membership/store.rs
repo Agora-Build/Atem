@@ -529,4 +529,13 @@ impl Store {
     pub fn lock(&self) -> anyhow::Result<crate::memory::trust::TrustLock> {
         crate::memory::trust::TrustStore::lock(&self.pairing.trust_gen)
     }
+
+    /// Whether another holds that lock now: a pairing between its first file
+    /// and its last, say.
+    pub fn locked(&self) -> bool {
+        matches!(
+            crate::memory::trust::TrustStore::try_lock(&self.pairing.trust_gen),
+            Ok(None)
+        )
+    }
 }

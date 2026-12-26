@@ -116,7 +116,7 @@ while IFS= read -r line; do
                 # API error message, no model call.
                 printf 'Not logged in · Please run /login\r\n'
                 log "{\"type\":\"assistant\",\"uuid\":\"a-$n-1\",\"promptId\":\"p-$n\",\"timestamp\":\"$ts\",\"isApiErrorMessage\":true,\"message\":{\"id\":\"msg-$n\",\"model\":\"<synthetic>\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Not logged in · Please run /login\"}],\"stop_reason\":\"stop_sequence\"}}"
-                fire "{\"hook_event_name\":\"Stop\",\"session_id\":\"$session\"}"
+                fire "{\"hook_event_name\":\"StopFailure\",\"session_id\":\"$session\"}"
                 continue
             fi
             fire "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"$session\",\"tool_name\":\"Bash\"}"

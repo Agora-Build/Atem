@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroize;
 
 use crate::error::AtemError;
 use crate::types::{
@@ -2086,7 +2087,7 @@ pub fn host_work_result_answers(request_json: String, result_json: String) -> bo
 }
 
 /// Whether a host listing `features` may be sent `work_interrupt` with
-/// `rollback`: both `host.delegated` and `host.interrupt_rollback` listed
+/// `rollback`: both `host.work` and `host.interrupt_rollback` listed
 /// (owner decision 2026-12-15, for Astation's agreement). `sendJson`
 /// refuses that request otherwise.
 #[wasm_bindgen(js_name = hostWorkInterruptRollbackAllowed)]
@@ -4263,14 +4264,10 @@ pub fn verify_push_hint(
 
 #[wasm_bindgen]
 impl PushHint {
-    /// The approval an approval hint is about (an `outcome_unknown` hint
-    /// names none: `alert()`).
+    /// The approval an approval hint is about (a `task_status` hint names
+    /// none: `task()`).
     pub fn approval(&self) -> JsResult<JsValue> {
         ok(self.0.approval())
-    }
-    /// The alert an `outcome_unknown` hint is about.
-    pub fn alert(&self) -> JsResult<JsValue> {
-        ok(self.0.alert())
     }
     /// The task a `task_status` hint is about (`{accountId, genesisHash,
     /// hostId, hostTrustGen, hintId}`).
@@ -4966,23 +4963,12 @@ pub fn seal_k_backup(
     recovery_raw: Vec<u8>,
     keys: JsValue,
 ) -> JsResult<String> {
-    #[derive(Deserialize)]
-    struct K {
-        kid: String,
-        #[serde(with = "serde_bytes")]
-        k: Vec<u8>,
-    }
-    let keys: Vec<K> = serde_wasm_bindgen::from_value(keys).map_err(|_| bad("keys [{kid, k}]"))?;
-    let keys = keys
-        .into_iter()
-        .map(|k| crate::types::AccountKey { kid: k.kid, k: k.k })
-        .collect();
     err(crate::kit::seal_k_backup(
         account_id,
         genesis_hash,
         ms(blob_version)?,
         key(recovery_alg, recovery_raw)?,
-        keys,
+        account_keys(keys)?,
     ))
 }
 
@@ -5348,19 +5334,17 @@ fn mail_recipient(v: JsValue) -> JsResult<crate::host_mail::MailRecipientData> {
     })
 }
 
-/// `{recipient: {hostId, hostTrustGen}, itemId, cancelIds}`.
+/// `{recipient: {hostId, hostTrustGen}, itemId}`.
 #[cfg(all(feature = "software-keys", feature = "host"))]
 fn mail_outbox(v: JsValue) -> JsResult<crate::host_mail::MailOutboxData> {
     let get =
         |k: &str| js_sys::Reflect::get(&v, &JsValue::from_str(k)).unwrap_or(JsValue::UNDEFINED);
-    mail_keys_only(&v, &["recipient", "itemId", "cancelIds"], "outbox")?;
+    mail_keys_only(&v, &["recipient", "itemId"], "outbox")?;
     Ok(crate::host_mail::MailOutboxData {
         recipient: mail_host(get("recipient"), "outbox recipient")?,
         item_id: get("itemId")
             .as_string()
             .ok_or_else(|| bad("outbox: itemId is a string"))?,
-        cancel_ids: serde_wasm_bindgen::from_value(get("cancelIds"))
-            .map_err(|_| bad("outbox: cancelIds is a list of ids"))?,
     })
 }
 
@@ -7488,4 +7472,74 @@ pub fn repo_directory_read(
         id,
         entries,
     ))
+}
+
+/// The account keys `[{kid, k}]`; the ones read are wiped when another isn't
+/// one.
+fn account_keys(keys: JsValue) -> JsResult<Vec<crate::types::AccountKey>> {
+    #[derive(Deserialize)]
+    struct K {
+        kid: String,
+        #[serde(with = "serde_bytes")]
+        k: Vec<u8>,
+    }
+    impl Drop for K {
+        fn drop(&mut self) {
+            self.k.zeroize();
+        }
+    }
+    let keys: Vec<K> = serde_wasm_bindgen::from_value(keys).map_err(|_| bad("keys [{kid, k}]"))?;
+    let taken = keys.into_iter().map(|mut key| crate::types::AccountKey {
+        kid: std::mem::take(&mut key.kid),
+        k: std::mem::take(&mut key.k),
+    });
+    Ok(taken.collect())
+}
+
+/// Seals the stored fact `row` (`{id, scope, content, contentHash}`) again
+/// under the account key `kid` names: `{type: "unchanged"}`, `{type:
+/// "rewrite", body}` or `{type: "unnamed_repo"}`. `keys` (`[{kid, k}]`) is that
+/// key and each older one that no `on` has retired, never a retired one: a
+/// removed device may have forged the row under it.
+#[wasm_bindgen(js_name = factReseal)]
+pub fn fact_reseal(
+    keys: JsValue,
+    kid: String,
+    repo_keys: Vec<String>,
+    row: JsValue,
+) -> JsResult<JsValue> {
+    let fields = ["id", "scope", "content", "contentHash"];
+    let row = io_js(row, &fields, "a stored fact")?;
+    let keys = account_keys(keys)?;
+    ok(crate::rows::fact_reseal(keys, kid, repo_keys, row))
+}
+
+/// Seals the stored skill version `row` (`{scope, name, version, files,
+/// contentHash}`) again, as `factReseal`.
+#[wasm_bindgen(js_name = skillReseal)]
+pub fn skill_reseal(
+    keys: JsValue,
+    kid: String,
+    repo_keys: Vec<String>,
+    row: JsValue,
+) -> JsResult<JsValue> {
+    let fields = ["scope", "name", "version", "files", "contentHash"];
+    let row = io_js(row, &fields, "a stored skill version")?;
+    let keys = account_keys(keys)?;
+    ok(crate::rows::skill_reseal(keys, kid, repo_keys, row))
+}
+
+/// Seals the stored vault `row` (`{id, scope, summary, entries: [{entryNo,
+/// version, content}]}`) again, as `factReseal`.
+#[wasm_bindgen(js_name = vaultReseal)]
+pub fn vault_reseal(
+    keys: JsValue,
+    kid: String,
+    repo_keys: Vec<String>,
+    row: JsValue,
+) -> JsResult<JsValue> {
+    let fields = ["id", "scope", "summary", "entries"];
+    let row = io_js(row, &fields, "a stored vault")?;
+    let keys = account_keys(keys)?;
+    ok(crate::rows::vault_reseal(keys, kid, repo_keys, row))
 }

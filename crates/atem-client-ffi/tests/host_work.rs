@@ -155,7 +155,7 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 60);
+    assert_eq!(cases.len(), 58);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
@@ -246,7 +246,7 @@ fn a_tasks_replies_answer_its_reply_query() {
     for name in [
         "reply_for_another_task_does_not_answer",
         "a_reply_does_not_answer_a_work_query",
-        "a_work_status_does_not_answer_a_reply_query",
+        "an_item_does_not_answer_a_reply_query",
     ] {
         let case = named("answers", name);
         assert_eq!(case["request"]["data"]["task_id"], task, "{name}");
@@ -321,16 +321,13 @@ fn every_reply_result_reads_as_the_vectors_say() {
     assert_eq!(moved_cases, 11);
 }
 
-/// Every `work` result of the vectors (`results`, host-work-v1 §4
-/// "Status") through `host_work_result_answers`, as the answer to the
-/// `work_query` of its own task (`work_query`, whose `id` and `host` every
-/// result names, with the result's `task_id`): it answers exactly when it
-/// is valid. Among them a `completed` status whose `result` is the snapshot
-/// naming its task's own reply, with the reply's digest and without
-/// (designs/task-results.md §1.2, agreed with Astation, #120 7689758065), and every other `result` snapshot refused:
-/// the form reaches an app as the core reads it.
+/// Every `item` result of the vectors (`results`,
+/// designs/messages-and-tasks.md §4.2) through `host_work_result_answers`,
+/// as the answer to the `work_query` of its own task (`work_query`, whose
+/// `id` and `host` every result names, with the item's `id`): it answers
+/// exactly when it is valid.
 #[test]
-fn every_work_result_reads_as_the_vectors_say() {
+fn every_item_result_reads_as_the_vectors_say() {
     use atem_client_ffi::host_work::{host_work_request_valid, host_work_result_answers};
     let file = vectors();
     let query = file["cases"]
@@ -341,41 +338,21 @@ fn every_work_result_reads_as_the_vectors_say() {
         .unwrap()["message"]
         .clone();
     assert!(host_work_request_valid(query.to_string()));
-    let works: Vec<&Value> = file["results"]
+    let items: Vec<&Value> = file["results"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|c| c["result"]["result"]["kind"] == "work")
+        .filter(|c| c["result"]["result"]["kind"] == "item")
         .collect();
-    assert_eq!(works.len(), 46);
-    let mut naming = 0;
-    for case in works {
-        let work = &case["result"]["result"]["work"];
+    assert_eq!(items.len(), 12);
+    for case in items {
         let mut request = query.clone();
-        request["data"]["task_id"] = work["task_id"].clone();
+        request["data"]["task_id"] = case["result"]["result"]["item"]["id"].clone();
         assert_eq!(
             host_work_result_answers(request.to_string(), case["result"].to_string()),
             case["valid"].as_bool().unwrap(),
             "{}",
             case["name"]
-        );
-        if case["valid"] == true && work["result"]["kind"] == "result" {
-            naming += 1;
-        }
-    }
-    assert_eq!(naming, 4);
-    for name in [
-        "work_completed_naming_another_tasks_reply",
-        "work_completed_result_copies_the_reply",
-        "work_completed_naming_another_version",
-    ] {
-        assert!(
-            file["results"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|c| c["name"] == name && c["valid"] == false),
-            "{name}"
         );
     }
 }
@@ -392,15 +369,13 @@ fn a_result_with_a_duplicate_key_answers_nothing() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["name"] == "work_status_answers_its_task")
+        .find(|c| c["name"] == "item_answers_its_task")
         .unwrap();
     let request = case["request"].to_string();
     let text = case["result"].to_string();
     assert!(host_work_result_answers(request.clone(), text.clone()));
     let re = case["result"]["re"].as_str().unwrap();
-    let task = case["result"]["result"]["work"]["task_id"]
-        .as_str()
-        .unwrap();
+    let task = case["result"]["result"]["item"]["id"].as_str().unwrap();
     let other = "99999999-9999-4999-8999-999999999999";
     for (what, damaged) in [
         (
@@ -420,10 +395,10 @@ fn a_result_with_a_duplicate_key_answers_nothing() {
             ),
         ),
         (
-            "the work's task_id twice",
+            "the item's id twice",
             text.replacen(
-                &format!(r#""task_id":"{task}""#),
-                &format!(r#""task_id":"{other}","task_id":"{task}""#),
+                &format!(r#""id":"{task}""#),
+                &format!(r#""id":"{other}","id":"{task}""#),
                 1,
             ),
         ),
@@ -526,7 +501,7 @@ fn every_workspace_result_reads_as_the_vectors_say() {
 /// The `gates` vectors through `host_work_request_available`: whether a
 /// host whose welcome lists `features` takes each named request, as
 /// `ClientConnection::send_json` checks it before sealing (`work_interrupt`
-/// with `rollback` needs `host.interrupt_rollback` beside `host.delegated`;
+/// with `rollback` needs `host.interrupt_rollback` beside `host.work`;
 /// owner decision 2026-12-15, for Astation's agreement). And
 /// `host_work_interrupt_rollback_allowed`, the gate alone: both listed.
 #[test]
@@ -537,7 +512,7 @@ fn every_gate_case_reads_as_the_vectors_say() {
     let file = vectors();
     let cases = file["cases"].as_array().unwrap();
     let gates = file["gates"].as_array().unwrap();
-    assert_eq!(gates.len(), 9);
+    assert_eq!(gates.len(), 8);
     for gate in gates {
         let named = cases
             .iter()
@@ -553,15 +528,15 @@ fn every_gate_case_reads_as_the_vectors_say() {
     }
     assert!(!host_work_request_available(
         "not json".into(),
-        vec!["host.delegated".into()]
+        vec!["host.work".into()]
     ));
     let features = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     assert!(host_work_interrupt_rollback_allowed(features(&[
-        "host.delegated",
+        "host.work",
         "host.interrupt_rollback"
     ])));
     for names in [
-        &["host.delegated"][..],
+        &["host.work"][..],
         &["host.interrupt_rollback"][..],
         &[][..],
     ] {
@@ -584,7 +559,7 @@ fn an_app_reads_a_rollback_refusal() {
     };
     let file = vectors();
     let cases = file["rollback_refusals"].as_array().unwrap();
-    assert_eq!(cases.len(), 11);
+    assert_eq!(cases.len(), 10);
     for case in cases {
         assert_eq!(
             host_work_rollback_refused(case["detail"].as_str().unwrap().into()),

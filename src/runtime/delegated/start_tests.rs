@@ -127,8 +127,7 @@ fn task_of(admission: Admission, deadline: u64) -> StartTask {
         }),
         repo_key: "local:project".into(),
         named: None,
-        cancelled: false,
-        list_stop: None,
+        ending: None,
     }
 }
 
@@ -154,11 +153,11 @@ fn view(log: &TestLog) -> StartView {
 
 const LATER: u64 = u64::MAX / 2;
 
-/// Condition 2a, owner-agreed Q4 (design I.4.3): a frozen, held or faulted
-/// device list (or none) fails the task `sender's authority changed`, before
-/// any other event (here the phone is also held and its gate closed).
+/// Condition 2a (design I.4.3): under a frozen, held or faulted device list
+/// (or none) a task waits, `host not ready`, before anything else is asked
+/// (here the phone is also held).
 #[test]
-fn frozen_held_or_faulted_list_fails_sender_authority_changed() {
+fn a_task_waits_under_a_frozen_held_or_faulted_list() {
     let log = log_with(|_| {});
     let phone = task(&log, PHONE, LATER);
     assert_eq!(may_start(&view(&log), &phone, Some(0)), Ok(()));
@@ -179,43 +178,47 @@ fn frozen_held_or_faulted_list_fails_sender_authority_changed() {
                 ..SenderStanding::default()
             },
         );
-        v.gates.set_caught_up(BTreeSet::new());
-        v.halted = true;
         assert_eq!(
             may_start(&v, &phone, Some(0)),
-            Err(Event::AuthorityChanged),
+            Err(Reason::HostNotReady),
             "{what}"
         );
     }
     let mut none = view(&log);
     none.list = None;
-    assert_eq!(
-        may_start(&none, &phone, Some(0)),
-        Err(Event::AuthorityChanged)
-    );
-    assert_eq!(
-        Event::AuthorityChanged.outcome(),
-        (WorkState::Failed, "sender's authority changed")
-    );
-    assert!(Event::AuthorityChanged.holds_session());
+    assert_eq!(may_start(&none, &phone, Some(0)), Err(Reason::HostNotReady));
 }
 
-/// Condition 2a: a halted session journal alone (the list usable) leaves
-/// the task `blocked` until the restart, never failed; a halt beside a
-/// faulted list fails it.
+/// Condition 2a: a halted session journal makes the task wait until the
+/// restart.
 #[test]
-fn a_halted_journal_alone_blocks_in_the_check() {
+fn a_task_waits_while_the_journal_is_halted() {
     let log = log_with(|_| {});
     let phone = task(&log, PHONE, LATER);
     let mut v = view(&log);
     v.halted = true;
-    assert_eq!(may_start(&v, &phone, Some(0)), Err(Event::Halted));
-    assert_eq!(
-        Event::Halted.outcome(),
-        (WorkState::Blocked, "journal halted; restart Atem")
-    );
-    v.list.as_mut().unwrap().faulted = true;
-    assert_eq!(may_start(&v, &phone, Some(0)), Err(Event::AuthorityChanged));
+    assert_eq!(may_start(&v, &phone, Some(0)), Err(Reason::HostNotReady));
+}
+
+/// designs/messages-and-tasks.md §6: what stops a sender's work says whether
+/// its task waits or ends.
+#[test]
+fn an_events_reason_says_whether_the_task_waits_or_ends() {
+    for (event, reason) in [
+        (Event::Held, Reason::SenderOnHold),
+        (Event::GateClosed, Reason::HostNotReady),
+        (Event::Deferred, Reason::HostNotReady),
+        (Event::EffectsPending, Reason::HostNotReady),
+        (Event::Halted, Reason::HostNotReady),
+        (Event::AuthorityChanged, Reason::HostNotReady),
+        (Event::Revoked, Reason::SenderRemoved),
+        (Event::Removed, Reason::SenderRemoved),
+        (Event::Narrowed, Reason::SenderRemoved),
+        (Event::ProfileChanged, Reason::SenderRemoved),
+        (Event::Expired, Reason::Expired),
+    ] {
+        assert_eq!(event.reason(), reason, "{event:?}");
+    }
 }
 
 /// designs/projects.md §4 and §7: a service whose scope has `projects`
@@ -251,34 +254,34 @@ fn a_service_scoped_to_projects_reaches_its_projects_sessions() {
     // No document held: a session with no repo key is in no project; any
     // other's can't be told, so its task waits, by its deadline.
     bot.repo_key.clear();
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::SenderRemoved));
     bot.repo_key = ATEM.into();
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::EffectsPending));
-    assert_eq!(may_start(&v, &bot, Some(LATER)), Err(Event::Expired));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::HostNotReady));
+    assert_eq!(may_start(&v, &bot, Some(LATER)), Err(Reason::Expired));
     // `other`'s held, not in the scope: its session, unless the launch
     // named `build`, whose document is still to come.
     v.repos = Arc::new([other.clone()].into_iter().collect());
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::SenderRemoved));
     bot.named = Some(project_id("build"));
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::EffectsPending));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::HostNotReady));
     bot.named = None;
     // `build`'s document held: the one match.
     v.repos = Arc::new([build.clone()].into_iter().collect());
     assert_eq!(may_start(&v, &bot, Some(0)), Ok(()));
     bot.repo_key = "github.com/agora-build/other".into();
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::SenderRemoved));
     // Two match: the one its launch named, else none.
     bot.repo_key = ATEM.into();
     v.repos = Arc::new([build, other].into_iter().collect());
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::SenderRemoved));
     bot.named = Some(project_id("build"));
     assert_eq!(may_start(&v, &bot, Some(0)), Ok(()));
     bot.named = Some(project_id("other"));
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::SenderRemoved));
 }
 
 /// The deadline is compared with the delegated clock's `D` only (§11.6,
-/// "Deadline comparisons"): at or past it the task expires (v1's text), and
+/// "Deadline comparisons"): at or past it the task expires, and
 /// without a reading it isn't compared (the dispatch waits for one).
 #[test]
 fn the_check_compares_the_deadline_with_d() {
@@ -286,53 +289,17 @@ fn the_check_compares_the_deadline_with_d() {
     let phone = task(&log, PHONE, 1_000);
     let v = view(&log);
     assert_eq!(may_start(&v, &phone, Some(999)), Ok(()));
-    assert_eq!(may_start(&v, &phone, Some(1_000)), Err(Event::Expired));
+    assert_eq!(may_start(&v, &phone, Some(1_000)), Err(Reason::Expired));
     assert_eq!(may_start(&v, &phone, None), Ok(()));
-    assert_eq!(
-        Event::Expired.outcome(),
-        (WorkState::Expired, "expired before submission")
-    );
 }
 
-/// Which waits hold their session (§11.6, "Waiting doesn't hold the
-/// session"): `paused`, `revocations not yet checked`, `waiting for the
-/// Station's mailbox` (designs/offline-tasks.md §3.7) and `device list
-/// update pending` don't; every other event does or settles the task.
+/// designs/offline-tasks.md §3.7: a native's task waits, `host not ready`,
+/// while the native mailbox's part is closed or its own inbox row waits,
+/// whatever its Station's gate and its own caught-up channel are. Another
+/// native's rows, services and host senders never wait for it; what ends the
+/// task, and a hold, come first.
 #[test]
-fn only_holds_gates_and_deferrals_let_the_session_go() {
-    for (event, holds) in [
-        (Event::Held, false),
-        (Event::GateClosed, false),
-        (Event::MailboxClosed, false),
-        (Event::Deferred, false),
-        (Event::Halted, true),
-    ] {
-        assert_eq!(event.holds_session(), holds, "{event:?}");
-        assert_eq!(event.outcome().0, WorkState::Blocked, "{event:?}");
-    }
-    for event in [
-        Event::Revoked,
-        Event::Removed,
-        Event::Narrowed,
-        Event::ProfileChanged,
-        Event::AuthorityChanged,
-        Event::Expired,
-    ] {
-        assert!(event.outcome().0.terminal(), "{event:?}");
-    }
-}
-
-/// designs/offline-tasks.md §3.7, "The wait's detail": a native's task held
-/// only by the native mailbox's part (its Station's gate or its own
-/// caught-up channel open, the part closed or its own inbox row waiting)
-/// is `blocked`, `waiting for the Station's mailbox`, which doesn't hold
-/// the session and whose withdrawal counts toward the attempt limit, as a
-/// closed gate's; with the Station's part closed too (and no channel of
-/// its), it keeps `revocations not yet checked`. Another native's rows,
-/// services and host senders never wait for it; every settling event and
-/// every earlier wait (the journal, a hold, a deferral) comes first.
-#[test]
-fn a_native_held_only_by_the_native_mailbox_waits_for_the_stations_mailbox() {
+fn a_natives_task_waits_for_the_native_mailbox() {
     use crate::runtime::delegated::gate::NativeMail;
     let log = log_with(|_| {});
     let phone = task(&log, PHONE, LATER);
@@ -354,14 +321,8 @@ fn a_native_held_only_by_the_native_mailbox_waits_for_the_stations_mailbox() {
     let closed = with(NativeMail::Closed, &[]);
     assert_eq!(
         may_start(&closed, &phone, Some(0)),
-        Err(Event::MailboxClosed)
+        Err(Reason::HostNotReady)
     );
-    assert_eq!(
-        Event::MailboxClosed.outcome(),
-        (WorkState::Blocked, "waiting for the Station's mailbox")
-    );
-    assert!(!Event::MailboxClosed.holds_session());
-    assert!(Event::MailboxClosed.counts_withdrawal());
     assert_eq!(may_start(&closed, &bot, Some(0)), Ok(()), "a service");
     // Behind its caught-up channel alone (the Station's gate closed): only
     // the mailbox holds it.
@@ -372,17 +333,14 @@ fn a_native_held_only_by_the_native_mailbox_waits_for_the_stations_mailbox() {
         .set_native_mail(NativeMail::Closed, BTreeSet::new());
     assert_eq!(
         may_start(&channel, &phone, Some(0)),
-        Err(Event::MailboxClosed)
+        Err(Reason::HostNotReady)
     );
-    // With no channel either: the Station's part first.
-    channel.gates.set_caught_up(BTreeSet::new());
-    assert_eq!(may_start(&channel, &phone, Some(0)), Err(Event::GateClosed));
     // Its own inbox row, the part open or none announced; another
     // native's rows hold nothing of it.
     for part in [NativeMail::NotAnnounced, NativeMail::Open] {
         assert_eq!(
             may_start(&with(part, &["dev-phone"]), &phone, Some(0)),
-            Err(Event::MailboxClosed),
+            Err(Reason::HostNotReady),
             "{part:?}"
         );
         assert_eq!(
@@ -391,7 +349,7 @@ fn a_native_held_only_by_the_native_mailbox_waits_for_the_stations_mailbox() {
             "{part:?}"
         );
     }
-    // The earlier waits and every settling event come first.
+    // A hold and every ending event come first.
     let mut held = with(NativeMail::Closed, &["dev-phone"]);
     held.standings.insert(
         PHONE.into(),
@@ -400,25 +358,21 @@ fn a_native_held_only_by_the_native_mailbox_waits_for_the_stations_mailbox() {
             ..SenderStanding::default()
         },
     );
-    assert_eq!(may_start(&held, &phone, Some(0)), Err(Event::Held));
-    let mut deferred = with(NativeMail::Closed, &[]);
-    deferred.list.as_mut().unwrap().deferred = Some(DeferredStop {
-        seq: 99,
-        until_ms: u64::MAX,
-        on: None,
-    });
-    assert_eq!(may_start(&deferred, &phone, Some(0)), Err(Event::Deferred));
-    let mut halted = with(NativeMail::Closed, &[]);
-    halted.halted = true;
-    assert_eq!(may_start(&halted, &phone, Some(0)), Err(Event::Halted));
-    assert_eq!(may_start(&closed, &phone, Some(LATER)), Err(Event::Expired));
+    assert_eq!(may_start(&held, &phone, Some(0)), Err(Reason::SenderOnHold));
+    assert_eq!(
+        may_start(&closed, &phone, Some(LATER)),
+        Err(Reason::Expired)
+    );
     let removed = log_with(|log| {
         log.remove("dev-phone");
     });
     let mut gone = view(&removed);
     gone.gates
         .set_native_mail(NativeMail::Closed, BTreeSet::new());
-    assert_eq!(may_start(&gone, &phone, Some(0)), Err(Event::Removed));
+    assert_eq!(
+        may_start(&gone, &phone, Some(0)),
+        Err(Reason::SenderRemoved)
+    );
     // Host senders keep theirs.
     let host_log = host_log(|_| {});
     let host = host_task(&host_log, LATER);
@@ -427,113 +381,7 @@ fn a_native_held_only_by_the_native_mailbox_waits_for_the_stations_mailbox() {
         .set_native_mail(NativeMail::Closed, BTreeSet::from(["host-b".to_string()]));
     assert_eq!(may_start(&v, &host, Some(0)), Ok(()));
     v.gates.set_mailbox(false);
-    assert_eq!(may_start(&v, &host, Some(0)), Err(Event::GateClosed));
-}
-
-/// designs/offline-tasks.md §3.7, §7.3: `requests-v1.json`'s
-/// `wait_details` (the contract texts clients match, case to status) are
-/// the start check's, case by case and in order: each case's view gives
-/// that event's state and detail, and none of them holds its session.
-#[test]
-fn the_wait_details_are_the_start_checks() {
-    use crate::runtime::delegated::gate::NativeMail;
-    let file: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../designs/protocol/fixtures/host-work/requests-v1.json"
-    ))
-    .unwrap();
-    let theirs: Vec<(&str, &str, &str)> = file["wait_details"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| {
-            (
-                c["name"].as_str().unwrap(),
-                c["state"].as_str().unwrap(),
-                c["detail"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    let log = log_with(|_| {});
-    let phone = task(&log, PHONE, LATER);
-    let native = |part: NativeMail, undecided: &[&str], station: bool| {
-        let mut v = view(&log);
-        if !station {
-            v.gates.close_stations();
-            v.gates.set_caught_up(BTreeSet::new());
-        }
-        v.gates
-            .set_native_mail(part, undecided.iter().map(|s| s.to_string()).collect());
-        may_start(&v, &phone, Some(0)).unwrap_err()
-    };
-    let host_log = host_log(|_| {});
-    let host = host_task(&host_log, LATER);
-    let mut v = host_view(&host_log);
-    v.gates.set_mailbox(false);
-    let host = may_start(&v, &host, Some(0)).unwrap_err();
-    // Behind its own caught-up channel, the Station's parts closed (Atem's
-    // reading, for Astation's agreement: the channel stands in for them).
-    let native_behind_its_channel = {
-        let mut v = view(&log);
-        v.gates.close_stations();
-        v.gates.set_native_mail(NativeMail::Closed, BTreeSet::new());
-        may_start(&v, &phone, Some(0)).unwrap_err()
-    };
-    let ours: Vec<(&str, Event)> = vec![
-        (
-            "native_mailbox_part_closed",
-            native(NativeMail::Closed, &[], true),
-        ),
-        (
-            "native_own_inbox_row",
-            native(NativeMail::Open, &["dev-phone"], true),
-        ),
-        (
-            "native_station_part_closed_too",
-            native(NativeMail::Closed, &[], false),
-        ),
-        ("host_sender_mailbox_part", host),
-        (
-            "native_behind_its_caught_up_channel",
-            native_behind_its_channel,
-        ),
-    ];
-    for (_, event) in &ours {
-        assert!(!event.holds_session(), "{event:?}");
-    }
-    let ours: Vec<(&str, String, &str)> = ours
-        .into_iter()
-        .map(|(name, event)| {
-            let (state, detail) = event.outcome();
-            let state = serde_json::to_value(state).unwrap();
-            (name, state.as_str().unwrap().to_owned(), detail)
-        })
-        .collect();
-    let ours: Vec<(&str, &str, &str)> = ours
-        .iter()
-        .map(|(name, state, detail)| (*name, state.as_str(), *detail))
-        .collect();
-    assert_eq!(ours, theirs);
-    // And the design's table (§7.3, "The contract text"), row by row.
-    let design = include_str!("../../../designs/offline-tasks.md");
-    let (_, table) = design
-        .split_once("- **The contract text** (§3.7)")
-        .expect("§7.3's table");
-    let rows: Vec<Vec<&str>> = table
-        .lines()
-        .map(str::trim)
-        .skip_while(|l| !l.starts_with('|'))
-        .take_while(|l| l.starts_with('|'))
-        .skip(2)
-        .map(|l| {
-            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
-            cells[2].split('`').skip(1).step_by(2).collect()
-        })
-        .collect();
-    let theirs: Vec<Vec<&str>> = theirs
-        .iter()
-        .map(|(_, state, detail)| vec![*state, *detail])
-        .collect();
-    assert_eq!(rows, theirs);
+    assert_eq!(may_start(&v, &host, Some(0)), Err(Reason::HostNotReady));
 }
 
 /// designs/offline-tasks.md §3.7 is about a native's tasks: no native
@@ -568,8 +416,7 @@ fn a_natives_launch_doesnt_wait_for_the_native_mailbox() {
 }
 
 /// With its session's profile edited a task starts: only its sender's
-/// standing stops it (a demoted phone's is `Narrowed`, a removed one's
-/// `Removed`).
+/// standing stops it (a demoted phone's and a removed one's).
 #[test]
 fn a_task_is_judged_by_its_senders_standing_not_by_its_profile() {
     let log = log_with(|_| {});
@@ -589,8 +436,11 @@ fn a_task_is_judged_by_its_senders_standing_not_by_its_profile() {
     for t in [&phone, &bot] {
         assert_eq!(may_start(&edited(&log), t, Some(0)), Ok(()));
     }
-    for (log, event) in [(&demoted, Event::Narrowed), (&removed, Event::Removed)] {
-        assert_eq!(may_start(&edited(log), &phone, Some(0)), Err(event));
+    for log in [&demoted, &removed] {
+        assert_eq!(
+            may_start(&edited(log), &phone, Some(0)),
+            Err(Reason::SenderRemoved)
+        );
     }
 }
 
@@ -617,8 +467,8 @@ fn gate_device_list_part_needs_the_announced_head_or_a_deferred_stop() {
     // The feed part alone (the sync's), no device-list part: closed.
     v.gates = Gates::default();
     v.gates.open_feed(ORIGIN);
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::GateClosed));
-    assert_eq!(may_start(&v, &phone, Some(0)), Err(Event::GateClosed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::HostNotReady));
+    assert_eq!(may_start(&v, &phone, Some(0)), Err(Reason::HostNotReady));
     let on_link = |v: &mut StartView, f: &DeviceListFetch| {
         v.fetch = Some(StationFetch {
             origin: Some(ORIGIN.into()),
@@ -629,7 +479,7 @@ fn gate_device_list_part_needs_the_announced_head_or_a_deferred_stop() {
     // A link, nothing announced yet: closed.
     let mut f = DeviceListFetch::default();
     on_link(&mut v, &f);
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::GateClosed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::HostNotReady));
     // The Station announces the list's own head: fetched up to it.
     assert_eq!(f.on_heads(&head, &head, None), None);
     on_link(&mut v, &f);
@@ -638,7 +488,7 @@ fn gate_device_list_part_needs_the_announced_head_or_a_deferred_stop() {
     assert_eq!(may_start(&v, &phone, Some(0)), Ok(()), "the own Station's");
     // Another Station's: the feed part open there, the part this link's.
     v.fetch.as_mut().unwrap().origin = Some("https://other.example".into());
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::GateClosed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::HostNotReady));
     on_link(&mut v, &f);
 
     // A head beyond the list: behind it; the result's lower head, carried
@@ -659,7 +509,7 @@ fn gate_device_list_part_needs_the_announced_head_or_a_deferred_stop() {
     assert_eq!(f.carried(&head, &head, None), None);
     on_link(&mut v, &f);
     assert_eq!(v.fetched(&list(&v)), None);
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::GateClosed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::HostNotReady));
     // The same seq with another hash: the Station's list differs; closed.
     let other = Head {
         seq: head.seq,
@@ -667,7 +517,7 @@ fn gate_device_list_part_needs_the_announced_head_or_a_deferred_stop() {
     };
     f.on_heads(&other, &head, None);
     on_link(&mut v, &f);
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::GateClosed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::HostNotReady));
     // A Station behind the host, its head an entry the list holds: open.
     let earlier = log.log.entry(head.seq - 1).unwrap();
     let earlier = Head {
@@ -699,21 +549,21 @@ fn gate_device_list_part_needs_the_announced_head_or_a_deferred_stop() {
     };
     v.list.as_mut().unwrap().deferred = Some(deferral(head.seq + 1));
     assert_eq!(v.fetched(&list(&v)), Some(ORIGIN));
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Deferred));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::HostNotReady));
     // A deferral elsewhere isn't the fetch's stop.
     v.list.as_mut().unwrap().deferred = Some(deferral(head.seq + 2));
     assert_eq!(v.fetched(&list(&v)), None);
     // The deferral ends: the list is behind the announced head again.
     v.list.as_mut().unwrap().deferred = None;
     assert_eq!(v.fetched(&list(&v)), None);
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::GateClosed));
-    assert_eq!(may_start(&v, &phone, Some(0)), Err(Event::GateClosed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::HostNotReady));
+    assert_eq!(may_start(&v, &phone, Some(0)), Err(Reason::HostNotReady));
     // The phone's own caught-up channel: no Station part needed.
     v.gates.set_caught_up(BTreeSet::from([PHONE.to_string()]));
     assert_eq!(may_start(&v, &phone, Some(0)), Ok(()));
     // No link: no part.
     v.fetch = None;
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::GateClosed));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Reason::HostNotReady));
 }
 
 // ── At the start (the session host's `accepted` → `executing` step) ──
@@ -776,8 +626,8 @@ fn done() -> DispatchReport {
 /// turn is checked again in the step that would make it `executing`, against
 /// the view as it is then. Each change of conditions 2 to 5 (and 2a's
 /// freeze) made while it waits withdraws it (`rejected`, `withdrawn by the
-/// host`) before any effect, and the check keeps the event, which the task
-/// then takes (a hold's withdrawal isn't counted). Unchanged, it starts.
+/// host`) before any effect, and the check keeps the reason, which the task
+/// then takes. Unchanged, it starts.
 #[test]
 fn conditions_2_to_5_withdraw_at_executing() {
     let log = log_with(|_| {});
@@ -789,7 +639,7 @@ fn conditions_2_to_5_withdraw_at_executing() {
     });
     let phone = task(&log, PHONE, LATER);
     type Change = Box<dyn Fn(&mut StartView)>;
-    let cases: Vec<(&str, Change, Event)> = vec![
+    let cases: Vec<(&str, Change, Reason)> = vec![
         (
             "a revoke record (2)",
             Box::new(|v| {
@@ -801,12 +651,12 @@ fn conditions_2_to_5_withdraw_at_executing() {
                     },
                 );
             }),
-            Event::Revoked,
+            Reason::SenderRemoved,
         ),
         (
             "an R9 removal (2)",
             Box::new(move |v| v.list = Some(state(&removed))),
-            Event::Removed,
+            Reason::SenderRemoved,
         ),
         (
             "a hold (2)",
@@ -819,7 +669,7 @@ fn conditions_2_to_5_withdraw_at_executing() {
                     },
                 );
             }),
-            Event::Held,
+            Reason::SenderOnHold,
         ),
         (
             "a deferred entry (2)",
@@ -830,24 +680,24 @@ fn conditions_2_to_5_withdraw_at_executing() {
                     on: None,
                 });
             }),
-            Event::Deferred,
+            Reason::HostNotReady,
         ),
         (
             "a freeze (2a)",
             Box::new(|v| v.list.as_mut().unwrap().frozen = true),
-            Event::AuthorityChanged,
+            Reason::HostNotReady,
         ),
         (
             "a narrowing (3)",
             Box::new(move |v| v.list = Some(state(&demoted))),
-            Event::Narrowed,
+            Reason::SenderRemoved,
         ),
         (
             "the gate closed (5)",
             // The phone's channel closed, no Station gate open (this
             // version's gates).
             Box::new(|v| v.gates = Gates::default()),
-            Event::GateClosed,
+            Reason::HostNotReady,
         ),
         (
             "the native mailbox's part closed (5, offline-tasks.md §3.7)",
@@ -857,7 +707,7 @@ fn conditions_2_to_5_withdraw_at_executing() {
                     BTreeSet::new(),
                 )
             }),
-            Event::MailboxClosed,
+            Reason::HostNotReady,
         ),
         (
             "the phone's own native inbox row (5, offline-tasks.md §3.7)",
@@ -867,7 +717,7 @@ fn conditions_2_to_5_withdraw_at_executing() {
                     BTreeSet::from(["dev-phone".to_string()]),
                 )
             }),
-            Event::MailboxClosed,
+            Reason::HostNotReady,
         ),
     ];
     let mut rt = setup();
@@ -875,7 +725,7 @@ fn conditions_2_to_5_withdraw_at_executing() {
     rt.host
         .set_start_check(Box::new(DelegatedStart(shared.clone())));
     let mut n = 0;
-    for (what, change, event) in &cases {
+    for (what, change, reason) in &cases {
         // A turn runs: its attempt started, the view as at dispatch.
         *shared.lock().unwrap() = view(&log);
         n += 1;
@@ -904,7 +754,7 @@ fn conditions_2_to_5_withdraw_at_executing() {
         );
         assert_eq!(
             shared.lock().unwrap().refused(&rid(n)),
-            Some(*event),
+            Some(reason.clone()),
             "{what}"
         );
     }
@@ -947,7 +797,7 @@ fn conditions_2_to_5_withdraw_at_executing() {
 
 /// Task 19 review M3: without a reading of the delegated clock the start
 /// check can't compare the deadline, so it withdraws the attempt (fail
-/// closed), naming no event; with one, the same attempt starts.
+/// closed), naming no reason; with one, the same attempt starts.
 #[test]
 fn the_start_check_withdraws_without_a_reading() {
     let log = log_with(|_| {});
@@ -972,10 +822,11 @@ fn the_start_check_withdraws_without_a_reading() {
 }
 
 /// Design I.4.3, "Launches": the spawn-boundary check of a launch is
-/// [`may_start`]'s events in their order, with `launch` for `notify` and
+/// [`may_start`]'s conditions in their order, with `launch` for `notify` and
 /// `prompt`, the profile as condition 4 and the launch's expiry for the
-/// deadline: what settles a task fails the launch with the event's detail,
-/// what blocks one makes it wait, and an expiry passed is `expired before
+/// deadline: what ends the sender's work fails the launch with the event's
+/// detail, as an unusable device list does, what makes it wait makes the
+/// launch wait, and an expiry passed is `expired before
 /// the spawn`. A service whose scope has `projects` launches only where one
 /// of them holds the workspace's repo (designs/projects.md §4).
 #[test]
@@ -1161,7 +1012,7 @@ fn a_damaged_control_state_holds_a_services_launch_not_a_natives() {
     for principal in [PHONE, BOT] {
         assert_eq!(
             may_start(&v, &task(&log, principal, LATER), Some(0)),
-            Err(Event::GateClosed),
+            Err(Reason::HostNotReady),
             "{principal}'s task"
         );
     }
@@ -1247,10 +1098,10 @@ fn host_view(log: &TestLog) -> StartView {
 /// sender's task starts while its sender is a current host at the epoch
 /// its admission recorded and the project it was sent under is live, its
 /// `messaging` `true`, and holds the two hosts; a re-verification (a newer `add_host`) changes
-/// nothing. A removal (and a re-add after it) is `cancelled`, `sender
-/// revoked`; the sender or this host leaving the project, `messaging`
-/// turned off and the project's removal are `failed`, narrowed, whatever
-/// other messaging project holds both.
+/// nothing. A removal (and a re-add after it) ends it, `sender removed`; so
+/// do the sender or this host leaving the project, `messaging` turned off and
+/// the project's removal, each for its own reason, whatever other messaging
+/// project holds both.
 #[test]
 fn the_start_check_refuses_a_removed_host_sender_and_one_no_project_holds() {
     use crate::session_protocol::membership::r9log::MAC;
@@ -1277,63 +1128,55 @@ fn the_start_check_refuses_a_removed_host_sender_and_one_no_project_holds() {
             },
         );
     };
-    assert_eq!(start(&remove), Err(Event::Removed));
+    assert_eq!(start(&remove), Err(Reason::SenderRemoved));
     assert_eq!(
         start(&|log| {
             remove(log);
             log.add_host("host-b", 3, &secret("start host b 3"));
             log.set_project("build", &[HOST, "host-b"], true);
         }),
-        Err(Event::Removed),
+        Err(Reason::SenderRemoved),
         "a new epoch: never started after a re-add"
     );
     assert_eq!(
         start(&|log| {
             log.set_project("build", &[HOST], true);
         }),
-        Err(Event::Narrowed),
+        Err(Reason::SenderLeftTheProject),
         "the sender left the project"
     );
     assert_eq!(
         start(&|log| {
             log.set_project("build", &["host-b"], true);
         }),
-        Err(Event::Narrowed),
+        Err(Reason::SenderLeftTheProject),
         "this host left the project"
     );
     assert_eq!(
         start(&|log| {
             log.set_project("build", &[HOST, "host-b"], false);
         }),
-        Err(Event::Narrowed),
+        Err(Reason::MessagingOff),
         "messaging turned off"
     );
     assert_eq!(
         start(&|log| {
             log.remove_project("build");
         }),
-        Err(Event::Narrowed)
+        Err(Reason::MessagingOff)
     );
     assert_eq!(
         start(&|log| {
             log.set_project("docs", &[HOST, "host-b"], true);
             log.remove_project("build");
         }),
-        Err(Event::Narrowed),
+        Err(Reason::MessagingOff),
         "another messaging project holds both"
-    );
-    assert_eq!(
-        Event::Removed.outcome(),
-        (WorkState::Cancelled, "sender revoked")
-    );
-    assert_eq!(
-        Event::Narrowed.outcome(),
-        (WorkState::Failed, "sender's authorization narrowed")
     );
 }
 
 /// Condition 2a and the waits for a host sender's task (design I.4.3, II.5):
-/// a frozen list fails it first; then the deadline; it waits for the
+/// it waits under a frozen list, for the
 /// journal, a deferred entry, a list held at an unknown action, and the
 /// host's own Station's gate (which a caught-up native's channel doesn't
 /// open). A host sender is never held: a `hold` standing for its principal
@@ -1346,13 +1189,13 @@ fn a_host_senders_task_follows_the_own_stations_gate() {
     assert_eq!(ok(&host_view(&log)), Ok(()));
     let mut v = host_view(&log);
     v.list.as_mut().unwrap().frozen = true;
-    assert_eq!(ok(&v), Err(Event::AuthorityChanged));
+    assert_eq!(ok(&v), Err(Reason::HostNotReady));
     let mut v = host_view(&log);
     v.halted = true;
-    assert_eq!(ok(&v), Err(Event::Halted));
+    assert_eq!(ok(&v), Err(Reason::HostNotReady));
     assert_eq!(
         may_start(&host_view(&log), &task, Some(LATER)),
-        Err(Event::Expired)
+        Err(Reason::Expired)
     );
     let mut v = host_view(&log);
     v.list.as_mut().unwrap().deferred = Some(DeferredStop {
@@ -1360,15 +1203,15 @@ fn a_host_senders_task_follows_the_own_stations_gate() {
         until_ms: 0,
         on: None,
     });
-    assert_eq!(ok(&v), Err(Event::Deferred));
+    assert_eq!(ok(&v), Err(Reason::HostNotReady));
     let mut v = host_view(&log);
     v.list.as_mut().unwrap().needs_update = true;
-    assert_eq!(ok(&v), Err(Event::Deferred));
+    assert_eq!(ok(&v), Err(Reason::HostNotReady));
     // The gate: closed, and a caught-up native's channel is no way in.
     let mut v = host_view(&log);
     v.gates = Gates::default();
     v.gates.set_caught_up(BTreeSet::from([PHONE.to_string()]));
-    assert_eq!(ok(&v), Err(Event::GateClosed));
+    assert_eq!(ok(&v), Err(Reason::HostNotReady));
     // Never held.
     let mut v = host_view(&log);
     v.standings.insert(
@@ -1388,16 +1231,15 @@ fn a_host_senders_task_follows_the_own_stations_gate() {
     };
     assert_eq!(
         may_start(&host_view(&log), &bare, Some(0)),
-        Err(Event::Removed)
+        Err(Reason::SenderRemoved)
     );
 }
 
 /// Final readings item 6's proviso (#120 comment 7028723996): the start
 /// check asks the gate for the task's own sender. A host sender with an
 /// inbox row waiting for admission (a request or cancel
-/// committed, not yet decided) waits, `blocked` without holding its
-/// session; another host sender's rows don't hold it; the mailbox part
-/// closed does.
+/// committed, not yet decided) waits; another host sender's rows don't hold
+/// it; the mailbox part closed does.
 #[test]
 fn a_host_senders_task_waits_for_its_own_undecided_inbox_rows_only() {
     let log = host_log(|_| {});
@@ -1411,8 +1253,7 @@ fn a_host_senders_task_waits_for_its_own_undecided_inbox_rows_only() {
     };
     assert_eq!(may_start(&with(&[], true), &task, Some(0)), Ok(()));
     let own = with(&["host-b"], true);
-    assert_eq!(may_start(&own, &task, Some(0)), Err(Event::GateClosed));
-    assert!(!Event::GateClosed.holds_session());
+    assert_eq!(may_start(&own, &task, Some(0)), Err(Reason::HostNotReady));
     assert_eq!(
         may_start(&with(&["host-c"], true), &task, Some(0)),
         Ok(()),
@@ -1420,7 +1261,7 @@ fn a_host_senders_task_waits_for_its_own_undecided_inbox_rows_only() {
     );
     assert_eq!(
         may_start(&with(&["host-c"], false), &task, Some(0)),
-        Err(Event::GateClosed),
+        Err(Reason::HostNotReady),
         "the mailbox part closed"
     );
 }
@@ -1428,11 +1269,10 @@ fn a_host_senders_task_waits_for_its_own_undecided_inbox_rows_only() {
 /// No start crosses a missing stop (the owner's decision, 2026-11-22; design
 /// II.8): while host-work's device-list effects aren't written up to the
 /// committed head (none read yet, behind it, or another list's), a host
-/// sender's task waits, `device list update pending` (it doesn't hold its
-/// session), even with the head covering it, as after a narrowing a later
-/// entry restored; written up to the head (or beyond, never lower), it
-/// starts. What settles a task comes first: a removal at the head cancels
-/// it however far the effects are.
+/// sender's task waits, `host not ready`, even with the head covering it, as
+/// after a narrowing a later entry restored; written up to the head (or
+/// beyond, never lower), it starts. What ends a task comes first: a removal
+/// at the head cancels it however far the effects are.
 #[test]
 fn a_host_senders_task_waits_for_the_device_lists_effects() {
     use crate::session_protocol::membership::r9log::MAC;
@@ -1453,14 +1293,8 @@ fn a_host_senders_task_waits_for_the_device_lists_effects() {
         Some((genesis, head - 1)),
         Some((atem_client::encoding::Hash32([7; 32]), head)),
     ] {
-        assert_eq!(with(behind), Err(Event::EffectsPending), "{behind:?}");
+        assert_eq!(with(behind), Err(Reason::HostNotReady), "{behind:?}");
     }
-    assert!(!Event::EffectsPending.holds_session());
-    // Host-work's own lag: a withdrawal for it isn't counted (review L1),
-    // nor a hold's; every other event's is (design I.6.4).
-    assert!(!Event::EffectsPending.counts_withdrawal());
-    assert!(!Event::Held.counts_withdrawal());
-    assert!(Event::Deferred.counts_withdrawal() && Event::GateClosed.counts_withdrawal());
     let mut removed = host_log(|_| {});
     removed.append(
         MAC,
@@ -1470,7 +1304,7 @@ fn a_host_senders_task_waits_for_the_device_lists_effects() {
     );
     let mut v = host_view(&removed);
     v.host_applied = Some((genesis, head));
-    assert_eq!(may_start(&v, &task, Some(0)), Err(Event::Removed));
+    assert_eq!(may_start(&v, &task, Some(0)), Err(Reason::SenderRemoved));
 }
 
 /// The admission record of a host sender's task (design I.4.1): its
@@ -1511,7 +1345,7 @@ fn a_host_senders_admission_records_its_epoch() {
 /// same check runs at the start"): its attempt waiting `accepted` behind
 /// another turn is withdrawn at `executing` when its sender was removed,
 /// left the project or lost `messaging` while it waited (the device list
-/// as it committed), keeping the event; unchanged, it starts.
+/// as it committed), keeping the reason; unchanged, it starts.
 #[test]
 fn a_host_senders_attempt_is_withdrawn_at_executing() {
     use crate::session_protocol::membership::r9log::MAC;
@@ -1534,21 +1368,21 @@ fn a_host_senders_attempt_is_withdrawn_at_executing() {
                     },
                 );
             }),
-            Event::Removed,
+            Reason::SenderRemoved,
         ),
         (
             "the sender leaving the project",
             changed(&|log| {
                 log.set_project("build", &[HOST], true);
             }),
-            Event::Narrowed,
+            Reason::SenderLeftTheProject,
         ),
         (
             "messaging turned off",
             changed(&|log| {
                 log.set_project("build", &[HOST, "host-b"], false);
             }),
-            Event::Narrowed,
+            Reason::MessagingOff,
         ),
     ];
     let mut rt = setup();
@@ -1556,7 +1390,7 @@ fn a_host_senders_attempt_is_withdrawn_at_executing() {
     rt.host
         .set_start_check(Box::new(DelegatedStart(shared.clone())));
     let mut n = 0;
-    for (what, list, event) in cases {
+    for (what, list, reason) in cases {
         *shared.lock().unwrap() = host_view(&log);
         n += 1;
         let running = n;
@@ -1578,7 +1412,7 @@ fn a_host_senders_attempt_is_withdrawn_at_executing() {
         );
         assert_eq!(
             shared.lock().unwrap().refused(&rid(n)),
-            Some(event),
+            Some(reason),
             "{what}"
         );
     }
@@ -1647,7 +1481,7 @@ fn a_browsers_task_is_judged_by_its_grant_and_its_issuer() {
     ] {
         assert_eq!(
             start(&|v| v.list = Some(list.clone())),
-            Err(Event::Removed),
+            Err(Reason::SenderRemoved),
             "{what}"
         );
     }
@@ -1656,14 +1490,17 @@ fn a_browsers_task_is_judged_by_its_grant_and_its_issuer() {
     let revoked = Some(Arc::new(revoked));
     assert_eq!(
         start(&|v| v.revoked_grants = revoked.clone()),
-        Err(Event::Revoked)
+        Err(Reason::SenderRemoved)
     );
     assert_eq!(
         start(&|v| v.revoked_grants = None),
-        Err(Event::GateClosed),
+        Err(Reason::HostNotReady),
         "the revoked grants can't be read"
     );
-    assert_eq!(start(&|v| v.gates.close_stations()), Err(Event::GateClosed));
+    assert_eq!(
+        start(&|v| v.gates.close_stations()),
+        Err(Reason::HostNotReady)
+    );
     assert_eq!(
         start(&|v| {
             v.gates.close_stations();
@@ -1707,11 +1544,14 @@ fn a_local_task_needs_only_the_list_its_project_and_its_deadline() {
     });
     for task in [&local, &to("build")] {
         assert_eq!(may_start(&v, task, Some(0)), Ok(()));
-        assert_eq!(may_start(&v, task, Some(LATER)), Err(Event::Expired));
+        assert_eq!(may_start(&v, task, Some(LATER)), Err(Reason::Expired));
     }
     for address in ["quiet", "gone"] {
-        assert_eq!(may_start(&v, &to(address), Some(0)), Err(Event::Narrowed));
+        assert_eq!(
+            may_start(&v, &to(address), Some(0)),
+            Err(Reason::MessagingOff)
+        );
     }
     v.list.as_mut().unwrap().frozen = true;
-    assert_eq!(may_start(&v, &local, Some(0)), Err(Event::AuthorityChanged));
+    assert_eq!(may_start(&v, &local, Some(0)), Err(Reason::HostNotReady));
 }

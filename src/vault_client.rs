@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use atem_client::rows::reseal::{EntryRow, VaultRow, vault_body};
 use atem_client::rows::scope::RowScope;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -791,34 +792,25 @@ fn migrated_vault(
     let summary = resealed.next().unwrap_or_default();
     let contents = resealed.collect::<Vec<_>>();
     anyhow::ensure!(contents.len() == entries.len(), "a migration batch lost entries");
-    let rewritten: Vec<Value> = entries.iter().zip(contents)
-        .map(|(entry, content)| json!({
-            "entry_no": entry.entry_no,
-            "version": entry.version,
-            "content": content,
-        }))
+    let entries: Vec<EntryRow> = entries.iter().zip(&contents)
+        .map(|(entry, content)| EntryRow { entry_no: entry.entry_no, version: entry.version, content })
         .collect();
     let mut scope = Scope::from(&item.scope);
     encryption.name_scopes([&mut scope])?;
     let scope = encryption.row_scopes(vec![scope])?;
-    let head = rewrite_head(&summary, scope.first().map_or("", RowScope::repo));
-    Ok(rewrite_calls(&head, rewritten, REWRITE_CALL_BYTES))
+    let [scope] = &scope[..] else { return Err(anyhow!("a vault has one scope")) };
+    let (head, entries) = without_entries(vault_body(&VaultRow { id, scope, summary: &summary, entries: &entries }));
+    Ok(rewrite_calls(&head, entries, REWRITE_CALL_BYTES))
 }
 
-/// What every rewrite call of a vault carries: its sealed `summary` and, when
-/// its scope is a repo, that repo's new hash.
-fn rewrite_head(summary: &str, repo: &str) -> Value {
-    let mut head = json!({"summary": summary, "entries": []});
-    if !repo.is_empty() {
-        head["repo"] = repo.into();
-    }
-    head
-}
-
-/// A rewrite call's head ([`rewrite_head`]) and its entry versions.
+/// What every rewrite call of a vault carries (its sealed summary and, when
+/// its scope is a repo, that repo's new hash), and `call`'s entry versions.
 fn without_entries(mut call: Value) -> (Value, Vec<Value>) {
-    let entries = std::mem::replace(&mut call["entries"], json!([]));
-    (call, entries.as_array().cloned().unwrap_or_default())
+    let entries = match std::mem::replace(&mut call["entries"], json!([])) {
+        Value::Array(entries) => entries,
+        _ => Vec::new(),
+    };
+    (call, entries)
 }
 
 /// A vault's re-sealed entry versions (`{entry_no, version, content}`)
@@ -1000,7 +992,8 @@ mod tests {
             |n: u32, len: usize| json!({"entry_no": n, "version": 1, "content": "x".repeat(len)});
         let entries: Vec<Value> = (1..=10).map(|n| entry(n, 300)).collect();
         let budget = 1000;
-        let calls = rewrite_calls(&rewrite_head("e1.summary", ""), entries.clone(), budget);
+        let head = |summary: &str| json!({"summary": summary, "entries": []});
+        let calls = rewrite_calls(&head("e1.summary"), entries.clone(), budget);
         assert_eq!(calls.len(), 5);
         for call in &calls {
             assert_eq!(call["summary"], "e1.summary");
@@ -1025,7 +1018,7 @@ mod tests {
         let mut mixed = entries[..2].to_vec();
         mixed.push(entry(99, 2000));
         mixed.extend_from_slice(&entries[2..4]);
-        let calls = rewrite_calls(&rewrite_head("s", ""), mixed, budget);
+        let calls = rewrite_calls(&head("s"), mixed, budget);
         let sizes: Vec<usize> = calls
             .iter()
             .map(|c| c["entries"].as_array().unwrap().len())
@@ -1034,7 +1027,7 @@ mod tests {
         assert_eq!(calls[1]["entries"][0]["entry_no"], 99);
         // Only the summary to move: one call with no entries.
         assert_eq!(
-            rewrite_calls(&rewrite_head("s", ""), Vec::new(), budget),
+            rewrite_calls(&head("s"), Vec::new(), budget),
             vec![json!({"summary": "s", "entries": []})]
         );
     }

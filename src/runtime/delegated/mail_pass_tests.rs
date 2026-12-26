@@ -667,14 +667,13 @@ fn mb_result(rig: &LocalRig, host: &MbHost) -> Value {
         signed_at_head: list.head(),
         item: None,
     };
+    let item = uuid::Uuid::new_v4().to_string();
+    let receipt = Receipt::new(&item, Status::Delivered, None, now, 1, None).unwrap();
     atem_client::host_mail::seal_result(
         &host.sender,
         &atem_client::KeyId::new("host-b"),
         &fields,
-        &atem_client::host_mail::ResultPlain::Refusal {
-            object_id: uuid::Uuid::new_v4().to_string(),
-            refused: "invalid_request".into(),
-        },
+        &receipt,
         &host.enc_pub,
     )
     .unwrap()

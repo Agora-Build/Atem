@@ -4408,7 +4408,7 @@
     {
       "available": false,
       "features": [
-        "host.delegated",
+        "host.reply",
         "host.messages"
       ],
       "request": "activity_list"
@@ -4464,7 +4464,7 @@
     {
       "available": false,
       "features": [
-        "host.delegated",
+        "host.reply",
         "host.interrupt_rollback"
       ],
       "request": "work_interrupt"
@@ -4489,7 +4489,7 @@
     {
       "available": false,
       "features": [
-        "host.delegated",
+        "host.reply",
         "host.interrupt_rollback"
       ],
       "request": "work_interrupt",

@@ -279,15 +279,15 @@ impl HostKey {
     }
 
     /// An `atem-result` this host signs back to a host sender (delegated
-    /// host-work II.4.4): a status object sealed to `recipient_enc` (the
+    /// host-work II.4.4): an item's receipt sealed to `recipient_enc` (the
     /// shared core's `seal_result`).
     pub fn seal_result(
         &self,
         fields: &atem_client::host_mail::MailFields,
-        plain: &atem_client::host_mail::ResultPlain,
+        receipt: &atem_client::session::items::Receipt,
         recipient_enc: &atem_client::PublicKey,
     ) -> atem_client::Result<atem_client::SignedObject> {
-        atem_client::host_mail::seal_result(&self.keys, &self.id, fields, plain, recipient_enc)
+        atem_client::host_mail::seal_result(&self.keys, &self.id, fields, receipt, recipient_enc)
     }
 }
 
@@ -777,22 +777,15 @@ fn close_reason(e: &ChannelError) -> &'static str {
     }
 }
 
-/// The features of an op that exists only for delegated host work (plan
-/// decision 4), any one of which listed serves it; the first is the one a
-/// refusal names:
-/// `host_enc_key_get` and `host_enc_key_new` are `host.senders`'s and
-/// `host.native_mail`'s; `work_interrupt` and
-/// `work_resolve` are `host.delegated`'s; `alert_list` is `host.alerts`'s,
-/// which no host lists;
-/// and, not delegated work's but refused the same way, `unlock_get` and
-/// `unlock_answer` are `host.unlock`'s (unlock custody, session-v1 R9.15),
-/// `key_get` and `key_put` `host.keys`' (K rotation v2, R9.16), and
-/// `cred_requests`, `cred_answer`, `host_lock` and `unlock_begin`
+/// The features of an op a host may not serve, any one of which listed
+/// serves it; the first is the one a refusal names: `host_enc_key_get` and
+/// `host_enc_key_new` are `host.senders`'s and `host.native_mail`'s,
+/// `unlock_get` and `unlock_answer` `host.unlock`'s (unlock custody,
+/// session-v1 R9.15), `key_get` and `key_put` `host.keys`' (K rotation v2,
+/// R9.16), `cred_requests`, `cred_answer`, `host_lock` and `unlock_begin`
 /// `host.creds`' (R9.17).
-fn delegated_features_of(op: &str) -> Option<&'static [&'static str]> {
-    use atem_client::session::host_work::{
-        ALERTS_FEATURE, DELEGATED_FEATURE, NATIVE_MAIL_FEATURE, SENDERS_FEATURE,
-    };
+fn features_of(op: &str) -> Option<&'static [&'static str]> {
+    use atem_client::session::host_work::{NATIVE_MAIL_FEATURE, SENDERS_FEATURE};
     use atem_client::session::unlock::UNLOCK_FEATURE;
     match op {
         "unlock_get" | "unlock_answer" => Some(&[UNLOCK_FEATURE]),
@@ -801,8 +794,6 @@ fn delegated_features_of(op: &str) -> Option<&'static [&'static str]> {
             Some(&[atem_client::session::creds::CREDS_FEATURE])
         }
         "host_enc_key_get" | "host_enc_key_new" => Some(&[SENDERS_FEATURE, NATIVE_MAIL_FEATURE]),
-        "work_interrupt" | "work_resolve" => Some(&[DELEGATED_FEATURE]),
-        "alert_list" => Some(&[ALERTS_FEATURE]),
         _ => None,
     }
 }
@@ -959,12 +950,6 @@ impl R9Host {
                 atem_client::session::workspace::WORKSPACES_FEATURE.to_owned(),
                 // Sign-in modes and models (designs/agent-auth.md §3).
                 atem_client::session::host_work::AGENT_OPTIONS_FEATURE.to_owned(),
-                // `work_enqueue` tasks complete at their turn's end, with
-                // its final answer as their result (designs/task-results.md
-                // §1.2): a feature of no op, so a client offers no
-                // "Complete" for tasks.
-                atem_client::session::host_work::TURN_RESULTS_FEATURE.to_owned(),
-                atem_client::session::host_work::DELEGATED_FEATURE.to_owned(),
                 // A host that reads natives' sealed objects from its native
                 // mailbox: a phone may seal to it while it is offline
                 // (designs/offline-tasks.md §3.1, §7.1).
@@ -2541,20 +2526,6 @@ impl R9Host {
             return Vec::new();
         }
         if family == "session" {
-            // The feature of a delegated-work op this host doesn't
-            // advertise, if the op is one: after the authority check (a
-            // principal outside the op's right still learns `forbidden`),
-            // before anything is read.
-            let op = data.get("op").and_then(Value::as_str);
-            let unadvertised = op
-                .and_then(delegated_features_of)
-                .filter(|features| {
-                    let advertised = self.advertised_features();
-                    !features
-                        .iter()
-                        .any(|feature| advertised.iter().any(|f| f == feature))
-                })
-                .map(|features| features[0]);
             if matches!(
                 data.get("op").and_then(Value::as_str),
                 Some(
@@ -2569,26 +2540,15 @@ impl R9Host {
                         | "reply_query"
                         | "work_cancel"
                         | "work_interrupt"
-                        | "work_resolve"
-                        | "alert_list"
                         | "attachment_put"
                         | "workspace_list"
                         | "workspace_browse"
                         | "workspace_delete"
                 )
             ) {
-                // A host-work op of a feature this host doesn't advertise
-                // (`alert_list`'s; any while host work doesn't run) is refused as every
-                // host-work request the host can't take is (`busy`, host-work
-                // v1 §7), naming the feature; it is never decoded or queued.
-                // Advertised, it is queued for the runtime like the others.
-                if let Some(feature) = unadvertised {
-                    refuse(
-                        self,
-                        code::BUSY,
-                        Some(&format!("{feature} is not advertised")),
-                    );
-                } else if !self.host_work_enabled || self.host_work_requests.len() >= 64 {
+                // Queued for the runtime; one the host can't take is `busy`
+                // (host-work v1 §7), never decoded or queued.
+                if !self.host_work_enabled || self.host_work_requests.len() >= 64 {
                     refuse(self, code::BUSY, Some("agent hosting is disabled or busy"));
                 } else {
                     use atem_client::session::host_work::Request;
@@ -2602,7 +2562,20 @@ impl R9Host {
                 }
                 return Vec::new();
             }
-            // A session op of such a feature: `unsupported_version`.
+            // The feature of an op this host doesn't advertise, if it is such
+            // an op: after the authority check (a principal outside the op's
+            // right still learns `forbidden`), before anything is read.
+            let unadvertised = data
+                .get("op")
+                .and_then(Value::as_str)
+                .and_then(features_of)
+                .filter(|features| {
+                    let advertised = self.advertised_features();
+                    !features
+                        .iter()
+                        .any(|feature| advertised.iter().any(|f| f == feature))
+                })
+                .map(|features| features[0]);
             if let Some(feature) = unadvertised {
                 refuse(
                     self,
@@ -3361,8 +3334,7 @@ impl R9Host {
     /// so it is durable before any hint shows it): one `task_status` hint to
     /// its sender device, while that device is a native member holding
     /// `control` at the head (`push::task_hint_recipient`), the task, its
-    /// state and its detail (cut to the hint's bound,
-    /// `push::task_hint_detail`) sealed to it (R9.9). Only while the welcome
+    /// status and its reason sealed to it (R9.9). Only while the welcome
     /// lists `host.task_hints` ([`R9Host::task_hints_advertised`]), and never
     /// while push is suppressed (`push_suppressed`). A task admitted or
     /// settled while either holds is never hinted for it later. While the
@@ -3445,8 +3417,8 @@ impl R9Host {
         };
         let plain = atem_client::push::TaskPlain {
             task_id: fact.task_id.clone(),
-            state: fact.state,
-            detail: atem_client::push::task_hint_detail(&fact.detail),
+            status: fact.status,
+            reason: fact.reason.clone(),
         };
         self.push.task_status(
             key,

@@ -447,7 +447,7 @@ impl<P: Episode> EpisodeHint<P> {
 
     /// `info = enc(["atem-push-seal-v1", account_id, genesis_hash, host_id,
     /// u64(host_trust_gen), kind, the episode's id, u64(created_at),
-    /// u64(expires_at), device_id, enc_kid])`: an alert's layout.
+    /// u64(expires_at), device_id, enc_kid])`: a task hint's layout.
     pub fn seal_info(
         key: &EpisodeKey,
         created_at: u64,

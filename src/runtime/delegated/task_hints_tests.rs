@@ -1,8 +1,7 @@
 // The `task_status` push hints (designs/offline-tasks.md §4.4, feature
 // `host.task_hints`), in the bridge: the rig's delegated host (the phone, a
 // native member holding `control`; the Mac, holding it too; the bot, a
-// service a feed covers), the relay played by the test. Included beside the
-// alerts' tests, whose relay helpers it shares.
+// service a feed covers), the relay played by the test.
 
 /// Hosting on, on the r9 side: the welcome lists `host.task_hints`.
 fn task_hints_on(rig: &mut LocalRig) {
@@ -14,6 +13,27 @@ fn task_hints_on(rig: &mut LocalRig) {
             .iter()
             .any(|f| f == atem_client::session::host_work::TASK_HINTS_FEATURE)
     );
+}
+
+/// The relay link is up on the r9 side (the rig has no Astation link, so
+/// nothing is flushed to one: [`relay_out`] takes what waits).
+fn relay_up(rig: &mut LocalRig) {
+    rig.bridge.r9_call(|r9, parts| r9.link_up(1, parts));
+}
+
+/// What the r9 side would send the relay now.
+fn relay_out(rig: &mut LocalRig) -> Vec<Value> {
+    let mut out = Vec::new();
+    rig.bridge.r9.flush_relay(&mut |text| {
+        out.push(serde_json::from_str(&text).unwrap());
+        true
+    });
+    out
+}
+
+/// Unacknowledged hints and seens waiting for the relay.
+fn hints_pending(rig: &LocalRig) -> usize {
+    rig.bridge.r9.push_status(host_now().wall_ms).pending
 }
 
 /// The `task_status` hints among `messages`, verified as a client does
@@ -52,9 +72,9 @@ fn hint_id_of(rig: &LocalRig, task: &str) -> Option<String> {
 
 /// Designs/offline-tasks.md §4.4: the phone's task gets a `hint_id` at its
 /// admission (a UUID v4, never its task id), and its sender alone (never the
-/// Mac, which holds `control` too) one hint at the admission, its state then
-/// sealed with the task, and one at its settling (`completed`, with its
-/// detail), a later hint under the same `hint_id`; nothing of the task is in
+/// Mac, which holds `control` too) one hint at the admission, its status then
+/// sealed with the task, and one when it is Completed, a later hint under the
+/// same `hint_id`; nothing of the task is in
 /// clear. Acknowledged, nothing is resent. A covered service's task gets no
 /// `hint_id` and no hint.
 #[test]
@@ -84,7 +104,9 @@ fn a_natives_task_is_hinted_to_its_sender_at_admission_and_settling() {
             .open(&s.log.keys, &enc("dev-phone"), "dev-phone")
             .unwrap();
         assert_eq!(opened.task_id, task);
-        assert!(!opened.state.terminal(), "{opened:?}");
+        // The pass that hints it handed it to its agent, which hasn't
+        // answered yet.
+        assert_eq!((opened.status, opened.reason), (Status::Delivered, None));
         assert!(first.open(&s.log.keys, &enc(MAC), MAC).is_err());
         rig.bridge
             .r9
@@ -101,11 +123,7 @@ fn a_natives_task_is_hinted_to_its_sender_at_admission_and_settling() {
         let opened = second
             .open(&s.log.keys, &enc("dev-phone"), "dev-phone")
             .unwrap();
-        let status = stored_record(&rig, &task).status;
-        assert_eq!(
-            (opened.state, opened.detail.as_str()),
-            (WorkState::Completed, status.detail.as_str())
-        );
+        assert_eq!((opened.status, opened.reason), (Status::Completed, None));
         assert_eq!(hints_pending(&rig), 1);
         rig.bridge
             .r9
@@ -113,7 +131,7 @@ fn a_natives_task_is_hinted_to_its_sender_at_admission_and_settling() {
         assert_eq!(hints_pending(&rig), 0);
         // More passes and a rewrite of the settled task: no other hint.
         let store = rig.bridge.work.store.as_ref().unwrap();
-        store.save_work(&stored_record(&rig, &task)).unwrap();
+        store.save_work(&mut stored_record(&rig, &task)).unwrap();
         passes(&mut rig, 3);
         assert!(task_hints_in(&s.log, &relay_out(&mut rig)).is_empty());
         // The bot's task: no hint_id, no hint.
@@ -124,10 +142,10 @@ fn a_natives_task_is_hinted_to_its_sender_at_admission_and_settling() {
     });
 }
 
-/// A task cancelled before it starts settles `cancelled`: its admission's
-/// hint, then its settling's, each to the phone; the second dominates the
-/// first (its `created_at` later) and replaces it still unacknowledged (the
-/// next resend carries only the second).
+/// A task cancelled before it starts: its admission's hint, then one that it
+/// is Cancelled and why, each to the phone; the second dominates the first
+/// (its `created_at` later) and replaces it still unacknowledged (the next
+/// resend carries only the second).
 #[test]
 fn a_cancelled_task_is_hinted_cancelled() {
     use crate::session_protocol::membership::r9log::enc;
@@ -145,7 +163,7 @@ fn a_cancelled_task_is_hinted_cancelled() {
         let first = task_hints_in(&s.log, &relay_out(&mut rig));
         assert_eq!(first.len(), 2, "one per task");
         let cancelled = status(ask(&mut rig, &s.phone, Q::Cancel(&waiting)));
-        assert_eq!(cancelled.state, WorkState::Cancelled);
+        assert_eq!(cancelled.to_string(), "cancelled (by sender)");
         passes(&mut rig, 1);
         let out = relay_out(&mut rig);
         let second = task_hints_in(&s.log, &out);
@@ -156,8 +174,8 @@ fn a_cancelled_task_is_hinted_cancelled() {
             .open(&s.log.keys, &enc("dev-phone"), "dev-phone")
             .unwrap();
         assert_eq!(
-            (opened.task_id.as_str(), opened.state),
-            (waiting.as_str(), WorkState::Cancelled)
+            (opened.task_id, opened.status, opened.reason),
+            (waiting, Status::Cancelled, Some(Reason::BySender))
         );
         // Unacknowledged: the running task's admission and the waiting
         // one's settling, never its admission again.
@@ -171,158 +189,142 @@ fn a_cancelled_task_is_hinted_cancelled() {
     });
 }
 
-/// The store's part (designs/offline-tasks.md §4.4): a hint is owed only from committed rows (an admission that rolled back tells
-/// nothing); a task of unknown outcome tells nothing (its alert hint is its
-/// own); a settling read after the task's admission was owed is one fact,
-/// settled.
+/// designs/messages-and-tasks.md §7: a task's turn over leaves it Paused, and
+/// its sender is hinted with why; a turn that only waits for an approval, or
+/// runs, hints nothing.
+#[test]
+fn a_task_whose_turn_is_over_is_hinted_paused() {
+    use crate::session_protocol::membership::r9log::enc;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
+        task_hints_on(&mut rig);
+        relay_up(&mut rig);
+        let task = phone_task(&mut rig, &s.phone, "HINT_PAUSED", start + HOUR);
+        turn_journaled(&mut rig, &task, "HINT_PAUSED").await;
+        rig.until(|r| stored(r, &task).status == Status::Working)
+            .await;
+        passes(&mut rig, 1);
+        let out = relay_out(&mut rig);
+        assert_eq!(task_hints_in(&s.log, &out).len(), 1, "its admission's");
+        let interrupted = ask(&mut rig, &s.phone, Q::Interrupt(&task));
+        assert!(interrupted.is_ok(), "{interrupted:?}");
+        turn_interrupted(&mut rig, &task).await;
+        rig.until(|r| said(r, &task) == "paused (interrupted)")
+            .await;
+        passes(&mut rig, 1);
+        let hints = task_hints_in(&s.log, &relay_out(&mut rig));
+        let opened = hints
+            .last()
+            .unwrap()
+            .open(&s.log.keys, &enc("dev-phone"), "dev-phone")
+            .unwrap();
+        assert_eq!(
+            (opened.task_id, opened.status, opened.reason),
+            (task, Status::Paused, Some(Reason::Interrupted))
+        );
+    });
+}
+
+/// The store's part (designs/offline-tasks.md §4.4): a hint is owed only
+/// from committed rows (an admission that rolled back tells nothing); a
+/// change read after the task's admission was owed is one fact, as the task
+/// is then.
 #[test]
 fn the_store_owes_a_hint_from_committed_rows_only() {
-    use crate::runtime::host_work::Store;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let task = phone_task(&mut rig, &s.phone, "STORE_HINT", start + HOUR);
-        let template = stored_record(&rig, &task);
-        let dir = root.join("another");
-        let store = Store::open(&dir).unwrap();
+        let mut template = stored_record(&rig, &task);
+        template.state = host_work::State::default();
+        let store = Store::open(&root.join("another")).unwrap();
+        // Another task as the phone's, and its id.
+        let another = || {
+            let mut record = template.clone();
+            record.task.task_id = uuid::Uuid::new_v4().to_string();
+            (record.task.task_id.clone(), record)
+        };
+        // What the hints have to tell: each task with its status.
+        let told = || -> std::collections::BTreeMap<String, String> {
+            let facts = store.task_hint_changes().unwrap();
+            facts
+                .into_iter()
+                .map(|f| {
+                    assert_eq!(f.device_id, "dev-phone");
+                    assert_eq!(store.task_hint_id(&f.task_id).unwrap(), Some(f.hint_id));
+                    let state = host_work::State {
+                        status: f.status,
+                        reason: f.reason,
+                        ..Default::default()
+                    };
+                    (f.task_id, state.to_string())
+                })
+                .collect()
+        };
+        let one = |id: &str, state: &str| [(id.to_owned(), state.to_owned())].into();
         // An admission that rolled back: nothing.
-        let mut record = template.clone();
-        let id = uuid::Uuid::new_v4().to_string();
-        record.task.task_id = id.clone();
-        record.status.task_id = id.clone();
-        record.status.state = WorkState::Queued;
+        let (id, mut record) = another();
         {
             let tx = store.db.unchecked_transaction().unwrap();
             assert!(store.enqueue(&record).unwrap());
             drop(tx);
         }
         assert!(store.work(&id).unwrap().is_none());
-        assert!(store.task_hint_changes().unwrap().is_empty());
-        // Admitted, then settled before the look: one fact, settled.
+        assert!(told().is_empty());
+        // Admitted, then ended before the look: one fact.
         assert!(store.enqueue(&record).unwrap());
-        record.status.state = WorkState::Failed;
-        record.status.detail = "sender's authority changed".into();
-        store.save_work(&record).unwrap();
-        let facts = store.task_hint_changes().unwrap();
-        assert_eq!(facts.len(), 1, "{facts:?}");
-        assert_eq!(
-            (
-                facts[0].task_id.as_str(),
-                facts[0].device_id.as_str(),
-                facts[0].state,
-                facts[0].hint_id.clone()
-            ),
-            (
-                id.as_str(),
-                "dev-phone",
-                WorkState::Failed,
-                store.task_hint_id(&id).unwrap().unwrap()
-            )
-        );
-        assert!(store.task_hint_changes().unwrap().is_empty(), "told once");
-        // The same state written again: not a settling.
-        store.save_work(&record).unwrap();
-        assert!(store.task_hint_changes().unwrap().is_empty());
-        // A task of unknown outcome: nothing (its alert hint is its own);
-        // its resolution to `completed` (`resolve`, as `work_resolve` and
-        // the owner's `atem task resolve` do): one settling.
-        let mut unknown = template.clone();
-        let other = uuid::Uuid::new_v4().to_string();
-        unknown.task.task_id = other.clone();
-        unknown.status.task_id = other.clone();
-        unknown.status.state = WorkState::Queued;
-        assert!(store.enqueue(&unknown).unwrap());
-        unknown.status.state = WorkState::OutcomeUnknown;
-        unknown.status.detail = details::AGENT_EXITED.into();
-        store.save_work(&unknown).unwrap();
-        assert!(store.task_hint_changes().unwrap().is_empty());
-        let tx = store.immediate().unwrap();
-        crate::runtime::delegated::resolve::resolve(
-            &store,
-            &tx,
-            &other,
-            "local",
-            &done_with("the owner's answer", 1),
-            host_now().wall_ms,
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        let facts = store.task_hint_changes().unwrap();
-        assert_eq!(
-            facts
-                .iter()
-                .map(|f| (f.task_id.as_str(), f.state))
-                .collect::<Vec<_>>(),
-            [(other.as_str(), WorkState::Completed)]
-        );
+        record.state.set(Reason::SenderRemoved);
+        store.save_work(&mut record).unwrap();
+        assert_eq!(told(), one(&id, "cancelled (sender removed)"));
+        assert!(told().is_empty(), "told once");
+        // The same status written again: no change.
+        store.save_work(&mut record).unwrap();
+        assert!(told().is_empty());
+        // Only a turn over is told of a Paused task.
+        let (id, mut record) = another();
+        assert!(store.enqueue(&record).unwrap());
+        assert_eq!(told(), one(&id, "delivered"));
+        for (reason, tells) in [
+            (Reason::AgentWorking, None),
+            (Reason::WaitingForApproval, None),
+            (Reason::Failed, Some("paused (failed)")),
+        ] {
+            record.state.set(reason);
+            store.save_work(&mut record).unwrap();
+            assert_eq!(told(), tells.map_or_else(Default::default, |t| one(&id, t)));
+        }
         // A closed record (`insert_closed`, a native mailbox's task refused at
-        // admission): one fact, settled.
-        let mut closed = template.clone();
-        let closed_id = uuid::Uuid::new_v4().to_string();
-        closed.task.task_id = closed_id.clone();
-        closed.status.task_id = closed_id.clone();
-        closed.status.state = WorkState::Failed;
-        closed.status.detail = "not admitted: target session ended".into();
+        // admission): one fact.
+        let (id, mut closed) = another();
+        closed.state.set(Reason::NotAccepted);
         store.insert_closed(&closed).unwrap();
-        assert!(store.task_hint_id(&closed_id).unwrap().is_some());
-        let facts = store.task_hint_changes().unwrap();
-        assert_eq!(
-            facts
-                .iter()
-                .map(|f| (f.task_id.as_str(), f.state, f.detail.as_str()))
-                .collect::<Vec<_>>(),
-            [(
-                closed_id.as_str(),
-                WorkState::Failed,
-                "not admitted: target session ended"
-            )]
-        );
+        assert_eq!(told(), one(&id, "cancelled (not accepted)"));
         // A task admitted from the native mailbox, and a rollback task: each
         // owes its admission's fact.
-        let mut mailed = template.clone();
-        let mailed_id = uuid::Uuid::new_v4().to_string();
-        mailed.task.task_id = mailed_id.clone();
-        mailed.status.task_id = mailed_id.clone();
-        mailed.status.state = WorkState::Queued;
+        let (mailed_id, mut mailed) = another();
         mailed.delegated.mailbox = Some(crate::runtime::delegated::MailboxProvenance {
             object_id: uuid::Uuid::new_v4().to_string(),
             signed_seq: 3,
         });
         assert!(store.enqueue(&mailed).unwrap());
-        let mut rollback = template.clone();
-        let rollback_id = uuid::Uuid::new_v4().to_string();
-        rollback.task.task_id = rollback_id.clone();
-        rollback.status.task_id = rollback_id.clone();
-        rollback.status.state = WorkState::Queued;
+        let (rollback_id, mut rollback) = another();
         rollback.rollback_of = Some(crate::runtime::host_work::RollbackOf {
             task_id: mailed_id.clone(),
         });
         assert!(store.enqueue(&rollback).unwrap());
-        let mut facts: Vec<(String, WorkState)> = store
-            .task_hint_changes()
-            .unwrap()
-            .into_iter()
-            .map(|f| (f.task_id, f.state))
-            .collect();
-        facts.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut want = vec![
-            (mailed_id, WorkState::Queued),
-            (rollback_id, WorkState::Queued),
-        ];
-        want.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(facts, want);
+        let both = [mailed_id, rollback_id].map(|id| (id, "delivered".to_owned()));
+        assert_eq!(told(), both.into());
         // This host's own task: no hint_id, nothing owed.
-        let mut own = template.clone();
+        let (own_id, mut own) = another();
         own.principal = "local".into();
         own.delegated = Admission::for_local(0);
-        let own_id = uuid::Uuid::new_v4().to_string();
-        own.task.task_id = own_id.clone();
-        own.status.task_id = own_id.clone();
-        own.status.state = WorkState::Queued;
         assert!(store.enqueue(&own).unwrap());
         assert_eq!(store.task_hint_id(&own_id).unwrap(), None);
-        assert!(store.task_hint_changes().unwrap().is_empty());
+        assert!(told().is_empty());
     });
 }

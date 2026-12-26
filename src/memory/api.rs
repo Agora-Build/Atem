@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::future::Future;
+use atem_client::rows::reseal;
 use atem_client::rows::scope::RowScope;
 
 use crate::memory::model::{Memory, PulledSkill, Scope, Skill, WireMemory};
@@ -1061,12 +1062,11 @@ fn rewritten_memories(encryption: &EncryptionContext, raw: Vec<WireMemory>) -> a
     anyhow::ensure!(encryption.mode == EncryptionMode::Enabling, "a migration seals only under `enabling`");
     let plain = encryption.open_memories(raw.clone(), false)?;
     anyhow::ensure!(plain.len() == raw.len(), "a migration batch lost rows");
-    Ok(encryption.seal_memories(plain)?.into_iter().map(|row| json!({
-        "op": "rewrite",
-        "id": row.id,
-        "repo": row.scope.repo(),
-        "content": row.content,
-        "content_hash": row.content_hash,
+    Ok(encryption.seal_memories(plain)?.iter().map(|row| reseal::fact_body(&reseal::FactRow {
+        id: &row.id,
+        scope: &row.scope,
+        content: &row.content,
+        content_hash: &row.content_hash,
     })).collect())
 }
 
@@ -1078,14 +1078,13 @@ fn rewritten_skills(encryption: &EncryptionContext, raw: Vec<WireSkill>) -> anyh
     let plain = encryption.open_every_skill(raw.clone(), false)?;
     anyhow::ensure!(plain.len() == raw.len(), "a migration batch lost rows");
     let sealed = encryption.seal_skills(plain)?;
-    Ok(raw.iter().zip(sealed).map(|(old, row)| on_skill("rewrite", &row.scope, json!({
-        "old_repo": old.scope.repo(),
-        "name": row.name,
-        "version": row.version,
-        "files_encoding": row.files_encoding,
-        "files": row.files,
-        "content_hash": row.content_hash,
-    }))).collect())
+    raw.iter().zip(sealed).map(|(old, row)| Ok(reseal::skill_body(old.scope.repo(), &reseal::SkillRow {
+        scope: &row.scope,
+        name: &row.name,
+        version: u64::try_from(row.version)?,
+        files: &row.files,
+        content_hash: &row.content_hash,
+    }))).collect()
 }
 
 #[cfg(test)]

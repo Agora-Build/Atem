@@ -1,16 +1,14 @@
 // The put engine's rows (host-work-v1 §11.5 rule 3; design II.4.4): an
 // object enqueued in its caller's transaction, the Station's answers, the
 // two policies, quota backoff, expiry, settling and pruning. Objects are
-// sealed with the shared core: envelopes (repeat) and a status (until
+// sealed with the shared core: envelopes (repeat) and a receipt (until
 // stored) from host `a` to host `b`.
 use super::*;
 use crate::runtime::host_work::Store;
 use atem_client::encoding::Hash32;
-use atem_client::host_mail::{
-    EnvelopePlain, MailFields, MailItem, ResultPlain, seal_envelope, seal_result,
-};
+use atem_client::host_mail::{EnvelopePlain, MailFields, MailItem, seal_envelope, seal_result};
 use atem_client::membership::Head;
-use atem_client::session::items::Kind;
+use atem_client::session::items::{Kind, Receipt, Status};
 use atem_client::{KeyId, KeyProvider, SoftwareKeys};
 
 const T0: u64 = 1_800_000_000_000;
@@ -74,19 +72,16 @@ pub(crate) fn envelope(to: &str, id: &str, expires_at: u64) -> Vec<u8> {
         .into_bytes()
 }
 
-/// A status result from `a` to `to` (a refusal of an object of `to`'s).
-fn status(to: &str, id: &str, expires_at: u64) -> Vec<u8> {
+/// A receipt from `a` to `to`.
+fn receipt(to: &str, id: &str, expires_at: u64) -> Vec<u8> {
     let keys = keys();
     let enc = keys.public_key(&KeyId::new("b-enc")).unwrap();
-    let plain = ResultPlain::Refusal {
-        object_id: uuid::Uuid::new_v4().to_string(),
-        refused: "invalid_request".into(),
-    };
+    let receipt = Receipt::new(&new_id(), Status::Delivered, None, T0, 1, None).unwrap();
     seal_result(
         &keys,
         &KeyId::new("a"),
         &fields(to, id, expires_at),
-        &plain,
+        &receipt,
         &enc,
     )
     .unwrap()
@@ -99,6 +94,14 @@ fn store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     (dir, store)
+}
+
+/// `write` in a transaction of its own.
+pub(crate) fn within<T>(store: &Store, write: impl FnOnce(&Transaction) -> Result<T>) -> T {
+    let tx = store.db.unchecked_transaction().unwrap();
+    let written = write(&tx).unwrap();
+    tx.commit().unwrap();
+    written
 }
 
 fn put(store: &Store, bytes: &[u8], to: &str, policy: Policy) -> Result<i64> {
@@ -170,9 +173,9 @@ fn an_object_is_enqueued_in_its_callers_transaction() {
 }
 
 /// `mailbox_stored`: an envelope is put again with the same bytes every 10
-/// minutes until settled; a status or result never again.
+/// minutes until settled; a receipt never again.
 #[test]
-fn stored_repeats_an_envelope_and_finishes_a_status() {
+fn stored_repeats_an_envelope_and_finishes_a_receipt() {
     let (_dir, store) = store();
     let envelope = put(
         &store,
@@ -183,23 +186,21 @@ fn stored_repeats_an_envelope_and_finishes_a_status() {
     .unwrap();
     let result = put(
         &store,
-        &status("b", &new_id(), T0 + HOUR),
+        &receipt("b", &new_id(), T0 + HOUR),
         "b",
         Policy::UntilStored,
     )
     .unwrap();
     for n in [envelope, result] {
-        stored(&store, n, T0).unwrap();
+        within(&store, |tx| stored(tx, n, T0));
     }
     assert_eq!(state(&store, envelope), ("stored".into(), None));
     assert_eq!(state(&store, result), ("done".into(), None));
     assert_eq!(due_now(&store, T0 + RESEND_MS - 1), Vec::<i64>::new());
     assert_eq!(due_now(&store, T0 + RESEND_MS), [envelope]);
-    stored(&store, envelope, T0 + RESEND_MS).unwrap();
+    within(&store, |tx| stored(tx, envelope, T0 + RESEND_MS));
     assert_eq!(due_now(&store, T0 + 2 * RESEND_MS), [envelope]);
-    let tx = store.db.unchecked_transaction().unwrap();
-    settle(&tx, envelope).unwrap();
-    tx.commit().unwrap();
+    within(&store, |tx| settle(tx, envelope));
     assert_eq!(state(&store, envelope), ("done".into(), None));
     assert_eq!(due_now(&store, T0 + 3 * RESEND_MS), Vec::<i64>::new());
 }
@@ -218,15 +219,17 @@ fn quota_backs_off_and_other_refusals_are_final() {
     .unwrap();
     let mut now = T0;
     for wait in [30_000, 60_000, 120_000, 240_000, 480_000, 600_000, 600_000] {
-        refused(&store, n, PutRefusal::Quota, now, AT).unwrap();
+        within(&store, |tx| refused(tx, n, PutRefusal::Quota, now, AT));
         assert_eq!(due_now(&store, now + wait - 1), Vec::<i64>::new(), "{wait}");
         assert_eq!(due_now(&store, now + wait), [n], "{wait}");
         now += wait;
     }
     assert_eq!(state(&store, n), ("queued".into(), Some("quota".into())));
-    stored(&store, n, now).unwrap();
+    within(&store, |tx| stored(tx, n, now));
     assert_eq!(state(&store, n), ("stored".into(), None));
-    refused(&store, n, PutRefusal::Quota, now + RESEND_MS, AT).unwrap();
+    within(&store, |tx| {
+        refused(tx, n, PutRefusal::Quota, now + RESEND_MS, AT)
+    });
     assert_eq!(due_now(&store, now + RESEND_MS + 30_000), [n]);
     for code in [PutRefusal::IdReused, PutRefusal::Expired] {
         let n = put(
@@ -236,14 +239,15 @@ fn quota_backs_off_and_other_refusals_are_final() {
             Policy::Repeat,
         )
         .unwrap();
-        refused(&store, n, code, T0, AT).unwrap();
+        let for_good = within(&store, |tx| refused(tx, n, code, T0, AT));
+        assert!(for_good, "never stored: refused");
         assert_eq!(
             state(&store, n),
             ("refused".into(), Some(code.code().into()))
         );
         assert!(!due_now(&store, T0 + HOUR - 1).contains(&n));
         // A later answer changes nothing.
-        stored(&store, n, T0).unwrap();
+        within(&store, |tx| stored(tx, n, T0));
         assert_eq!(state(&store, n).0, "refused");
     }
 }
@@ -262,19 +266,19 @@ fn an_unsettled_object_expires_and_its_bytes_are_pruned() {
     .unwrap();
     let done = put(
         &store,
-        &status("b", &new_id(), T0 + HOUR),
+        &receipt("b", &new_id(), T0 + HOUR),
         "b",
         Policy::UntilStored,
     )
     .unwrap();
-    stored(&store, done, T0).unwrap();
+    within(&store, |tx| stored(tx, done, T0));
     assert_eq!(
         due_now(&store, T0 + HOUR),
         Vec::<i64>::new(),
         "past its expiry"
     );
-    assert_eq!(expire(&store, T0 + HOUR - 1).unwrap(), 0);
-    assert_eq!(expire(&store, T0 + HOUR).unwrap(), 1);
+    assert!(within(&store, |tx| expire(tx, T0 + HOUR - 1)).is_empty());
+    assert_eq!(within(&store, |tx| expire(tx, T0 + HOUR)), [n]);
     assert_eq!(state(&store, n), ("expired".into(), None));
     assert_eq!(state(&store, done), ("done".into(), None));
     let bytes = |n: i64| -> usize {
@@ -318,7 +322,7 @@ fn forbidden_holds_a_row_until_the_link_or_the_list_moves() {
             .map(|d| d.n)
             .collect()
     };
-    refused(&store, n, PutRefusal::Forbidden, T0, AT).unwrap();
+    within(&store, |tx| refused(tx, n, PutRefusal::Forbidden, T0, AT));
     assert_eq!(
         state(&store, n),
         ("queued".into(), Some("forbidden".into()))
@@ -332,8 +336,10 @@ fn forbidden_holds_a_row_until_the_link_or_the_list_moves() {
     let moved = Place { head_seq: 6, ..AT };
     assert_eq!(due_at(later), [n]);
     assert_eq!(due_at(moved), [n]);
-    stored(&store, n, T0).unwrap();
-    refused(&store, n, PutRefusal::Quota, T0 + RESEND_MS, later).unwrap();
+    within(&store, |tx| stored(tx, n, T0));
+    within(&store, |tx| {
+        refused(tx, n, PutRefusal::Quota, T0 + RESEND_MS, later)
+    });
     assert_eq!(
         due(&store, &host("a"), T0 + RESEND_MS + 30_000, AT, &[], 16)
             .unwrap()
@@ -341,11 +347,13 @@ fn forbidden_holds_a_row_until_the_link_or_the_list_moves() {
         1,
         "the hold ended with the store"
     );
-    refused(&store, n, PutRefusal::Forbidden, T0 + RESEND_MS, AT).unwrap();
+    within(&store, |tx| {
+        refused(tx, n, PutRefusal::Forbidden, T0 + RESEND_MS, AT)
+    });
     assert_eq!(
         state(&store, n),
         ("stored".into(), Some("forbidden".into()))
     );
-    expire(&store, T0 + HOUR).unwrap();
+    within(&store, |tx| expire(tx, T0 + HOUR));
     assert_eq!(state(&store, n).0, "expired");
 }

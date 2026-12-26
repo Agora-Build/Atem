@@ -180,6 +180,8 @@ MVP.
   scope can't be told isn't harvested, and `atem sync` says why, once: a
   folder with no Git remote has no `repo` scope, and a project whose repos this
   host hasn't read yet can't be told.
+  One whose text the note's scope or `global` already holds is linked to that
+  fact and not saved again.
 - **Edits and deletes:** a local `harvest_map` maps
   `origin = <atem_id>:<file path>` to a memory id, a content hash, and a
   status (`synced`, `held_back`, or `excluded`). If the file's content

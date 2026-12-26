@@ -1167,7 +1167,7 @@ fn ws_a_session_with_no_project_is_reached_by_unscoped_callers_only() {
         assert!(
             matches!(
                 ws_ask(&mut rig, &phone, &enqueue),
-                Ok(ResultBody::Work { .. })
+                Ok(ResultBody::Item { .. })
             ),
             "the native reaches it"
         );
@@ -1199,8 +1199,7 @@ fn ws_a_session_with_no_project_is_reached_by_unscoped_callers_only() {
                 },
             )
         };
-        let unavailable = Some("target session unavailable");
-        assert_ne!(blocker(&mut rig, &record), unavailable);
+        assert_ne!(blocker(&mut rig, &record), Some(Reason::NoAgentRunning));
     });
 }
 

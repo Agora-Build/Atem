@@ -4593,6 +4593,7 @@ fn message(
             markdown: "x".into(),
         }],
         task: None,
+        error: false,
     }
 }
 

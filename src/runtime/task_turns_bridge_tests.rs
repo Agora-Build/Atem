@@ -30,8 +30,8 @@ async fn local_task(rig: &mut LocalRig) -> (WorkTask, String, String) {
     let task = sent.task_id.clone();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let receipt = rig.work(&sent).status.receipt_id;
-        if rig.bridge.prompts.contains_key(&receipt) {
+        let attempt = rig.work(&sent).attempt_id;
+        if let Some(receipt) = attempt.filter(|a| rig.bridge.prompts.contains_key(a)) {
             return (sent, task, receipt);
         }
         assert!(Instant::now() < deadline, "the prompt pasted");
@@ -188,7 +188,7 @@ fn a_tasks_user_message_carries_its_task_and_a_typed_one_none() {
             }
         }
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
+        rig.until(|r| r.work(&sent).state.status == Status::Completed)
             .await;
         // Typed in the terminal: no task's.
         rig.bridge
@@ -235,7 +235,7 @@ fn a_replaced_history_is_marked_again_and_a_drop_keeps_the_id() {
         .await;
         let user = prompt_message(&rig, &receipt).unwrap().message_id;
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
+        rig.until(|r| r.work(&sent).state.status == Status::Completed)
             .await;
         // The worker's snapshot, as a new broker takes it.
         let session = rig.sessions.get_mut(&rig.sid).unwrap();
@@ -269,9 +269,8 @@ fn a_replaced_history_is_marked_again_and_a_drop_keeps_the_id() {
         // cleanup, and with them its mark's prompt, in its session.
         let store = rig.bridge.work.store.as_ref().unwrap();
         let mut record = rig.work(&sent);
-        record.status.state = WorkState::Completed;
         record.task.expires_at = 1;
-        store.save_work(&record).unwrap();
+        store.save_work(&mut record).unwrap();
         rig.bridge.work.cleanup = Instant::now();
         rig.bridge.work_cleanup().unwrap();
         assert_eq!(
@@ -393,8 +392,8 @@ fn a_task_turn_seen_unnoted_goes_unmarked_first_when_the_pass_runs_with_it() {
 }
 
 /// §3.2 (review M1): the chat accepts a task prompt only after its 10 s
-/// timeout (the receipt `outcome_unknown`, the work pass no longer reading
-/// the task): the late entry the chat pairs with the prompt is marked, and
+/// timeout (the receipt `outcome_unknown`, the task Paused, `needs a
+/// decision`): the late entry the chat pairs with the prompt is marked, and
 /// the task's `user_message_id` stored.
 #[test]
 fn a_prompt_paired_after_the_chats_timeout_is_marked_and_stored() {
@@ -419,7 +418,7 @@ fn a_prompt_paired_after_the_chats_timeout_is_marked_and_stored() {
                 sessions: &mut rig.sessions,
             },
         );
-        rig.until(|r| r.work(&sent).status.state == WorkState::OutcomeUnknown)
+        rig.until(|r| said(r, &task) == "paused (needs a decision)")
             .await;
         // The agent's record of it, read now: the chat pairs it with the
         // prompt.
@@ -427,7 +426,7 @@ fn a_prompt_paired_after_the_chats_timeout_is_marked_and_stored() {
         let user = prompt_message(&rig, &receipt).unwrap();
         assert_eq!(user.task, Some(local_mark(&task)));
         let record = rig.work(&sent);
-        assert_eq!(record.status.state, WorkState::OutcomeUnknown);
+        assert_eq!(record.state.to_string(), "paused (needs a decision)");
         assert_eq!(record.user_message_id.as_ref(), Some(&user.message_id));
         assert!(rig.bridge.task_turns.nothing_noted());
     });
@@ -457,7 +456,7 @@ fn a_result_delivery_carries_no_mark() {
             )
             .unwrap();
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
+        rig.until(|r| r.work(&sent).state.status == Status::Completed)
             .await;
         let delivery = |r: &LocalRig| {
             results::load(&r.bridge.work.store.as_ref().unwrap().db, &task)
@@ -471,7 +470,7 @@ fn a_result_delivery_carries_no_mark() {
         let delivered = user_with(&rig, "DELIVERED_REPLY").unwrap();
         assert_eq!(
             delivered.request_id.as_ref(),
-            Some(&stored_record(&rig, &delivery).status.receipt_id)
+            stored_record(&rig, &delivery).attempt_id.as_ref()
         );
         assert_eq!(delivered.task, None, "a reply as data");
         rig.until(|r| {
@@ -554,7 +553,7 @@ fn a_delegated_tasks_user_message_carries_its_task() {
         let task = enqueue(&mut rig, &phone, "DELEGATED_TASK_PROMPT");
         rig.until(|r| input(r).contains("DELEGATED_TASK_PROMPT"))
             .await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let attempt = stored_record(&rig, &task).attempt_id.unwrap();
         assert_ne!(attempt, task);
         rig.until(|r| prompt_message(r, &attempt).is_some()).await;
         let user = prompt_message(&rig, &attempt).unwrap();

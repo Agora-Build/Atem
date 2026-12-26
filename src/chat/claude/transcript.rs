@@ -221,6 +221,9 @@ impl TranscriptReader {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        // An API error Claude Code reports as its own message (a refused
+        // login, a limit, a service that stays down).
+        let error = v.get("isApiErrorMessage") == Some(&Value::Bool(true));
         let multi = blocks.len() > 1;
         for (i, b) in blocks.iter().enumerate() {
             let id = if multi {
@@ -254,6 +257,7 @@ impl TranscriptReader {
                 part,
                 turn_id: self.turn_id.clone(),
                 created_at_ms: ts,
+                error,
             });
         }
         if v.pointer("/message/stop_reason").and_then(Value::as_str) == Some("end_turn") {

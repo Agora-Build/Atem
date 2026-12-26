@@ -11,14 +11,15 @@ use zeroize::Zeroizing;
 
 use serde_json::Value;
 
-use super::MAX_MAIL_OBJECT_BYTES;
-use super::body::{EnvelopePlain, MailBody, MailFields, MailKind, ResultPlain, names};
+use super::body::{EnvelopePlain, MailBody, MailFields, MailKind, names, plain_object};
 use super::verified::VerifiedMail;
+use super::{MAX_MAIL_OBJECT_BYTES, MAX_PLAINTEXT_BYTES};
 use crate::encoding::{Hash32, ct_eq, enc, u64_field};
 use crate::error::{Error, Result};
 use crate::hpke;
 use crate::keys::{Alg, PublicKey, enc_kid};
 use crate::provider::{KeyId, KeyProvider};
+use crate::session::items::Receipt;
 use crate::signed::{SealedPart, SignedObject};
 
 /// `info = enc([seal label, account_id, genesis_hash, sender.host_id,
@@ -203,12 +204,13 @@ pub fn seal_envelope(
     )
 }
 
-/// An `atem-result` (II.4.4): the same shape under the result labels.
+/// An `atem-result` (II.4.4): the same shape under the result labels, its
+/// plaintext an item's receipt (designs/messages-and-tasks.md §7).
 pub fn seal_result(
     provider: &dyn KeyProvider,
     host_key: &KeyId,
     fields: &MailFields,
-    plain: &ResultPlain,
+    receipt: &Receipt,
     recipient_enc: &PublicKey,
 ) -> Result<SignedObject> {
     seal_bytes(
@@ -216,7 +218,7 @@ pub fn seal_result(
         provider,
         host_key,
         fields,
-        &plain.to_bytes()?,
+        &Zeroizing::new(receipt.to_bytes()),
         recipient_enc,
         |recipient, info, plaintext| hpke::seal(recipient, info, b"", plaintext),
     )
@@ -253,7 +255,7 @@ pub fn seal_result_with_ikm(
     provider: &dyn KeyProvider,
     host_key: &KeyId,
     fields: &MailFields,
-    plain: &ResultPlain,
+    receipt: &Receipt,
     recipient_enc: &PublicKey,
     ikm_e: &[u8; 32],
 ) -> Result<SignedObject> {
@@ -262,7 +264,7 @@ pub fn seal_result_with_ikm(
         provider,
         host_key,
         fields,
-        &plain.to_bytes()?,
+        &Zeroizing::new(receipt.to_bytes()),
         recipient_enc,
         |recipient, info, plaintext| hpke::seal_with_ikm(recipient, info, b"", plaintext, ikm_e),
     )
@@ -329,8 +331,11 @@ pub fn unseal_result(
     provider: &dyn KeyProvider,
     enc_key_id: &KeyId,
     mail: &VerifiedMail,
-) -> Result<ResultPlain> {
-    ResultPlain::parse(&unseal_bytes(MailKind::Result, provider, enc_key_id, mail)?)
+) -> Result<Receipt> {
+    let plain = unseal_bytes(MailKind::Result, provider, enc_key_id, mail)?;
+    // What a plaintext over its bound or with a `null` is refused for.
+    plain_object(&plain, MAX_PLAINTEXT_BYTES)?;
+    Receipt::parse(&plain).map_err(Error::Malformed)
 }
 
 #[cfg(test)]
@@ -347,7 +352,7 @@ mod tests {
     use crate::host_mail::test_support::*;
     use crate::host_mail::{
         EnvelopePlain, MAX_MAIL_OBJECT_BYTES, MAX_PLAINTEXT_BYTES, MailBody, MailFields, MailKind,
-        ResultPlain, parse_object, status,
+        parse_object,
     };
     use crate::keys::{Alg, enc_kid};
     use crate::provider::{KeyId, KeyProvider};
@@ -679,15 +684,12 @@ mod tests {
 
         // The same fields sealed both ways: neither opens under the other's
         // info.
-        let status = ResultPlain::Refusal {
-            object_id: ID2.into(),
-            refused: "invalid_request".into(),
-        };
+        let receipt = delivered(ID2);
         let result = seal_result(
             &r.sender,
             &r.host_key,
             &r.result_fields(),
-            &status,
+            &receipt,
             &r.enc_pub,
         )
         .unwrap();
@@ -733,7 +735,7 @@ mod tests {
         assert!(unseal_envelope(&r.receiver, &r.enc_key, &verified(&r, &result)).is_err());
         assert_eq!(
             unseal_result(&r.receiver, &r.enc_key, &verified(&r, &result)).unwrap(),
-            status
+            receipt
         );
     }
 
@@ -741,26 +743,10 @@ mod tests {
     fn result_round_trip() {
         let r = Rig::new();
         let f = r.result_fields();
-        let plains = [
-            ResultPlain::Status {
-                message_id: ID.into(),
-                recipients: vec![status::RecipientReceipt {
-                    recipient_id: ID.into(),
-                    delivery: status::Delivery::Refused {
-                        code: "forbidden".into(),
-                    },
-                }],
-            },
-            ResultPlain::Refusal {
-                object_id: ID.into(),
-                refused: "invalid_request".into(),
-            },
-            ResultPlain::Result {
-                task_id: ID2.into(),
-                reply: reply(1),
-            },
-        ];
-        for plain in plains {
+        for plain in [
+            delivered(ID),
+            completed(ID2, vec![snapshot(0, 128 * 1024)]).unwrap(),
+        ] {
             let object = seal_result(&r.sender, &r.host_key, &f, &plain, &r.enc_pub).unwrap();
             let parsed = parse_object(&wire(&object)).unwrap();
             parsed.verify(&r.host_key_public()).unwrap();
@@ -821,45 +807,35 @@ mod tests {
             Err(Error::Strict(crate::canonical::StrictError::TooLarge))
         ));
 
-        // A result's plaintext has the same bound, so every sealed object
-        // fits a 512 KiB mailbox call: exactly at it seals, one byte over
-        // doesn't (a reply carries up to eight 128 KiB snapshots, so the
-        // bound bites well before the object's).
+        // A receipt has the same bound, so every sealed object fits a 512 KiB
+        // mailbox call: exactly at it one is made and seals, one byte over
+        // there is none (an answer carries up to eight 128 KiB snapshots, so
+        // the bound bites well before the object's).
         let f = r.result_fields();
-        let at = result_of_size(MAX_PLAINTEXT_BYTES);
+        let at = completed_of_size(MAX_PLAINTEXT_BYTES).unwrap();
+        assert_eq!(at.to_bytes().len(), MAX_PLAINTEXT_BYTES);
         let object = seal_result(&r.sender, &r.host_key, &f, &at, &r.enc_pub).unwrap();
         assert!(wire(&object).len() > 320_000 && wire(&object).len() < MAX_MAIL_OBJECT_BYTES);
         assert_eq!(
             unseal_result(&r.receiver, &r.enc_key, &verified(&r, &object)).unwrap(),
             at
         );
-        let over = result_of_size(MAX_PLAINTEXT_BYTES + 1);
-        assert_eq!(
-            seal_result(&r.sender, &r.host_key, &f, &over, &r.enc_pub),
-            Err(Error::TooLarge)
-        );
-        assert_eq!(over.to_bytes(), Err(Error::TooLarge));
-        // The plaintext's strict parse refuses it too (a sender that
-        // skipped the seal's check).
-        let ResultPlain::Result {
-            task_id,
-            reply: over_reply,
-        } = &over
-        else {
-            unreachable!()
-        };
-        let raw = jcs(&json!({"kind": "result", "task_id": task_id,
-                              "reply": serde_json::to_value(over_reply).unwrap()}))
+        assert_eq!(completed_of_size(MAX_PLAINTEXT_BYTES + 1), Err("too large"));
+        // A host that sealed more all the same: refused as over the bound.
+        let mut raw = at.to_bytes();
+        raw.push(b' ');
+        let sealed = seal_bytes(
+            MailKind::Result,
+            &r.sender,
+            &r.host_key,
+            &f,
+            &raw,
+            &r.enc_pub,
+            |recipient, info, plaintext| hpke::seal(recipient, info, b"", plaintext),
+        )
         .unwrap();
-        assert_eq!(raw.len(), MAX_PLAINTEXT_BYTES + 1);
-        assert_eq!(ResultPlain::parse(raw.as_bytes()), Err(Error::TooLarge));
-        // And three snapshots of the largest size, a valid reply, are over.
-        let three = ResultPlain::Result {
-            task_id: ID2.into(),
-            reply: reply(3),
-        };
         assert_eq!(
-            seal_result(&r.sender, &r.host_key, &f, &three, &r.enc_pub),
+            unseal_result(&r.receiver, &r.enc_key, &verified(&r, &sealed)),
             Err(Error::TooLarge)
         );
     }
@@ -930,67 +906,16 @@ mod tests {
             unseal_envelope(&r.sender, &r.host_key, &verified(&r, &object)),
             Err(Error::WrongAlg)
         );
-        // A status that parses as a body but whose reply is not a Result's.
-        let status = ResultPlain::Refusal {
-            object_id: ID.into(),
-            refused: "invalid_request".into(),
-        };
+        // A receipt is no envelope.
         let sealed = seal_result(
             &r.sender,
             &r.host_key,
             &r.result_fields(),
-            &status,
+            &delivered(ID),
             &r.enc_pub,
         )
         .unwrap();
         assert!(unseal_envelope(&r.receiver, &r.enc_key, &verified(&r, &sealed)).is_err());
-    }
-
-    #[test]
-    fn a_status_with_no_result_seals_without_null() {
-        use crate::session::host_work::WorkState;
-        use status::{Delivery, RecipientReceipt, WorkProgress};
-        let r = Rig::new();
-        let f = r.result_fields();
-        let plain = ResultPlain::Status {
-            message_id: ID.into(),
-            recipients: vec![RecipientReceipt {
-                recipient_id: ID.into(),
-                delivery: Delivery::Work {
-                    work: WorkProgress {
-                        task_id: ID.into(),
-                        receipt_id: ID2.into(),
-                        state: WorkState::Queued,
-                        detail: "waiting for a ready agent".into(),
-                        result: None,
-                    },
-                },
-            }],
-        };
-        // The wire type says `"result":null` (host-work-v1 §11.5); the
-        // sealed plaintext leaves the member out.
-        assert!(
-            serde_json::to_string(match &plain {
-                ResultPlain::Status { recipients, .. } => recipients,
-                _ => unreachable!(),
-            })
-            .unwrap()
-            .contains("\"result\":null")
-        );
-        let bytes = plain.to_bytes().unwrap();
-        assert!(!String::from_utf8_lossy(&bytes).contains("null"));
-        let object = seal_result(&r.sender, &r.host_key, &f, &plain, &r.enc_pub).unwrap();
-        let parsed = parse_object(&wire(&object)).unwrap();
-        assert_eq!(
-            unseal_result(&r.receiver, &r.enc_key, &verified(&r, &parsed)).unwrap(),
-            plain
-        );
-        // The same for a reply with every member present.
-        let result = ResultPlain::Result {
-            task_id: ID2.into(),
-            reply: reply(1),
-        };
-        assert!(!String::from_utf8_lossy(&result.to_bytes().unwrap()).contains("null"));
     }
 
     /// Deterministic seals for the known-answer vectors (`test-vectors`).
@@ -1022,18 +947,15 @@ mod tests {
         );
 
         let of = r.result_fields();
-        let status = ResultPlain::Refusal {
-            object_id: ID2.into(),
-            refused: "invalid_request".into(),
-        };
+        let receipt = delivered(ID2);
         let x =
-            seal_result_with_ikm(&r.sender, &r.host_key, &of, &status, &r.enc_pub, &ikm).unwrap();
+            seal_result_with_ikm(&r.sender, &r.host_key, &of, &receipt, &r.enc_pub, &ikm).unwrap();
         let y =
-            seal_result_with_ikm(&r.sender, &r.host_key, &of, &status, &r.enc_pub, &ikm).unwrap();
+            seal_result_with_ikm(&r.sender, &r.host_key, &of, &receipt, &r.enc_pub, &ikm).unwrap();
         assert_eq!(x, y);
         assert_eq!(
             unseal_result(&r.receiver, &r.enc_key, &verified(&r, &x)).unwrap(),
-            status
+            receipt
         );
         // The same ikm, recipient and plaintext bytes under the two kinds'
         // `info`: one ephemeral (the ikm's), two ciphertexts, so the seal
